@@ -6,7 +6,7 @@ use crate::backend::regalloc::{
 use crate::error::CompileError;
 use crate::ir::{
     AddressSpace, AtomicOp, BinOp, CmpOp, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrType,
-    SpecialReg, UnaryMathOp, VoteMode, WaveMode,
+    ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
 };
 use amda_elf::{AmdhsaKernelDescriptor, IsaTarget};
 use std::collections::HashMap;
@@ -434,10 +434,11 @@ impl Emitter {
         self.emit1(w0, format!("{mnem} v{vdst}, {desc}"));
     }
 
-    fn coalesce_vop3_gfx9(&mut self, s0: &mut u32, s1: &mut u32, s2: &mut u32) {
+    fn coalesce_vop3_gfx9(&mut self, s0: &mut u32, s1: &mut u32, s2: Option<&mut u32>) {
         if is_gfx11_plus(self.isa) {
             return;
         }
+        let s2_val = s2.as_deref().copied().unwrap_or(0);
         let pick_free_scratch = |a: u32, b: u32, c: u32| -> u8 {
             for cand in [SCRATCH_V0, SCRATCH_V1, SCRATCH_V2, SCRATCH_V3] {
                 let enc = 256 + u32::from(cand);
@@ -450,17 +451,39 @@ impl Emitter {
         let bus0 = is_scalar_or_lit(*s0);
         if is_scalar_or_lit(*s1) && bus0 && *s1 != *s0 {
             let src1 = *s1;
-            let dst_v = pick_free_scratch(*s0, *s1, *s2);
+            let dst_v = pick_free_scratch(*s0, *s1, s2_val);
             self.emit_v_mov_b32(dst_v, src1, None, "gfx9_cbus_s1");
             *s1 = 256 + u32::from(dst_v);
         }
         let bus1 = is_scalar_or_lit(*s1);
-        if is_scalar_or_lit(*s2) && ((bus0 && *s2 != *s0) || (bus1 && *s2 != *s1)) {
-            let src2 = *s2;
-            let dst_v = pick_free_scratch(*s0, *s1, *s2);
-            self.emit_v_mov_b32(dst_v, src2, None, "gfx9_cbus_s2");
-            *s2 = 256 + u32::from(dst_v);
+        if let Some(s2_ref) = s2 {
+            if is_scalar_or_lit(*s2_ref) && ((bus0 && *s2_ref != *s0) || (bus1 && *s2_ref != *s1)) {
+                let src2 = *s2_ref;
+                let dst_v = pick_free_scratch(*s0, *s1, *s2_ref);
+                self.emit_v_mov_b32(dst_v, src2, None, "gfx9_cbus_s2");
+                *s2_ref = 256 + u32::from(dst_v);
+            }
         }
+    }
+
+    fn emit_vop3_2src(
+        &mut self,
+        op: u32,
+        mnem: &str,
+        vdst: u8,
+        mut src0_enc: u32,
+        mut src1_enc: u32,
+        desc: &str,
+    ) {
+        self.coalesce_vop3_gfx9(&mut src0_enc, &mut src1_enc, None);
+        let base = if is_gfx11_plus(self.isa) {
+            0xD400_0000
+        } else {
+            0xD000_0000
+        };
+        let w0 = base | ((op & 0x3ff) << 16) | u32::from(vdst);
+        let w1 = (src0_enc & 0x1ff) | ((src1_enc & 0x1ff) << 9);
+        self.emit2(w0, w1, format!("{mnem} v{vdst}, {desc}"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -474,7 +497,7 @@ impl Emitter {
         mut src2_enc: u32,
         desc: &str,
     ) {
-        self.coalesce_vop3_gfx9(&mut src0_enc, &mut src1_enc, &mut src2_enc);
+        self.coalesce_vop3_gfx9(&mut src0_enc, &mut src1_enc, Some(&mut src2_enc));
         let base = if is_gfx11_plus(self.isa) {
             0xD400_0000
         } else {
@@ -661,7 +684,7 @@ impl Emitter {
 
     fn emit_v_mul_lo_u32(&mut self, vdst: u8, src0_enc: u32, src1_enc: u32, desc: &str) {
         let op = if is_gfx11_plus(self.isa) { 0x32C } else { 0x285 };
-        self.emit_vop3(op, "v_mul_lo_u32", vdst, src0_enc, src1_enc, 0, desc);
+        self.emit_vop3_2src(op, "v_mul_lo_u32", vdst, src0_enc, src1_enc, desc);
     }
 
     fn emit_v_cmp(&mut self, op: u32, mnem: &str, src0_enc: u32, vsrc1: u8, desc: &str) {
@@ -1767,13 +1790,12 @@ fn emit_ir_inst_body(
                                 (false, true) => (0x287, "v_mul_hi_i32"),
                                 (false, false) => (0x286, "v_mul_hi_u32"),
                             };
-                            e.emit_vop3(
+                            e.emit_vop3_2src(
                                 hi_op,
                                 hi_mnem,
                                 SCRATCH_V3,
                                 src0,
                                 256 + u32::from(vsrc1),
-                                0,
                                 &desc,
                             );
                             e.emit_v_mul_lo_u32(vdst, src0, 256 + u32::from(vsrc1), &desc);
@@ -1789,13 +1811,12 @@ fn emit_ir_inst_body(
                             let l_hi = resolve_src0_hi(alloc, lhs);
                             let r_hi = resolve_src0_hi(alloc, rhs);
                             let hi_op = if gfx11 { 0x32D } else { 0x286 };
-                            e.emit_vop3(
+                            e.emit_vop3_2src(
                                 hi_op,
                                 "v_mul_hi_u32",
                                 SCRATCH_V3,
                                 src0,
                                 256 + u32::from(vsrc1),
-                                0,
                                 &desc,
                             );
                             let l_hi_v = SCRATCH_V1;
@@ -2524,7 +2545,7 @@ fn emit_ir_inst_body(
             } else {
                 c_enc
             };
-            e.coalesce_vop3_gfx9(&mut s0, &mut s1, &mut s2);
+            e.coalesce_vop3_gfx9(&mut s0, &mut s1, Some(&mut s2));
             let gfx11 = is_gfx11_plus(e.isa);
             let (w0_base, mnem, neg_lo_bits) = if gfx11 {
                 let mut neg = 0u32;
@@ -2725,9 +2746,21 @@ fn emit_ir_inst_body(
                 }
             }
         }
-        IrOp::WarpShuffle { dst, mode, src, .. } => {
+        IrOp::WarpShuffle {
+            dst,
+            mode,
+            src,
+            lane_delta,
+            width,
+        } => {
             e.emit_waitcnt_all();
-            let vdst = alloc.reg_map[*dst as usize].base_idx();
+            let gfx11 = is_gfx11_plus(e.isa);
+            let dst_reg = alloc.reg_map[*dst as usize];
+            let (vdst, readfirst_sdst) = match dst_reg {
+                PhysReg::Vgpr(v) | PhysReg::VgprPair(v) => (v, None),
+                PhysReg::Sgpr(s) | PhysReg::SgprPair(s) => (SCRATCH_V0, Some(s)),
+                PhysReg::Vcc => return Ok(()),
+            };
             let vsrc = ensure_vgpr_with_scratch(
                 e,
                 alloc,
@@ -2736,7 +2769,181 @@ fn emit_ir_inst_body(
                 SCRATCH_S0,
                 SCRATCH_V0,
             );
-            let w0 = if is_gfx11_plus(e.isa) {
+            let delta_v = ensure_vgpr_with_scratch(
+                e,
+                alloc,
+                kernel.wave_mode,
+                lane_delta,
+                SCRATCH_S1,
+                SCRATCH_V2,
+            );
+
+            // Compute hardware lane ID into SCRATCH_V1.
+            let mbcnt_lo = if gfx11 { 0x31F } else { 0x28C };
+            e.emit_vop3_2src(
+                mbcnt_lo,
+                "v_mbcnt_lo_u32_b32",
+                SCRATCH_V1,
+                0xC1,
+                0x80,
+                "-1, 0 ; laneid lo",
+            );
+            if e.isa.native_wave_size() == 64 {
+                let mbcnt_hi = if gfx11 { 0x320 } else { 0x28D };
+                e.emit_vop3_2src(
+                    mbcnt_hi,
+                    "v_mbcnt_hi_u32_b32",
+                    SCRATCH_V1,
+                    0xC1,
+                    256 + u32::from(SCRATCH_V1),
+                    &format!("-1, v{SCRATCH_V1} ; laneid hi"),
+                );
+            }
+
+            let emulated_w32 = e.isa.native_wave_size() == 64
+                && kernel.wave_mode == WaveMode::EmulatedWave32OnWave64;
+            if emulated_w32 {
+                let and_op = if gfx11 { 0x1B } else { 0x13 };
+                e.emit_s_mov_b32(SCRATCH_S0, 0xFFFF_FFE0, true, "-32");
+                e.emit_vop2(
+                    and_op,
+                    "v_and_b32",
+                    SCRATCH_V3,
+                    u32::from(SCRATCH_S0),
+                    SCRATCH_V1,
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V1} ; sub_base"),
+                );
+                e.emit_vop2(
+                    and_op,
+                    "v_and_b32",
+                    SCRATCH_V1,
+                    128 + 31,
+                    SCRATCH_V1,
+                    &format!("31, v{SCRATCH_V1} ; v_lane"),
+                );
+            }
+
+            // Compute target lane within sub-warp into SCRATCH_V2 from base SCRATCH_V1 and delta_v.
+            let cnd_op = if gfx11 { 0x01 } else { 0x00 };
+            let vcc_name = if e.isa.native_wave_size() == 32 {
+                "vcc_lo"
+            } else {
+                "vcc"
+            };
+            match mode {
+                ShuffleMode::Bfly => {
+                    let xor_op = if gfx11 { 0x1D } else { 0x15 };
+                    e.emit_vop2(
+                        xor_op,
+                        "v_xor_b32",
+                        SCRATCH_V2,
+                        256 + u32::from(delta_v),
+                        SCRATCH_V1,
+                        &format!("v{delta_v}, v{SCRATCH_V1}"),
+                    );
+                }
+                ShuffleMode::Idx => {
+                    let mask = width.saturating_sub(1);
+                    let and_op = if gfx11 { 0x1B } else { 0x13 };
+                    e.emit_s_mov_b32(SCRATCH_S1, mask, true, &format!("{mask}"));
+                    e.emit_vop2(
+                        and_op,
+                        "v_and_b32",
+                        SCRATCH_V2,
+                        u32::from(SCRATCH_S1),
+                        delta_v,
+                        &format!("s{SCRATCH_S1}, v{delta_v}"),
+                    );
+                }
+                ShuffleMode::Down => {
+                    e.emit_v_add_u32(
+                        SCRATCH_V2,
+                        256 + u32::from(SCRATCH_V1),
+                        delta_v,
+                        &format!("v{SCRATCH_V1}, v{delta_v}"),
+                    );
+                    e.emit_s_mov_b32(SCRATCH_S1, *width, true, &format!("{width}"));
+                    let gt_u32 = if gfx11 { 0x4C } else { 0xCC };
+                    e.emit_v_cmp(
+                        gt_u32,
+                        "v_cmp_gt_u32",
+                        u32::from(SCRATCH_S1),
+                        SCRATCH_V2,
+                        &format!("s{SCRATCH_S1}, v{SCRATCH_V2}"),
+                    );
+                    e.emit_vop2(
+                        cnd_op,
+                        "v_cndmask_b32",
+                        SCRATCH_V2,
+                        256 + u32::from(SCRATCH_V1),
+                        SCRATCH_V2,
+                        &format!("v{SCRATCH_V1}, v{SCRATCH_V2}, {vcc_name}"),
+                    );
+                }
+                ShuffleMode::Up => {
+                    let ge_u32 = if gfx11 { 0x4E } else { 0xCE };
+                    e.emit_v_cmp(
+                        ge_u32,
+                        "v_cmp_ge_u32",
+                        256 + u32::from(SCRATCH_V1),
+                        delta_v,
+                        &format!("v{SCRATCH_V1}, v{delta_v}"),
+                    );
+                    let (sub_op, sub_mnem) = if gfx11 || e.isa == IsaTarget::Gfx1030 {
+                        (0x26, "v_sub_nc_u32")
+                    } else {
+                        (0x35, "v_sub_u32")
+                    };
+                    e.emit_vop2(
+                        sub_op,
+                        sub_mnem,
+                        SCRATCH_V2,
+                        256 + u32::from(SCRATCH_V1),
+                        delta_v,
+                        &format!("v{SCRATCH_V1}, v{delta_v}"),
+                    );
+                    e.emit_vop2(
+                        cnd_op,
+                        "v_cndmask_b32",
+                        SCRATCH_V2,
+                        256 + u32::from(SCRATCH_V1),
+                        SCRATCH_V2,
+                        &format!("v{SCRATCH_V1}, v{SCRATCH_V2}, {vcc_name}"),
+                    );
+                }
+            }
+
+            let lshl_op = if gfx11 { 0x18 } else { 0x12 };
+            if emulated_w32 {
+                let or_op = if gfx11 { 0x1C } else { 0x14 };
+                e.emit_vop2(
+                    or_op,
+                    "v_or_b32",
+                    SCRATCH_V1,
+                    256 + u32::from(SCRATCH_V3),
+                    SCRATCH_V2,
+                    &format!("v{SCRATCH_V3}, v{SCRATCH_V2}"),
+                );
+                e.emit_vop2(
+                    lshl_op,
+                    "v_lshlrev_b32",
+                    SCRATCH_V1,
+                    128 + 2,
+                    SCRATCH_V1,
+                    &format!("2, v{SCRATCH_V1}"),
+                );
+            } else {
+                e.emit_vop2(
+                    lshl_op,
+                    "v_lshlrev_b32",
+                    SCRATCH_V1,
+                    128 + 2,
+                    SCRATCH_V2,
+                    &format!("2, v{SCRATCH_V2}"),
+                );
+            }
+
+            let w0 = if gfx11 {
                 0xD800_0000 | (0xB3u32 << 18)
             } else {
                 0xD800_0000 | (0x3Fu32 << 17)
@@ -2748,6 +2955,10 @@ fn emit_ir_inst_body(
                 format!("ds_bpermute_b32 v{vdst}, v{SCRATCH_V1}, v{vsrc} ; {mode:?}"),
             );
             e.lgkm_dirty = true;
+            if let Some(sdst) = readfirst_sdst {
+                e.emit_waitcnt_lgkm();
+                e.emit_v_readfirstlane_b32(sdst, vdst);
+            }
         }
         IrOp::WarpVote {
             mode,
@@ -3431,24 +3642,22 @@ fn special_src0(
         SpecialReg::LaneId => {
             let gfx11 = is_gfx11_plus(e.isa);
             let mbcnt_lo = if gfx11 { 0x31F } else { 0x28C };
-            e.emit_vop3(
+            e.emit_vop3_2src(
                 mbcnt_lo,
                 "v_mbcnt_lo_u32_b32",
                 scratch_v,
                 0xC1,
                 0x80,
-                0,
                 "-1, 0 ; laneid lo",
             );
             if e.isa.native_wave_size() == 64 {
                 let mbcnt_hi = if gfx11 { 0x320 } else { 0x28D };
-                e.emit_vop3(
+                e.emit_vop3_2src(
                     mbcnt_hi,
                     "v_mbcnt_hi_u32_b32",
                     scratch_v,
                     0xC1,
                     256 + u32::from(scratch_v),
-                    0,
                     &format!("-1, v{scratch_v} ; laneid hi"),
                 );
                 if wave_mode == WaveMode::EmulatedWave32OnWave64 {

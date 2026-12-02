@@ -488,6 +488,10 @@ pub struct KfdNodeProps {
     pub capability: u32,
     pub drm_render_minor: u32,
     pub num_xcc: u32,
+    pub array_count: u32,
+    pub simd_arrays_per_engine: u32,
+    pub cwsr_size: u32,
+    pub ctl_stack_size: u32,
     pub vram_bytes: u64,
     pub name: String,
 }
@@ -522,6 +526,10 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
     let mut capability = 0u32;
     let mut drm_render_minor = 0u32;
     let mut num_xcc = 1u32;
+    let mut array_count = 0u32;
+    let mut simd_arrays_per_engine = 1u32;
+    let mut cwsr_size = 0u32;
+    let mut ctl_stack_size = 0u32;
     let mut vram_bytes = 0u64;
     let mut marketing_name = None::<String>;
 
@@ -544,6 +552,12 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
             "capability" => capability = val_str.parse().unwrap_or(0),
             "drm_render_minor" => drm_render_minor = val_str.parse().unwrap_or(0),
             "num_xcc" => num_xcc = val_str.parse().unwrap_or(1).max(1),
+            "array_count" => array_count = val_str.parse().unwrap_or(0),
+            "simd_arrays_per_engine" => {
+                simd_arrays_per_engine = val_str.parse().unwrap_or(1).max(1);
+            }
+            "cwsr_size" => cwsr_size = val_str.parse().unwrap_or(0),
+            "ctl_stack_size" => ctl_stack_size = val_str.parse().unwrap_or(0),
             "local_mem_size" => vram_bytes = val_str.parse().unwrap_or(0),
             "marketing_name" if !val_str.is_empty() => {
                 marketing_name = Some(val_str.to_owned());
@@ -570,6 +584,10 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         capability,
         drm_render_minor,
         num_xcc,
+        array_count,
+        simd_arrays_per_engine,
+        cwsr_size,
+        ctl_stack_size,
         vram_bytes,
         name: marketing_name.unwrap_or_else(|| format!("AMD GPU ({isa_name})")),
     })
@@ -634,6 +652,55 @@ pub fn compute_kfd_queue_buffer_sizes(
         eop_bytes,
         ctl_stack_bytes,
         ctx_save_restore_bytes,
+    }
+}
+
+/// Computes exact kernel-expected `(eop_bytes, ctl_stack_bytes, total_cwsr_bo_bytes, per_xcc_cwsr_arg)`
+/// from a KFD topology node's `cwsr_size`, `ctl_stack_size`, `num_xcc`, and wave count (`kfd_queue.c`).
+pub fn compute_kfd_queue_sizes_from_props(props: &KfdNodeProps) -> (KfdQueueBufferSizes, u32) {
+    const KFD_PAGE: usize = 4096;
+    const DEBUGGER_BYTES_PER_WAVE: usize = 32;
+    const DEBUGGER_BYTES_ALIGN: usize = 64;
+
+    let xccs = (props.num_xcc as usize).max(1);
+    let total_cus = ((props.simd_count / props.simd_per_cu.max(1)).max(1)) as usize;
+    if props.cwsr_size > 0 && props.ctl_stack_size > 0 {
+        let cu_per_xcc = (total_cus / xccs).max(1);
+        let wave_num = if props.gfx_target_version < 100_100 {
+            if props.array_count > 0 {
+                let array_cap =
+                    (props.array_count as usize / (props.simd_arrays_per_engine.max(1) as usize))
+                        * 512;
+                (cu_per_xcc * 40).min(array_cap)
+            } else {
+                cu_per_xcc * 40
+            }
+        } else if props.gfx_target_version < 120_500 {
+            cu_per_xcc * 32
+        } else {
+            cu_per_xcc * 64
+        };
+        let debug_mem =
+            (wave_num * DEBUGGER_BYTES_PER_WAVE).div_ceil(DEBUGGER_BYTES_ALIGN) * DEBUGGER_BYTES_ALIGN;
+        let total_cwsr = (((props.cwsr_size as usize) + debug_mem) * xccs).div_ceil(KFD_PAGE) * KFD_PAGE;
+        let eop_bytes = if props.gfx_target_version == 80002 {
+            0x8000
+        } else {
+            KFD_PAGE * xccs
+        };
+        (
+            KfdQueueBufferSizes {
+                eop_bytes,
+                ctl_stack_bytes: props.ctl_stack_size as usize,
+                ctx_save_restore_bytes: total_cwsr,
+            },
+            props.cwsr_size,
+        )
+    } else {
+        let max_waves = props.max_waves_per_simd.saturating_mul(props.simd_per_cu);
+        let fallback = compute_kfd_queue_buffer_sizes(total_cus as u32, max_waves, props.num_xcc);
+        let per_xcc = (fallback.ctx_save_restore_bytes / xccs) as u32;
+        (fallback, per_xcc)
     }
 }
 
@@ -1050,7 +1117,7 @@ pub fn resolve_kernel_text_entry_offset(
 pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<DeviceInfo, HalError> {
     let isa = decode_gfx_target_version(props.gfx_target_version)?;
     let cus = (props.simd_count / props.simd_per_cu.max(1)).max(1);
-    let unified_memory = (props.capability & 0x200) != 0 || isa == IsaTarget::Gfx1103;
+    let unified_memory = props.vram_bytes == 0 || isa == IsaTarget::Gfx1103;
     let mut features = HardwareFeatures::from_isa(isa, cus, unified_memory);
     features.lds_bytes_per_cu = props.lds_size_in_kb.saturating_mul(1024);
     features.max_waves_per_cu = props.max_waves_per_simd.saturating_mul(props.simd_per_cu);
@@ -1077,9 +1144,7 @@ pub mod linux {
     use core::sync::atomic::{fence, AtomicU16, AtomicU64, Ordering};
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::fs;
     use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
-    use std::path::Path;
     use std::sync::{Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
@@ -1108,7 +1173,7 @@ pub mod linux {
     const EOPNOTSUPP: i32 = 95;
 
     extern "C" {
-        fn open(pathname: *const c_char, flags: c_int) -> c_int;
+        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         fn mmap(
@@ -1128,9 +1193,8 @@ pub mod linux {
         drm_fd: c_int,
         owns_drm_fd: bool,
         is_apu: bool,
-        num_xcc: u32,
-        cu_count: u32,
-        max_waves_per_cu: u32,
+        q_sizes: KfdQueueBufferSizes,
+        per_xcc_cwsr_size: u32,
     }
 
     #[derive(Clone)]
@@ -1236,58 +1300,18 @@ pub mod linux {
                 )));
             }
 
-            let mut node_props = Vec::new();
-            let mut devices = Vec::new();
-            let topo_root = Path::new("/sys/class/kfd/kfd/topology/nodes");
-            if let Ok(entries) = fs::read_dir(topo_root) {
-                let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-                sorted_paths.sort_by(|a, b| {
-                    let key_a = a
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(u32::MAX);
-                    let key_b = b
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(u32::MAX);
-                    key_a.cmp(&key_b).then_with(|| a.cmp(b))
-                });
-                for node_path in sorted_paths {
-                    let prop_path = node_path.join("properties");
-                    if let Ok(text) = fs::read_to_string(&prop_path) {
-                        if let Some(mut props) = parse_kfd_topology_properties(&text) {
-                            if props.vram_bytes == 0 {
-                                let mut banked_vram = 0u64;
-                                if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
-                                    for bank in banks.flatten() {
-                                        let bprop = bank.path().join("properties");
-                                        if let Ok(btext) = fs::read_to_string(&bprop) {
-                                            banked_vram = banked_vram.saturating_add(
-                                                parse_kfd_mem_bank_properties(&btext),
-                                            );
-                                        }
-                                    }
-                                }
-                                if banked_vram > 0 {
-                                    props.vram_bytes = banked_vram;
-                                }
-                            }
-                            if let Ok(info) = device_info_from_kfd(devices.len(), &props) {
-                                devices.push(info);
-                                node_props.push(props);
-                            }
-                        }
-                    }
+            let discovered = match discover_kfd_topology_nodes() {
+                Ok(list) => list,
+                Err(e) => {
+                    unsafe { close(fd) };
+                    return Err(e);
                 }
-            }
-
-            if devices.is_empty() {
-                unsafe { close(fd) };
-                return Err(HalError::KfdError(
-                    "no AMD GPU nodes found in /sys/class/kfd/kfd/topology/nodes".to_owned(),
-                ));
+            };
+            let mut node_props = Vec::with_capacity(discovered.len());
+            let mut devices = Vec::with_capacity(discovered.len());
+            for (props, info) in discovered {
+                node_props.push(props);
+                devices.push(info);
             }
 
             // Open /dev/dri/renderD<N> per GPU and bind KFD VM context.
@@ -1361,19 +1385,36 @@ pub mod linux {
                     }
                 };
 
+                let (q_sizes, per_xcc_cwsr_size) = compute_kfd_queue_sizes_from_props(props);
                 dev_rt.push(KfdDeviceRuntime {
                     gpu_id: props.gpu_id,
                     drm_fd,
                     owns_drm_fd,
                     is_apu: devices[idx].features.unified_memory,
-                    num_xcc: props.num_xcc.max(1),
-                    cu_count: devices[idx].features.compute_units,
-                    max_waves_per_cu: devices[idx].features.max_waves_per_cu,
+                    q_sizes,
+                    per_xcc_cwsr_size,
                 });
             }
 
-            // Query process GPUVM apertures for each GPU node.
-            let mut apertures = vec![KfdProcessDeviceApertures::default(); dev_rt.len().max(8)];
+            // Query process GPUVM apertures: first pass `num_of_nodes = 0` to discover `p->n_pdds`.
+            let mut count_args = KfdIoctlGetProcessAperturesNewArgs {
+                kfd_process_device_apertures_ptr: 0,
+                num_of_nodes: 0,
+                pad: 0,
+            };
+            let count_rc = unsafe {
+                ioctl(
+                    fd,
+                    c_ulong::from(AMDKFD_IOC_GET_PROCESS_APERTURES_NEW),
+                    &mut count_args as *mut KfdIoctlGetProcessAperturesNewArgs as *mut c_void,
+                )
+            };
+            let n_nodes = if count_rc >= 0 && count_args.num_of_nodes > 0 {
+                count_args.num_of_nodes as usize
+            } else {
+                dev_rt.len().max(1)
+            };
+            let mut apertures = vec![KfdProcessDeviceApertures::default(); n_nodes];
             let mut ap_args = KfdIoctlGetProcessAperturesNewArgs {
                 kfd_process_device_apertures_ptr: apertures.as_mut_ptr() as u64,
                 num_of_nodes: apertures.len() as u32,
@@ -1387,6 +1428,7 @@ pub mod linux {
                 )
             };
 
+            const MIN_SAFE_HOST_SVM_BASE: u64 = 0x0000_0100_0000_0000;
             let mut ap_bounds = Vec::with_capacity(dev_rt.len());
             for rt in &dev_rt {
                 let mut found = None;
@@ -1394,12 +1436,17 @@ pub mod linux {
                     let count = (ap_args.num_of_nodes as usize).min(apertures.len());
                     for ap in &apertures[..count] {
                         if ap.gpu_id == rt.gpu_id && ap.gpuvm_limit > ap.gpuvm_base {
-                            found = Some((ap.gpuvm_base, ap.gpuvm_limit));
+                            let safe_base = if ap.gpuvm_limit > MIN_SAFE_HOST_SVM_BASE + (1 << 32) {
+                                ap.gpuvm_base.max(MIN_SAFE_HOST_SVM_BASE)
+                            } else {
+                                ap.gpuvm_base
+                            };
+                            found = Some((safe_base, ap.gpuvm_limit));
                             break;
                         }
                     }
                 }
-                let (base, limit) = found.unwrap_or((0x0000_0010_0000_0000, 0x0000_0F00_0000_0000));
+                let (base, limit) = found.unwrap_or((MIN_SAFE_HOST_SVM_BASE, 0x0000_0F00_0000_0000));
                 ap_bounds.push((base, limit));
             }
 
@@ -1524,11 +1571,14 @@ pub mod linux {
             map_all_gpus: bool,
         ) -> Result<KfdAllocation, HalError> {
             if aql_queue_mem {
+                // On CDNA3 (`gfx942`), the Command Processor Fetcher (`CPF`) fetches AQL ring
+                // packets through `UTCL2` with instruction/execute permission checks (`PTE.X = 1`),
+                // so AQL ring buffers MUST include `KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE`.
                 self.alloc_kfd_buffer_with_flags(
                     device,
                     size,
                     align,
-                    false,
+                    true,
                     true,
                     KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED | KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM,
                     2,
@@ -1539,7 +1589,7 @@ pub mod linux {
                         device,
                         size,
                         align,
-                        false,
+                        true,
                         true,
                         KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM,
                         2,
@@ -1551,7 +1601,7 @@ pub mod linux {
                         device,
                         size,
                         align,
-                        false,
+                        true,
                         true,
                         KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                         1,
@@ -1563,7 +1613,7 @@ pub mod linux {
                         device,
                         size,
                         align,
-                        false,
+                        true,
                         true,
                         0,
                         1,
@@ -1711,6 +1761,38 @@ pub mod linux {
                 )));
             }
 
+            // Map host pointer over fixed GPUVM reservation BEFORE `AMDKFD_IOC_MAP_MEMORY_TO_GPU`
+            // so `MAP_FIXED` VMA replacement does not trigger an SVM MMU-notifier invalidation
+            // (`invalidate_range_start`) on freshly populated GPUVM page tables!
+            // Both `VRAM | PUBLIC` and `GTT` GEM BOs use `rt.drm_fd` for `mmap`.
+            let mut host_ptr = unsafe {
+                mmap(
+                    gpu_va as *mut c_void,
+                    map_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,
+                    rt.drm_fd,
+                    alloc_args.mmap_offset as c_long,
+                )
+            };
+            if host_ptr as usize == MAP_FAILED {
+                host_ptr = unsafe {
+                    mmap(
+                        gpu_va as *mut c_void,
+                        map_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED,
+                        self.kfd_fd,
+                        alloc_args.mmap_offset as c_long,
+                    )
+                };
+            }
+            let host_addr = if host_ptr as usize == MAP_FAILED {
+                0
+            } else {
+                host_ptr as usize
+            };
+
             let mut target_gpu_ids =
                 Vec::with_capacity(if map_all_gpus { self.dev_rt.len() } else { 1 });
             target_gpu_ids.push(rt.gpu_id);
@@ -1770,40 +1852,6 @@ pub mod linux {
                     target_gpu_ids.len()
                 )));
             }
-
-            // Map host pointer over fixed GPUVM reservation for SVM / direct copies.
-            let map_fd = if (flags & KFD_IOC_ALLOC_MEM_FLAGS_GTT) != 0 {
-                rt.drm_fd
-            } else {
-                self.kfd_fd
-            };
-            let mut host_ptr = unsafe {
-                mmap(
-                    gpu_va as *mut c_void,
-                    map_len,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_FIXED,
-                    map_fd,
-                    alloc_args.mmap_offset as c_long,
-                )
-            };
-            if host_ptr as usize == MAP_FAILED {
-                host_ptr = unsafe {
-                    mmap(
-                        gpu_va as *mut c_void,
-                        map_len,
-                        PROT_READ | PROT_WRITE,
-                        MAP_SHARED | MAP_FIXED,
-                        self.kfd_fd,
-                        alloc_args.mmap_offset as c_long,
-                    )
-                };
-            }
-            let host_addr = if host_ptr as usize == MAP_FAILED {
-                0
-            } else {
-                host_ptr as usize
-            };
 
             let rec = KfdAllocation {
                 device,
@@ -2135,8 +2183,7 @@ pub mod linux {
             let rt = self.check_device(device)?.clone();
             let ring_cap = ring_size.max(64).next_power_of_two();
             let ring_bytes = (ring_cap * 64).max(PAGE_SIZE);
-            let q_sizes =
-                compute_kfd_queue_buffer_sizes(rt.cu_count, rt.max_waves_per_cu, rt.num_xcc);
+            let q_sizes = rt.q_sizes;
 
             let ring_alloc =
                 self.alloc_coherent_control_buffer(device, ring_bytes, PAGE_SIZE, true)?;
@@ -2162,7 +2209,7 @@ pub mod linux {
                 q_sizes.ctx_save_restore_bytes,
                 PAGE_SIZE,
                 false,
-                false,
+                true,
             ) {
                 Ok(a) => a,
                 Err(e) => {
@@ -2184,7 +2231,22 @@ pub mod linux {
             }
             unsafe {
                 core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
+                for slot in 0..ring_cap {
+                    let hdr_ptr = (ring_alloc.host_addr + slot * 64) as *mut u16;
+                    // HSA_PACKET_TYPE_INVALID = 1 (`0x0000` is VENDOR_SPECIFIC!)
+                    core::ptr::write_volatile(hdr_ptr, 1u16.to_le());
+                }
                 core::ptr::write_bytes(ptrs_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
+                // Populate HSA `amd_queue_t` header (`features = KERNEL_DISPATCH`, `base_address`, `size`).
+                core::ptr::write_volatile((ptrs_alloc.host_addr + 4) as *mut u32, 1u32);
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + 8) as *mut u64,
+                    ring_alloc.gpu_va,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + 24) as *mut u32,
+                    ring_cap as u32,
+                );
                 let q_props_ptr =
                     (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
                 core::ptr::write_volatile(q_props_ptr, AMD_QUEUE_PROPERTIES_ENABLE_PROFILING);
@@ -2206,7 +2268,7 @@ pub mod linux {
                 eop_buffer_address: eop_alloc.gpu_va,
                 eop_buffer_size: eop_alloc.map_len as u64,
                 ctx_save_restore_address: ctx_alloc.gpu_va,
-                ctx_save_restore_size: ctx_alloc.map_len as u32,
+                ctx_save_restore_size: rt.per_xcc_cwsr_size,
                 ctl_stack_size: q_sizes.ctl_stack_bytes as u32,
             };
 
@@ -2782,10 +2844,12 @@ pub mod linux {
             let slot_ptr = unsafe { (q.ring_host as *mut u8).add(slot_idx * 64) };
 
             unsafe {
-                // Publish payload bytes [2..64] first, then Release-store 16-bit header at [0..2].
+                // Mark slot `HSA_PACKET_TYPE_INVALID` (1) before rewriting payload bytes [2..64],
+                // then Release-store the live 16-bit header at [0..2].
+                let hdr_atom = &*(slot_ptr as *const AtomicU16);
+                hdr_atom.store(1u16.to_le(), Ordering::Release);
                 core::ptr::copy_nonoverlapping(packet[2..64].as_ptr(), slot_ptr.add(2), 62);
                 let header = u16::from_le_bytes([packet[0], packet[1]]);
-                let hdr_atom = &*(slot_ptr as *const AtomicU16);
                 hdr_atom.store(header, Ordering::Release);
 
                 // Publish updated write_index and ring the 64-bit KFD doorbell.
@@ -2801,13 +2865,210 @@ pub mod linux {
             Ok(())
         }
     }
+
+    static PROCESS_KFD_BACKEND: OnceLock<Mutex<Option<std::sync::Arc<KfdBackend>>>> =
+        OnceLock::new();
+
+    /// Process-wide shared `/dev/kfd` handle (`Arc<KfdBackend>`).
+    ///
+    /// Linux `amdkfd` binds a single `kfd_process` + DRM GPUVM (`AMDKFD_IOC_ACQUIRE_VM`) per OS
+    /// process and tears down the entire process VM when `kfd_fd` is closed (`kfd_release`), so
+    /// multiple `Runtime` instances in one process must share the underlying `KfdBackend`.
+    #[derive(Clone)]
+    pub struct SharedKfdBackend(std::sync::Arc<KfdBackend>);
+
+    impl SharedKfdBackend {
+        pub fn acquire_process_singleton() -> Result<Self, HalError> {
+            let cell = PROCESS_KFD_BACKEND.get_or_init(|| Mutex::new(None));
+            let mut guard = cell.lock().expect("PROCESS_KFD_BACKEND lock");
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Self(std::sync::Arc::clone(existing)));
+            }
+            let opened = std::sync::Arc::new(KfdBackend::open_system()?);
+            *guard = Some(std::sync::Arc::clone(&opened));
+            Ok(Self(opened))
+        }
+    }
+
+    impl DeviceBackend for SharedKfdBackend {
+        fn devices(&self) -> &[DeviceInfo] {
+            self.0.devices()
+        }
+
+        fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
+            self.0.alloc_vram(device, size, align)
+        }
+
+        fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {
+            self.0.free_vram(device, ptr)
+        }
+
+        fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+            self.0.copy_htod(device, dst, src)
+        }
+
+        fn copy_dtoh(&self, device: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+            self.0.copy_dtoh(device, dst, src)
+        }
+
+        fn copy_dtod(&self, device: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+            self.0.copy_dtod(device, dst, src, len)
+        }
+
+        fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
+            self.0.create_queue(device, ring_size)
+        }
+
+        fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError> {
+            self.0.destroy_queue(queue)
+        }
+
+        fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
+            self.0.create_signal(initial_value)
+        }
+
+        fn destroy_signal(&self, signal: SignalId) -> Result<(), HalError> {
+            self.0.destroy_signal(signal)
+        }
+
+        fn signal_store(&self, signal: SignalId, value: i64) -> Result<(), HalError> {
+            self.0.signal_store(signal, value)
+        }
+
+        fn signal_load(&self, signal: SignalId) -> Result<i64, HalError> {
+            self.0.signal_load(signal)
+        }
+
+        fn signal_wait(&self, signal: SignalId, expected: i64) -> Result<(), HalError> {
+            self.0.signal_wait(signal, expected)
+        }
+
+        fn signal_timestamps_ns(&self, signal: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+            self.0.signal_timestamps_ns(signal)
+        }
+
+        fn load_code_object(&self, device: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+            self.0.load_code_object(device, hsaco)
+        }
+
+        fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+            self.0.unload_code_object(obj)
+        }
+
+        fn get_kernel(
+            &self,
+            obj: CodeObjectId,
+            name: &str,
+        ) -> Result<(KernelHandle, KernelMetadata), HalError> {
+            self.0.get_kernel(obj, name)
+        }
+
+        fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
+            self.0.submit_aql_packet(queue, packet)
+        }
+    }
+}
+
+/// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs
+/// in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
+pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
+    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+    let entries = std::fs::read_dir(topo_root).map_err(|e| {
+        HalError::KfdError(format!(
+            "failed to read /sys/class/kfd/kfd/topology/nodes ({e})"
+        ))
+    })?;
+    let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    sorted_paths.sort_by(|a, b| {
+        let key_a = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let key_b = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        key_a.cmp(&key_b).then_with(|| a.cmp(b))
+    });
+
+    let mut out = Vec::new();
+    for node_path in sorted_paths {
+        let prop_path = node_path.join("properties");
+        if let Ok(text) = std::fs::read_to_string(&prop_path) {
+            if let Some(mut props) = parse_kfd_topology_properties(&text) {
+                if props.gpu_id == 0 {
+                    if let Ok(gid_text) = std::fs::read_to_string(node_path.join("gpu_id")) {
+                        if let Ok(gid) = gid_text.trim().parse::<u32>() {
+                            props.gpu_id = gid;
+                        }
+                    }
+                }
+                if props.gpu_id == 0 {
+                    continue;
+                }
+                if props.vram_bytes == 0 {
+                    let mut banked_vram = 0u64;
+                    if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
+                        for bank in banks.flatten() {
+                            let bprop = bank.path().join("properties");
+                            if let Ok(btext) = std::fs::read_to_string(&bprop) {
+                                banked_vram = banked_vram
+                                    .saturating_add(parse_kfd_mem_bank_properties(&btext));
+                            }
+                        }
+                    }
+                    if banked_vram > 0 {
+                        props.vram_bytes = banked_vram;
+                    }
+                }
+                if props.drm_render_minor >= 128 && props.name.starts_with("AMD GPU (") {
+                    let prod_path = format!(
+                        "/sys/class/drm/renderD{}/device/product_name",
+                        props.drm_render_minor
+                    );
+                    if let Ok(prod) = std::fs::read_to_string(prod_path) {
+                        let trimmed = prod.trim();
+                        if !trimmed.is_empty() {
+                            props.name = trimmed.to_owned();
+                        }
+                    }
+                }
+                if let Ok(info) = device_info_from_kfd(out.len(), &props) {
+                    out.push((props, info));
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(HalError::KfdError(
+            "no AMD GPU nodes found in /sys/class/kfd/kfd/topology/nodes".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Discovers KFD GPU [`DeviceInfo`] entries purely via sysfs (without opening `/dev/kfd` or
+/// binding a single-owner process DRM VM via `AMDKFD_IOC_ACQUIRE_VM`).
+pub fn discover_kfd_topology_devices() -> Result<Vec<DeviceInfo>, HalError> {
+    if !cfg!(target_os = "linux") {
+        return Err(HalError::UnsupportedOnOs(
+            "/sys/class/kfd is only available on Linux hosts",
+        ));
+    }
+    Ok(discover_kfd_topology_nodes()?
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect())
 }
 
 /// Attempts to open the native Linux `/dev/kfd` backend. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
 pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, HalError> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux::KfdBackend::open_system()?))
+        Ok(Box::new(linux::SharedKfdBackend::acquire_process_singleton()?))
     }
     #[cfg(not(target_os = "linux"))]
     {

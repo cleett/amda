@@ -179,4 +179,72 @@ mod tests {
         assert_eq!(parsed.isa, IsaTarget::Gfx1103);
         assert_eq!(parsed.kernel_descriptors, vec![desc]);
     }
+
+    #[test]
+    fn decodes_llvm18_msgpack_booleans_nil_and_hidden_args() {
+        // Construct a MsgPack map mirroring LLVM 18's `.note` payload:
+        // { "amdhsa.version": [1, 2], "amdhsa.kernels": [{
+        //     ".name": "row_softmax",
+        //     ".kernarg_segment_size": 16,
+        //     ".uses_dynamic_stack": false (0xc2),
+        //     ".has_trap": true (0xc3),
+        //     ".extra_nil": nil (0xc0),
+        //     ".args": [
+        //       { ".name": "in", ".offset": 0, ".size": 8, ".value_kind": "global_buffer" },
+        //       { ".offset": 16, ".size": 4, ".value_kind": "hidden_block_count_x" }
+        //     ]
+        // }] }
+        let mut raw = Vec::new();
+        raw.push(0x82); // map(2)
+        raw.extend_from_slice(b"\xaeadmhsa.version"); // wait: 14 bytes "amdhsa.version"
+        raw.clear();
+
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.push(0xa0 | (s.len() as u8));
+            b.extend_from_slice(s.as_bytes());
+        };
+        raw.push(0x82);
+        push_str(&mut raw, "amdhsa.version");
+        raw.extend_from_slice(&[0x92, 0x01, 0x02]);
+        push_str(&mut raw, "amdhsa.kernels");
+        raw.push(0x91); // array(1)
+        raw.push(0x86); // map(6)
+        push_str(&mut raw, ".name");
+        push_str(&mut raw, "row_softmax");
+        push_str(&mut raw, ".kernarg_segment_size");
+        raw.push(16);
+        push_str(&mut raw, ".uses_dynamic_stack");
+        raw.push(0xc2); // false
+        push_str(&mut raw, ".has_trap");
+        raw.push(0xc3); // true
+        push_str(&mut raw, ".extra_nil");
+        raw.push(0xc0); // nil
+        push_str(&mut raw, ".args");
+        raw.push(0x92); // array(2)
+        // Explicit user arg
+        raw.push(0x84);
+        push_str(&mut raw, ".name");
+        push_str(&mut raw, "in_ptr");
+        push_str(&mut raw, ".offset");
+        raw.push(0);
+        push_str(&mut raw, ".size");
+        raw.push(8);
+        push_str(&mut raw, ".value_kind");
+        push_str(&mut raw, "global_buffer");
+        // Hidden compiler arg (must be skipped cleanly)
+        raw.push(0x83);
+        push_str(&mut raw, ".offset");
+        raw.push(16);
+        push_str(&mut raw, ".size");
+        raw.push(4);
+        push_str(&mut raw, ".value_kind");
+        push_str(&mut raw, "hidden_block_count_x");
+
+        let decoded = decode_amdhsa_metadata(&raw).expect("LLVM 18 MsgPack metadata must decode");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, "row_softmax");
+        assert_eq!(decoded[0].args.len(), 1);
+        assert_eq!(decoded[0].args[0].name, "in_ptr");
+        assert_eq!(decoded[0].args[0].value_kind, ValueKind::GlobalBuffer);
+    }
 }

@@ -3,13 +3,15 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 use amda_elf::IsaTarget;
-use amda_hal::{parse_kfd_topology_properties, DeviceInfo};
-use amda_runtime::Runtime;
+use amda_hal::{
+    discover_kfd_topology_devices, parse_kfd_topology_properties, DeviceBackend, DeviceInfo,
+    MockBackend,
+};
 use core::ffi::{c_char, c_uint, c_ulonglong, c_void};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 pub type NvmlDeviceT = *mut c_void;
 
@@ -63,7 +65,21 @@ pub struct NvmlPciInfoT {
 #[derive(Default)]
 struct NvmlState {
     init_count: usize,
-    runtime: Option<Arc<Runtime>>,
+    devices: Option<Vec<DeviceInfo>>,
+}
+
+fn discover_nvml_devices() -> Result<Vec<DeviceInfo>, NvmlReturnT> {
+    let mode = std::env::var("AMDA_BACKEND")
+        .unwrap_or_else(|_| "auto".to_owned())
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "kfd" => discover_kfd_topology_devices().map_err(|_| NvmlReturnT::NVML_ERROR_UNKNOWN),
+        "mock" => Ok(MockBackend::from_env().devices().to_vec()),
+        _ => match discover_kfd_topology_devices() {
+            Ok(devs) if !devs.is_empty() => Ok(devs),
+            _ => Ok(MockBackend::from_env().devices().to_vec()),
+        },
+    }
 }
 
 static NVML_STATE: OnceLock<Mutex<NvmlState>> = OnceLock::new();
@@ -88,16 +104,15 @@ fn get_runtime_and_device(device: NvmlDeviceT) -> Result<(usize, DeviceInfo), Nv
     if st.init_count == 0 {
         return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
     }
-    let rt = st
-        .runtime
+    let devs = st
+        .devices
         .as_ref()
         .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?;
     let raw = device as usize;
     let idx = raw
         .checked_sub(1)
         .ok_or(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?;
-    let info = rt
-        .devices()
+    let info = devs
         .get(idx)
         .cloned()
         .ok_or(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?;
@@ -481,9 +496,9 @@ pub extern "C" fn nvmlInit() -> NvmlReturnT {
 pub extern "C" fn nvmlInitWithFlags(_flags: c_uint) -> NvmlReturnT {
     nvml_try(|| {
         let mut st = state().lock().expect("nvml state lock");
-        if st.runtime.is_none() {
-            let rt = Runtime::new().map_err(|_| NvmlReturnT::NVML_ERROR_UNKNOWN)?;
-            st.runtime = Some(Arc::new(rt));
+        if st.devices.is_none() {
+            let devs = discover_nvml_devices()?;
+            st.devices = Some(devs);
         }
         st.init_count += 1;
         Ok(())
@@ -499,7 +514,7 @@ pub extern "C" fn nvmlShutdown() -> NvmlReturnT {
         }
         st.init_count -= 1;
         if st.init_count == 0 {
-            st.runtime = None;
+            st.devices = None;
         }
         Ok(())
     })
@@ -515,12 +530,12 @@ pub extern "C" fn nvmlDeviceGetCount_v2(deviceCount: *mut c_uint) -> NvmlReturnT
         if st.init_count == 0 {
             return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
         }
-        let rt = st
-            .runtime
+        let devs = st
+            .devices
             .as_ref()
             .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?;
         unsafe {
-            *deviceCount = rt.devices().len() as c_uint;
+            *deviceCount = devs.len() as c_uint;
         }
         Ok(())
     })
@@ -544,12 +559,12 @@ pub extern "C" fn nvmlDeviceGetHandleByIndex_v2(
         if st.init_count == 0 {
             return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
         }
-        let rt = st
-            .runtime
+        let devs = st
+            .devices
             .as_ref()
             .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?;
         let idx = index as usize;
-        if idx >= rt.devices().len() {
+        if idx >= devs.len() {
             return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
         }
         unsafe {

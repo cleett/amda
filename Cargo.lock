@@ -58,7 +58,6 @@ version = "0.1.0"
 dependencies = [
  "amda-elf",
  "amda-hal",
- "amda-runtime",
 ]
 
 [[package]]

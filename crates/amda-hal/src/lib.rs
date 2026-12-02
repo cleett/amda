@@ -18,11 +18,11 @@ pub use error::HalError;
 pub use kfd::{
     aql_ring_has_space, compute_hsaco_load_layout, compute_kfd_ioc_alloc_size,
     compute_kfd_queue_buffer_sizes, decode_gfx_target_version, device_info_from_kfd,
-    parse_kfd_mem_bank_properties, parse_kfd_topology_properties,
-    patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
-    resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
-    HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoctlCreateEventArgs,
-    KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
+    discover_kfd_topology_devices, discover_kfd_topology_nodes, parse_kfd_mem_bank_properties,
+    parse_kfd_topology_properties, patch_kernel_descriptor_entry_offset,
+    resolve_hsaco_kernel_symbols, resolve_kernel_text_entry_offset, select_kfd_alloc_flags,
+    try_open_kfd_backend, HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator,
+    KfdIoctlCreateEventArgs, KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
     AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_OFFSET,
     AMD_QUEUE_READ_DISPATCH_ID_OFFSET, AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
     KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL, KFD_SIGNAL_EVENT_LIMIT,
@@ -582,5 +582,43 @@ size_in_bytes 65536
         assert_eq!(fb_layout.rodata_alloc_offset, 0);
         assert_eq!(fb_layout.text_alloc_offset, 256);
         assert_eq!(fb_layout.total_size, 256 + 64);
+    }
+
+    #[test]
+    fn live_mi325x_sysfs_cwsr_ctl_stack_and_discrete_vram_regression() {
+        let mi325x_props_text = "\
+cpu_cores_count 0
+simd_count 1216
+mem_banks_count 1
+simd_per_cu 4
+max_waves_per_simd 8
+lds_size_in_kb 64
+gfx_target_version 90402
+capability 746037888
+drm_render_minor 129
+num_xcc 8
+array_count 32
+simd_arrays_per_engine 1
+cwsr_size 23203840
+ctl_stack_size 12288
+local_mem_size 0
+";
+        let mut props = parse_kfd_topology_properties(mi325x_props_text).expect("MI325X props");
+        // On MI325X Linux 6.8 + amdgpu-dkms 7.1.3, `gpu_id` is in `nodes/1/gpu_id` and VRAM is in `mem_banks/0`.
+        assert_eq!(props.gpu_id, 0);
+        props.gpu_id = 43855;
+        props.vram_bytes = parse_kfd_mem_bank_properties("heap_type 1\nsize_in_bytes 274542362624\n");
+        assert_eq!(props.vram_bytes, 274_542_362_624);
+
+        let info = device_info_from_kfd(0, &props).expect("MI325X DeviceInfo");
+        assert!(!info.features.unified_memory);
+        assert_eq!(info.features.compute_units, 304);
+
+        let (q_sizes, per_xcc_cwsr) = kfd::compute_kfd_queue_sizes_from_props(&props);
+        assert_eq!(q_sizes.ctl_stack_bytes, 12_288);
+        assert_eq!(per_xcc_cwsr, 23_203_840);
+        // (23203840 + 48640) * 8 = 186019840 (exact `kfd_queue.c` expected BO size)
+        assert_eq!(q_sizes.ctx_save_restore_bytes, 186_019_840);
+        assert_eq!(q_sizes.eop_bytes, 32_768);
     }
 }

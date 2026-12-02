@@ -32,7 +32,7 @@ impl core::str::FromStr for ValueKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "global_buffer" => Ok(Self::GlobalBuffer),
+            "global_buffer" | "dynamic_shared_pointer" => Ok(Self::GlobalBuffer),
             "by_value" => Ok(Self::ByValue),
             other => Err(ElfError::InvalidMsgPack(format!(
                 "unsupported .value_kind '{other}'"
@@ -78,9 +78,13 @@ pub struct KernelMetadata {
 /// Minimal MessagePack value tree used for encoding/decoding `amdhsa` note payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MsgPackValue {
+    Nil,
+    Bool(bool),
     UInt(u64),
     Int(i64),
+    FloatBits(u64),
     Str(String),
+    Bin(Vec<u8>),
     Array(Vec<MsgPackValue>),
     Map(Vec<(String, MsgPackValue)>),
 }
@@ -215,7 +219,10 @@ pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfEr
                 let offset = expect_u32(arg_map, ".offset")?;
                 let size = expect_u32(arg_map, ".size")?;
                 let vk_str = expect_str(arg_map, ".value_kind")?;
-                let value_kind = ValueKind::from_str(&vk_str)?;
+                if vk_str.starts_with("hidden_") {
+                    continue;
+                }
+                let value_kind = ValueKind::from_str(&vk_str).unwrap_or(ValueKind::ByValue);
                 args.push(KernelArgMetadata {
                     name: arg_name,
                     offset,
@@ -282,6 +289,27 @@ fn expect_u32(map: &[(String, MsgPackValue)], key: &str) -> Result<u32, ElfError
 
 fn encode_value(val: &MsgPackValue, out: &mut Vec<u8>) {
     match val {
+        MsgPackValue::Nil => out.push(0xc0),
+        MsgPackValue::Bool(false) => out.push(0xc2),
+        MsgPackValue::Bool(true) => out.push(0xc3),
+        MsgPackValue::FloatBits(bits) => {
+            out.push(0xcb);
+            out.extend_from_slice(&bits.to_be_bytes());
+        }
+        MsgPackValue::Bin(bytes) => {
+            let len = bytes.len();
+            if len <= u8::MAX as usize {
+                out.push(0xc4);
+                out.push(len as u8);
+            } else if len <= u16::MAX as usize {
+                out.push(0xc5);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                out.push(0xc6);
+                out.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+            out.extend_from_slice(bytes);
+        }
         MsgPackValue::UInt(v) => encode_uint(*v, out),
         MsgPackValue::Int(v) => {
             if *v >= 0 {
@@ -430,6 +458,23 @@ impl<'a> MsgPackReader<'a> {
             0x80..=0x8f => self.read_map(usize::from(tag & 0x0f)),
             0x90..=0x9f => self.read_array(usize::from(tag & 0x0f)),
             0xa0..=0xbf => self.read_string(usize::from(tag & 0x1f)).map(MsgPackValue::Str),
+            0xc0 => Ok(MsgPackValue::Nil),
+            0xc2 => Ok(MsgPackValue::Bool(false)),
+            0xc3 => Ok(MsgPackValue::Bool(true)),
+            0xc4 => {
+                let len = usize::from(self.read_u8()?);
+                Ok(MsgPackValue::Bin(self.read_exact(len)?.to_vec()))
+            }
+            0xc5 => {
+                let len = usize::from(self.read_u16_be()?);
+                Ok(MsgPackValue::Bin(self.read_exact(len)?.to_vec()))
+            }
+            0xc6 => {
+                let len = self.read_u32_be()? as usize;
+                Ok(MsgPackValue::Bin(self.read_exact(len)?.to_vec()))
+            }
+            0xca => Ok(MsgPackValue::FloatBits(u64::from(self.read_u32_be()?))),
+            0xcb => Ok(MsgPackValue::FloatBits(self.read_u64_be()?)),
             0xcc => Ok(MsgPackValue::UInt(u64::from(self.read_u8()?))),
             0xcd => Ok(MsgPackValue::UInt(u64::from(self.read_u16_be()?))),
             0xce => Ok(MsgPackValue::UInt(u64::from(self.read_u32_be()?))),

@@ -12,4 +12,3 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 amda-elf = { path = "../amda-elf" }
 amda-hal = { path = "../amda-hal" }
-amda-runtime = { path = "../amda-runtime" }
