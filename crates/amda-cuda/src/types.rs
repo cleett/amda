@@ -784,3 +784,36 @@ pub struct CUmemAccessDesc {
     pub location: CUmemLocation,
     pub flags: CUmemAccess_flags,
 }
+
+/// CUDA Graph node type returned by `cudaGraphNodeGetType` (`cudaGraphNodeType`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CudaGraphNodeType {
+    cudaGraphNodeTypeKernel = 0,
+    cudaGraphNodeTypeMemcpy = 1,
+    cudaGraphNodeTypeMemset = 2,
+    cudaGraphNodeTypeHost = 3,
+    cudaGraphNodeTypeGraph = 4,
+    cudaGraphNodeTypeEmpty = 5,
+    cudaGraphNodeTypeWaitEvent = 6,
+    cudaGraphNodeTypeEventRecord = 7,
+    cudaGraphNodeTypeExtSemaphoreSignal = 8,
+    cudaGraphNodeTypeExtSemaphoreWait = 9,
+    cudaGraphNodeTypeMemAlloc = 10,
+    cudaGraphNodeTypeMemFree = 11,
+}
+
+/// Extended kernel launch configuration passed to `cudaLaunchKernelExC` (`cudaLaunchConfig_t`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaLaunchConfigT {
+    pub gridDim: Dim3,
+    pub blockDim: Dim3,
+    pub dynamicSmemBytes: usize,
+    pub stream: CudaStreamT,
+    pub attrs: *mut c_void,
+    pub numAttrs: c_uint,
+}
+

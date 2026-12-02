@@ -504,6 +504,11 @@ impl ExecutionGraph {
         self.nodes.len()
     }
 
+    /// Returns the slice of staged nodes in topological insertion order.
+    pub fn nodes(&self) -> &[GraphNode] {
+        &self.nodes
+    }
+
     /// Inspects consecutive kernel launches for cross-kernel JIT fusion opportunities.
     pub fn analyze_fusion_opportunities(&self) -> Vec<FusionCandidate> {
         let ir_refs: Vec<&IrKernel> = self

@@ -555,3 +555,68 @@ fn verify_sm61_ggml_ptx_llvm_ir_and_hsaco_codegen() {
         }
     }
 }
+
+#[test]
+fn bfi_b64_full_width_and_oob_shifts_emit_poison_free_llvm_ir() {
+    let ptx = r#"
+        .version 7.8
+        .target sm_61
+        .address_size 64
+
+        .visible .entry poison_free_bfi64(
+            .param .u64 p_out,
+            .param .s32 p_nb32
+        )
+        {
+            .reg .pred %p<3>;
+            .reg .b32 %r<8>;
+            .reg .b64 %rd<10>;
+
+            ld.param.u64 %rd0, [p_out];
+            ld.param.s32 %r0, [p_nb32];
+            cvt.s64.s32 %rd1, %r0;
+
+            mov.u32 %r1, %ctaid.x;
+            cvt.u64.u32 %rd2, %r1;
+            mov.u32 %r2, %tid.x;
+            cvt.u64.u32 %rd3, %r2;
+            and.b64 %rd4, %rd3, 7;
+
+            // Exact ggml-cuda dequantize_block_q4_0 pattern (`len = 32` and `len = 64`):
+            bfi.b64 %rd5, %rd2, %rd4, 3, 32;
+            bfi.b32 %r3, %r1, %r2, 3, 32;
+            bfe.s64 %rd6, %rd5, 3, 61;
+            shl.b32 %r4, %r3, 32;
+            shr.u64 %rd7, %rd6, 64;
+
+            setp.ge.s64 %p1, %rd5, %rd1;
+            @%p1 bra $L_DONE;
+
+            add.u64 %rd8, %rd5, %rd7;
+            cvt.u64.u32 %rd9, %r4;
+            add.u64 %rd8, %rd8, %rd9;
+            cvta.to.global.u64 %rd0, %rd0;
+            st.global.u64 [%rd0], %rd8;
+
+        $L_DONE:
+            ret;
+        }
+    "#;
+
+    let parsed = parse_ptx(ptx).expect("bfi64 PTX should parse");
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        let ir = lower_ptx_to_ir(&parsed, target).expect("bfi64 PTX should lower");
+        let llvm_ir = amda_compiler::emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm_ir).unwrap_or_else(|e| {
+            panic!("invalid LLVM IR for {target}: {e}\n{llvm_ir}");
+        });
+        assert!(
+            !llvm_ir.contains("shl i32 1, 32"),
+            "must never emit poison shl i32 1, 32:\n{llvm_ir}"
+        );
+        assert!(
+            !llvm_ir.contains("shl i64 1, 64"),
+            "must never emit poison shl i64 1, 64:\n{llvm_ir}"
+        );
+    }
+}

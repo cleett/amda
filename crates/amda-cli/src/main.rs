@@ -221,11 +221,19 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     }
 
     let path = input_path.ok_or("missing <file.ptx> path")?;
-    let ptx_src = fs::read_to_string(&path).map_err(|e| format!("read '{path}': {e}"))?;
+    let raw_bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
     let compiler = Compiler::new();
-    let art = compiler
-        .compile_ptx_with_policy(&ptx_src, target, policy)
-        .map_err(|e| e.to_string())?;
+    let art = match amda_compiler::inspect_module_bytes(&raw_bytes).map_err(|e| e.to_string())? {
+        amda_compiler::ExtractedInput::RawPtx(ptx_src) => compiler
+            .compile_ptx_with_policy(ptx_src, target, policy)
+            .map_err(|e| e.to_string())?,
+        amda_compiler::ExtractedInput::FatbinPtx(ptx_src) => compiler
+            .compile_ptx_with_policy(&ptx_src, target, policy)
+            .map_err(|e| e.to_string())?,
+        amda_compiler::ExtractedInput::Hsaco(_) => compiler
+            .compile_module_artifact(&raw_bytes, target)
+            .map_err(|e| e.to_string())?,
+    };
 
     match emit {
         EmitKind::Asm => {

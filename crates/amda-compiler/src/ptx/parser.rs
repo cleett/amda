@@ -6,17 +6,25 @@ use crate::ptx::ast::{
     PtxParam, PtxPredicate, PtxRegDecl, PtxSharedDecl, PtxStatement, PtxType,
 };
 use crate::ptx::lexer::{tokenize, Span, Token, TokenKind};
+use std::collections::HashMap;
 
 /// Parses PTX assembly source text into a [`PtxModule`].
 pub fn parse_ptx(src: &str) -> Result<PtxModule, CompileError> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        next_scope_id: 1,
+        reg_scopes: Vec::new(),
+    };
     parser.parse_module()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    next_scope_id: usize,
+    reg_scopes: Vec<HashMap<String, String>>,
 }
 
 impl Parser {
@@ -484,8 +492,65 @@ impl Parser {
         })
     }
 
+    fn resolve_scoped_reg(&self, name: &str) -> Option<String> {
+        for scope in self.reg_scopes.iter().rev() {
+            if let Some(mapped) = scope.get(name) {
+                return Some(mapped.clone());
+            }
+        }
+        None
+    }
+
+    fn bind_scoped_reg(&mut self, raw: &str, scope_id: Option<usize>) -> String {
+        if let Some(sid) = scope_id {
+            let clean = raw.trim_start_matches('%');
+            let mapped = format!("%__s{sid}_{clean}");
+            if let Some(top) = self.reg_scopes.last_mut() {
+                top.insert(raw.to_owned(), mapped.clone());
+            }
+            mapped
+        } else if raw.starts_with('%') {
+            raw.to_owned()
+        } else {
+            let mapped = format!("%__r_{raw}");
+            if let Some(top) = self.reg_scopes.last_mut() {
+                top.insert(raw.to_owned(), mapped.clone());
+            }
+            mapped
+        }
+    }
+
     fn parse_block_body(
         &mut self,
+        regs: &mut Vec<PtxRegDecl>,
+        shared_decls: &mut Vec<PtxSharedDecl>,
+        const_decls: &mut Vec<PtxConstDecl>,
+        local_decls: &mut Vec<PtxLocalDecl>,
+        statements: &mut Vec<PtxStatement>,
+    ) -> Result<(), CompileError> {
+        let scope_id = if self.reg_scopes.is_empty() {
+            None
+        } else {
+            let sid = self.next_scope_id;
+            self.next_scope_id += 1;
+            Some(sid)
+        };
+        self.reg_scopes.push(HashMap::new());
+        let res = self.parse_block_body_inner(
+            scope_id,
+            regs,
+            shared_decls,
+            const_decls,
+            local_decls,
+            statements,
+        );
+        self.reg_scopes.pop();
+        res
+    }
+
+    fn parse_block_body_inner(
+        &mut self,
+        scope_id: Option<usize>,
         regs: &mut Vec<PtxRegDecl>,
         shared_decls: &mut Vec<PtxSharedDecl>,
         const_decls: &mut Vec<PtxConstDecl>,
@@ -505,7 +570,7 @@ impl Parser {
                 TokenKind::Directive(d) => match d.as_str() {
                     ".reg" => {
                         self.advance();
-                        regs.extend(self.parse_reg_decls()?);
+                        regs.extend(self.parse_reg_decls(scope_id)?);
                     }
                     ".extern" => {
                         self.advance();
@@ -549,9 +614,10 @@ impl Parser {
                         } else {
                             p.ty
                         };
+                        let mapped_param = self.bind_scoped_reg(&p.name, scope_id);
                         regs.push(PtxRegDecl {
                             ty: reg_ty,
-                            prefix: p.name,
+                            prefix: mapped_param,
                             count: None,
                         });
                     }
@@ -624,6 +690,7 @@ impl Parser {
 
     fn parse_param_inner(&mut self, span: Span) -> Result<PtxParam, CompileError> {
         let mut ty: Option<PtxType> = None;
+        let mut align: Option<u32> = None;
         let mut is_ptr = false;
         let mut param_name: Option<String> = None;
         let mut count = 1u32;
@@ -641,7 +708,7 @@ impl Parser {
                     } else if key == "ptr" {
                         is_ptr = true;
                     } else if key == "align" {
-                        let _ = self.expect_u32()?;
+                        align = Some(self.expect_u32()?);
                     }
                 }
                 TokenKind::Ident(name) => {
@@ -672,11 +739,12 @@ impl Parser {
             name,
             ty,
             count,
+            align,
             is_ptr,
         })
     }
 
-    fn parse_reg_decls(&mut self) -> Result<Vec<PtxRegDecl>, CompileError> {
+    fn parse_reg_decls(&mut self, scope_id: Option<usize>) -> Result<Vec<PtxRegDecl>, CompileError> {
         let mut ty: Option<PtxType> = None;
         while let TokenKind::Directive(d) = &self.peek().kind {
             let key = d.trim_start_matches('.');
@@ -696,8 +764,8 @@ impl Parser {
         let mut decls = Vec::new();
         loop {
             let reg_tok = self.advance();
-            let reg_name = match reg_tok.kind {
-                TokenKind::Register(r) => r,
+            let raw_name = match reg_tok.kind {
+                TokenKind::Register(r) | TokenKind::Ident(r) => r,
                 _ => {
                     return self.err(
                         reg_tok.span,
@@ -713,6 +781,22 @@ impl Parser {
                 Some(n)
             } else {
                 None
+            };
+
+            let reg_name = match count {
+                Some(n) if scope_id.is_some() || !raw_name.starts_with('%') => {
+                    let prefix = self.bind_scoped_reg(&raw_name, scope_id);
+                    if let Some(top) = self.reg_scopes.last_mut() {
+                        for idx in 0..n {
+                            top.insert(format!("{raw_name}{idx}"), format!("{prefix}{idx}"));
+                        }
+                    }
+                    prefix
+                }
+                None if scope_id.is_some() || !raw_name.starts_with('%') => {
+                    self.bind_scoped_reg(&raw_name, scope_id)
+                }
+                _ => raw_name,
             };
 
             decls.push(PtxRegDecl {
@@ -1021,7 +1105,11 @@ impl Parser {
             };
             let rtok = self.advance();
             let reg = match rtok.kind {
-                TokenKind::Register(r) => r,
+                TokenKind::Register(r) => self.resolve_scoped_reg(&r).unwrap_or(r),
+                TokenKind::Ident(s) => match self.resolve_scoped_reg(&s) {
+                    Some(mapped) => mapped,
+                    None => return self.err(rtok.span, "expected predicate register after '@'"),
+                },
                 _ => return self.err(rtok.span, "expected predicate register after '@'"),
             };
             Some(PtxPredicate { reg, negated })
@@ -1064,45 +1152,70 @@ impl Parser {
         })
     }
 
+    fn parse_reg_or_pipe_tuple(&mut self, first_reg: String) -> Result<PtxOperand, CompileError> {
+        if matches!(self.peek().kind, TokenKind::Pipe) {
+            let mut items = vec![PtxOperand::Reg(first_reg)];
+            while matches!(self.peek().kind, TokenKind::Pipe) {
+                self.advance();
+                let next_tok = self.advance();
+                match next_tok.kind {
+                    TokenKind::Register(r2) => {
+                        let mapped = self.resolve_scoped_reg(&r2).unwrap_or(r2);
+                        items.push(PtxOperand::Reg(mapped));
+                    }
+                    TokenKind::Ident(s) => {
+                        if let Some(mapped) = self.resolve_scoped_reg(&s) {
+                            items.push(PtxOperand::Reg(mapped));
+                        } else {
+                            items.push(PtxOperand::Ident(s));
+                        }
+                    }
+                    _ => {
+                        return self.err(
+                            next_tok.span,
+                            "expected register after '|' in tuple operand",
+                        )
+                    }
+                }
+            }
+            Ok(PtxOperand::Tuple(items))
+        } else {
+            Ok(PtxOperand::Reg(first_reg))
+        }
+    }
+
     fn parse_operand(&mut self) -> Result<PtxOperand, CompileError> {
         let tok = self.advance();
         match tok.kind {
             TokenKind::Register(r) => {
-                if matches!(self.peek().kind, TokenKind::Pipe) {
-                    let mut items = vec![PtxOperand::Reg(r)];
-                    while matches!(self.peek().kind, TokenKind::Pipe) {
-                        self.advance();
-                        let next_tok = self.advance();
-                        match next_tok.kind {
-                            TokenKind::Register(r2) => items.push(PtxOperand::Reg(r2)),
-                            TokenKind::Ident(s) => items.push(PtxOperand::Ident(s)),
-                            _ => {
-                                return self.err(
-                                    next_tok.span,
-                                    "expected register after '|' in tuple operand",
-                                )
-                            }
-                        }
-                    }
-                    Ok(PtxOperand::Tuple(items))
-                } else {
-                    Ok(PtxOperand::Reg(r))
-                }
+                let mapped = self.resolve_scoped_reg(&r).unwrap_or(r);
+                self.parse_reg_or_pipe_tuple(mapped)
             }
             TokenKind::Bang => {
                 let next_tok = self.advance();
                 match next_tok.kind {
-                    TokenKind::Register(r) => Ok(PtxOperand::NegatedReg(r)),
+                    TokenKind::Register(r) => {
+                        let mapped = self.resolve_scoped_reg(&r).unwrap_or(r);
+                        Ok(PtxOperand::NegatedReg(mapped))
+                    }
+                    TokenKind::Ident(s) => match self.resolve_scoped_reg(&s) {
+                        Some(mapped) => Ok(PtxOperand::NegatedReg(mapped)),
+                        None => self.err(next_tok.span, "expected register after '!'"),
+                    },
                     _ => self.err(next_tok.span, "expected register after '!'"),
                 }
             }
             TokenKind::Ident(s) | TokenKind::Directive(s) => {
+                if let Some(mapped) = self.resolve_scoped_reg(&s) {
+                    return self.parse_reg_or_pipe_tuple(mapped);
+                }
                 if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
-                    let sign = if matches!(self.advance().kind, TokenKind::Minus) {
-                        -1i64
-                    } else {
-                        1i64
-                    };
+                    let mut sign = 1i64;
+                    while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                        if matches!(self.advance().kind, TokenKind::Minus) {
+                            sign = -sign;
+                        }
+                    }
                     let off_tok = self.advance();
                     match off_tok.kind {
                         TokenKind::Int(v) => {
@@ -1134,7 +1247,7 @@ impl Parser {
             }
             TokenKind::LBracket => {
                 let base_tok = self.advance();
-                let base = match base_tok.kind {
+                let raw_base = match base_tok.kind {
                     TokenKind::Register(r) | TokenKind::Ident(r) => r,
                     _ => {
                         return self.err(
@@ -1143,13 +1256,15 @@ impl Parser {
                         )
                     }
                 };
+                let base = self.resolve_scoped_reg(&raw_base).unwrap_or(raw_base);
                 let mut offset = 0i64;
                 if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
-                    let sign = if matches!(self.advance().kind, TokenKind::Minus) {
-                        -1i64
-                    } else {
-                        1i64
-                    };
+                    let mut sign = 1i64;
+                    while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                        if matches!(self.advance().kind, TokenKind::Minus) {
+                            sign = -sign;
+                        }
+                    }
                     let off_tok = self.advance();
                     match off_tok.kind {
                         TokenKind::Int(v) => {

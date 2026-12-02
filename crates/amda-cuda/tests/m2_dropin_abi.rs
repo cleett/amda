@@ -21,7 +21,7 @@ use amda_cuda::{
     CUmemAllocationProp, CUmemAllocationPropAllocFlags, CUmemAllocationType,
     CUmemGenericAllocationHandle, CUmemLocation, CUmemLocationType, CUmodule, CUresult,
     CudaDeviceProp, CudaErrorT, CudaEventT, CudaFuncAttribute, CudaFuncAttributes, CudaGraphExecT,
-    CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphT,
+    CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphT,
     CudaMemcpyKind, CudaStreamCaptureMode, CudaStreamCaptureStatus, CudaStreamT, Dim3,
     FatBinCWrapper, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
 };
@@ -278,11 +278,9 @@ fn stream_capture_and_graph_update_roundtrip() {
     assert_eq!(cudaGraphCreate(&mut empty_graph, 0), CudaErrorT::CudaSuccess);
     assert_eq!(cudaGraphDestroy(empty_graph), CudaErrorT::CudaSuccess);
 
-    let mut err_node: CudaGraphNodeT = core::ptr::null_mut();
-    let mut log_buf = [0 as c_char; 32];
     let mut exec1: CudaGraphExecT = core::ptr::null_mut();
     assert_eq!(
-        cudaGraphInstantiate(&mut exec1, graph1, &mut err_node, log_buf.as_mut_ptr(), 32),
+        cudaGraphInstantiate(&mut exec1, graph1, 0),
         CudaErrorT::CudaSuccess
     );
     assert_eq!(cudaGraphExecDestroy(exec1), CudaErrorT::CudaSuccess);

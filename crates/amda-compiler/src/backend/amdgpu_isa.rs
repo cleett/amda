@@ -845,8 +845,8 @@ pub fn compile_tier0_native(
         let alloc = allocate_registers(kernel, target)?;
         let (machine_code, disasm) = emit_kernel_native(kernel, &alloc, target)?;
 
-        // Align kernel entry offset to 64 bytes in combined `.text`
-        while (combined_text.len() % 64) != 0 {
+        // Align kernel entry offset to 256 bytes (`COMPUTE_PGM_LO` [47:8] hardware alignment)
+        while (combined_text.len() % 256) != 0 {
             combined_text.push(0);
         }
         let text_entry_off = combined_text.len() as i64;

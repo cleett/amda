@@ -917,6 +917,154 @@ pub const GEMM_KERNELS_PTX: &str = concat!(
     $L_EXIT:
         ret;
     }
+
+    .visible .entry amda_strsm_f32(
+        .param .u64 A_arg,
+        .param .u64 B_arg,
+        .param .u32 num_vecs,
+        .param .u32 vec_len,
+        .param .u32 lda,
+        .param .u32 b_vec_stride,
+        .param .u32 b_elem_stride,
+        .param .u32 a_trans,
+        .param .u32 backward,
+        .param .u32 unit_diag,
+        .param .u32 is_indirect,
+        .param .f32 alpha
+    )
+    {
+        .reg .pred %p<9>;
+        .reg .f32 %f<8>;
+        .reg .b32 %r<22>;
+        .reg .b64 %rd<26>;
+
+        ld.param.u64 %rd1, [A_arg];
+        ld.param.u64 %rd2, [B_arg];
+        ld.param.u32 %r1, [num_vecs];
+        ld.param.u32 %r2, [vec_len];
+        ld.param.u32 %r3, [lda];
+        ld.param.u32 %r4, [b_vec_stride];
+        ld.param.u32 %r5, [b_elem_stride];
+        ld.param.u32 %r6, [a_trans];
+        ld.param.u32 %r7, [backward];
+        ld.param.u32 %r8, [unit_diag];
+        ld.param.u32 %r9, [is_indirect];
+        ld.param.f32 %f1, [alpha];
+
+        mov.u32 %r10, %ctaid.x;
+        mov.u32 %r11, %ntid.x;
+        mov.u32 %r12, %tid.x;
+        mad.lo.u32 %r13, %r10, %r11, %r12;
+        setp.ge.u32 %p1, %r13, %r1;
+        @%p1 bra $L_TRSM_EXIT;
+        setp.eq.u32 %p1, %r2, 0;
+        @%p1 bra $L_TRSM_EXIT;
+
+        mov.u32 %r14, %ctaid.z;
+        mul.wide.u32 %rd10, %r14, 8;
+        setp.ne.u32 %p2, %r9, 0;
+        @!%p2 bra $L_TRSM_DIRECT_PTRS;
+
+        cvta.to.global.u64 %rd11, %rd2;
+        add.u64 %rd11, %rd11, %rd10;
+        ld.global.u64 %rd2, [%rd11];
+
+        setp.eq.f32 %p3, %f1, 0f00000000;
+        @%p3 bra $L_TRSM_HAVE_B;
+        cvta.to.global.u64 %rd11, %rd1;
+        add.u64 %rd11, %rd11, %rd10;
+        ld.global.u64 %rd1, [%rd11];
+        bra $L_TRSM_DIRECT_PTRS;
+
+    $L_TRSM_DIRECT_PTRS:
+        cvta.to.global.u64 %rd4, %rd1;
+    $L_TRSM_HAVE_B:
+        cvta.to.global.u64 %rd5, %rd2;
+        mul.wide.u32 %rd12, %r13, %r4;
+        mul.lo.u64 %rd12, %rd12, 4;
+        add.u64 %rd5, %rd5, %rd12;
+        cvt.u64.u32 %rd13, %r5;
+        mul.lo.u64 %rd13, %rd13, 4;
+
+        setp.eq.f32 %p3, %f1, 0f00000000;
+        @!%p3 bra $L_TRSM_SOLVE;
+        mov.u32 %r15, 0;
+    $L_TRSM_ZERO_LOOP:
+        setp.ge.u32 %p4, %r15, %r2;
+        @%p4 bra $L_TRSM_EXIT;
+        cvt.u64.u32 %rd14, %r15;
+        mul.lo.u64 %rd15, %rd14, %rd13;
+        add.u64 %rd15, %rd5, %rd15;
+        st.global.f32 [%rd15], 0f00000000;
+        add.u32 %r15, %r15, 1;
+        bra $L_TRSM_ZERO_LOOP;
+
+    $L_TRSM_SOLVE:
+        setp.ne.u32 %p5, %r6, 0;
+        setp.ne.u32 %p6, %r7, 0;
+        setp.ne.u32 %p7, %r8, 0;
+
+        mov.u32 %r15, 0;
+    $L_TRSM_OUTER:
+        setp.ge.u32 %p4, %r15, %r2;
+        @%p4 bra $L_TRSM_EXIT;
+
+        sub.u32 %r16, %r2, 1;
+        sub.u32 %r16, %r16, %r15;
+        selp.u32 %r17, %r16, %r15, %p6;
+
+        cvt.u64.u32 %rd14, %r17;
+        mul.lo.u64 %rd15, %rd14, %rd13;
+        add.u64 %rd16, %rd5, %rd15;
+        ld.global.f32 %f2, [%rd16];
+        mul.f32 %f2, %f2, %f1;
+
+        mov.u32 %r18, 0;
+    $L_TRSM_INNER:
+        setp.ge.u32 %p8, %r18, %r15;
+        @%p8 bra $L_TRSM_AFTER_INNER;
+
+        sub.u32 %r19, %r2, 1;
+        sub.u32 %r19, %r19, %r18;
+        selp.u32 %r20, %r19, %r18, %p6;
+
+        cvt.u64.u32 %rd17, %r20;
+        mul.lo.u64 %rd18, %rd17, %rd13;
+        add.u64 %rd18, %rd5, %rd18;
+        ld.global.f32 %f3, [%rd18];
+
+        mul.wide.u32 %rd19, %r17, %r3;
+        add.u64 %rd19, %rd19, %rd17;
+        mul.wide.u32 %rd20, %r20, %r3;
+        add.u64 %rd20, %rd20, %rd14;
+        selp.u64 %rd21, %rd19, %rd20, %p5;
+        mul.lo.u64 %rd21, %rd21, 4;
+        add.u64 %rd21, %rd4, %rd21;
+        ld.global.f32 %f4, [%rd21];
+
+        neg.f32 %f5, %f4;
+        fma.rn.f32 %f2, %f5, %f3, %f2;
+
+        add.u32 %r18, %r18, 1;
+        bra $L_TRSM_INNER;
+
+    $L_TRSM_AFTER_INNER:
+        @%p7 bra $L_TRSM_STORE;
+        mul.wide.u32 %rd22, %r17, %r3;
+        add.u64 %rd22, %rd22, %rd14;
+        mul.lo.u64 %rd22, %rd22, 4;
+        add.u64 %rd22, %rd4, %rd22;
+        ld.global.f32 %f6, [%rd22];
+        div.rn.f32 %f2, %f2, %f6;
+
+    $L_TRSM_STORE:
+        st.global.f32 [%rd16], %f2;
+        add.u32 %r15, %r15, 1;
+        bra $L_TRSM_OUTER;
+
+    $L_TRSM_EXIT:
+        ret;
+    }
 "#,
     "\0"
 );

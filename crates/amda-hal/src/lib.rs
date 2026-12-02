@@ -636,6 +636,16 @@ local_mem_size 0
         // (23203840 + 48640) * 8 = 186019840 (exact `kfd_queue.c` expected BO size)
         assert_eq!(q_sizes.ctx_save_restore_bytes, 186_019_840);
         assert_eq!(q_sizes.eop_bytes, 32_768);
+
+        // ROCm 6.4 / Linux 6.12 omits `cwsr_size` & `ctl_stack_size` from sysfs and expects 4096B EOP:
+        let mut rocm64_props = props.clone();
+        rocm64_props.cwsr_size = 0;
+        rocm64_props.ctl_stack_size = 0;
+        let (q64, per_xcc_64) = kfd::compute_kfd_queue_sizes_from_props(&rocm64_props);
+        assert_eq!(q64.ctl_stack_bytes, 12_288);
+        assert_eq!(per_xcc_64, 23_203_840);
+        assert_eq!(q64.ctx_save_restore_bytes, 186_019_840);
+        assert_eq!(q64.eop_bytes, 4_096);
     }
 
     #[test]
@@ -1065,5 +1075,30 @@ local_mem_size 0
         let mut check = [0u8; 8];
         fwd.copy_dtoh(0, &mut check, d_ptr).unwrap();
         assert_eq!(check, [9, 8, 7, 6, 5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn kfd_scratch_tmpring_and_resource_descriptor_encoding() {
+        // 32 KiB/lane * 64 lanes = 2 MiB/wave:
+        // On GFX942 (1024B unit): wavesize = 2048 (`0x800`), waves = 32 -> `(0x800 << 12) | 32`
+        let per_wave = 32_768 * 64;
+        assert_eq!(
+            kfd::compute_amd_queue_tmpring_size(IsaTarget::Gfx942, 32, per_wave),
+            (2048 << 12) | 32
+        );
+        // On GFX1100 (256B unit): wavesize = 8192 (`0x2000`), waves = 32 -> `(0x2000 << 12) | 32`
+        assert_eq!(
+            kfd::compute_amd_queue_tmpring_size(IsaTarget::Gfx1100, 32, per_wave),
+            (8192 << 12) | 32
+        );
+        let rsrc = kfd::build_scratch_resource_descriptor(0x0000_0123_4567_0000, 512 * 1024 * 1024);
+        assert_eq!(rsrc[0], 0x4567_0000);
+        assert_eq!(rsrc[1], 0x0123 | (1u32 << 30));
+        assert_eq!(rsrc[2], 512 * 1024 * 1024);
+        assert_eq!(rsrc[3], 0x00EA_4FAC);
+        assert_eq!(
+            core::mem::size_of::<kfd::KfdIoctlSetScratchBackingVaArgs>(),
+            16
+        );
     }
 }

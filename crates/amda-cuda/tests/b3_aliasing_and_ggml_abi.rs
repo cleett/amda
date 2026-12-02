@@ -706,7 +706,7 @@ fn ggml_cuda_dropin_abi_occupancy_pointer_host_pci_limits_and_attributes() {
         (CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, 1),
         (CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS, prop.pageableMemoryAccess),
         (CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, 1),
-        (CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, 1),
+        (CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, prop.cooperativeLaunch),
         (
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
             prop.sharedMemPerBlockOptin as c_int,

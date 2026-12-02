@@ -83,7 +83,7 @@ struct StoredFunction {
 
 struct StoredModule {
     ctx_id: usize,
-    module: LoadedModule,
+    module: Arc<LoadedModule>,
     func_handles: Vec<usize>,
 }
 
@@ -425,8 +425,16 @@ pub(crate) fn reset_device_contexts(dev: usize) -> Result<(), CUresult> {
     Ok(())
 }
 
+/// Returns `true` for the CUDA default stream (`NULL` / `0`) and built-in pseudo-stream
+/// sentinels (`CU_STREAM_LEGACY = 0x1`, `CU_STREAM_PER_THREAD = 0x2`,
+/// `CU_STREAM_FIRE_AND_FORGET = 0x3`, `CU_STREAM_TAIL_LAUNCH = 0x4`).
+#[inline]
+pub(crate) fn is_default_stream(hStream: CUstream) -> bool {
+    (hStream as usize) <= 4
+}
+
 pub(crate) fn validate_stream(hStream: CUstream) -> Result<(), CUresult> {
-    if hStream.is_null() {
+    if is_default_stream(hStream) {
         return Ok(());
     }
     let g = global().lock().expect("global lock");
@@ -729,7 +737,7 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z => 65_535,
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK => lds,
             CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY => 65_536,
-            CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.isa.native_wave_size() as c_int,
+            CU_DEVICE_ATTRIBUTE_WARP_SIZE => cuda_warp_size(info),
             CU_DEVICE_ATTRIBUTE_MAX_PITCH => 2_147_483_647,
             CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK => 65_536,
             CU_DEVICE_ATTRIBUTE_CLOCK_RATE => core_khz,
@@ -768,7 +776,7 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS => 1,
             CU_DEVICE_ATTRIBUTE_COMPUTE_PREEMPTION_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM => 1,
-            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 1,
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 0,
             CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH => 0,
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => lds,
             CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES => 0,
@@ -1364,7 +1372,7 @@ pub extern "C" fn cuMemAllocAsync(
         if dptr.is_null() || bytesize == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx_id, ctx, is_capturing) = if hStream.is_null() {
+        let (ctx_id, ctx, is_capturing) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             let g = global().lock().expect("global lock");
             let capturing = match g.default_stream_captures.get(&ctx_id) {
@@ -1399,7 +1407,7 @@ pub extern "C" fn cuMemAllocAsync(
         let ptr = ctx.alloc(bytesize).map_err(map_runtime_err)?;
         if is_capturing {
             let mut g = global().lock().expect("global lock");
-            let cap_opt = if hStream.is_null() {
+            let cap_opt = if is_default_stream(hStream) {
                 g.default_stream_captures.get_mut(&ctx_id)
             } else {
                 g.streams
@@ -1433,7 +1441,7 @@ pub extern "C" fn cuMemAllocAsync(
 pub extern "C" fn cuMemFreeAsync(dptr: CUdeviceptr, hStream: CUstream) -> CUresult {
     ffi_try(|| {
         let (ctx_for_capture, valid_ptr_for_capture) = if dptr != 0 {
-            let ctx = if hStream.is_null() {
+            let ctx = if is_default_stream(hStream) {
                 current_context()?.1
             } else {
                 let g = global().lock().expect("global lock");
@@ -1566,7 +1574,7 @@ fn try_capture_stream_op<F>(
 where
     F: FnOnce(&mut ActiveStreamCapture) -> Result<(), CUresult>,
 {
-    if hStream.is_null() {
+    if is_default_stream(hStream) {
         let (ctx_id, ctx) = current_context()?;
         let mut g = global().lock().expect("global lock");
         if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
@@ -2183,7 +2191,7 @@ pub(crate) fn load_module_from_slice(bytes: &[u8]) -> Result<CUmodule, CUresult>
         mod_id,
         StoredModule {
             ctx_id,
-            module: loaded,
+            module: Arc::new(loaded),
             func_handles: Vec::new(),
         },
     );
@@ -2240,7 +2248,9 @@ pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
             g.contexts.get(&stored.ctx_id).cloned()
         };
         if let Some(c) = ctx {
-            c.unload_module(stored.module).map_err(map_runtime_err)?;
+            if let Ok(owned_mod) = Arc::try_unwrap(stored.module) {
+                c.unload_module(owned_mod).map_err(map_runtime_err)?;
+            }
         }
         Ok(())
     })
@@ -2262,15 +2272,19 @@ pub extern "C" fn cuModuleGetFunction(
                 .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?
         };
         let mod_id = hmod as usize;
-        let mut g = global().lock().expect("global lock");
-        let (ctx_id, func) = {
+        let (ctx_id, mod_arc) = {
+            let g = global().lock().expect("global lock");
             let m = g
                 .modules
                 .get(&mod_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            let func = m.module.get_function(kname).map_err(map_runtime_err)?;
-            (m.ctx_id, func)
+            (m.ctx_id, Arc::clone(&m.module))
         };
+        let func = mod_arc.get_function(kname).map_err(map_runtime_err)?;
+        let mut g = global().lock().expect("global lock");
+        if !g.modules.contains_key(&mod_id) {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
         let fid = g.alloc_handle();
         g.functions.insert(fid, StoredFunction { ctx_id, func });
         if let Some(m) = g.modules.get_mut(&mod_id) {
@@ -2312,7 +2326,7 @@ pub extern "C" fn cuLaunchKernel(
                 .get(&sf.ctx_id)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let (stream, capturing) = if hStream.is_null() {
+            let (stream, capturing) = if is_default_stream(hStream) {
                 (None, g.default_stream_captures.contains_key(&sf.ctx_id))
             } else {
                 let st = g
@@ -2338,7 +2352,7 @@ pub extern "C" fn cuLaunchKernel(
                 ),
             );
             let mut g = global().lock().expect("global lock");
-            let cap = if hStream.is_null() {
+            let cap = if is_default_stream(hStream) {
                 g.default_stream_captures.get_mut(&ctx_id)
             } else {
                 g.streams
@@ -2448,7 +2462,7 @@ pub extern "C" fn cuStreamBeginCapture_v2(
             captured_allocs: Vec::new(),
             deferred_frees: HashSet::new(),
         };
-        if hStream.is_null() {
+        if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let mut g = global().lock().expect("global lock");
             if g.default_stream_captures.contains_key(&ctx_id) {
@@ -2476,7 +2490,7 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
         if phGraph.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx_id, ctx, mut cap) = if hStream.is_null() {
+        let (ctx_id, ctx, mut cap) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             let mut g = global().lock().expect("global lock");
             let cap = g
@@ -2558,7 +2572,7 @@ pub extern "C" fn cuStreamIsCapturing(
         if captureStatus.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let status = if hStream.is_null() {
+        let status = if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let g = global().lock().expect("global lock");
             match g.default_stream_captures.get(&ctx_id) {
@@ -2620,7 +2634,7 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
 #[no_mangle]
 pub extern "C" fn cuStreamSynchronize(hStream: CUstream) -> CUresult {
     ffi_try(|| {
-        if hStream.is_null() {
+        if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             {
                 let mut g = global().lock().expect("global lock");
@@ -2672,7 +2686,7 @@ pub extern "C" fn cuStreamWaitEvent(
             .events
             .get(&(hEvent as usize))
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let (ctx, stream) = if hStream.is_null() {
+        let (ctx, stream) = if is_default_stream(hStream) {
             if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
@@ -2765,7 +2779,7 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
             .contexts
             .get(&ev.ctx_id)
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        let stream = if hStream.is_null() {
+        let stream = if is_default_stream(hStream) {
             if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
@@ -2918,8 +2932,10 @@ pub extern "C" fn cuGraphAddKernelNode(
             }
             let raw_deps = unsafe { std::slice::from_raw_parts(dependencies, numDependencies) };
             for &d in raw_deps {
-                // Node handles store `node_idx + 1` to guarantee non-null.
-                let idx = (d as usize)
+                // Node handles encode `((graph_id & 0xFFFF_FFFF) << 32) | (node_idx + 1)`
+                // (or legacy `node_idx + 1` in the low 32 bits).
+                let raw_low = (d as usize) & 0xFFFF_FFFF;
+                let idx = raw_low
                     .checked_sub(1)
                     .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
                 deps.push(idx);
@@ -2937,9 +2953,10 @@ pub extern "C" fn cuGraphAddKernelNode(
         let (kernarg_bytes, raw_args) =
             unsafe { extract_launch_args(&func.metadata, params.kernel_params, params.extra)? };
 
+        let graph_id = hGraph as usize;
         let sg = g
             .graphs
-            .get_mut(&(hGraph as usize))
+            .get_mut(&graph_id)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         let node_idx = sg
             .graph
@@ -2955,9 +2972,106 @@ pub extern "C" fn cuGraphAddKernelNode(
             .map_err(map_runtime_err)?;
 
         unsafe {
-            *phGraphNode = (node_idx + 1) as CUgraphNode;
+            *phGraphNode = encode_graph_node_handle(graph_id, node_idx);
         }
         Ok(())
+    })
+}
+
+pub(crate) fn cuda_warp_size(info: &amda_hal::DeviceInfo) -> c_int {
+    if std::env::var("AMDA_EXPOSE_NATIVE_WAVE_SIZE").as_deref() == Ok("1") {
+        info.isa.native_wave_size() as c_int
+    } else {
+        // CUDA PTX defines a 32-lane logical warp; AMDA lowers 32-lane PTX warps onto
+        // native Wave32/Wave64 hardware wavefronts transparently.
+        32
+    }
+}
+
+pub(crate) fn encode_graph_node_handle(graph_id: usize, node_idx: usize) -> CUgraphNode {
+    (((graph_id & 0xFFFF_FFFF) << 32) | ((node_idx + 1) & 0xFFFF_FFFF)) as CUgraphNode
+}
+
+pub(crate) fn graph_get_nodes_internal(
+    hGraph: CUgraph,
+    nodes: *mut CUgraphNode,
+    numNodes: *mut usize,
+) -> CUresult {
+    ffi_try(|| {
+        if numNodes.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if hGraph.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let graph_id = hGraph as usize;
+        let count = {
+            let g = global().lock().expect("global lock");
+            let sg = g
+                .graphs
+                .get(&graph_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            sg.graph.node_count()
+        };
+        if nodes.is_null() {
+            unsafe {
+                *numNodes = count;
+            }
+            return Ok(());
+        }
+        let capacity = unsafe { *numNodes };
+        let to_write = capacity.min(count);
+        for idx in 0..to_write {
+            unsafe {
+                *nodes.add(idx) = encode_graph_node_handle(graph_id, idx);
+            }
+        }
+        if capacity >= count {
+            unsafe {
+                *numNodes = count;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn graph_node_get_type_internal(
+    hNode: CUgraphNode,
+) -> Result<crate::types::CudaGraphNodeType, CUresult> {
+    use crate::types::CudaGraphNodeType as NT;
+    use amda_runtime::GraphNode;
+
+    if hNode.is_null() {
+        return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+    }
+    let raw = hNode as usize;
+    let graph_id = raw >> 32;
+    let low = raw & 0xFFFF_FFFF;
+    let node_idx = low
+        .checked_sub(1)
+        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+    if graph_id == 0 {
+        return Ok(NT::cudaGraphNodeTypeKernel);
+    }
+    let g = global().lock().expect("global lock");
+    let sg = g
+        .graphs
+        .get(&graph_id)
+        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+    let node = sg
+        .graph
+        .nodes()
+        .get(node_idx)
+        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+    Ok(match node {
+        GraphNode::KernelLaunch { .. } => NT::cudaGraphNodeTypeKernel,
+        GraphNode::MemcpyDtoD { .. }
+        | GraphNode::MemcpyHtoD { .. }
+        | GraphNode::MemcpyHtoDLive { .. }
+        | GraphNode::MemcpyDtoH { .. }
+        | GraphNode::MemcpyHtoH { .. } => NT::cudaGraphNodeTypeMemcpy,
+        GraphNode::MemsetD8 { .. } | GraphNode::MemsetD32 { .. } => NT::cudaGraphNodeTypeMemset,
+        GraphNode::Barrier => NT::cudaGraphNodeTypeEmpty,
     })
 }
 
@@ -3024,7 +3138,7 @@ pub extern "C" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> C
                 .get(&ctx_id)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let stream = if hStream.is_null() {
+            let stream = if is_default_stream(hStream) {
                 if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
                     if cap.invalidated {
                         return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
@@ -3227,7 +3341,7 @@ pub extern "C" fn cuGraphExecUpdate_v2(
 #[no_mangle]
 pub extern "C" fn cuStreamQuery(hStream: CUstream) -> CUresult {
     ffi_try(|| {
-        if hStream.is_null() {
+        if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let mut g = global().lock().expect("global lock");
             if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {

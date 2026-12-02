@@ -1307,4 +1307,49 @@ mod tests {
         }
         ctx.unload_module(mod_vadd).unwrap();
     }
+
+    #[test]
+    fn lazy_multi_kernel_ptx_module_compiles_requested_kernel_only_and_unloads_cleanly() {
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).unwrap();
+
+        let mut ptx = String::from(".version 7.8\n.target sm_80\n.address_size 64\n");
+        for idx in 0..10 {
+            ptx.push_str(&format!(
+                ".visible .entry scale_{idx}(.param .u64 p_out, .param .u32 p_val) {{\n\
+                 \t.reg .u64 %rd<2>;\n\
+                 \t.reg .u32 %r<3>;\n\
+                 \tld.param.u64 %rd0, [p_out];\n\
+                 \tld.param.u32 %r0, [p_val];\n\
+                 \tadd.u32 %r1, %r0, {idx};\n\
+                 \tst.global.u32 [%rd0], %r1;\n\
+                 \tret;\n\
+                 }}\n"
+            ));
+        }
+
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        assert_eq!(module.code_object.0, 0);
+        assert!(module.kernels.is_empty());
+
+        let f7 = module.get_function("scale_7").unwrap();
+        let d_out = ctx.alloc(4).unwrap();
+        let val = 100u32;
+        ctx.launch_kernel(
+            &f7,
+            [1, 1, 1],
+            [1, 1, 1],
+            0,
+            None,
+            &[&d_out.to_le_bytes(), &val.to_le_bytes()],
+        )
+        .unwrap();
+        let mut out = [0u8; 4];
+        ctx.copy_dtoh(&mut out, d_out).unwrap();
+        assert_eq!(u32::from_le_bytes(out), 107);
+        assert!(module.get_function("nonexistent_kernel").is_err());
+
+        ctx.free(d_out).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
 }

@@ -661,9 +661,7 @@ cudaError_t cudaGraphCreate(cudaGraph_t *pGraph, unsigned int flags);
 cudaError_t cudaGraphInstantiate(
     cudaGraphExec_t *pGraphExec,
     cudaGraph_t graph,
-    cudaGraphNode_t *pErrorNode,
-    char *pLogBuffer,
-    size_t bufferSize
+    unsigned long long flags
 );
 cudaError_t cudaGraphInstantiateWithFlags(
     cudaGraphExec_t *pGraphExec,

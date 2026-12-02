@@ -99,6 +99,7 @@ pub struct PtxParam {
     pub ty: PtxType,
     /// Array count (1 for scalar/pointer params, >1 for byte arrays).
     pub count: u32,
+    pub align: Option<u32>,
     pub is_ptr: bool,
 }
 

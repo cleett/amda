@@ -8,27 +8,28 @@
 use crate::driver::{
     cuDeviceGetAttribute, cuDeviceGetCount, cuDriverGetVersion, cuEventCreate, cuEventDestroy_v2,
     cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize, cuGraphCreate,
-    cuGraphDestroy, cuGraphExecDestroy, cuGraphExecUpdate_v2, cuGraphInstantiate,
-    cuGraphInstantiateWithFlags, cuGraphLaunch, cuInit, cuLaunchKernel, cuMemAllocAsync,
+    cuGraphDestroy, cuGraphExecDestroy, cuGraphExecUpdate_v2, cuGraphInstantiateWithFlags,
+    cuGraphLaunch, cuInit, cuLaunchKernel, cuMemAllocAsync,
     cuMemAlloc_v2, cuMemFreeAsync, cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2,
     cuMemcpyDtoD_v2, cuMemcpyDtoHAsync_v2, cuMemcpyDtoH_v2, cuMemcpyHtoDAsync_v2, cuMemcpyHtoD_v2,
     cuMemcpyHtoHAsync_internal, cuMemsetD8Async, cuModuleGetFunction, cuModuleUnload,
     cuStreamBeginCapture_v2, cuStreamCreate, cuStreamCreateWithPriority, cuStreamDestroy_v2,
     cuStreamEndCapture, cuStreamIsCapturing, cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
-    ensure_initialized_and_context, format_pci_bus_id, get_device_cache_config_for,
-    get_device_info, get_device_limit_for, invalidate_device_captures, is_device_ptr,
-    isa_hw_metrics, load_module_from_slice, map_runtime_err, parse_pci_bus_id_ordinal,
-    read_module_image_bytes, reset_device_contexts, set_device_cache_config_for,
-    set_device_limit_for, validate_stream,
+    cuda_warp_size, ensure_initialized_and_context, format_pci_bus_id, get_device_cache_config_for,
+    get_device_info, get_device_limit_for, graph_get_nodes_internal, graph_node_get_type_internal,
+    invalidate_device_captures, is_device_ptr, isa_hw_metrics, load_module_from_slice,
+    map_runtime_err, parse_pci_bus_id_ordinal, read_module_image_bytes, reset_device_contexts,
+    set_device_cache_config_for, set_device_limit_for, validate_stream,
 };
 use crate::types::{
     cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
-    CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUmodule, CUresult, CUstream,
-    CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT,
+    CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUgraphNode, CUmodule, CUresult,
+    CUstream, CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT,
     CudaFuncAttribute, CudaFuncAttributes, CudaFuncCache, CudaGraphExecT,
-    CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphT,
-    CudaLimit, CudaMemcpyKind, CudaMemoryType, CudaPointerAttributes, CudaStreamCaptureMode,
-    CudaStreamCaptureStatus, CudaStreamT, Dim3, FatBinCWrapper,
+    CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphNodeType,
+    CudaGraphT, CudaLaunchConfigT, CudaLimit, CudaMemcpyKind, CudaMemoryType,
+    CudaPointerAttributes, CudaStreamCaptureMode, CudaStreamCaptureStatus, CudaStreamT, Dim3,
+    FatBinCWrapper,
 };
 use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
 use amda_runtime::{trace_log, Context};
@@ -393,7 +394,7 @@ pub extern "C" fn cudaGetDeviceProperties(prop: *mut CudaDeviceProp, device: c_i
         out.totalGlobalMem = info.vram_bytes as usize;
         out.sharedMemPerBlock = lds;
         out.regsPerBlock = 65_536;
-        out.warpSize = info.isa.native_wave_size() as c_int;
+        out.warpSize = cuda_warp_size(&info);
         out.memPitch = 2_147_483_647;
         out.maxThreadsPerBlock = 1024;
         out.maxThreadsDim = [1024, 1024, 64];
@@ -430,7 +431,7 @@ pub extern "C" fn cudaGetDeviceProperties(prop: *mut CudaDeviceProp, device: c_i
         out.concurrentManagedAccess = 1;
         out.computePreemptionSupported = 1;
         out.canUseHostPointerForRegisteredMem = 1;
-        out.cooperativeLaunch = 1;
+        out.cooperativeLaunch = 0;
         out.sharedMemPerBlockOptin = lds;
         out.pageableMemoryAccessUsesHostPageTables = c_int::from(info.features.unified_memory);
         out.directManagedMemAccessFromHost = c_int::from(info.features.unified_memory);
@@ -1398,30 +1399,9 @@ pub extern "C" fn cudaGraphCreate(pGraph: *mut CudaGraphT, flags: c_uint) -> Cud
 pub extern "C" fn cudaGraphInstantiate(
     pGraphExec: *mut CudaGraphExecT,
     graph: CudaGraphT,
-    pErrorNode: *mut CudaGraphNodeT,
-    pLogBuffer: *mut c_char,
-    bufferSize: usize,
+    flags: u64,
 ) -> CudaErrorT {
-    rt_try(|| {
-        if !pErrorNode.is_null() {
-            unsafe {
-                *pErrorNode = core::ptr::null_mut();
-            }
-        }
-        if !pLogBuffer.is_null() && bufferSize > 0 {
-            unsafe {
-                *pLogBuffer = 0;
-            }
-        }
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
-        }
-        map_cu_result(cuGraphInstantiate(
-            pGraphExec as *mut CUgraphExec,
-            graph as CUgraph,
-            0,
-        ))
-    })
+    cudaGraphInstantiateWithFlags(pGraphExec, graph, flags)
 }
 
 #[no_mangle]
@@ -1544,6 +1524,81 @@ pub extern "C" fn cudaGraphExecDestroy(graphExec: CudaGraphExecT) -> CudaErrorT 
             return e;
         }
         map_cu_result(cuGraphExecDestroy(graphExec as CUgraphExec))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphGetNodes(
+    graph: CudaGraphT,
+    nodes: *mut CudaGraphNodeT,
+    numNodes: *mut usize,
+) -> CudaErrorT {
+    rt_try(|| {
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        map_cu_result(graph_get_nodes_internal(
+            graph as CUgraph,
+            nodes as *mut CUgraphNode,
+            numNodes,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphNodeGetType(
+    node: CudaGraphNodeT,
+    pType: *mut CudaGraphNodeType,
+) -> CudaErrorT {
+    rt_try(|| {
+        if pType.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        match graph_node_get_type_internal(node as CUgraphNode) {
+            Ok(ty) => {
+                unsafe {
+                    *pType = ty;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphKernelNodeGetAttribute(
+    hNode: CudaGraphNodeT,
+    attr: c_int,
+    value_out: *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if value_out.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        match graph_node_get_type_internal(hNode as CUgraphNode) {
+            Ok(CudaGraphNodeType::cudaGraphNodeTypeKernel) => {}
+            Ok(_) => return CudaErrorT::CudaErrorInvalidValue,
+            Err(e) => return map_cu_result(e),
+        }
+        // `cudaLaunchAttributeValue` is a 64-byte union (`char pad[64]`); default clusterDim
+        // (`cudaLaunchAttributeClusterDimension == 4`) is `{1, 1, 1}`.
+        unsafe {
+            core::ptr::write_bytes(value_out as *mut u8, 0, 64);
+            if attr == 4 {
+                let cluster = value_out as *mut c_uint;
+                *cluster.add(0) = 1;
+                *cluster.add(1) = 1;
+                *cluster.add(2) = 1;
+            }
+        }
+        CudaErrorT::CudaSuccess
     })
 }
 
@@ -2202,6 +2257,40 @@ pub extern "C" fn cudaLaunchKernel(
 }
 
 #[no_mangle]
+pub extern "C" fn cudaLaunchCooperativeKernel(
+    func: *const c_void,
+    gridDim: Dim3,
+    blockDim: Dim3,
+    args: *mut *mut c_void,
+    sharedMem: usize,
+    stream: CudaStreamT,
+) -> CudaErrorT {
+    cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaLaunchKernelExC(
+    config: *const CudaLaunchConfigT,
+    func: *const c_void,
+    args: *mut *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if config.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let cfg = unsafe { &*config };
+        cudaLaunchKernel(
+            func,
+            cfg.gridDim,
+            cfg.blockDim,
+            args,
+            cfg.dynamicSmemBytes,
+            cfg.stream,
+        )
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn cudaFuncSetAttribute(
     func: *const c_void,
     attr: CudaFuncAttribute,
@@ -2635,3 +2724,7 @@ pub extern "C" fn cudaMemcpyPeerAsync(
         memcpy_impl_with_stream(dst, src, count, CudaMemcpyKind::DeviceToDevice, Some(stream))
     })
 }
+
+#[cfg(all(target_os = "linux", not(test)))]
+include!(concat!(env!("OUT_DIR"), "/symver.rs"));
+

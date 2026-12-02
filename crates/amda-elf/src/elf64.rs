@@ -35,6 +35,7 @@ pub const SHT_NULL: u32 = 0;
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_STRTAB: u32 = 3;
 pub const SHT_NOTE: u32 = 7;
+pub const SHT_NOBITS: u32 = 8;
 
 /// Section header flags.
 pub const SHF_WRITE: u64 = 1;
@@ -307,7 +308,7 @@ pub fn parse_hsaco(bytes: &[u8]) -> Result<HsacoImage, ElfError> {
             let sh_offset = read_u64_le(bytes, off + 24)?;
             let sh_size = read_u64_le(bytes, off + 32)?;
 
-            let data = if sh_type == SHT_NULL || sh_size == 0 {
+            let data = if sh_type == SHT_NULL || sh_type == SHT_NOBITS || sh_size == 0 {
                 Vec::new()
             } else {
                 let start = sh_offset as usize;

@@ -896,7 +896,7 @@ pub fn fuse_elementwise_kernels(
         prod_param_remap.insert(idx_u32, fused_idx);
         param_sources.push(FusedParamSource::ProducerParam(idx_u32));
 
-        let align = p.size.min(8).next_power_of_two().clamp(1, 8);
+        let align = p.align.max(1);
         offset = align_up(offset, align);
         let name = format!("p{idx_u32}_{}", p.name);
         fused_params.push(IrParam {
@@ -904,6 +904,7 @@ pub fn fuse_elementwise_kernels(
             ty: p.ty,
             offset,
             size: p.size,
+            align,
             is_global_ptr: p.is_global_ptr,
         });
         arg_metas.push(KernelArgMetadata {
@@ -928,7 +929,7 @@ pub fn fuse_elementwise_kernels(
         cons_param_remap.insert(idx_u32, fused_idx);
         param_sources.push(FusedParamSource::ConsumerParam(idx_u32));
 
-        let align = p.size.min(8).next_power_of_two().clamp(1, 8);
+        let align = p.align.max(1);
         offset = align_up(offset, align);
         let name = format!("c{idx_u32}_{}", p.name);
         fused_params.push(IrParam {
@@ -936,6 +937,7 @@ pub fn fuse_elementwise_kernels(
             ty: p.ty,
             offset,
             size: p.size,
+            align,
             is_global_ptr: p.is_global_ptr,
         });
         arg_metas.push(KernelArgMetadata {

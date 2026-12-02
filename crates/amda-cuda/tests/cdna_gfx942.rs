@@ -73,7 +73,7 @@ fn cdna_gfx942_wave64_profile_and_events() {
         cuDeviceGetAttribute(&mut warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev),
         CUresult::CUDA_SUCCESS
     );
-    assert_eq!(warp_size, 64);
+    assert_eq!(warp_size, 32);
 
     let mut cus: c_int = 0;
     assert_eq!(

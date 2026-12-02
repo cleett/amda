@@ -485,8 +485,8 @@ impl Context {
     /// Compiles and loads a module from HSACO, fatbin, or PTX source bytes.
     pub fn load_module(&self, data: &[u8]) -> Result<LoadedModule, RuntimeError> {
         let t0 = trace_enabled().then(Instant::now);
-        let module = LoadedModule::load(
-            &*self.backend,
+        let module = LoadedModule::load_shared(
+            &self.backend,
             &self.compiler,
             self.device_index,
             self.device_info.isa,
@@ -506,7 +506,12 @@ impl Context {
             }
         }
         if let Some(start) = t0 {
-            let k_names: Vec<&str> = module.kernels.keys().map(String::as_str).collect();
+            let k_summary = if let Some(lazy_n) = module.lazy_kernel_count() {
+                format!("lazy:{lazy_n}")
+            } else {
+                let k_names: Vec<&str> = module.kernels.keys().map(String::as_str).collect();
+                k_names.join(",")
+            };
             trace_log(
                 "runtime",
                 &format!(
@@ -515,7 +520,7 @@ impl Context {
                     self.device_info.isa,
                     module.tier.as_str(),
                     data.len(),
-                    k_names.join(","),
+                    k_summary,
                     start.elapsed().as_micros()
                 ),
             );
@@ -526,6 +531,7 @@ impl Context {
     /// Unloads a previously loaded module from the HAL backend.
     pub fn unload_module(&self, module: LoadedModule) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
+        let (lazy_handles, lazy_objs) = module.drain_lazy_resources();
         let promoted_objs: Vec<CodeObjectId> = {
             let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
@@ -536,12 +542,23 @@ impl Context {
                     objs.push(p.code_object);
                 }
             }
+            for h in lazy_handles {
+                kt.remove(&h);
+                if let Some(p) = pk.remove(&h) {
+                    objs.push(p.code_object);
+                }
+            }
             objs
         };
         for obj in promoted_objs {
             let _ = self.backend.unload_code_object(obj);
         }
-        self.backend.unload_code_object(module.code_object)?;
+        for obj in lazy_objs {
+            let _ = self.backend.unload_code_object(obj);
+        }
+        if module.code_object.0 != 0 {
+            self.backend.unload_code_object(module.code_object)?;
+        }
         Ok(())
     }
 

@@ -218,6 +218,61 @@ impl Compiler {
         Ok(artifact)
     }
 
+    /// Compiles and caches a single named `.entry` kernel from an already-parsed [`PtxModule`].
+    ///
+    /// Used for on-demand per-kernel JIT compilation on large multi-template PTX fatbins (such as
+    /// `ggml-cuda`), avoiding up-front codegen for hundreds of unreferenced template instantiations.
+    pub fn compile_ptx_single_kernel(
+        &self,
+        ptx_mod: &PtxModule,
+        module_digest: &[u8; 32],
+        kernel_name: &str,
+        target: IsaTarget,
+        policy: TierPolicy,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let ptx_kernel = ptx_mod
+            .kernels
+            .iter()
+            .find(|k| k.name == kernel_name)
+            .ok_or_else(|| {
+                CompileError::LoweringError(format!(
+                    "kernel '{kernel_name}' not found in PTX module"
+                ))
+            })?;
+
+        let single_ptx = PtxModule {
+            version: ptx_mod.version.clone(),
+            target: ptx_mod.target.clone(),
+            address_size: ptx_mod.address_size,
+            shared_decls: ptx_mod.shared_decls.clone(),
+            const_decls: ptx_mod.const_decls.clone(),
+            funcs: ptx_mod.funcs.clone(),
+            kernels: vec![ptx_kernel.clone()],
+        };
+
+        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
+        key_payload.extend_from_slice(b"single-kernel\0");
+        key_payload.extend_from_slice(module_digest);
+        key_payload.push(0);
+        key_payload.extend_from_slice(kernel_name.as_bytes());
+
+        let ir = lower_ptx_to_ir(&single_ptx, target)?;
+        let threshold = promote_threshold_from_env();
+        let tier = select_tier(&ir, policy, 0, false, threshold);
+        let key = ArtifactCache::compute_key(target, tier, &key_payload);
+        if let Some(cached_hsaco) = self.cache.get(&key) {
+            if let Ok(art) =
+                self.hydrate_cached_artifact(cached_hsaco, None, Some(&ir), target, tier)
+            {
+                return Ok(art);
+            }
+        }
+
+        let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
+        self.cache.put(key, &artifact.hsaco)?;
+        Ok(artifact)
+    }
+
     fn hydrate_cached_artifact(
         &self,
         hsaco: Vec<u8>,
@@ -1215,8 +1270,8 @@ mod tests {
         assert!(!ir.kernels[0].params[1].is_global_ptr);
         let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
         validate_llvm_ir(&llvm).expect("struct/bfe/tanh LLVM IR must validate");
-        assert!(llvm.contains("[16 x i8] %arg_args_blob"));
-        assert!(llvm.contains("getelementptr i8, ptr addrspace(5) %param_slot_1, i32 8"));
+        assert!(llvm.contains("byref([16 x i8]) align 8 %arg_args_blob"));
+        assert!(llvm.contains("getelementptr inbounds i8, ptr addrspace(4) %arg_args_blob, i32 8"));
         assert!(llvm.contains("@llvm.umax.i32"));
         assert!(llvm.contains("fcmp oge float %abs_x"));
     }

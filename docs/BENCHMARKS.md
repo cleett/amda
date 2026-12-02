@@ -122,6 +122,32 @@ q4_0_matvec           505.8         32.6       1237.2      2.45x
   GGML Q4_0 x Q8_1 (16x128 cold+run): 1.878 ms
 ```
 
+### 4. Upstream `llama.cpp` GGUF Inference & Hardware SDMA on Live MI325X (`gfx942`)
+
+Unmodified upstream `llama.cpp` (`08cd108`, compiled with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="61-virtual" -DGGML_CUDA_FORCE_CUBLAS=ON`) linked and executed directly against AMDA's pure-Rust drop-in shims (`LD_LIBRARY_PATH=dist/lib`, exporting versioned `@@libcudart.so.12`, `@@libcublas.so.12`, `@@libcublasLt.so.12` and unversioned `libcuda.so.1` symbols over `/dev/kfd` with zero `/opt/rocm` runtime libraries):
+
+- **Fatbin & PTX Coverage**: **152 / 152** embedded `libggml-cuda.so` fatbin containers (Zstd, Zlib/DEFLATE, LZ4) unpacked, parsed, and lowered cleanly to `gfx942` IR. On-demand single-kernel JIT (`LoadedModule::load_shared`) compiles only invoked template specializations (`~1.5–2.5 s` cold first run; `<50 ms` warm with `AMDA_CACHE_DIR`).
+- **Greedy Output Parity vs. CPU (`-ngl 0`, `--temp 0 -s 42`)**:
+  - `Qwen2.5-7B-Instruct Q4_0` (`"2 + 2 = 4, 3 + 3 = 6, 4 + 4 ="`): GPU (`-ngl 99`) and CPU (`-ngl 0`) both produce `" 8, 5 + 5 = 10, 6 + 6 = "` (**20/20 tokens identical** across `dequantize_block_q4_0` + `cublasGemmEx` prefill + CUDA-graph `mul_mat_vec_q` / `flash_attn_tile` decode).
+  - `Qwen2.5-7B-Instruct Q4_0` (`"The capital of France is"`): `" Paris. It is located in the northern central part of the country, on the Seine River..."` (**110.77 tok/s** warm CUDA-graph decode vs. **49.22 tok/s** 20-core AVX-512 CPU — **2.25× speedup**).
+  - `Qwen2.5-0.5B-Instruct Q4_0` (`"The capital of France is"`): **186.61 tok/s** with AMDA CUDA Graphs (`USE_GRAPHS = 1`) vs. **61.74 tok/s** with `GGML_CUDA_DISABLE_GRAPHS=1` (**3.02× decode speedup from AMDA CUDA Graph capture & replay**).
+
+```text
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 261824 MiB):
+  Device 0: AMD GPU (gfx942), compute capability 8.0, VMM: yes, VRAM: 261824 MiB
+| model                          |       size |     params | backend    | ngl |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
+| qwen2 1B Q4_0 (Qwen2.5-0.5B)   | 403.20 MiB |   630.17 M | CUDA       |  99 |           pp128 |     1186.75 ± 126.78 |
+| qwen2 1B Q4_0 (Qwen2.5-0.5B)   | 403.20 MiB |   630.17 M | CUDA       |  99 |            tg64 |       180.16 ± 49.19 |
+| qwen2 7B Q4_0 (Qwen2.5-7B)     |   4.13 GiB |     7.62 B | CUDA       |  99 |           pp128 |         88.48 ± 0.07 |
+| qwen2 7B Q4_0 (Qwen2.5-7B)     |   4.13 GiB |     7.62 B | CUDA       |  99 |            tg64 |       106.37 ± 33.36 |
+```
+
+- **Hardware SDMA Copy Engine (`KFD_IOC_QUEUE_TYPE_SDMA`, 256 MiB transfers on MI325X)**:
+  - `cudaMemcpyHostToDevice` (`4 MiB` pinned GTT staging -> SDMA linear copy): **`21.95 GB/s`**
+  - `cudaMemcpyDeviceToHost` (SDMA linear copy -> `4 MiB` pinned GTT staging): **`15.55 GB/s`**
+  - `cudaMemcpyDeviceToDevice` (zero-CPU-bounce single SDMA queue): **`57.60 GB/s`** *(multi-engine SDMA striping / vector-shader D2D scales toward full HBM3E bandwidth in M3a).*
+
 ---
 
 ## Analysis of Each Benchmark Section
