@@ -1,7 +1,10 @@
 //! Execution Graphs: pre-baked AQL packet replay and cross-kernel fusion hooks.
 
 use crate::error::RuntimeError;
-use crate::memory::MemoryPool;
+use crate::memory::{
+    align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats, LivenessInterval,
+    MemoryPool, TransientAlloc, ALIAS_ALIGNMENT,
+};
 use crate::module::{pack_kernargs, KernelFunction};
 use crate::stream::Stream;
 use amda_compiler::{
@@ -13,7 +16,8 @@ use amda_hal::{
     encode_aql_header, AqlPacketType, BarrierAndPacket, CodeObjectId, DeviceBackend, FenceScope,
     KernelDispatchPacket, KernelHandle, QueueId, SignalId,
 };
-use std::collections::{HashMap, HashSet};
+use core::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -145,12 +149,16 @@ pub enum GraphNode {
 /// Type alias for [`GraphNode`].
 pub type GraphNodeKind = GraphNode;
 
+const SYNTHETIC_TRANSIENT_BASE: u64 = 0x0000_7A00_0000_0000;
+
 /// Directed acyclic GPU computation graph capturing kernel launches and copies.
 #[derive(Debug, Default, Clone)]
 pub struct ExecutionGraph {
     nodes: Vec<GraphNode>,
     edges: Vec<(usize, usize)>,
     captured_allocs: Option<Arc<CapturedAllocsGuard>>,
+    transient_allocs: Vec<TransientAlloc>,
+    next_synthetic_transient_va: u64,
 }
 
 impl ExecutionGraph {
@@ -168,6 +176,116 @@ impl ExecutionGraph {
     /// Returns how many captured `cudaMallocAsync` buffers are owned by this graph.
     pub fn captured_alloc_count(&self) -> usize {
         self.captured_allocs.as_ref().map_or(0, |g| g.len())
+    }
+
+    /// Registers a graph-scoped transient activation buffer `[logical_ptr, logical_ptr + size)`
+    /// eligible for static lifetime aliasing across non-overlapping graph steps.
+    pub fn add_transient_alloc(
+        &mut self,
+        logical_ptr: u64,
+        size: usize,
+    ) -> Result<(), RuntimeError> {
+        if logical_ptr == 0 || size == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "transient allocation logical_ptr and size must be non-zero".to_owned(),
+            ));
+        }
+        let new_end = logical_ptr.checked_add(size as u64).ok_or_else(|| {
+            RuntimeError::InvalidArgument("transient allocation range overflow".to_owned())
+        })?;
+
+        for existing in &mut self.transient_allocs {
+            if existing.logical_ptr == logical_ptr {
+                existing.size = existing.size.max(size);
+                return Ok(());
+            }
+            let ex_end = existing.logical_ptr.saturating_add(existing.size as u64);
+            if logical_ptr < ex_end && existing.logical_ptr < new_end {
+                return Err(RuntimeError::InvalidArgument(
+                    "overlapping transient logical buffer ranges".to_owned(),
+                ));
+            }
+        }
+
+        self.transient_allocs
+            .push(TransientAlloc { logical_ptr, size });
+        Ok(())
+    }
+
+    /// Mints a unique synthetic 256-byte-aligned logical address and registers it as a
+    /// graph-scoped transient activation buffer of `size` bytes without touching VRAM eagerly.
+    pub fn alloc_transient(&mut self, size: usize) -> Result<u64, RuntimeError> {
+        if size == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "transient allocation size must be non-zero".to_owned(),
+            ));
+        }
+        if self.next_synthetic_transient_va == 0 {
+            self.next_synthetic_transient_va = SYNTHETIC_TRANSIENT_BASE;
+        }
+        let aligned = align_up_alias(size) as u64;
+        let ptr = self.next_synthetic_transient_va;
+        self.next_synthetic_transient_va = ptr
+            .checked_add(aligned)
+            .and_then(|v| v.checked_add(ALIAS_ALIGNMENT as u64))
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument("synthetic transient VA overflow".to_owned())
+            })?;
+        self.add_transient_alloc(ptr, size)?;
+        Ok(ptr)
+    }
+
+    /// Returns all transient allocations registered on this graph.
+    pub fn transient_allocs(&self) -> &[TransientAlloc] {
+        &self.transient_allocs
+    }
+
+    /// Computes a deterministic topological step ordering of `0..self.nodes.len()`.
+    pub fn topological_order(&self) -> Result<Vec<usize>, RuntimeError> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_deg: Vec<usize> = vec![0usize; n];
+        let mut unique_edges: HashSet<(usize, usize)> = HashSet::with_capacity(self.edges.len());
+
+        for &(u, v) in &self.edges {
+            if u >= n || v >= n || u == v {
+                return Err(RuntimeError::InvalidArgument(
+                    "invalid graph dependency edge".to_owned(),
+                ));
+            }
+            if unique_edges.insert((u, v)) {
+                adj[u].push(v);
+                in_deg[v] += 1;
+            }
+        }
+
+        let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        for (idx, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                ready.push(Reverse(idx));
+            }
+        }
+
+        let mut order = Vec::with_capacity(n);
+        while let Some(Reverse(u)) = ready.pop() {
+            order.push(u);
+            for &v in &adj[u] {
+                in_deg[v] -= 1;
+                if in_deg[v] == 0 {
+                    ready.push(Reverse(v));
+                }
+            }
+        }
+
+        if order.len() != n {
+            return Err(RuntimeError::InvalidArgument(
+                "cycle detected in execution graph".to_owned(),
+            ));
+        }
+        Ok(order)
     }
 
     /// Appends a kernel launch node and returns its node index.
@@ -480,8 +598,14 @@ impl ExecutionGraph {
         if self.edges.iter().any(|&(src, dst)| src == idx_a && dst != idx_b) {
             return true;
         }
-        let (alloc_base, alloc_size) = memory
-            .allocation_bounds(ptr)
+        let (alloc_base, alloc_size) = self
+            .transient_allocs
+            .iter()
+            .find(|ta| {
+                ptr >= ta.logical_ptr && ptr < ta.logical_ptr.saturating_add(ta.size as u64)
+            })
+            .map(|ta| (ta.logical_ptr, ta.size))
+            .or_else(|| memory.allocation_bounds(ptr))
             .unwrap_or((ptr, 1));
         let alloc_end = alloc_base.saturating_add((alloc_size.max(1)) as u64);
 
@@ -575,19 +699,17 @@ impl ExecutionGraph {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_fuse_pair(
+    fn try_fuse_pair_staged(
         &self,
-        idx: usize,
+        idx_a: usize,
+        idx_b: usize,
         backend: &dyn DeviceBackend,
         memory: &MemoryPool,
         compiler: &Compiler,
         isa: IsaTarget,
         device: usize,
-        kernarg_allocs: &mut Vec<u64>,
         fused_code_objects: &mut Vec<CodeObjectId>,
-    ) -> Result<Option<BakedStep>, RuntimeError> {
-        let idx_a = idx;
-        let idx_b = idx + 1;
+    ) -> Result<Option<StagedStep>, RuntimeError> {
         if !self.edges.is_empty()
             && (!self.edges.contains(&(idx_a, idx_b))
                 || self
@@ -659,19 +781,14 @@ impl ExecutionGraph {
         };
         fused_code_objects.push(code_obj);
 
-        let step = bake_kernel_dispatch_step(
-            backend,
-            memory,
-            device,
-            fused_handle,
-            &fused_meta,
-            *p_grid,
-            *p_block,
-            0,
-            &fused_ka,
-            kernarg_allocs,
-        )?;
-        Ok(Some(step))
+        Ok(Some(StagedStep::Kernel {
+            kernel_handle: fused_handle,
+            metadata: fused_meta,
+            grid_dim: *p_grid,
+            block_dim: *p_block,
+            shared_mem: 0,
+            kernarg_bytes: fused_ka,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,29 +804,34 @@ impl ExecutionGraph {
         dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
         signal_pool: Option<Arc<Mutex<Vec<SignalId>>>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
-        let mut steps = Vec::with_capacity(self.nodes.len());
+        let topo = self.topological_order()?;
+        let mut staged_steps = Vec::with_capacity(topo.len());
+        let mut steps = Vec::with_capacity(topo.len());
         let mut kernarg_allocs = Vec::new();
+        let mut transient_pool_ptr: Option<u64> = None;
+        let mut alias_stats = AliasStats::default();
         let mut fused_code_objects = Vec::new();
         let mut fused_pairs = 0usize;
 
         let build_res = (|| -> Result<(), RuntimeError> {
-            let mut idx = 0usize;
-            while idx < self.nodes.len() {
-                if enable_fusion && idx + 1 < self.nodes.len() {
+            let mut pos = 0usize;
+            while pos < topo.len() {
+                let idx = topo[pos];
+                if enable_fusion && pos + 1 < topo.len() && topo[pos + 1] == idx + 1 {
                     if let Some(comp) = compiler {
-                        if let Some(fused_step) = self.try_fuse_pair(
+                        if let Some(fused_staged) = self.try_fuse_pair_staged(
                             idx,
+                            idx + 1,
                             &*backend,
                             &memory,
                             comp,
                             isa,
                             device,
-                            &mut kernarg_allocs,
                             &mut fused_code_objects,
                         )? {
-                            steps.push(fused_step);
+                            staged_steps.push(fused_staged);
                             fused_pairs += 1;
-                            idx += 2;
+                            pos += 2;
                             continue;
                         }
                     }
@@ -726,15 +848,15 @@ impl ExecutionGraph {
                         raw_args,
                         ..
                     } => {
-                        let (active_handle, active_meta, repacked_ka);
+                        let (active_handle, active_meta, active_ka);
                         if let Some((prom_handle, prom_meta)) =
                             promoted_kernels.and_then(|m| m.get(kernel_handle))
                         {
                             active_handle = *prom_handle;
-                            active_meta = prom_meta;
+                            active_meta = prom_meta.clone();
                             if let Some(raw) = raw_args {
                                 let refs: Vec<&[u8]> = raw.iter().map(|v| v.as_slice()).collect();
-                                repacked_ka = Some(pack_kernargs(prom_meta, &refs)?);
+                                active_ka = pack_kernargs(prom_meta, &refs)?;
                             } else if prom_meta.args != metadata.args
                                 || prom_meta.kernarg_segment_size != metadata.kernarg_segment_size
                             {
@@ -751,40 +873,34 @@ impl ExecutionGraph {
                                     })?;
                                     extracted.push(slice);
                                 }
-                                repacked_ka = Some(pack_kernargs(prom_meta, &extracted)?);
+                                active_ka = pack_kernargs(prom_meta, &extracted)?;
                             } else {
-                                repacked_ka = None;
+                                active_ka = kernarg_bytes.clone();
                             }
                         } else {
                             active_handle = *kernel_handle;
-                            active_meta = metadata;
-                            repacked_ka = None;
+                            active_meta = metadata.clone();
+                            active_ka = kernarg_bytes.clone();
                         }
 
-                        let ka_to_bake: &[u8] = repacked_ka.as_deref().unwrap_or(kernarg_bytes);
-                        let step = bake_kernel_dispatch_step(
-                            &*backend,
-                            &memory,
-                            device,
-                            active_handle,
-                            active_meta,
-                            *grid_dim,
-                            *block_dim,
-                            *shared_mem,
-                            ka_to_bake,
-                            &mut kernarg_allocs,
-                        )?;
-                        steps.push(step);
+                        staged_steps.push(StagedStep::Kernel {
+                            kernel_handle: active_handle,
+                            metadata: active_meta,
+                            grid_dim: *grid_dim,
+                            block_dim: *block_dim,
+                            shared_mem: *shared_mem,
+                            kernarg_bytes: active_ka,
+                        });
                     }
                     GraphNode::MemcpyDtoD { dst, src, len } => {
-                        steps.push(BakedStep::MemcpyDtoD {
+                        staged_steps.push(StagedStep::MemcpyDtoD {
                             dst: *dst,
                             src: *src,
                             len: *len,
                         });
                     }
                     GraphNode::MemsetD8 { dst, value, count } => {
-                        steps.push(BakedStep::MemsetD8 {
+                        staged_steps.push(StagedStep::MemsetD8 {
                             dst: *dst,
                             value: *value,
                             count: *count,
@@ -794,14 +910,14 @@ impl ExecutionGraph {
                         let _ = count.checked_mul(4).ok_or_else(|| {
                             RuntimeError::InvalidArgument("MemsetD32 byte size overflow".to_owned())
                         })?;
-                        steps.push(BakedStep::MemsetD32 {
+                        staged_steps.push(StagedStep::MemsetD32 {
                             dst: *dst,
                             value: *value,
                             count: *count,
                         });
                     }
                     GraphNode::MemcpyHtoD { dst, data } => {
-                        steps.push(BakedStep::MemcpyHtoD {
+                        staged_steps.push(StagedStep::MemcpyHtoD {
                             dst: *dst,
                             data: data.clone(),
                         });
@@ -816,7 +932,7 @@ impl ExecutionGraph {
                                 "MemcpyHtoDLive length exceeds isize::MAX".to_owned(),
                             ));
                         }
-                        steps.push(BakedStep::MemcpyHtoDLive {
+                        staged_steps.push(StagedStep::MemcpyHtoDLive {
                             dst: *dst,
                             src_host_addr: *src_host_addr,
                             len: *len,
@@ -832,7 +948,7 @@ impl ExecutionGraph {
                                 "MemcpyDtoH length exceeds isize::MAX".to_owned(),
                             ));
                         }
-                        steps.push(BakedStep::MemcpyDtoH {
+                        staged_steps.push(StagedStep::MemcpyDtoH {
                             dst_host_addr: *dst_host_addr,
                             src: *src,
                             len: *len,
@@ -848,13 +964,117 @@ impl ExecutionGraph {
                                 "MemcpyHtoH length exceeds isize::MAX".to_owned(),
                             ));
                         }
-                        steps.push(BakedStep::MemcpyHtoH {
+                        staged_steps.push(StagedStep::MemcpyHtoH {
                             dst_host_addr: *dst_host_addr,
                             src_host_addr: *src_host_addr,
                             len: *len,
                         });
                     }
                     GraphNode::Barrier => {
+                        staged_steps.push(StagedStep::Barrier);
+                    }
+                }
+                pos += 1;
+            }
+
+            // Static activation lifetime liveness analysis & offset-packing planner
+            if !self.transient_allocs.is_empty() {
+                let enable_aliasing =
+                    std::env::var("AMDA_DISABLE_ALIASING").as_deref() != Ok("1");
+                let intervals =
+                    compute_transient_liveness(&staged_steps, &self.transient_allocs);
+                let plan: ActivationAliasPlan =
+                    plan_activation_aliasing(&intervals, enable_aliasing);
+                alias_stats = plan.stats;
+
+                if plan.stats.physical_bytes > 0 {
+                    let pool_base = memory.alloc(
+                        &*backend,
+                        device,
+                        plan.stats.physical_bytes,
+                        ALIAS_ALIGNMENT,
+                    )?;
+                    transient_pool_ptr = Some(pool_base);
+                    rewrite_staged_transient_pointers(
+                        &mut staged_steps,
+                        &self.transient_allocs,
+                        &plan,
+                        pool_base,
+                    )?;
+                }
+            }
+
+            // Bake staged steps into pre-uploaded kernarg buffers and 64-byte AQL packets
+            for staged in staged_steps {
+                match staged {
+                    StagedStep::Kernel {
+                        kernel_handle,
+                        metadata,
+                        grid_dim,
+                        block_dim,
+                        shared_mem,
+                        kernarg_bytes,
+                    } => {
+                        let step = bake_kernel_dispatch_step(
+                            &*backend,
+                            &memory,
+                            device,
+                            kernel_handle,
+                            &metadata,
+                            grid_dim,
+                            block_dim,
+                            shared_mem,
+                            &kernarg_bytes,
+                            &mut kernarg_allocs,
+                        )?;
+                        steps.push(step);
+                    }
+                    StagedStep::MemcpyDtoD { dst, src, len } => {
+                        steps.push(BakedStep::MemcpyDtoD { dst, src, len });
+                    }
+                    StagedStep::MemsetD8 { dst, value, count } => {
+                        steps.push(BakedStep::MemsetD8 { dst, value, count });
+                    }
+                    StagedStep::MemsetD32 { dst, value, count } => {
+                        steps.push(BakedStep::MemsetD32 { dst, value, count });
+                    }
+                    StagedStep::MemcpyHtoD { dst, data } => {
+                        steps.push(BakedStep::MemcpyHtoD { dst, data });
+                    }
+                    StagedStep::MemcpyHtoDLive {
+                        dst,
+                        src_host_addr,
+                        len,
+                    } => {
+                        steps.push(BakedStep::MemcpyHtoDLive {
+                            dst,
+                            src_host_addr,
+                            len,
+                        });
+                    }
+                    StagedStep::MemcpyDtoH {
+                        dst_host_addr,
+                        src,
+                        len,
+                    } => {
+                        steps.push(BakedStep::MemcpyDtoH {
+                            dst_host_addr,
+                            src,
+                            len,
+                        });
+                    }
+                    StagedStep::MemcpyHtoH {
+                        dst_host_addr,
+                        src_host_addr,
+                        len,
+                    } => {
+                        steps.push(BakedStep::MemcpyHtoH {
+                            dst_host_addr,
+                            src_host_addr,
+                            len,
+                        });
+                    }
+                    StagedStep::Barrier => {
                         let pkt = BarrierAndPacket {
                             header: encode_aql_header(
                                 AqlPacketType::BarrierAnd,
@@ -871,7 +1091,6 @@ impl ExecutionGraph {
                         steps.push(BakedStep::AqlPacket(pkt.to_bytes()));
                     }
                 }
-                idx += 1;
             }
             Ok(())
         })();
@@ -879,6 +1098,9 @@ impl ExecutionGraph {
         if let Err(err) = build_res {
             for ptr in kernarg_allocs {
                 let _ = memory.free(&*backend, device, ptr);
+            }
+            if let Some(pool_ptr) = transient_pool_ptr {
+                let _ = memory.free(&*backend, device, pool_ptr);
             }
             for obj in fused_code_objects {
                 let _ = backend.unload_code_object(obj);
@@ -896,12 +1118,215 @@ impl ExecutionGraph {
             device,
             steps,
             kernarg_allocs,
+            transient_pool_ptr,
+            alias_stats,
             captured_allocs: self.captured_allocs.clone(),
             fused_code_objects,
             fused_pairs,
             fusion_candidates,
         })
     }
+}
+
+enum StagedStep {
+    Kernel {
+        kernel_handle: KernelHandle,
+        metadata: KernelMetadata,
+        grid_dim: [u32; 3],
+        block_dim: [u32; 3],
+        shared_mem: u32,
+        kernarg_bytes: Vec<u8>,
+    },
+    MemcpyDtoD {
+        dst: u64,
+        src: u64,
+        len: usize,
+    },
+    MemsetD8 {
+        dst: u64,
+        value: u8,
+        count: usize,
+    },
+    MemsetD32 {
+        dst: u64,
+        value: u32,
+        count: usize,
+    },
+    MemcpyHtoD {
+        dst: u64,
+        data: Vec<u8>,
+    },
+    MemcpyHtoDLive {
+        dst: u64,
+        src_host_addr: usize,
+        len: usize,
+    },
+    MemcpyDtoH {
+        dst_host_addr: usize,
+        src: u64,
+        len: usize,
+    },
+    MemcpyHtoH {
+        dst_host_addr: usize,
+        src_host_addr: usize,
+        len: usize,
+    },
+    Barrier,
+}
+
+fn match_transient_alloc(val: u64, transients: &[TransientAlloc]) -> Option<(usize, u64)> {
+    if val == 0 {
+        return None;
+    }
+    for (idx, ta) in transients.iter().enumerate() {
+        let end = ta.logical_ptr.saturating_add(ta.size as u64);
+        if val >= ta.logical_ptr && val < end {
+            return Some((idx, val - ta.logical_ptr));
+        }
+    }
+    None
+}
+
+fn kernarg_pointer_slot_offsets(meta: &KernelMetadata, kernarg_len: usize) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    if !meta.args.is_empty() {
+        for arg in &meta.args {
+            if arg.size >= 8 {
+                let start = arg.offset as usize;
+                let end = start.saturating_add(arg.size as usize).min(kernarg_len);
+                if end < start.saturating_add(8) {
+                    continue;
+                }
+                if arg.size == 8 {
+                    offsets.push(start);
+                } else {
+                    for off in start..=(end - 8) {
+                        if off % 8 == 0 || off == start {
+                            offsets.push(off);
+                        }
+                    }
+                }
+            }
+        }
+    } else if kernarg_len >= 8 {
+        offsets.extend((0..=(kernarg_len - 8)).step_by(8));
+    }
+    offsets
+}
+
+fn compute_transient_liveness(
+    staged_steps: &[StagedStep],
+    transients: &[TransientAlloc],
+) -> Vec<LivenessInterval> {
+    let mut spans: Vec<Option<(usize, usize)>> = vec![None; transients.len()];
+    let mut record_touch = |step_idx: usize, addr: u64| {
+        if let Some((buf_idx, _)) = match_transient_alloc(addr, transients) {
+            spans[buf_idx] = Some(match spans[buf_idx] {
+                Some((b, d)) => (b.min(step_idx), d.max(step_idx)),
+                None => (step_idx, step_idx),
+            });
+        }
+    };
+
+    for (step_idx, step) in staged_steps.iter().enumerate() {
+        match step {
+            StagedStep::Kernel {
+                metadata,
+                kernarg_bytes,
+                ..
+            } => {
+                for off in kernarg_pointer_slot_offsets(metadata, kernarg_bytes.len()) {
+                    let s = &kernarg_bytes[off..off + 8];
+                    let val =
+                        u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                    record_touch(step_idx, val);
+                }
+            }
+            StagedStep::MemcpyDtoD { dst, src, .. } => {
+                record_touch(step_idx, *dst);
+                record_touch(step_idx, *src);
+            }
+            StagedStep::MemsetD8 { dst, .. }
+            | StagedStep::MemsetD32 { dst, .. }
+            | StagedStep::MemcpyHtoD { dst, .. }
+            | StagedStep::MemcpyHtoDLive { dst, .. } => {
+                record_touch(step_idx, *dst);
+            }
+            StagedStep::MemcpyDtoH { src, .. } => {
+                record_touch(step_idx, *src);
+            }
+            StagedStep::MemcpyHtoH { .. } | StagedStep::Barrier => {}
+        }
+    }
+
+    transients
+        .iter()
+        .zip(spans)
+        .map(|(ta, span)| LivenessInterval {
+            logical_ptr: ta.logical_ptr,
+            size: ta.size,
+            span,
+        })
+        .collect()
+}
+
+fn rewrite_staged_transient_pointers(
+    staged_steps: &mut [StagedStep],
+    transients: &[TransientAlloc],
+    plan: &ActivationAliasPlan,
+    pool_base: u64,
+) -> Result<(), RuntimeError> {
+    let translate = |addr: u64| -> Result<u64, RuntimeError> {
+        let Some((buf_idx, intra_off)) = match_transient_alloc(addr, transients) else {
+            return Ok(addr);
+        };
+        let phys_off = plan.placements[buf_idx].physical_offset.ok_or_else(|| {
+            RuntimeError::InvalidArgument(
+                "referenced transient buffer missing physical offset assignment".to_owned(),
+            )
+        })?;
+        pool_base
+            .checked_add(phys_off as u64)
+            .and_then(|p| p.checked_add(intra_off))
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument("aliased physical address overflow".to_owned())
+            })
+    };
+
+    for step in staged_steps {
+        match step {
+            StagedStep::Kernel {
+                metadata,
+                kernarg_bytes,
+                ..
+            } => {
+                for off in kernarg_pointer_slot_offsets(metadata, kernarg_bytes.len()) {
+                    let s = &kernarg_bytes[off..off + 8];
+                    let val =
+                        u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                    let new_val = translate(val)?;
+                    if new_val != val {
+                        kernarg_bytes[off..off + 8].copy_from_slice(&new_val.to_le_bytes());
+                    }
+                }
+            }
+            StagedStep::MemcpyDtoD { dst, src, .. } => {
+                *dst = translate(*dst)?;
+                *src = translate(*src)?;
+            }
+            StagedStep::MemsetD8 { dst, .. }
+            | StagedStep::MemsetD32 { dst, .. }
+            | StagedStep::MemcpyHtoD { dst, .. }
+            | StagedStep::MemcpyHtoDLive { dst, .. } => {
+                *dst = translate(*dst)?;
+            }
+            StagedStep::MemcpyDtoH { src, .. } => {
+                *src = translate(*src)?;
+            }
+            StagedStep::MemcpyHtoH { .. } | StagedStep::Barrier => {}
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1012,6 +1437,8 @@ pub struct ExecutableGraph {
     device: usize,
     steps: Vec<BakedStep>,
     kernarg_allocs: Vec<u64>,
+    transient_pool_ptr: Option<u64>,
+    alias_stats: AliasStats,
     captured_allocs: Option<Arc<CapturedAllocsGuard>>,
     fused_code_objects: Vec<CodeObjectId>,
     fused_pairs: usize,
@@ -1032,6 +1459,16 @@ impl ExecutableGraph {
     /// Returns how many captured `cudaMallocAsync` buffers are owned by this graph.
     pub fn captured_alloc_count(&self) -> usize {
         self.captured_allocs.as_ref().map_or(0, |g| g.len())
+    }
+
+    /// Returns static activation lifetime aliasing statistics for this instantiated graph.
+    pub fn alias_stats(&self) -> AliasStats {
+        self.alias_stats
+    }
+
+    /// Returns the base address of the compacted transient activation VRAM pool, if allocated.
+    pub fn transient_pool_ptr(&self) -> Option<u64> {
+        self.transient_pool_ptr
     }
 
     fn flush_before_host_step(
@@ -1220,7 +1657,10 @@ impl ExecutableGraph {
 
 impl Drop for ExecutableGraph {
     fn drop(&mut self) {
-        if !self.kernarg_allocs.is_empty() || !self.fused_code_objects.is_empty() {
+        if !self.kernarg_allocs.is_empty()
+            || self.transient_pool_ptr.is_some()
+            || !self.fused_code_objects.is_empty()
+        {
             let pending: Vec<QueueId> = self
                 .dirty_queues
                 .lock()
@@ -1236,6 +1676,9 @@ impl Drop for ExecutableGraph {
         }
         for ptr in self.kernarg_allocs.drain(..) {
             let _ = self.memory.free(&*self.backend, self.device, ptr);
+        }
+        if let Some(pool_ptr) = self.transient_pool_ptr.take() {
+            let _ = self.memory.free(&*self.backend, self.device, pool_ptr);
         }
         for obj in self.fused_code_objects.drain(..) {
             let _ = self.backend.unload_code_object(obj);

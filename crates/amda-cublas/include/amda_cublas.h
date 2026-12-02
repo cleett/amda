@@ -61,13 +61,58 @@ typedef enum cublasGemmAlgo_t_enum {
     CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
 } cublasGemmAlgo_t;
 
+typedef enum cublasAtomicsMode_t_enum {
+    CUBLAS_ATOMICS_NOT_ALLOWED = 0,
+    CUBLAS_ATOMICS_ALLOWED = 1
+} cublasAtomicsMode_t;
+
+typedef enum cublasPointerMode_enum {
+    CUBLAS_POINTER_MODE_HOST = 0,
+    CUBLAS_POINTER_MODE_DEVICE = 1
+} cublasPointerMode_t;
+
 cublasStatus_t cublasCreate_v2(cublasHandle_t *handle);
 cublasStatus_t cublasDestroy_v2(cublasHandle_t handle);
 cublasStatus_t cublasSetStream_v2(cublasHandle_t handle, cudaStream_t streamId);
 cublasStatus_t cublasGetStream_v2(cublasHandle_t handle, cudaStream_t *streamId);
 cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode);
 cublasStatus_t cublasGetMathMode(cublasHandle_t handle, cublasMath_t *mode);
+cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t handle, void *workspace, size_t workspaceSizeInBytes);
+cublasStatus_t cublasSetAtomicsMode(cublasHandle_t handle, cublasAtomicsMode_t mode);
+cublasStatus_t cublasGetAtomicsMode(cublasHandle_t handle, cublasAtomicsMode_t *mode);
+cublasStatus_t cublasSetPointerMode_v2(cublasHandle_t handle, cublasPointerMode_t mode);
+cublasStatus_t cublasGetPointerMode_v2(cublasHandle_t handle, cublasPointerMode_t *mode);
+cublasStatus_t cublasLoggerConfigure(
+    int logIsOn,
+    int logToStdOut,
+    int logToStdErr,
+    const char *logFileName
+);
+const char *cublasGetStatusName(cublasStatus_t status);
+const char *cublasGetStatusString(cublasStatus_t status);
 cublasStatus_t cublasGetVersion_v2(cublasHandle_t handle, int *version);
+
+cublasStatus_t cublasSgemv_v2(
+    cublasHandle_t handle,
+    cublasOperation_t trans,
+    int m, int n,
+    const float *alpha,
+    const float *A, int lda,
+    const float *x, int incx,
+    const float *beta,
+    float *y, int incy
+);
+
+#define cublasCreate          cublasCreate_v2
+#define cublasDestroy         cublasDestroy_v2
+#define cublasSetStream       cublasSetStream_v2
+#define cublasGetStream       cublasGetStream_v2
+#define cublasSetWorkspace    cublasSetWorkspace_v2
+#define cublasSetPointerMode  cublasSetPointerMode_v2
+#define cublasGetPointerMode  cublasGetPointerMode_v2
+#define cublasGetVersion      cublasGetVersion_v2
+#define cublasSgemv           cublasSgemv_v2
+#define cublasSgemm           cublasSgemm_v2
 
 cublasStatus_t cublasSgemm_v2(
     cublasHandle_t handle,
@@ -139,11 +184,6 @@ typedef void *cublasLtHandle_t;
 typedef void *cublasLtMatmulDesc_t;
 typedef void *cublasLtMatrixLayout_t;
 typedef void *cublasLtMatmulPreference_t;
-
-typedef enum cublasPointerMode_enum {
-    CUBLAS_POINTER_MODE_HOST = 0,
-    CUBLAS_POINTER_MODE_DEVICE = 1
-} cublasPointerMode_t;
 
 typedef enum cublasLtOrder_enum {
     CUBLASLT_ORDER_COL = 0,

@@ -8,6 +8,228 @@ use std::sync::Mutex;
 const MIN_BUCKET_SIZE: usize = 256;
 const MAX_POOL_BUCKET_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
+/// Required byte alignment (`256` bytes) for aliased transient activation buffers in VRAM.
+pub const ALIAS_ALIGNMENT: usize = 256;
+
+/// Rounds `size` up to a non-zero multiple of [`ALIAS_ALIGNMENT`] (`256` bytes).
+pub const fn align_up_alias(size: usize) -> usize {
+    let non_zero = if size == 0 { ALIAS_ALIGNMENT } else { size };
+    let rem = non_zero % ALIAS_ALIGNMENT;
+    if rem == 0 {
+        non_zero
+    } else {
+        non_zero.saturating_add(ALIAS_ALIGNMENT - rem)
+    }
+}
+
+/// Graph-scoped transient activation buffer registered on an [`crate::ExecutionGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransientAlloc {
+    pub logical_ptr: u64,
+    pub size: usize,
+}
+
+/// Inclusive topological step liveness interval `[birth_step, death_step]` for a transient buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LivenessInterval {
+    pub logical_ptr: u64,
+    pub size: usize,
+    /// `Some((birth_step, death_step))` when referenced by at least one step, or `None` if unused.
+    pub span: Option<(usize, usize)>,
+}
+
+/// Static graph activation lifetime aliasing summary exposed by [`crate::ExecutableGraph::alias_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AliasStats {
+    pub transient_buffers: usize,
+    pub aliased_buffers: usize,
+    pub logical_bytes: usize,
+    pub physical_bytes: usize,
+    pub saved_bytes: usize,
+}
+
+/// Planned offset assignment for a single transient buffer inside a compacted physical VRAM block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AliasedBufferPlacement {
+    pub logical_ptr: u64,
+    pub size: usize,
+    pub aligned_size: usize,
+    /// Assigned 256-byte-aligned byte offset in the compacted pool (`None` if never referenced).
+    pub physical_offset: Option<usize>,
+}
+
+/// Result of [`plan_activation_aliasing`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivationAliasPlan {
+    pub placements: Vec<AliasedBufferPlacement>,
+    pub stats: AliasStats,
+}
+
+/// Deterministic greedy best-fit interval coloring / offset-packing static memory planner.
+///
+/// Maps non-overlapping `[birth_step, death_step]` transient activation buffers onto shared
+/// `256`-byte-aligned physical VRAM offsets, minimizing peak physical arena footprint.
+pub fn plan_activation_aliasing(
+    intervals: &[LivenessInterval],
+    enable_aliasing: bool,
+) -> ActivationAliasPlan {
+    if intervals.is_empty() {
+        return ActivationAliasPlan::default();
+    }
+
+    let mut placements: Vec<AliasedBufferPlacement> = intervals
+        .iter()
+        .map(|iv| AliasedBufferPlacement {
+            logical_ptr: iv.logical_ptr,
+            size: iv.size,
+            aligned_size: align_up_alias(iv.size),
+            physical_offset: None,
+        })
+        .collect();
+
+    let logical_bytes: usize = placements
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.aligned_size));
+
+    if !enable_aliasing {
+        let mut cursor = 0usize;
+        for p in &mut placements {
+            p.physical_offset = Some(cursor);
+            cursor = cursor.saturating_add(p.aligned_size);
+        }
+        return ActivationAliasPlan {
+            placements,
+            stats: AliasStats {
+                transient_buffers: intervals.len(),
+                aliased_buffers: 0,
+                logical_bytes,
+                physical_bytes: cursor,
+                saved_bytes: 0,
+            },
+        };
+    }
+
+    #[derive(Clone, Copy)]
+    struct PlacedRegion {
+        birth: usize,
+        death: usize,
+        offset: usize,
+        end: usize,
+    }
+
+    let mut active_indices: Vec<(usize, usize, usize)> = Vec::with_capacity(intervals.len());
+    let mut aliased_buffers = 0usize;
+
+    for (idx, iv) in intervals.iter().enumerate() {
+        match iv.span {
+            Some((b, d)) => {
+                let (birth, death) = if b <= d { (b, d) } else { (d, b) };
+                active_indices.push((idx, birth, death));
+            }
+            None => {
+                // Dead / fused-away transient buffer consumes zero physical bytes.
+                aliased_buffers += 1;
+            }
+        }
+    }
+
+    // Place largest buffers first, breaking ties deterministically by (birth, death, index).
+    active_indices.sort_by(|&(ia, ba, da), &(ib, bb, db)| {
+        placements[ib]
+            .aligned_size
+            .cmp(&placements[ia].aligned_size)
+            .then_with(|| ba.cmp(&bb))
+            .then_with(|| da.cmp(&db))
+            .then_with(|| ia.cmp(&ib))
+    });
+
+    let mut placed: Vec<PlacedRegion> = Vec::with_capacity(active_indices.len());
+    let mut high_water = 0usize;
+    let mut forbidden: Vec<(usize, usize)> = Vec::new();
+
+    for (orig_idx, birth, death) in active_indices {
+        let aligned_size = placements[orig_idx].aligned_size;
+        forbidden.clear();
+        for p in &placed {
+            if p.birth <= death && birth <= p.death {
+                forbidden.push((p.offset, p.end));
+            }
+        }
+        forbidden.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Coalesce overlapping or contiguous forbidden physical intervals.
+        let mut merged_len = 0usize;
+        for i in 0..forbidden.len() {
+            let seg = forbidden[i];
+            if merged_len == 0 {
+                forbidden[0] = seg;
+                merged_len = 1;
+            } else {
+                let prev = &mut forbidden[merged_len - 1];
+                if seg.0 <= prev.1 {
+                    prev.1 = prev.1.max(seg.1);
+                } else {
+                    forbidden[merged_len] = seg;
+                    merged_len += 1;
+                }
+            }
+        }
+        forbidden.truncate(merged_len);
+
+        // Find smallest fitting free gap within `[0, high_water)`.
+        let mut prev_end = 0usize;
+        let mut best_gap: Option<(usize, usize)> = None; // (gap_len, gap_start)
+        for &(f_start, f_end) in &forbidden {
+            if f_start > prev_end {
+                let gap_len = f_start - prev_end;
+                if gap_len >= aligned_size {
+                    let cand = (gap_len, prev_end);
+                    if best_gap.is_none_or(|b| cand < b) {
+                        best_gap = Some(cand);
+                    }
+                }
+            }
+            prev_end = prev_end.max(f_end);
+        }
+        if high_water > prev_end {
+            let gap_len = high_water - prev_end;
+            if gap_len >= aligned_size {
+                let cand = (gap_len, prev_end);
+                if best_gap.is_none_or(|b| cand < b) {
+                    best_gap = Some(cand);
+                }
+            }
+        }
+
+        let offset = best_gap.map_or(prev_end, |(_, start)| start);
+        let end = offset.saturating_add(aligned_size);
+        if placed.iter().any(|p| offset < p.end && p.offset < end) {
+            aliased_buffers += 1;
+        }
+        high_water = high_water.max(end);
+        placed.push(PlacedRegion {
+            birth,
+            death,
+            offset,
+            end,
+        });
+        placements[orig_idx].physical_offset = Some(offset);
+    }
+
+    let physical_bytes = high_water;
+    let saved_bytes = logical_bytes.saturating_sub(physical_bytes);
+    ActivationAliasPlan {
+        placements,
+        stats: AliasStats {
+            transient_buffers: intervals.len(),
+            aliased_buffers,
+            logical_bytes,
+            physical_bytes,
+            saved_bytes,
+        },
+    }
+}
+
 /// Allocation statistics exposed by [`MemoryPool`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryStats {

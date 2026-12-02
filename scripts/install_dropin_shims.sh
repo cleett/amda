@@ -41,13 +41,17 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
         link_shim "${CUDA_LIB}" "libcuda.dylib"
         link_shim "${CUDA_LIB}" "libcuda.1.dylib"
         link_shim "${CUDA_LIB}" "libcudart.dylib"
+        link_shim "${CUDA_LIB}" "libcudart.11.dylib"
+        link_shim "${CUDA_LIB}" "libcudart.11.0.dylib"
         link_shim "${CUDA_LIB}" "libcudart.12.dylib"
     fi
     if [[ -f "${CUBLAS_LIB}" ]]; then
         link_shim "${CUBLAS_LIB}" "libamda_cublas.dylib"
         link_shim "${CUBLAS_LIB}" "libcublas.dylib"
+        link_shim "${CUBLAS_LIB}" "libcublas.11.dylib"
         link_shim "${CUBLAS_LIB}" "libcublas.12.dylib"
         link_shim "${CUBLAS_LIB}" "libcublasLt.dylib"
+        link_shim "${CUBLAS_LIB}" "libcublasLt.11.dylib"
         link_shim "${CUBLAS_LIB}" "libcublasLt.12.dylib"
     fi
     if [[ -f "${NVML_LIB}" ]]; then
@@ -65,13 +69,17 @@ else
         link_shim "${CUDA_LIB}" "libcuda.so"
         link_shim "${CUDA_LIB}" "libcuda.so.1"
         link_shim "${CUDA_LIB}" "libcudart.so"
+        link_shim "${CUDA_LIB}" "libcudart.so.11"
+        link_shim "${CUDA_LIB}" "libcudart.so.11.0"
         link_shim "${CUDA_LIB}" "libcudart.so.12"
     fi
     if [[ -f "${CUBLAS_LIB}" ]]; then
         link_shim "${CUBLAS_LIB}" "libamda_cublas.so"
         link_shim "${CUBLAS_LIB}" "libcublas.so"
+        link_shim "${CUBLAS_LIB}" "libcublas.so.11"
         link_shim "${CUBLAS_LIB}" "libcublas.so.12"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so"
+        link_shim "${CUBLAS_LIB}" "libcublasLt.so.11"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.12"
     fi
     if [[ -f "${NVML_LIB}" ]]; then

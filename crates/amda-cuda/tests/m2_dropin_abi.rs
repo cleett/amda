@@ -136,12 +136,12 @@ fn stream_capture_and_graph_update_roundtrip() {
         core::ptr::null_mut(),
     );
 
-    let (mut least_prio, mut greatest_prio) = (-1, -1);
+    let (mut least_prio, mut greatest_prio) = (-99, 99);
     assert_eq!(
         cudaDeviceGetStreamPriorityRange(&mut least_prio, &mut greatest_prio),
         CudaErrorT::CudaSuccess
     );
-    assert_eq!((least_prio, greatest_prio), (0, 0));
+    assert_eq!((least_prio, greatest_prio), (0, -1));
 
     let mut stream_flagged: CudaStreamT = core::ptr::null_mut();
     assert_eq!(

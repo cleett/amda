@@ -14,18 +14,21 @@ use crate::driver::{
     cuMemcpyDtoD_v2, cuMemcpyDtoHAsync_v2, cuMemcpyDtoH_v2, cuMemcpyHtoDAsync_v2, cuMemcpyHtoD_v2,
     cuMemcpyHtoHAsync_internal, cuMemsetD8Async, cuModuleGetFunction, cuModuleUnload,
     cuStreamBeginCapture_v2, cuStreamCreate, cuStreamCreateWithPriority, cuStreamDestroy_v2,
-    cuStreamEndCapture, cuStreamIsCapturing, cuStreamSynchronize, cuStreamWaitEvent,
-    ensure_initialized_and_context, get_device_info, invalidate_device_captures, is_device_ptr,
-    isa_hw_metrics, load_module_from_slice, map_runtime_err, read_module_image_bytes,
-    reset_device_contexts, validate_stream,
+    cuStreamEndCapture, cuStreamIsCapturing, cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
+    ensure_initialized_and_context, format_pci_bus_id, get_device_cache_config_for,
+    get_device_info, get_device_limit_for, invalidate_device_captures, is_device_ptr,
+    isa_hw_metrics, load_module_from_slice, map_runtime_err, parse_pci_bus_id_ordinal,
+    read_module_image_bytes, reset_device_contexts, set_device_cache_config_for,
+    set_device_limit_for, validate_stream,
 };
 use crate::types::{
-    CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphExecUpdateResult,
-    CUgraphExecUpdateResultInfo, CUmodule, CUresult, CUstream, CUstreamCaptureMode,
-    CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT, CudaFuncAttribute,
-    CudaFuncAttributes, CudaGraphExecT, CudaGraphExecUpdateResult,
-    CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphT, CudaMemcpyKind,
-    CudaStreamCaptureMode, CudaStreamCaptureStatus, CudaStreamT, Dim3, FatBinCWrapper,
+    cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
+    CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUmodule, CUresult, CUstream,
+    CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT,
+    CudaFuncAttribute, CudaFuncAttributes, CudaFuncCache, CudaGraphExecT,
+    CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphT,
+    CudaLimit, CudaMemcpyKind, CudaMemoryType, CudaPointerAttributes, CudaStreamCaptureMode,
+    CudaStreamCaptureStatus, CudaStreamT, Dim3, FatBinCWrapper,
 };
 use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
 use amda_runtime::{trace_log, Context};
@@ -41,23 +44,63 @@ const PINNED_HOST_ALIGN: usize = 4096;
 const CUDA_RUNTIME_VERSION: c_int = 12040;
 
 static PINNED_HOST_ALLOCS: OnceLock<Mutex<HashMap<usize, (usize, usize)>>> = OnceLock::new();
+static REGISTERED_HOST_RANGES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static MANAGED_DEVICE_RANGES: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static DEVICE_FLAGS: OnceLock<Mutex<HashMap<usize, c_uint>>> = OnceLock::new();
 
 fn pinned_host_allocs() -> &'static Mutex<HashMap<usize, (usize, usize)>> {
     PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registered_host_ranges() -> &'static Mutex<HashMap<usize, usize>> {
+    REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn managed_device_ranges() -> &'static Mutex<HashMap<u64, usize>> {
+    MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_flags_map() -> &'static Mutex<HashMap<usize, c_uint>> {
+    DEVICE_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn is_pinned_host_ptr(addr: usize) -> bool {
     if addr == 0 {
         return false;
     }
-    let Some(lock) = PINNED_HOST_ALLOCS.get() else {
+    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
+        if let Ok(map) = lock.lock() {
+            for (&base, &(size, _)) in &*map {
+                if addr >= base && addr < base.saturating_add(size) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
+        if let Ok(map) = lock.lock() {
+            for (&base, &size) in &*map {
+                if addr >= base && addr < base.saturating_add(size) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_managed_device_ptr(ptr: u64) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    let Some(lock) = MANAGED_DEVICE_RANGES.get() else {
         return false;
     };
     let Ok(map) = lock.lock() else {
         return false;
     };
-    for (&base, &(size, _)) in &*map {
-        if addr >= base && addr < base.saturating_add(size) {
+    for (&base, &size) in &*map {
+        if ptr >= base && ptr < base.saturating_add(size as u64) {
             return true;
         }
     }
@@ -508,7 +551,41 @@ pub extern "C" fn cudaFree(devPtr: *mut c_void) -> CudaErrorT {
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
+        if let Some(lock) = MANAGED_DEVICE_RANGES.get() {
+            if let Ok(mut map) = lock.lock() {
+                map.remove(&(devPtr as u64));
+            }
+        }
         map_cu_result(cuMemFree_v2(devPtr as CUdeviceptr))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMallocManaged(
+    devPtr: *mut *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if devPtr.is_null() || size == 0 || (flags != 0 && flags != 1 && flags != 2) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        let mut dptr: CUdeviceptr = 0;
+        let rc = cuMemAlloc_v2(&mut dptr, size);
+        if rc != CUresult::CUDA_SUCCESS {
+            return map_cu_result(rc);
+        }
+        managed_device_ranges()
+            .lock()
+            .expect("managed device alloc lock")
+            .insert(dptr, size);
+        unsafe {
+            *devPtr = dptr as *mut c_void;
+        }
+        CudaErrorT::CudaSuccess
     })
 }
 
@@ -608,6 +685,134 @@ pub extern "C" fn cudaFreeHost(ptr: *mut c_void) -> CudaErrorT {
         };
         unsafe {
             dealloc(ptr as *mut u8, layout);
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostRegister(
+    ptr: *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if ptr.is_null() || size == 0 || (flags & !0x0F) != 0 {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let addr = ptr as usize;
+        if addr.checked_add(size).is_none() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        registered_host_ranges()
+            .lock()
+            .expect("registered host ranges lock")
+            .insert(addr, size);
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostUnregister(ptr: *mut c_void) -> CudaErrorT {
+    rt_try(|| {
+        if ptr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let removed = registered_host_ranges()
+            .lock()
+            .expect("registered host ranges lock")
+            .remove(&(ptr as usize));
+        if removed.is_none() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostGetDevicePointer(
+    pDevice: *mut *mut c_void,
+    pHost: *mut c_void,
+    flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if pDevice.is_null() || pHost.is_null() || flags != 0 {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if !is_pinned_host_ptr(pHost as usize) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            *pDevice = pHost;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaPointerGetAttributes(
+    attributes: *mut CudaPointerAttributes,
+    ptr: *const c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if attributes.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if ptr.is_null() {
+            unsafe {
+                *attributes = CudaPointerAttributes {
+                    type_: CudaMemoryType::cudaMemoryTypeUnregistered,
+                    device: -2,
+                    devicePointer: core::ptr::null_mut(),
+                    hostPointer: core::ptr::null_mut(),
+                };
+            }
+            return CudaErrorT::CudaSuccess;
+        }
+
+        let out = if let Some((_, dev)) = is_device_ptr(ptr as u64) {
+            if is_managed_device_ptr(ptr as u64) {
+                CudaPointerAttributes {
+                    type_: CudaMemoryType::cudaMemoryTypeManaged,
+                    device: dev as c_int,
+                    devicePointer: ptr as *mut c_void,
+                    hostPointer: ptr as *mut c_void,
+                }
+            } else {
+                CudaPointerAttributes {
+                    type_: CudaMemoryType::cudaMemoryTypeDevice,
+                    device: dev as c_int,
+                    devicePointer: ptr as *mut c_void,
+                    hostPointer: core::ptr::null_mut(),
+                }
+            }
+        } else if is_pinned_host_ptr(ptr as usize) {
+            CudaPointerAttributes {
+                type_: CudaMemoryType::cudaMemoryTypeHost,
+                device: CURRENT_DEVICE.get().max(0),
+                devicePointer: ptr as *mut c_void,
+                hostPointer: ptr as *mut c_void,
+            }
+        } else {
+            CudaPointerAttributes {
+                type_: CudaMemoryType::cudaMemoryTypeUnregistered,
+                device: -2,
+                devicePointer: core::ptr::null_mut(),
+                hostPointer: core::ptr::null_mut(),
+            }
+        };
+
+        unsafe {
+            *attributes = out;
         }
         CudaErrorT::CudaSuccess
     })
@@ -830,10 +1035,250 @@ pub extern "C" fn cudaDeviceGetStreamPriorityRange(
         }
         if !greatestPriority.is_null() {
             unsafe {
-                *greatestPriority = 0;
+                *greatestPriority = -1;
             }
         }
         CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceGetPCIBusId(
+    pciBusId: *mut c_char,
+    len: c_int,
+    device: c_int,
+) -> CudaErrorT {
+    rt_try(|| {
+        if pciBusId.is_null() || len <= 0 {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let mut count: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut count);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        if device < 0 || device >= count {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        let formatted = format_pci_bus_id(device as usize);
+        let bytes = formatted.as_bytes();
+        if (len as usize) <= bytes.len() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), pciBusId as *mut u8, bytes.len());
+            *pciBusId.add(bytes.len()) = 0;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceGetByPCIBusId(
+    device: *mut c_int,
+    pciBusId: *const c_char,
+) -> CudaErrorT {
+    rt_try(|| {
+        if device.is_null() || pciBusId.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let mut count: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut count);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        let Ok(s) = (unsafe { CStr::from_ptr(pciBusId).to_str() }) else {
+            return CudaErrorT::CudaErrorInvalidValue;
+        };
+        let Some(ord) = parse_pci_bus_id_ordinal(s, count as usize) else {
+            return CudaErrorT::CudaErrorInvalidValue;
+        };
+        unsafe {
+            *device = ord as c_int;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceSetLimit(limit: CudaLimit, value: usize) -> CudaErrorT {
+    rt_try(|| {
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        map_cu_result(
+            set_device_limit_for(ctx.device_index(), limit as c_int, value)
+                .err()
+                .unwrap_or(CUresult::CUDA_SUCCESS),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceGetLimit(pValue: *mut usize, limit: CudaLimit) -> CudaErrorT {
+    rt_try(|| {
+        if pValue.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        match get_device_limit_for(ctx.device_index(), limit as c_int) {
+            Ok(v) => {
+                unsafe {
+                    *pValue = v;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceSetCacheConfig(cacheConfig: CudaFuncCache) -> CudaErrorT {
+    rt_try(|| {
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        map_cu_result(
+            set_device_cache_config_for(ctx.device_index(), cacheConfig as c_int)
+                .err()
+                .unwrap_or(CUresult::CUDA_SUCCESS),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceGetCacheConfig(pCacheConfig: *mut CudaFuncCache) -> CudaErrorT {
+    rt_try(|| {
+        if pCacheConfig.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let raw = get_device_cache_config_for(ctx.device_index());
+        let cfg = match raw {
+            1 => CudaFuncCache::cudaFuncCachePreferShared,
+            2 => CudaFuncCache::cudaFuncCachePreferL1,
+            3 => CudaFuncCache::cudaFuncCachePreferEqual,
+            _ => CudaFuncCache::cudaFuncCachePreferNone,
+        };
+        unsafe {
+            *pCacheConfig = cfg;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaFuncSetCacheConfig(
+    _func: *const c_void,
+    cacheConfig: CudaFuncCache,
+) -> CudaErrorT {
+    rt_try(|| {
+        let raw = cacheConfig as c_int;
+        if !(0..=3).contains(&raw) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaSetValidDevices(device_arr: *mut c_int, len: c_int) -> CudaErrorT {
+    rt_try(|| {
+        if len < 0 || (len > 0 && device_arr.is_null()) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let mut count: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut count);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        if len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(device_arr, len as usize) };
+            for &d in slice {
+                if d < 0 || d >= count {
+                    return CudaErrorT::CudaErrorInvalidDevice;
+                }
+            }
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaSetDeviceFlags(flags: c_uint) -> CudaErrorT {
+    rt_try(|| {
+        if (flags & !0x1F) != 0 {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let dev = CURRENT_DEVICE.get().max(0) as usize;
+        device_flags_map()
+            .lock()
+            .expect("device flags lock")
+            .insert(dev, flags);
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGetDeviceFlags(flags: *mut c_uint) -> CudaErrorT {
+    rt_try(|| {
+        if flags.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let dev = CURRENT_DEVICE.get().max(0) as usize;
+        let val = device_flags_map()
+            .lock()
+            .expect("device flags lock")
+            .get(&dev)
+            .copied()
+            .unwrap_or(0);
+        unsafe {
+            *flags = val;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamAttachMemAsync(
+    stream: CudaStreamT,
+    devPtr: *mut c_void,
+    _length: usize,
+    flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if devPtr.is_null() || (flags != 0 && flags != 1 && flags != 2 && flags != 4) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if let Err(e) = validate_stream(stream as CUstream) {
+            return map_cu_result(e);
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamQuery(stream: CudaStreamT) -> CudaErrorT {
+    rt_try(|| {
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        map_cu_result(cuStreamQuery(stream as CUstream))
     })
 }
 
@@ -1209,14 +1654,19 @@ pub extern "C" fn cudaEventElapsedTime(
 }
 
 #[no_mangle]
-pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     numBlocks: *mut c_int,
     _func: *const c_void,
     blockSize: c_int,
     dynamicSMemSize: usize,
+    flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if numBlocks.is_null() || blockSize <= 0 || blockSize > 1024 {
+        if numBlocks.is_null()
+            || blockSize <= 0
+            || blockSize > 1024
+            || (flags & !cudaOccupancyDisableCachingOverride) != 0
+        {
             return CudaErrorT::CudaErrorInvalidValue;
         }
         let ctx = match ensure_runtime_ctx_arc() {
@@ -1247,15 +1697,35 @@ pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
 }
 
 #[no_mangle]
-pub extern "C" fn cudaOccupancyMaxPotentialBlockSize(
+pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    numBlocks: *mut c_int,
+    func: *const c_void,
+    blockSize: c_int,
+    dynamicSMemSize: usize,
+) -> CudaErrorT {
+    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        numBlocks,
+        func,
+        blockSize,
+        dynamicSMemSize,
+        0,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn cudaOccupancyMaxPotentialBlockSizeWithFlags(
     minGridSize: *mut c_int,
     blockSize: *mut c_int,
     _func: *const c_void,
     dynamicSMemSize: usize,
     blockSizeLimit: c_int,
+    flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if minGridSize.is_null() || blockSize.is_null() {
+        if minGridSize.is_null()
+            || blockSize.is_null()
+            || (flags & !cudaOccupancyDisableCachingOverride) != 0
+        {
             return CudaErrorT::CudaErrorInvalidValue;
         }
         let ctx = match ensure_runtime_ctx_arc() {
@@ -1289,6 +1759,43 @@ pub extern "C" fn cudaOccupancyMaxPotentialBlockSize(
         }
         CudaErrorT::CudaSuccess
     })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaOccupancyMaxPotentialBlockSize(
+    minGridSize: *mut c_int,
+    blockSize: *mut c_int,
+    func: *const c_void,
+    dynamicSMemSize: usize,
+    blockSizeLimit: c_int,
+) -> CudaErrorT {
+    cudaOccupancyMaxPotentialBlockSizeWithFlags(
+        minGridSize,
+        blockSize,
+        func,
+        dynamicSMemSize,
+        blockSizeLimit,
+        0,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGetErrorName(error: CudaErrorT) -> *const c_char {
+    let name: &'static [u8] = match error {
+        CudaErrorT::CudaSuccess => b"cudaSuccess\0",
+        CudaErrorT::CudaErrorInvalidValue => b"cudaErrorInvalidValue\0",
+        CudaErrorT::CudaErrorMemoryAllocation => b"cudaErrorMemoryAllocation\0",
+        CudaErrorT::CudaErrorInitializationError => b"cudaErrorInitializationError\0",
+        CudaErrorT::CudaErrorInvalidDeviceFunction => b"cudaErrorInvalidDeviceFunction\0",
+        CudaErrorT::CudaErrorInvalidDevice => b"cudaErrorInvalidDevice\0",
+        CudaErrorT::CudaErrorInvalidResourceHandle => b"cudaErrorInvalidResourceHandle\0",
+        CudaErrorT::CudaErrorNotReady => b"cudaErrorNotReady\0",
+        CudaErrorT::CudaErrorLaunchFailure => b"cudaErrorLaunchFailure\0",
+        CudaErrorT::CudaErrorStreamCaptureUnsupported => b"cudaErrorStreamCaptureUnsupported\0",
+        CudaErrorT::CudaErrorStreamCaptureInvalidated => b"cudaErrorStreamCaptureInvalidated\0",
+        CudaErrorT::CudaErrorUnknown => b"cudaErrorUnknown\0",
+    };
+    name.as_ptr() as *const c_char
 }
 
 #[no_mangle]
@@ -2065,5 +2572,66 @@ pub extern "C" fn cudaDeviceEnablePeerAccess(
             return CudaErrorT::CudaErrorInvalidDevice;
         }
         CudaErrorT::CudaErrorInvalidValue
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceDisablePeerAccess(peerDevice: c_int) -> CudaErrorT {
+    rt_try(|| {
+        let mut count: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut count);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        if peerDevice < 0 || peerDevice >= count {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        CudaErrorT::CudaErrorInvalidValue
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemcpyPeer(
+    dst: *mut c_void,
+    dstDevice: c_int,
+    src: *const c_void,
+    srcDevice: c_int,
+    count: usize,
+) -> CudaErrorT {
+    rt_try(|| {
+        let mut num_devs: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut num_devs);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        if dstDevice < 0 || dstDevice >= num_devs || srcDevice < 0 || srcDevice >= num_devs {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        memcpy_impl(dst, src, count, CudaMemcpyKind::DeviceToDevice)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemcpyPeerAsync(
+    dst: *mut c_void,
+    dstDevice: c_int,
+    src: *const c_void,
+    srcDevice: c_int,
+    count: usize,
+    stream: CudaStreamT,
+) -> CudaErrorT {
+    rt_try(|| {
+        let mut num_devs: c_int = 0;
+        let rc = cudaGetDeviceCount(&mut num_devs);
+        if rc != CudaErrorT::CudaSuccess {
+            return rc;
+        }
+        if dstDevice < 0 || dstDevice >= num_devs || srcDevice < 0 || srcDevice >= num_devs {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        if let Err(e) = validate_stream(stream as CUstream) {
+            return map_cu_result(e);
+        }
+        memcpy_impl_with_stream(dst, src, count, CudaMemcpyKind::DeviceToDevice, Some(stream))
     })
 }

@@ -821,6 +821,102 @@ pub const GEMM_KERNELS_PTX: &str = concat!(
     $L_EXIT:
         ret;
     }
+
+    .visible .entry amda_sgemv_strided(
+        .param .u64 A_ptr,
+        .param .u64 x_ptr,
+        .param .u64 y_ptr,
+        .param .u32 out_len,
+        .param .u32 in_len,
+        .param .u32 lda,
+        .param .u32 trans_a,
+        .param .u64 start_x_bytes,
+        .param .u64 step_x_bytes,
+        .param .u64 start_y_bytes,
+        .param .u64 step_y_bytes,
+        .param .f32 alpha,
+        .param .f32 beta
+    )
+    {
+        .reg .pred %p<5>;
+        .reg .f32 %f<8>;
+        .reg .b32 %r<16>;
+        .reg .b64 %rd<26>;
+
+        ld.param.u64 %rd1, [A_ptr];
+        ld.param.u64 %rd2, [x_ptr];
+        ld.param.u64 %rd3, [y_ptr];
+        ld.param.u32 %r1, [out_len];
+        ld.param.u32 %r2, [in_len];
+        ld.param.u32 %r3, [lda];
+        ld.param.u32 %r4, [trans_a];
+        ld.param.u64 %rd10, [start_x_bytes];
+        ld.param.u64 %rd11, [step_x_bytes];
+        ld.param.u64 %rd12, [start_y_bytes];
+        ld.param.u64 %rd13, [step_y_bytes];
+        ld.param.f32 %f1, [alpha];
+        ld.param.f32 %f2, [beta];
+
+        mov.u32 %r10, %ctaid.x;
+        mov.u32 %r11, %ntid.x;
+        mov.u32 %r12, %tid.x;
+        mad.lo.u32 %r13, %r10, %r11, %r12;
+
+        setp.ge.u32 %p1, %r13, %r1;
+        @%p1 bra $L_EXIT;
+
+        cvt.u64.u32 %rd14, %r13;
+        cvta.to.global.u64 %rd6, %rd3;
+        add.u64 %rd6, %rd6, %rd12;
+        mul.lo.u64 %rd15, %rd14, %rd13;
+        add.u64 %rd16, %rd6, %rd15;
+
+        mov.f32 %f3, 0f00000000;
+        setp.eq.u32 %p3, %r2, 0;
+        @%p3 bra $L_AFTER_LOOP;
+
+        cvta.to.global.u64 %rd4, %rd1;
+        cvta.to.global.u64 %rd5, %rd2;
+        add.u64 %rd5, %rd5, %rd10;
+
+        mul.wide.u32 %rd17, %r13, %r3;
+        setp.ne.u32 %p2, %r4, 0;
+        mov.u32 %r14, 0;
+
+    $L_LOOP:
+        setp.ge.u32 %p3, %r14, %r2;
+        @%p3 bra $L_AFTER_LOOP;
+
+        cvt.u64.u32 %rd18, %r14;
+        mul.wide.u32 %rd19, %r14, %r3;
+        add.u64 %rd19, %rd19, %rd14;
+        add.u64 %rd20, %rd17, %rd18;
+        selp.u64 %rd21, %rd20, %rd19, %p2;
+        mul.lo.u64 %rd22, %rd21, 4;
+        add.u64 %rd23, %rd4, %rd22;
+        ld.global.f32 %f4, [%rd23];
+
+        mul.lo.u64 %rd24, %rd18, %rd11;
+        add.u64 %rd25, %rd5, %rd24;
+        ld.global.f32 %f5, [%rd25];
+
+        fma.rn.f32 %f3, %f4, %f5, %f3;
+        add.u32 %r14, %r14, 1;
+        bra $L_LOOP;
+
+    $L_AFTER_LOOP:
+        mul.f32 %f6, %f3, %f1;
+        setp.eq.f32 %p4, %f2, 0f00000000;
+        @%p4 bra $L_STORE;
+        ld.global.f32 %f7, [%rd16];
+        fma.rn.f32 %f6, %f2, %f7, %f6;
+
+    $L_STORE:
+        st.global.f32 [%rd16], %f6;
+
+    $L_EXIT:
+        ret;
+    }
 "#,
     "\0"
 );
