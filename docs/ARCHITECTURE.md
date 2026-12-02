@@ -16,13 +16,13 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 │  • libamda_nvml (crates/amda-nvml): KFD drm_render_minor & PCI BDF NVML    │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 4: Tiered JIT Compiler & Fusion Engine (crates/amda-compiler)        │
-│  • Fatbin unpacker (uncompressed + pure-Rust LZ4) & PTX parser/lowerer     │
-│  • Extended PTX IR: bf16/f16x2, v2/v4 vectors, .func inlining, .local,     │
-│    dp4a/prmt/bfe/bfi, atomics, shfl.sync/vote.sync (Wave32-on-Wave64 CDNA) │
+│  • Fatbin unpacker (LZ4, DEFLATE/Zlib/Gzip, Zstd) & PTX parser/lowerer     │
+│  • Extended PTX IR: sm_61–sm_80, bf16/f16x2, v2/v4, .func inlining, .local,│
+│    byref structs, dp4a/prmt/bfe/bfi, atomics, shfl.sync/vote.sync          │
 │  • Cross-Kernel IR Fusion pass (fusion.rs): elides intermediate HBM stores │
 │  • Tier 0 (zero-LLVM): fixed-point divergence + SGPR/VGPR regalloc -> ISA  │
-│  • Tier 1 (Optimizing): AMDGPU SSA LLVM IR + optional llc/ld.lld + fast    │
-│    SHA-256 HSACO cache hydration                                           │
+│  • Tier 1 (Optimizing): AMDGPU SSA LLVM IR + opt/llc/ld.lld + fast         │
+│    SHA-256 HSACO cache hydration & on-demand multi-template kernel JIT     │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 3: AMDGPU HSACO Binary & Metadata Layer (crates/amda-elf)            │
 │  • ELF64 ET_DYN / EM_AMDGPU (224) builder & parser (.text, .rodata, .note) │
@@ -31,13 +31,14 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 2: AMD-Native Core Execution Runtime (crates/amda-runtime)           │
 │  • Slab VRAM allocator, VMM address/mapping registry, async memory pools   │
+│  • Static graph activation lifetime aliasing & on-demand per-kernel JIT    │
 │  • Streams, stream capture, CUDA graph exec updates & HSA-timed Events     │
 │  • Live Tier 0 -> Tier 1 code-object hot-swap & AMDA_TRACE=1 telemetry     │
 │  • Auto-fusing ExecutionGraph instantiation & Differential Oracle (diff.rs)│
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1: Direct Hardware Abstraction Layer (crates/amda-hal)               │
-│  • 64B HSA AQL packets (KernelDispatchPacket, BarrierAndPacket)            │
-│  • Lock-free user-space AQL ring buffer + coalescing KfdGpuVaAllocator     │
+│  • 64B HSA AQL packets & hardware SDMA rings (KFD_IOC_QUEUE_TYPE_SDMA)     │
+│  • Lock-free user-space AQL ring, KFD scratch backing & KfdGpuVaAllocator  │
 │  • Live Linux /dev/kfd + DRM renderD*: multi-GPU coherent signals,         │
 │    interrupt-driven AMDKFD_IOC_WAIT_EVENTS & hardware signal timestamps    │
 │  • Cross-platform Virtual AMD GPU (MockBackend) for RDNA2/3/4 & CDNA1/2/3  │
@@ -91,5 +92,5 @@ amda-cli ──► amda-cuda ──► amda-runtime ──► amda-hal ──►
 
 - **M0 — Foundation & Stage 0 Toolchain Validation (Complete)**: Pure-Rust 8-crate stack, HSACO ELF64/MsgPack codec, LZ4 fatbin codec, Tier 0 native AMDGPU ISA + verifier, Tier 1 SSA LLVM IR + Stage 0 `opt`/`llc`/`ld.lld` verification, cross-kernel IR fusion (`fusion.rs`) + auto-fusing `ExecutionGraph`, `amda diff` & `amda bench`, and C99 Mini-LLM MVP (`examples/c_llama_mvp.c`).
 - **M1 — Stage 1 Physical Silicon Bringup (Complete on Live MI325X `gfx942`)**: Exact multi-XCC CWSR/debugger/control-stack sizing (`compute_kfd_queue_sizes_from_props`), `nodes/<N>/gpu_id` + `mem_banks` 256 GiB HBM3E discovery, `KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE` AQL rings for CDNA3 `CPF`/`UTCL2` packet fetch, process-singleton `SharedKfdBackend`, interrupt-driven `AMDKFD_IOC_WAIT_EVENTS`, sysfs-decoupled NVML, and full Stage 1 + 26/26 live `/dev/kfd` integration verification (`4.77 µs` pre-baked AQL graph launch, `1.97x` fused elementwise GPU speedup, zero `amdgpu` page faults).
-- **M2 Sprint A — CUDA 12 C ABI & `cublasLt` Surface (Complete)**: Exact `1032`-byte LP64 `cudaDeviceProp`, stream capture (`cudaStreamBeginCapture`/`EndCapture`, `cudaGraphExecUpdate`), async memory pools (`cudaMallocAsync`/`cudaFreeAsync`), `cudaMemcpy2D`, module symbol globals (`__cudaRegisterVar`, `cudaMemcpyToSymbol`/`FromSymbol`), Driver VMM (`cuMemAddressReserve`/`cuMemMap`), pointer-array batched GEMMs, and `cublasLt` (`cublasLtMatmul` + heuristics).
-- **Next (M2 Sprint B & M3–M5)**: Hardware SDMA queues (`KFD_IOC_QUEUE_TYPE_SDMA`) + static graph activation aliasing + Zlib/Zstd fatbin decompression + `sm_61` PTX completeness for unmodified `llama.cpp` GGUF inference on AMD Cloud, followed by MFMA/WMMA/FP8 Tile IR lowering, multi-SKU RDNA/Strix Halo packaging, and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling. See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.
+- **M2 — Binary Drop-In Parity, Hardware SDMA Engine, & `llama.cpp` GGUF Bringup (Complete on Live MI325X `gfx942`)**: Exact `1032`-byte LP64 `cudaDeviceProp`, GNU ELF `.symver` (`@@libcudart.so.12`, `@@libcublas.so.12`, `@@libcublasLt.so.12`), stream capture & CUDA 12 `cudaGraphInstantiate` / `cudaGraphExecUpdate`, static activation lifetime aliasing, Driver VMM (`cuMemAddressReserve`/`cuMemMap`), `cublasStrsmBatched` + `cublasLtMatmul`, hardware `KFD_IOC_QUEUE_TYPE_SDMA` DMA rings (`21.95 GB/s` H2D, `57.60 GB/s` zero-CPU-bounce D2D), KFD queue scratch backing (`AMDKFD_IOC_SET_SCRATCH_BACKING_VA`), pure-Rust LZ4/DEFLATE/Zlib/Gzip/Zstd fatbin unpacking, and **152/152** `ggml-cuda` fatbins verified running unmodified upstream `llama.cpp` (`Qwen2.5-7B-Instruct Q4_0` at **110.8 tok/s** and `Qwen2.5-0.5B-Instruct Q4_0` at **186.6 tok/s** with 100% greedy CPU parity).
+- **Next (M3a — Decode-First TCO Win, then M3b–M5)**: Rust Tensor-Contraction / Tile IR (`MFMA`/`WMMA`/`FP8` + `sm_80` `mma.sync`/`cp.async`), LDS-tiled + MFMA `amda-cublas` GEMM & warp-parallel small-`M` GEMV with fused epilogues, non-blocking async stream dispatch windowing + multi-XCC HBM `DtoD`, followed by dense prefill pipelining (`M3b`), multi-SKU RDNA/Strix Halo packaging (`M4`), and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling (`M5`). See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.

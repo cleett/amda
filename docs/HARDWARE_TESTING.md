@@ -23,7 +23,7 @@ Because AMDA supports two distinct AMD GPU families in [elf64.rs](../crates/amda
 
 ## 2. Primary Physical Test Target: MI300X / MI325X Droplet (`gfx942`) on AMD Developer Cloud
 
-For all physical hardware tests, provision a **single-GPU MI300X (`gpu-mi300x1-192gb`, 192 GB HBM3) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet** (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs) on **AMD Developer Cloud**. Stage 1 bringup + all 26 live `/dev/kfd` integration tests are verified on `gpu-mi325x1-256gb` (`Linux 6.8 + amdgpu-dkms 7.1.3`, see [BENCHMARKS.md](BENCHMARKS.md)). Once SSHed into the Droplet:
+For all physical hardware tests, provision a **single-GPU MI300X (`gpu-mi300x1-192gb`, 192 GB HBM3) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet** (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs) on **AMD Developer Cloud**. Stage 1 bringup, full KFD workspace integration tests, hardware SDMA queues, and M2 upstream `llama.cpp` `Qwen2.5-7B-Instruct Q4_0` (`110.8 tok/s`) & `Qwen2.5-0.5B-Instruct Q4_0` (`186.6 tok/s`) GGUF inference are verified on `gpu-mi325x1-256gb` (see [BENCHMARKS.md](BENCHMARKS.md)). Once SSHed into the Droplet:
 
 ```bash
 # Ensure your user can access /dev/kfd and /dev/dri/renderD* (re-login if updated)
