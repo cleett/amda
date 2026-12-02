@@ -1234,6 +1234,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         ctx.launch_kernel(&fn_saxpy, [8, 1, 1], [256, 1, 1], 0, None, &[&alpha_b, &a_b, &b_b, &n_b])
             .map_err(|e| e.to_string())?;
     }
+    // Eager launches are asynchronous; include completion so the comparison stays end-to-end.
+    ctx.synchronize().map_err(|e| e.to_string())?;
     let eager_us = (t_eager.elapsed().as_secs_f64() * 1e6) / (iters as f64);
 
     let ka_sax =

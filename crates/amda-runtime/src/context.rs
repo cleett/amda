@@ -2,6 +2,10 @@
 
 use crate::error::RuntimeError;
 use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap};
+use crate::launch::{
+    async_launch_enabled, compute_dtod_min_bytes, KernargRing, DTOD_BLOCK_THREADS,
+    DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
+};
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{pack_kernargs, KernelFunction, LoadedModule};
 use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
@@ -15,7 +19,7 @@ use amda_hal::{
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -112,6 +116,9 @@ impl Runtime {
             promoted_kernels: Mutex::new(HashMap::new()),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
+            kernarg_ring: Mutex::new(None),
+            internal_module: Mutex::new(None),
+            sync_launch: AtomicBool::new(!async_launch_enabled()),
         }))
     }
 }
@@ -132,6 +139,12 @@ pub struct Context {
     promoted_kernels: Mutex<HashMap<KernelHandle, PromotedKernel>>,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
+    /// Lazily allocated VRAM ring backing asynchronous eager-launch kernarg blocks.
+    kernarg_ring: Mutex<Option<KernargRing>>,
+    /// Lazily compiled internal kernels (vectorized device-to-device copy).
+    internal_module: Mutex<Option<Arc<LoadedModule>>>,
+    /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
+    sync_launch: AtomicBool,
 }
 
 impl Context {
@@ -187,6 +200,42 @@ impl Context {
             }
         }
         Ok(())
+    }
+
+    /// Synchronizes every dirty queue except `keep`, preserving the implicit cross-stream
+    /// ordering that eager launches had when they were fully blocking.
+    fn flush_dirty_queues_except(&self, keep: QueueId) -> Result<(), RuntimeError> {
+        let pending: Vec<QueueId> = {
+            let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+            if dq.is_empty() || (dq.len() == 1 && dq.contains(&keep)) {
+                return Ok(());
+            }
+            let others: Vec<QueueId> = dq.iter().copied().filter(|q| *q != keep).collect();
+            for q in &others {
+                dq.remove(q);
+            }
+            others
+        };
+        for (idx, qid) in pending.iter().copied().enumerate() {
+            if let Err(e) = (Stream {
+                queue_id: qid,
+                flags: 0,
+            })
+            .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))
+            {
+                let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+                for &rem in &pending[idx..] {
+                    dq.insert(rem);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects blocking (`true`) or asynchronous (`false`, default) eager kernel launches.
+    pub fn set_sync_launch(&self, sync: bool) {
+        self.sync_launch.store(sync, Ordering::Relaxed);
     }
 
     /// Returns the number of queues currently marked dirty with in-flight async graph work.
@@ -428,11 +477,120 @@ impl Context {
         Ok(())
     }
 
-    /// Copies `len` bytes between two GPU buffers after synchronizing any dirty graph queues.
+    /// Copies `len` bytes between two GPU buffers on the default stream.
+    ///
+    /// Large aligned non-overlapping copies on real hardware run as an asynchronous vectorized
+    /// compute kernel across all compute units (CUDA permits device-to-device copies to return
+    /// before completion); everything else synchronizes dirty queues and uses the HAL copy engine.
     pub fn copy_dtod(&self, dst: u64, src: u64, len: usize) -> Result<(), RuntimeError> {
+        self.copy_dtod_on_stream(dst, src, len, None)
+    }
+
+    /// Copies `len` bytes between two GPU buffers, ordered on `stream` (or the default stream).
+    pub fn copy_dtod_on_stream(
+        &self,
+        dst: u64,
+        src: u64,
+        len: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        if len == 0 || dst == src {
+            return Ok(());
+        }
+        if self.compute_dtod_eligible(dst, src, len) {
+            return self.copy_dtod_compute(dst, src, len, stream);
+        }
         self.flush_dirty_queues()?;
         self.backend.copy_dtod(self.device_index, dst, src, len)?;
         Ok(())
+    }
+
+    fn compute_dtod_eligible(&self, dst: u64, src: u64, len: usize) -> bool {
+        let forced = std::env::var("AMDA_FORCE_COMPUTE_DTOD").as_deref() == Ok("1");
+        let disabled = std::env::var("AMDA_DISABLE_COMPUTE_DTOD").as_deref() == Ok("1");
+        if disabled || (!forced && self.device_info.backend_name != "kfd") {
+            return false;
+        }
+        if len < compute_dtod_min_bytes() || len < 16 {
+            return false;
+        }
+        if !dst.is_multiple_of(16) || !src.is_multiple_of(16) || dst.abs_diff(src) < len as u64 {
+            return false;
+        }
+        let covered = |ptr: u64| -> bool {
+            if let Some((base, size)) = self.memory.contains_ptr(ptr) {
+                return ptr - base + len as u64 <= size as u64;
+            }
+            self.vmm.contains_va(ptr) && self.vmm.contains_va(ptr + len as u64 - 1)
+        };
+        covered(dst) && covered(src)
+    }
+
+    /// Copies `len` bytes with the internal grid-stride `ld/st.global.v4.u32` kernel.
+    ///
+    /// `dst` and `src` must be 16-byte aligned and non-overlapping. Any `len % 16` tail is moved
+    /// synchronously by the HAL copy engine before the asynchronous bulk kernel is enqueued.
+    pub fn copy_dtod_compute(
+        &self,
+        dst: u64,
+        src: u64,
+        len: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        if !dst.is_multiple_of(16) || !src.is_multiple_of(16) || dst.abs_diff(src) < len as u64 {
+            return Err(RuntimeError::InvalidArgument(
+                "compute DtoD requires 16-byte aligned, non-overlapping buffers".to_owned(),
+            ));
+        }
+        let bulk = len & !15usize;
+        let tail = len - bulk;
+        if tail > 0 {
+            self.flush_dirty_queues()?;
+            self.backend.copy_dtod(
+                self.device_index,
+                dst + bulk as u64,
+                src + bulk as u64,
+                tail,
+            )?;
+        }
+        if bulk == 0 {
+            return Ok(());
+        }
+        let module = self.internal_module()?;
+        let func = module.kernels.get(DTOD_KERNEL_NAME).ok_or_else(|| {
+            RuntimeError::InvalidArgument("internal DtoD kernel missing".to_owned())
+        })?;
+        let n_vec = (bulk / 16) as u64;
+        let blocks = n_vec
+            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let dst_b = dst.to_le_bytes();
+        let src_b = src.to_le_bytes();
+        let n_b = n_vec.to_le_bytes();
+        self.launch_kernel(
+            func,
+            [blocks, 1, 1],
+            [DTOD_BLOCK_THREADS, 1, 1],
+            0,
+            stream,
+            &[&dst_b, &src_b, &n_b],
+        )
+    }
+
+    fn internal_module(&self) -> Result<Arc<LoadedModule>, RuntimeError> {
+        let mut guard = self.internal_module.lock().expect("internal module lock");
+        if let Some(m) = guard.as_ref() {
+            return Ok(Arc::clone(m));
+        }
+        let module = Arc::new(LoadedModule::load(
+            &*self.backend,
+            &self.compiler,
+            self.device_index,
+            self.device_info.isa,
+            DTOD_KERNEL_PTX.as_bytes(),
+        )?);
+        *guard = Some(Arc::clone(&module));
+        Ok(module)
     }
 
     /// Fills `count` bytes starting at `dst` with `value` after synchronizing any dirty graph queues.
@@ -484,6 +642,15 @@ impl Context {
 
     /// Compiles and loads a module from HSACO, fatbin, or PTX source bytes.
     pub fn load_module(&self, data: &[u8]) -> Result<LoadedModule, RuntimeError> {
+        if amda_compiler::is_tile_gemm_module_request(data)
+            && self.device_info.backend_name != "kfd"
+        {
+            // The MFMA tile module is native LLVM machine code without an `.amda.ir` payload, so
+            // the virtual GPU cannot execute it; callers fall back to portable PTX kernels.
+            return Err(RuntimeError::InvalidArgument(
+                "tile GEMM module requires a hardware (KFD) backend".to_owned(),
+            ));
+        }
         let t0 = trace_enabled().then(Instant::now);
         let module = LoadedModule::load_shared(
             &self.backend,
@@ -687,6 +854,30 @@ impl Context {
         };
 
         let kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
+        let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
+            3
+        } else if grid_dim[1] > 1 || block_dim[1] > 1 {
+            2
+        } else {
+            1
+        };
+        if !self.sync_launch.load(Ordering::Relaxed)
+            && self.launch_kernel_async(
+                func,
+                active_handle,
+                active_meta,
+                grid_dim,
+                block_dim,
+                setup_dims,
+                shared_mem,
+                target_stream,
+                &kernarg_bytes,
+            )?
+        {
+            self.record_launch_and_maybe_promote(func)?;
+            return Ok(());
+        }
+
         let kernarg_ptr = if active_meta.kernarg_segment_size > 0 {
             let ptr = self.memory.alloc(
                 &*self.backend,
@@ -709,13 +900,6 @@ impl Context {
             Some(&self.retired_signals),
             1,
         )?;
-        let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
-            3
-        } else if grid_dim[1] > 1 || block_dim[1] > 1 {
-            2
-        } else {
-            1
-        };
 
         let pkt = KernelDispatchPacket {
             header: encode_aql_header(
@@ -791,6 +975,113 @@ impl Context {
 
         self.record_launch_and_maybe_promote(func)?;
         Ok(())
+    }
+
+    /// Submits a dispatch without waiting for completion, staging kernargs in the context's
+    /// kernarg ring. Returns `Ok(false)` if the kernarg block does not fit a ring segment so the
+    /// caller can fall back to the blocking path.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kernel_async(
+        &self,
+        func: &KernelFunction,
+        active_handle: KernelHandle,
+        active_meta: &KernelMetadata,
+        grid_dim: [u32; 3],
+        block_dim: [u32; 3],
+        setup_dims: u16,
+        shared_mem: u32,
+        target_stream: Stream,
+        kernarg_bytes: &[u8],
+    ) -> Result<bool, RuntimeError> {
+        let workgroup_size = |v: u32, axis: &str| {
+            u16::try_from(v).map_err(|_| {
+                RuntimeError::InvalidArgument(format!("block_dim.{axis} exceeds u16::MAX"))
+            })
+        };
+        let grid_size = |g: u32, b: u32, axis: &str| {
+            g.checked_mul(b).ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("grid_size_{axis} overflow"))
+            })
+        };
+        let mut pkt = KernelDispatchPacket {
+            header: encode_aql_header(
+                AqlPacketType::KernelDispatch,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            setup: setup_dims,
+            workgroup_size_x: workgroup_size(block_dim[0], "x")?,
+            workgroup_size_y: workgroup_size(block_dim[1], "y")?,
+            workgroup_size_z: workgroup_size(block_dim[2], "z")?,
+            reserved0: 0,
+            grid_size_x: grid_size(grid_dim[0], block_dim[0], "x")?,
+            grid_size_y: grid_size(grid_dim[1], block_dim[1], "y")?,
+            grid_size_z: grid_size(grid_dim[2], block_dim[2], "z")?,
+            private_segment_size: active_meta.private_segment_fixed_size,
+            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            kernel_object: active_handle.0,
+            kernarg_address: 0,
+            reserved2: 0,
+            completion_signal: 0,
+        };
+
+        // Preserve the old implicit cross-stream ordering: eager launches used to block, so work
+        // on another queue was always complete before a launch on this queue started.
+        self.flush_dirty_queues_except(target_stream.queue_id)?;
+
+        let t0 = trace_enabled().then(Instant::now);
+        let mut ring_guard = self.kernarg_ring.lock().expect("kernarg ring lock");
+        if active_meta.kernarg_segment_size > 0 {
+            if ring_guard.is_none() {
+                let base = self
+                    .backend
+                    .alloc_vram(self.device_index, KERNARG_RING_BYTES, 4096)?;
+                *ring_guard = Some(KernargRing::new(base, KERNARG_RING_BYTES));
+            }
+            let Some(ring) = ring_guard.as_mut() else {
+                return Ok(false);
+            };
+            if kernarg_bytes.len() > ring.max_block() {
+                return Ok(false);
+            }
+            let Some(ptr) = ring.reserve(
+                &*self.backend,
+                &self.signal_pool,
+                kernarg_bytes.len(),
+                target_stream.queue_id,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.backend
+                .copy_htod(self.device_index, ptr, kernarg_bytes)?;
+            pkt.kernarg_address = ptr;
+        }
+
+        self.backend
+            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())?;
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .insert(target_stream.queue_id);
+        drop(ring_guard);
+
+        if let Some(start) = t0 {
+            trace_log(
+                "runtime",
+                &format!(
+                    "launch_kernel[async] name={} grid={:?} block={:?} lds={}B kernarg=[{}] submit_us={}",
+                    func.name,
+                    grid_dim,
+                    block_dim,
+                    pkt.group_segment_size,
+                    format_hex_preview(kernarg_bytes, 24),
+                    start.elapsed().as_micros()
+                ),
+            );
+        }
+        Ok(true)
     }
 
     fn record_launch_and_maybe_promote(&self, func: &KernelFunction) -> Result<(), RuntimeError> {
@@ -934,6 +1225,25 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let _ = self.flush_dirty_queues();
+        if let Ok(mut ring) = self.kernarg_ring.lock() {
+            if let Some(mut r) = ring.take() {
+                r.drain(&*self.backend, &self.signal_pool);
+                let _ = self.backend.free_vram(self.device_index, r.base());
+            }
+        }
+        if let Ok(mut im) = self.internal_module.lock() {
+            if let Some(m) = im.take() {
+                if let Ok(module) = Arc::try_unwrap(m) {
+                    let (_, lazy_objs) = module.drain_lazy_resources();
+                    for obj in lazy_objs {
+                        let _ = self.backend.unload_code_object(obj);
+                    }
+                    if module.code_object.0 != 0 {
+                        let _ = self.backend.unload_code_object(module.code_object);
+                    }
+                }
+            }
+        }
         if let Ok(mut pk) = self.promoted_kernels.lock() {
             for (_, promoted) in pk.drain() {
                 let _ = self.backend.unload_code_object(promoted.code_object);

@@ -2,6 +2,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod fast_kernels;
 pub mod kernels;
 
 use crate::kernels::GEMM_KERNELS_PTX;
@@ -386,6 +387,110 @@ struct CachedKernels {
     fn_bf16_batched_indirect: usize,
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
+    /// Optional fast kernel module (`0` when unavailable; dispatch then uses baseline kernels).
+    fast: FastKernels,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastKernels {
+    module: usize,
+    tiled_f32: usize,
+    tiled_f16: usize,
+    tiled_bf16: usize,
+    gemv_tn_f32: usize,
+    gemv_tn_f16: usize,
+    gemv_tn_bf16: usize,
+    /// CDNA Matrix-Core tile module (`0` when unavailable).
+    tile_module: usize,
+    tile_f16: usize,
+    tile_bf16: usize,
+}
+
+/// NUL-terminated request understood by the AMDA driver's module loader.
+const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v1\0";
+
+impl FastKernels {
+    fn load(api: &CudaDispatchTable) -> Self {
+        if std::env::var("AMDA_CUBLAS_NAIVE").as_deref() == Ok("1") {
+            return Self::default();
+        }
+        let mut module: CUmodule = core::ptr::null_mut();
+        let src = fast_kernels::fast_gemm_kernels_ptx();
+        if (api.cu_module_load_data)(&mut module, src.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            return Self::default();
+        }
+        let get = |name: &str| -> Option<usize> {
+            let cname = CString::new(name).ok()?;
+            let mut func: CUfunction = core::ptr::null_mut();
+            ((api.cu_module_get_function)(&mut func, module, cname.as_ptr()) == CUDA_SUCCESS)
+                .then_some(func as usize)
+        };
+        match (
+            get(fast_kernels::TILED_F32),
+            get(fast_kernels::TILED_F16),
+            get(fast_kernels::TILED_BF16),
+            get(fast_kernels::GEMV_TN_F32),
+            get(fast_kernels::GEMV_TN_F16),
+            get(fast_kernels::GEMV_TN_BF16),
+        ) {
+            (Some(tiled_f32), Some(tiled_f16), Some(tiled_bf16), Some(gemv_tn_f32), Some(gemv_tn_f16), Some(gemv_tn_bf16)) => {
+                let (tile_module, tile_f16, tile_bf16) = Self::load_tile(api);
+                Self {
+                    module: module as usize,
+                    tiled_f32,
+                    tiled_f16,
+                    tiled_bf16,
+                    gemv_tn_f32,
+                    gemv_tn_f16,
+                    gemv_tn_bf16,
+                    tile_module,
+                    tile_f16,
+                    tile_bf16,
+                }
+            }
+            _ => {
+                let _ = (api.cu_module_unload)(module);
+                Self::default()
+            }
+        }
+    }
+
+    /// Requests the MFMA tile module; returns zeros on non-CDNA targets, the virtual GPU, or
+    /// hosts without an external LLVM toolchain.
+    fn load_tile(api: &CudaDispatchTable) -> (usize, usize, usize) {
+        if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() == Ok("1") {
+            return (0, 0, 0);
+        }
+        let mut module: CUmodule = core::ptr::null_mut();
+        if (api.cu_module_load_data)(&mut module, TILE_GEMM_MODULE_REQUEST.as_ptr() as *const c_void)
+            != CUDA_SUCCESS
+        {
+            return (0, 0, 0);
+        }
+        let get = |name: &core::ffi::CStr| -> usize {
+            let mut func: CUfunction = core::ptr::null_mut();
+            if (api.cu_module_get_function)(&mut func, module, name.as_ptr()) == CUDA_SUCCESS {
+                func as usize
+            } else {
+                0
+            }
+        };
+        let f16 = get(c"amda_tile_gemm_f16");
+        if f16 == 0 {
+            let _ = (api.cu_module_unload)(module);
+            return (0, 0, 0);
+        }
+        (module as usize, f16, get(c"amda_tile_gemm_bf16"))
+    }
+
+    fn unload(&self, api: &CudaDispatchTable) {
+        if self.module != 0 {
+            let _ = (api.cu_module_unload)(self.module as CUmodule);
+        }
+        if self.tile_module != 0 {
+            let _ = (api.cu_module_unload)(self.tile_module as CUmodule);
+        }
+    }
 }
 
 struct HandleEntry {
@@ -566,6 +671,7 @@ fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaS
             fn_bf16_batched_indirect,
             fn_sgemv_strided,
             fn_strsm_f32,
+            fast: FastKernels::load(api),
         },
         _ => {
             let _ = (api.cu_module_unload)(module);
@@ -578,6 +684,7 @@ fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaS
         let mut st = state().lock().expect("cublas state lock");
         let Some(entry) = st.handles.get_mut(&handle_id) else {
             let _ = (api.cu_module_unload)(module);
+            loaded.fast.unload(api);
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
         };
         if let Some(existing) = entry.kernels {
@@ -590,6 +697,7 @@ fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaS
     };
     if duplicate {
         let _ = (api.cu_module_unload)(module);
+        loaded.fast.unload(api);
     }
     Ok((chosen, stream))
 }
@@ -718,16 +826,53 @@ fn dispatch_gemm(
     };
 
     let api = resolve_cuda_api()?;
-    let gx = (m as u32).div_ceil(16);
-    let gy = (n as u32).div_ceil(16);
     let gz = batch_count as u32;
+    let fast = kernels.fast;
+    let (func, gx, gy, bx, by) = if fast.module == 0 {
+        (func, (m as u32).div_ceil(16), (n as u32).div_ceil(16), 16, 16)
+    } else if ta_flag == 1 && tb_flag == 0 && (n as u32) <= fast_kernels::GEMV_MAX_N {
+        let f = match prec {
+            GemmPrecision::F32 => fast.gemv_tn_f32,
+            GemmPrecision::F16 { .. } => fast.gemv_tn_f16,
+            GemmPrecision::Bf16 { .. } => fast.gemv_tn_bf16,
+        };
+        (
+            f as CUfunction,
+            (m as u32).div_ceil(fast_kernels::GEMV_ROWS_PER_BLOCK),
+            1,
+            fast_kernels::FAST_BLOCK_THREADS,
+            1,
+        )
+    } else {
+        let mfma = match prec {
+            GemmPrecision::F32 => 0,
+            GemmPrecision::F16 { .. } => fast.tile_f16,
+            GemmPrecision::Bf16 { .. } => fast.tile_bf16,
+        };
+        let f = if mfma != 0 {
+            mfma
+        } else {
+            match prec {
+                GemmPrecision::F32 => fast.tiled_f32,
+                GemmPrecision::F16 { .. } => fast.tiled_f16,
+                GemmPrecision::Bf16 { .. } => fast.tiled_bf16,
+            }
+        };
+        (
+            f as CUfunction,
+            (m as u32).div_ceil(fast_kernels::TILE_MN),
+            (n as u32).div_ceil(fast_kernels::TILE_MN),
+            fast_kernels::FAST_BLOCK_THREADS,
+            1,
+        )
+    };
     let rc = (api.cu_launch_kernel)(
         func,
         gx,
         gy,
         gz,
-        16,
-        16,
+        bx,
+        by,
         1,
         0,
         stream as CUstream,
@@ -790,6 +935,7 @@ pub extern "C" fn cublasDestroy_v2(handle: CublasHandleT) -> CublasStatusT {
         if let Some(k) = entry.kernels {
             if let Ok(api) = resolve_cuda_api() {
                 let _ = (api.cu_module_unload)(k.module as CUmodule);
+                k.fast.unload(api);
             }
         }
         Ok(())
@@ -3128,6 +3274,149 @@ mod tests {
                 assert!(!txt.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn cublas_fast_kernels_compile_and_match_cpu_across_tiles_and_gemv() {
+        let ptx_src = crate::fast_kernels::fast_gemm_kernels_ptx_source();
+        let ptx_mod = parse_ptx(ptx_src).expect("fast PTX parse");
+        assert_eq!(ptx_mod.kernels.len(), 6);
+        let compiler = Compiler::with_cache_dir(None);
+        let toolchain = LlvmToolchain::discover();
+        for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+            let art = compiler
+                .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)
+                .expect("fast kernels Tier 1 compile");
+            let llvm = art.llvm_ir.as_deref().expect("LLVM IR present");
+            validate_llvm_ir(llvm).expect("fast kernel LLVM IR must validate");
+            if toolchain.has_codegen_tools() {
+                let hsaco = compile_llvm_ir_to_hsaco(llvm, target).expect("llc fast kernels");
+                assert!(!hsaco.is_empty());
+            }
+        }
+
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
+        let upload = |data: &[u8]| -> *mut c_void {
+            let mut d: *mut c_void = core::ptr::null_mut();
+            assert_eq!(cudaMalloc(&mut d, data.len().max(4)), CudaErrorT::CudaSuccess);
+            assert_eq!(
+                cudaMemcpy(d, data.as_ptr() as *const c_void, data.len(), CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            d
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // (m, n, k): GEMV-eligible skinny shapes, ragged multi-tile shapes, and a k < 16 shape.
+        let shapes = [(70usize, 5usize, 45usize), (67, 66, 35), (130, 3, 70), (65, 129, 7), (9, 8, 100)];
+        for &(m, n, k) in &shapes {
+            for (op_a, op_b) in [
+                (CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N),
+                (CublasOperationT::CUBLAS_OP_T, CublasOperationT::CUBLAS_OP_N),
+                (CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_T),
+                (CublasOperationT::CUBLAS_OP_T, CublasOperationT::CUBLAS_OP_T),
+            ] {
+                let ta = op_a != CublasOperationT::CUBLAS_OP_N;
+                let tb = op_b != CublasOperationT::CUBLAS_OP_N;
+                let (lda, a_cols) = if ta { (k + 3, m) } else { (m + 2, k) };
+                let (ldb, b_cols) = if tb { (n + 1, k) } else { (k + 5, n) };
+                let ldc = m + 4;
+                let ha: Vec<f32> = (0..lda * a_cols).map(|i| ((i * 7 % 13) as f32) * 0.125 - 0.75).collect();
+                let hb: Vec<f32> = (0..ldb * b_cols).map(|i| ((i * 5 % 11) as f32) * 0.25 - 1.0).collect();
+                let hc: Vec<f32> = (0..ldc * n).map(|i| (i % 3) as f32 * 0.5).collect();
+                let (alpha, beta) = (1.25f32, 0.5f32);
+                let mut cpu = hc.clone();
+                cpu_col_gemm_batch(m, n, k, ta, tb, alpha, &ha, lda, 0, &hb, ldb, 0, beta, &mut cpu, ldc, 0, 1);
+
+                let (d_a, d_b, d_c) = (upload(&f32_bytes(&ha)), upload(&f32_bytes(&hb)), upload(&f32_bytes(&hc)));
+                assert_eq!(
+                    cublasSgemm_v2(
+                        handle, op_a, op_b, m as c_int, n as c_int, k as c_int, &alpha,
+                        d_a as *const f32, lda as c_int, d_b as *const f32, ldb as c_int, &beta,
+                        d_c as *mut f32, ldc as c_int,
+                    ),
+                    CublasStatusT::CUBLAS_STATUS_SUCCESS
+                );
+                let mut gpu = vec![0.0f32; hc.len()];
+                assert_eq!(
+                    cudaMemcpy(gpu.as_mut_ptr() as *mut c_void, d_c, gpu.len() * 4, CudaMemcpyKind::DeviceToHost),
+                    CudaErrorT::CudaSuccess
+                );
+                for (idx, (g, c)) in gpu.iter().zip(&cpu).enumerate() {
+                    assert!(
+                        (g - c).abs() <= 1e-3 * (1.0 + c.abs()),
+                        "sgemm m={m} n={n} k={k} ta={ta} tb={tb} idx={idx}: gpu={g} cpu={c}"
+                    );
+                }
+                for d in [d_a, d_b, d_c] {
+                    assert_eq!(cudaFree(d), CudaErrorT::CudaSuccess);
+                }
+            }
+        }
+
+        // FP16 inputs with FP32 output through cublasGemmEx (llama.cpp's OP_T x OP_N layout).
+        for &(m, n, k) in &[(72usize, 4usize, 96usize), (96, 40, 48)] {
+            let (lda, ldb, ldc) = (k, k, m);
+            let ha: Vec<f32> = (0..lda * m).map(|i| ((i * 3 % 17) as f32) * 0.0625 - 0.5).collect();
+            let hb: Vec<f32> = (0..ldb * n).map(|i| ((i * 11 % 7) as f32) * 0.125 - 0.375).collect();
+            let ha16: Vec<u8> = ha.iter().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+            let hb16: Vec<u8> = hb.iter().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+            let mut cpu = vec![0.0f32; ldc * n];
+            cpu_col_gemm_batch(m, n, k, true, false, 1.0, &ha, lda, 0, &hb, ldb, 0, 0.0, &mut cpu, ldc, 0, 1);
+            let (d_a, d_b, d_c) = (upload(&ha16), upload(&hb16), upload(&vec![0u8; ldc * n * 4]));
+            let (alpha, beta) = (1.0f32, 0.0f32);
+            assert_eq!(
+                cublasGemmEx(
+                    handle,
+                    CublasOperationT::CUBLAS_OP_T,
+                    CublasOperationT::CUBLAS_OP_N,
+                    m as c_int,
+                    n as c_int,
+                    k as c_int,
+                    &alpha as *const f32 as *const c_void,
+                    d_a,
+                    CudaDataTypeT::CUDA_R_16F,
+                    lda as c_int,
+                    d_b,
+                    CudaDataTypeT::CUDA_R_16F,
+                    ldb as c_int,
+                    &beta as *const f32 as *const c_void,
+                    d_c,
+                    CudaDataTypeT::CUDA_R_32F,
+                    ldc as c_int,
+                    CublasComputeTypeT::CUBLAS_COMPUTE_32F,
+                    CublasGemmAlgoT::CUBLAS_GEMM_DEFAULT,
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+            let mut gpu = vec![0.0f32; ldc * n];
+            assert_eq!(
+                cudaMemcpy(gpu.as_mut_ptr() as *mut c_void, d_c, gpu.len() * 4, CudaMemcpyKind::DeviceToHost),
+                CudaErrorT::CudaSuccess
+            );
+            for (g, c) in gpu.iter().zip(&cpu) {
+                assert!((g - c).abs() <= 2e-2 * (1.0 + c.abs()), "gemmEx f16 m={m} n={n}: {g} vs {c}");
+            }
+            for d in [d_a, d_b, d_c] {
+                assert_eq!(cudaFree(d), CudaErrorT::CudaSuccess);
+            }
+        }
+
+        let fast_loaded = state()
+            .lock()
+            .expect("cublas state lock")
+            .handles
+            .get(&(handle as usize))
+            .and_then(|e| e.kernels)
+            .is_some_and(|k| k.fast.module != 0);
+        if std::env::var("AMDA_CUBLAS_NAIVE").as_deref() != Ok("1") {
+            assert!(fast_loaded, "fast GEMM module must load on the virtual GPU");
+        }
+        assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 
     #[test]

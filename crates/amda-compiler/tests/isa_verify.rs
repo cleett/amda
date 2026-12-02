@@ -620,3 +620,34 @@ fn bfi_b64_full_width_and_oob_shifts_emit_poison_free_llvm_ir() {
         );
     }
 }
+
+#[test]
+fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    // Non-CDNA targets must refuse so cuBLAS falls back to portable PTX kernels.
+    assert!(compiler.compile_tile_gemm_module(IsaTarget::Gfx1100).is_err());
+    let has_llvm = std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
+        && amda_compiler::LlvmToolchain::discover().has_codegen_tools();
+    let res = compiler.compile_module_artifact(b"; AMDA_TILE_GEMM_MODULE v1\0", IsaTarget::Gfx942);
+    if !has_llvm {
+        assert!(res.is_err());
+        return;
+    }
+    let art = res.expect("tile module compiles with external LLVM");
+    let image = amda_elf::parse_hsaco(&art.hsaco).expect("tile HSACO parses");
+    assert_eq!(image.isa, IsaTarget::Gfx942);
+    let names: Vec<&str> = image.kernels.iter().map(|k| k.name.as_str()).collect();
+    assert!(names.contains(&amda_compiler::TILE_GEMM_F16), "kernels: {names:?}");
+    for meta in &image.kernels {
+        assert!(meta.kernarg_segment_size >= 92);
+        assert_eq!(meta.group_segment_fixed_size, 5120);
+        assert_eq!(meta.private_segment_fixed_size, 0);
+        let offsets: Vec<u32> = meta.args.iter().map(|a| a.offset).collect();
+        assert_eq!(offsets, vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84, 88]);
+    }
+    if let Some(asm) =
+        amda_compiler::disassemble_hsaco_with_objdump(&art.hsaco, IsaTarget::Gfx942).expect("objdump")
+    {
+        assert!(asm.contains("v_mfma_f32_16x16x16"), "MFMA instructions must be present");
+    }
+}

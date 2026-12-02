@@ -1792,7 +1792,13 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
         if dstDevice == 0 || srcDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        ctx.copy_dtod(dstDevice, srcDevice, ByteCount)
+        let stream = if is_default_stream(hStream) {
+            None
+        } else {
+            let g = global().lock().expect("global lock");
+            g.streams.get(&(hStream as usize)).map(|st| st.stream)
+        };
+        ctx.copy_dtod_on_stream(dstDevice, srcDevice, ByteCount, stream)
             .map_err(map_runtime_err)
     })
 }

@@ -4,6 +4,7 @@ pub mod context;
 pub mod diff;
 pub mod error;
 pub mod graph;
+pub(crate) mod launch;
 pub mod memory;
 pub mod module;
 pub mod stream;
@@ -147,6 +148,69 @@ mod tests {
         ctx.free(da).unwrap();
         ctx.free(db).unwrap();
         ctx.free(dc).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn async_eager_launches_mark_dirty_and_compute_dtod_copies_exactly() {
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_sync_launch(false);
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+
+        let n = 64u32;
+        let bytes = (n as usize) * 4;
+        let da = ctx.alloc(bytes).unwrap();
+        let db = ctx.alloc(bytes).unwrap();
+        let dc = ctx.alloc(bytes).unwrap();
+        let ones: Vec<u8> = (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        ctx.copy_htod(da, &ones).unwrap();
+        ctx.copy_htod(db, &ones).unwrap();
+        ctx.copy_htod(dc, &vec![0u8; bytes]).unwrap();
+
+        let arg_a = da.to_le_bytes();
+        let arg_c = dc.to_le_bytes();
+        let arg_n = n.to_le_bytes();
+        // Accumulate c = c + 1 repeatedly (a = c, b = ones): every launch depends on the previous
+        // one, so in-order async dispatch must preserve stream ordering through the kernarg ring.
+        let launches = 300u32;
+        for _ in 0..launches {
+            ctx.launch_kernel(
+                &func,
+                [1, 1, 1],
+                [64, 1, 1],
+                0,
+                None,
+                &[&arg_c, &db.to_le_bytes(), &arg_c, &arg_n],
+            )
+            .unwrap();
+        }
+        assert_eq!(ctx.dirty_queue_count(), 1);
+        let mut out = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut out, dc).unwrap();
+        assert_eq!(ctx.dirty_queue_count(), 0);
+        for chunk in out.chunks_exact(4) {
+            assert_eq!(f32::from_le_bytes(chunk.try_into().unwrap()), launches as f32);
+        }
+        let _ = arg_a;
+
+        // Compute-kernel DtoD (forced on the mock backend) including a non-multiple-of-16 tail.
+        let len = 4096 + 7;
+        let src = ctx.alloc(len).unwrap();
+        let dst = ctx.alloc(len).unwrap();
+        let pattern: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        ctx.copy_htod(src, &pattern).unwrap();
+        ctx.copy_htod(dst, &vec![0u8; len]).unwrap();
+        ctx.copy_dtod_compute(dst, src, len, None).unwrap();
+        let mut back = vec![0u8; len];
+        ctx.copy_dtoh(&mut back, dst).unwrap();
+        assert_eq!(back, pattern);
+        assert!(ctx.copy_dtod_compute(dst + 4, src, 64, None).is_err());
+
+        for p in [da, db, dc, src, dst] {
+            ctx.free(p).unwrap();
+        }
         ctx.unload_module(module).unwrap();
     }
 
@@ -897,6 +961,8 @@ mod tests {
         let rt = Runtime::with_backend(Arc::clone(&backend) as Arc<dyn DeviceBackend>);
         let ctx = rt.create_context(0).unwrap();
         ctx.set_promote_threshold(2);
+        // This section exercises the blocking launch path's signal pooling and quarantine logic.
+        ctx.set_sync_launch(true);
 
         let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
         let fn_vadd = mod_vadd.get_function("vector_add").unwrap();

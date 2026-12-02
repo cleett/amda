@@ -12,6 +12,7 @@ pub mod ir;
 pub mod llvm_toolchain;
 pub mod ptx;
 pub mod tier;
+pub mod tile;
 pub mod zstd_dec;
 
 pub use backend::{
@@ -40,6 +41,11 @@ pub use llvm_toolchain::{
 };
 pub use ptx::{parse_ptx, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
+pub use tile::{
+    emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile_bf16_mfma_supported,
+    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_mfma_supported, Bf16OperandAbi,
+    TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_MODULE_SENTINEL,
+};
 
 use amda_elf::{
     build_hsaco_with_rodata, parse_hsaco, AmdhsaKernelDescriptor, HsacoImage, IsaTarget,
@@ -538,6 +544,9 @@ impl Compiler {
         data: &[u8],
         target: IsaTarget,
     ) -> Result<CompiledArtifact, CompileError> {
+        if is_tile_gemm_module_request(data) {
+            return self.compile_tile_gemm_module(target);
+        }
         match inspect_module_bytes(data)? {
             ExtractedInput::Hsaco(bytes) => {
                 let parsed = parse_hsaco(bytes)
@@ -571,6 +580,140 @@ impl Compiler {
             ExtractedInput::FatbinPtx(src) => self.compile_ptx(&src, target),
         }
     }
+}
+
+impl Compiler {
+    /// Compiles the CDNA Matrix-Core Tile GEMM module (`amda_tile_gemm_f16` and, on gfx90a /
+    /// gfx942, `amda_tile_gemm_bf16`) through the external LLVM toolchain.
+    ///
+    /// Returns an error on targets without MFMA or when external LLVM is unavailable, so callers
+    /// (the cuBLAS layer) cleanly fall back to the portable PTX kernels.
+    pub fn compile_tile_gemm_module(&self, target: IsaTarget) -> Result<CompiledArtifact, CompileError> {
+        if !tile_mfma_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "tile GEMM module requires CDNA matrix cores (target {target})"
+            )));
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "tile GEMM module requires external LLVM (llc + ld.lld)".to_owned(),
+            ));
+        }
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            b"; AMDA_TILE_GEMM_MODULE v1",
+        );
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+
+        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_mfma_supported(target) {
+            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
+        } else {
+            &[None]
+        };
+        let mut last_err = None;
+        for &bf16 in variants {
+            let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
+                continue;
+            };
+            let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                Ok(h) => h,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let mut names = vec![TILE_GEMM_F16];
+            if bf16.is_some() {
+                names.push(TILE_GEMM_BF16);
+            }
+            let mut metas: Vec<amda_elf::KernelMetadata> =
+                names.iter().map(|n| tile_gemm_kernel_metadata(n)).collect();
+            let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+            let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                .unwrap_or(llvm_hsaco);
+            let text_len = parse_hsaco(&hsaco)
+                .ok()
+                .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+                .unwrap_or(0);
+            let regalloc = synthesize_regalloc_from_descriptors(
+                target,
+                &descriptors,
+                text_len,
+                &empty_ir(),
+                Some(&metas),
+            );
+            self.cache.put(key, &hsaco)?;
+            return Ok(CompiledArtifact {
+                tier: CompileTier::Tier1Optimizing,
+                hsaco,
+                llvm_ir: Some(llvm),
+                native_asm: None,
+                regalloc,
+                ir: empty_ir(),
+                cache_hit: false,
+            });
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CompileError::LoweringError("tile GEMM module emission failed".to_owned())
+        }))
+    }
+}
+
+/// Reads each kernel's linked `.kd` descriptor from `.rodata` and patches LDS / scratch /
+/// kernarg sizes into `metas`, returning the descriptors found (in `metas` order).
+fn patch_metadata_from_linked_descriptors(
+    llvm_hsaco: &[u8],
+    metas: &mut [amda_elf::KernelMetadata],
+) -> Vec<AmdhsaKernelDescriptor> {
+    let mut out = Vec::new();
+    let Ok(parsed) = parse_hsaco(llvm_hsaco) else {
+        return out;
+    };
+    let Some(rsec) = parsed.sections.iter().find(|s| s.name == ".rodata") else {
+        return out;
+    };
+    let sym_addrs = parse_elf64_symbol_vaddrs(llvm_hsaco);
+    for meta in metas.iter_mut() {
+        let Some(off) = sym_addrs
+            .get(&meta.symbol)
+            .and_then(|&va| va.checked_sub(rsec.addr))
+            .and_then(|o| usize::try_from(o).ok())
+        else {
+            continue;
+        };
+        let Some(raw) = rsec
+            .data
+            .get(off..off + 64)
+            .and_then(|s| <[u8; 64]>::try_from(s).ok())
+        else {
+            continue;
+        };
+        let kd = AmdhsaKernelDescriptor::from_bytes(&raw);
+        meta.group_segment_fixed_size = kd.group_segment_fixed_size;
+        meta.private_segment_fixed_size = kd.private_segment_fixed_size;
+        if kd.kernarg_size > 0 {
+            meta.kernarg_segment_size = kd.kernarg_size;
+        }
+        out.push(kd);
+    }
+    out
 }
 
 fn compute_auto_key(target: IsaTarget, source: &[u8]) -> [u8; 32] {
