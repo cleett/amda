@@ -7,6 +7,7 @@ pub mod device;
 pub mod error;
 pub mod kfd;
 pub mod mock;
+pub mod sdma;
 
 pub use aql::{
     decode_aql_header, encode_aql_header, AqlPacketType, AqlRingBuffer, BarrierAndPacket,
@@ -16,18 +17,33 @@ pub use backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
 pub use device::{DeviceInfo, HardwareFeatures};
 pub use error::HalError;
 pub use kfd::{
-    aql_ring_has_space, compute_hsaco_load_layout, compute_kfd_ioc_alloc_size,
-    compute_kfd_queue_buffer_sizes, decode_gfx_target_version, device_info_from_kfd,
-    discover_kfd_topology_devices, discover_kfd_topology_nodes, parse_kfd_mem_bank_properties,
-    parse_kfd_topology_properties, patch_kernel_descriptor_entry_offset,
-    resolve_hsaco_kernel_symbols, resolve_kernel_text_entry_offset, select_kfd_alloc_flags,
-    try_open_kfd_backend, HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator,
-    KfdIoctlCreateEventArgs, KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
+    aql_ring_has_space, build_kfd_sdma_create_queue_args, compute_hsaco_load_layout,
+    compute_kfd_ioc_alloc_size, compute_kfd_queue_buffer_sizes, decode_gfx_target_version,
+    device_info_from_kfd, discover_kfd_topology_devices, discover_kfd_topology_nodes,
+    parse_kfd_mem_bank_properties, parse_kfd_topology_properties,
+    patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
+    resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
+    HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoctlCreateEventArgs,
+    KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
     AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_OFFSET,
     AMD_QUEUE_READ_DISPATCH_ID_OFFSET, AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
-    KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL, KFD_SIGNAL_EVENT_LIMIT,
+    KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL, KFD_SDMA_RING_RPTR_OFFSET,
+    KFD_SDMA_RING_WPTR_OFFSET, KFD_SIGNAL_EVENT_LIMIT,
 };
 pub use mock::{MockBackend, MockStats};
+pub use sdma::{
+    encode_sdma_const_fill_packet, encode_sdma_copy_linear_packet, encode_sdma_fence_packet,
+    encode_sdma_nop_header, encode_sdma_poll_mem_eq_packet, encode_sdma_poll_regmem_packet,
+    encode_sdma_trap_packet, plan_sdma_ring_submission, sdma_fence_header, sdma_ring_has_space,
+    sdma_ring_has_space_for, SdmaEventNotification, SdmaFillSize, SdmaRingEncoder,
+    SdmaRingSubmissionPlan, SDMA_COPY_LINEAR_HEADER, SDMA_DEFAULT_RING_BYTES,
+    SDMA_DTOD_THRESHOLD_BYTES, SDMA_FENCE_MTYPE_UC, SDMA_MAX_COPY_CHUNK_BYTES,
+    SDMA_NOP_MAX_DWORDS, SDMA_OP_CONST_FILL, SDMA_OP_COPY, SDMA_OP_FENCE, SDMA_OP_NOP,
+    SDMA_OP_POLL_REGMEM, SDMA_OP_TRAP, SDMA_POLL_REGMEM_DEFAULT_INTERVAL,
+    SDMA_POLL_REGMEM_DEFAULT_RETRY_COUNT, SDMA_POLL_REGMEM_FUNC_EQ,
+    SDMA_POLL_REGMEM_HEADER_MEM_EQ, SDMA_POLL_REGMEM_MEM_POLL, SDMA_STAGE_THRESHOLD_BYTES,
+    SDMA_STAGING_BUFFER_BYTES, SDMA_SUB_OP_COPY_LINEAR, SDMA_TRAP_INT_CONTEXT_MASK,
+};
 
 #[cfg(test)]
 mod tests {
@@ -620,5 +636,434 @@ local_mem_size 0
         // (23203840 + 48640) * 8 = 186019840 (exact `kfd_queue.c` expected BO size)
         assert_eq!(q_sizes.ctx_save_restore_bytes, 186_019_840);
         assert_eq!(q_sizes.eop_bytes, 32_768);
+    }
+
+    #[test]
+    fn sdma_linear_copy_two_mib_chunk_splitting_and_const_fill() {
+        let mut enc = SdmaRingEncoder::new();
+        enc.push_copy_linear(0x1000, 0x2000, 0);
+        assert!(enc.is_empty());
+
+        // Exact 2 MiB fits in a single 7-dword packet; 2 MiB + 1 splits into 2 packets.
+        enc.push_copy_linear(0x0000_7000_0010_0000, 0x0000_7000_8020_0000, 0x20_0000);
+        assert_eq!(enc.packet_count(), 1);
+        assert_eq!(
+            enc.packet(0).unwrap(),
+            &[
+                0x0000_0001,
+                0x001f_ffff,
+                0,
+                0x0010_0000,
+                0x0000_7000,
+                0x8020_0000,
+                0x0000_7000,
+            ]
+        );
+
+        // 5 MiB + 123 bytes -> 3 linear copy chunks (2 MiB, 2 MiB, 1 MiB + 123B).
+        enc.clear();
+        let src_base: u64 = 0x0001_0000_0040_0000;
+        let dst_base: u64 = 0x0002_0000_0800_0000;
+        let tail_bytes: usize = 1024 * 1024 + 123;
+        let total_len: usize = 2 * SDMA_MAX_COPY_CHUNK_BYTES + tail_bytes;
+        enc.push_copy_linear(src_base, dst_base, total_len);
+        assert_eq!(enc.packet_count(), 3);
+        assert_eq!(enc.total_bytes(), 3 * 28);
+
+        for chunk_idx in 0..3 {
+            let expected_len = if chunk_idx < 2 {
+                SDMA_MAX_COPY_CHUNK_BYTES
+            } else {
+                tail_bytes
+            };
+            let chunk_src = src_base + (chunk_idx * SDMA_MAX_COPY_CHUNK_BYTES) as u64;
+            let chunk_dst = dst_base + (chunk_idx * SDMA_MAX_COPY_CHUNK_BYTES) as u64;
+            assert_eq!(
+                enc.packet(chunk_idx).unwrap(),
+                &[
+                    SDMA_COPY_LINEAR_HEADER,
+                    (expected_len - 1) as u32,
+                    0,
+                    chunk_src as u32,
+                    (chunk_src >> 32) as u32,
+                    chunk_dst as u32,
+                    (chunk_dst >> 32) as u32,
+                ]
+            );
+        }
+
+        // Constant fill: 5 dwords (20 bytes), alignment validation, and >2 MiB splitting.
+        let mut fill_enc = SdmaRingEncoder::new();
+        assert!(matches!(
+            fill_enc.push_const_fill(0x1002, 0xdead_beef, 16, SdmaFillSize::Dword),
+            Err(HalError::MemoryAccessFault { .. })
+        ));
+        assert!(matches!(
+            fill_enc.push_const_fill(0x1000, 0xdead_beef, 18, SdmaFillSize::Dword),
+            Err(HalError::MemoryAccessFault { .. })
+        ));
+        fill_enc
+            .push_const_fill(
+                0x0000_3000_0000_1000,
+                0xdead_beef,
+                SDMA_MAX_COPY_CHUNK_BYTES + 64,
+                SdmaFillSize::Dword,
+            )
+            .expect("aligned dword fill");
+        assert_eq!(fill_enc.packet_count(), 2);
+        assert_eq!(
+            fill_enc.packet(0).unwrap(),
+            &[
+                0x8000_000b,
+                0x0000_1000,
+                0x0000_3000,
+                0xdead_beef,
+                0x001f_ffff,
+            ]
+        );
+        assert_eq!(
+            fill_enc.packet(1).unwrap(),
+            &[0x8000_000b, 0x0020_1000, 0x0000_3000, 0xdead_beef, 63]
+        );
+    }
+
+    #[test]
+    fn sdma_poll_regmem_fence_trap_layouts_across_cdna_and_rdna() {
+        // POLL_REGMEM: 6 dwords = [0x3400_0008, addr_lo, addr_hi, value, mask, (retry << 16) | interval]
+        let poll = encode_sdma_poll_mem_eq_packet(0x0000_7f00_1234_5608, 0);
+        assert_eq!(
+            poll,
+            [
+                0x3400_0008,
+                0x1234_5608,
+                0x0000_7f00,
+                0,
+                0xffff_ffff,
+                0x0fff_000a,
+            ]
+        );
+
+        // FENCE headers: CDNA (GFX9) = 0x5, RDNA (GFX10/11/12) = 0x0003_0005 (UC MTYPE=3)
+        for cdna in [IsaTarget::Gfx908, IsaTarget::Gfx90a, IsaTarget::Gfx942] {
+            assert_eq!(sdma_fence_header(cdna), 0x0000_0005);
+            assert_eq!(
+                encode_sdma_fence_packet(cdna, 0x0000_0100_0000_0008, 0),
+                [0x0000_0005, 0x0000_0008, 0x0000_0100, 0]
+            );
+        }
+        for rdna in [
+            IsaTarget::Gfx1030,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1103,
+            IsaTarget::Gfx1200,
+            IsaTarget::Gfx1201,
+        ] {
+            assert_eq!(sdma_fence_header(rdna), 0x0003_0005);
+            assert_eq!(
+                encode_sdma_fence_packet(rdna, 0x0000_0100_0000_0008, 7),
+                [0x0003_0005, 0x0000_0008, 0x0000_0100, 7]
+            );
+        }
+
+        // TRAP: 2 dwords = [6, event_id]
+        assert_eq!(encode_sdma_trap_packet(42), [6, 42]);
+
+        // Full async DMA completion stream (POLL_REGMEM + COPY + FENCE lo/hi + mailbox FENCE + TRAP)
+        let mut enc = SdmaRingEncoder::new();
+        enc.push_poll_mem_eq(0x0000_0100_0000_1008, 0);
+        enc.push_copy_linear(0x0000_0100_2000_0000, 0x0000_0100_3000_0000, 4096);
+        enc.push_hsa_signal_completion(
+            IsaTarget::Gfx942,
+            0x0000_0100_0000_2008,
+            0,
+            Some(SdmaEventNotification {
+                mailbox_gpu_va: 0x0000_0100_0000_8018,
+                trigger_data: 3,
+                event_id: 3,
+            }),
+        );
+        // 1 poll (24B) + 1 copy (28B) + 3 fences (48B) + 1 trap (8B) = 108 bytes
+        assert_eq!(enc.packet_count(), 6);
+        assert_eq!(enc.total_bytes(), 108);
+        assert_eq!(
+            enc.packet(2).unwrap(),
+            &[0x0000_0005, 0x0000_2008, 0x0000_0100, 0]
+        );
+        assert_eq!(
+            enc.packet(3).unwrap(),
+            &[0x0000_0005, 0x0000_200c, 0x0000_0100, 0]
+        );
+        assert_eq!(
+            enc.packet(4).unwrap(),
+            &[0x0000_0005, 0x0000_8018, 0x0000_0100, 3]
+        );
+        assert_eq!(enc.packet(5).unwrap(), &[6, 3]);
+
+        // Verify KFD SDMA queue ioctl builder rules (eop = 0, cwsr = 0, ctl_stack = 0, wptr = +0, rptr = +64)
+        let q_args = build_kfd_sdma_create_queue_args(43855, 0x1_0000_0000, 65_536, 0x1_0001_0000);
+        assert_eq!(q_args.queue_type, kfd::KFD_IOC_QUEUE_TYPE_SDMA);
+        assert_eq!(q_args.write_pointer_address, 0x1_0001_0000);
+        assert_eq!(q_args.read_pointer_address, 0x1_0001_0040);
+        assert_eq!(q_args.eop_buffer_address, 0);
+        assert_eq!(q_args.eop_buffer_size, 0);
+        assert_eq!(q_args.ctx_save_restore_address, 0);
+        assert_eq!(q_args.ctx_save_restore_size, 0);
+        assert_eq!(q_args.ctl_stack_size, 0);
+    }
+
+    #[test]
+    fn sdma_ring_wrap_nop_padding_and_space_accounting() {
+        // Space accounting with monotonic 64-bit byte offsets (including u64 wrap-around)
+        assert!(sdma_ring_has_space(0, 0, 65_536));
+        assert!(sdma_ring_has_space(65_532, 0, 65_536));
+        assert!(!sdma_ring_has_space(65_536, 0, 65_536));
+        assert!(sdma_ring_has_space(65_536, 4, 65_536));
+        assert!(!sdma_ring_has_space(0, 0, 0));
+        assert!(sdma_ring_has_space(
+            (u64::MAX - 15).wrapping_add(28),
+            u64::MAX - 15,
+            64
+        ));
+        assert!(sdma_ring_has_space_for(0, 0, 60, 64));
+        assert!(!sdma_ring_has_space_for(0, 0, 64, 64));
+        assert!(sdma_ring_has_space_for(48, 32, 44, 64));
+
+        // Case 1: 64-byte ring, cur_wptr_bytes = 48 (16 bytes = 4 dwords left at [48..64)).
+        // Submitting a 28-byte COPY packet must emit a 4-dword NOP (`0x0003_0000`, 0, 0, 0) at [48..64)
+        // and place the 28-byte COPY contiguously at [0..28).
+        let mut enc = SdmaRingEncoder::new();
+        enc.push_copy_linear(0x1000, 0x2000, 256);
+        let plan = plan_sdma_ring_submission(&enc, 48, 64).expect("wrap plan");
+        assert_eq!(plan.start_offset_in_ring, 48);
+        assert_eq!(plan.nop_pad_dwords, 4);
+        assert_eq!(plan.emitted_bytes, 16 + 28);
+        assert_eq!(plan.new_wptr_bytes, 92);
+
+        let mut ring = [0xffu8; 64];
+        plan.write_to_ring(&mut ring).expect("write_to_ring");
+        assert_eq!(u32::from_le_bytes(ring[48..52].try_into().unwrap()), 0x0003_0000);
+        assert_eq!(u32::from_le_bytes(ring[52..56].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(ring[56..60].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(ring[60..64].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(ring[0..4].try_into().unwrap()),
+            SDMA_COPY_LINEAR_HEADER
+        );
+        assert_eq!(u32::from_le_bytes(ring[4..8].try_into().unwrap()), 255);
+        // Untouched middle region [28..48) must remain intact!
+        assert!(ring[28..48].iter().all(|&b| b == 0xff));
+
+        let mut raw_ring = [0xffu8; 64];
+        unsafe {
+            plan.write_to_ring_ptr(raw_ring.as_mut_ptr(), raw_ring.len())
+                .expect("write_to_ring_ptr");
+        }
+        assert_eq!(raw_ring, ring);
+
+        // Case 2: Exact fit at end of ring (`cur_wptr_bytes = 36`, 28-byte COPY -> `36 + 28 == 64`):
+        // zero NOP padding inserted!
+        let exact_plan = plan_sdma_ring_submission(&enc, 36, 64).expect("exact end plan");
+        assert_eq!(exact_plan.nop_pad_dwords, 0);
+        assert_eq!(exact_plan.emitted_bytes, 28);
+        assert_eq!(exact_plan.new_wptr_bytes, 64);
+
+        // Case 3: 1-dword tail (`cur_wptr_bytes = 60`, 16-byte FENCE -> 1-dword NOP `0x0000_0000`).
+        let mut fence_enc = SdmaRingEncoder::new();
+        fence_enc.push_fence(IsaTarget::Gfx1100, 0x5000, 99);
+        let one_dw_plan = plan_sdma_ring_submission(&fence_enc, 60, 64).expect("1-dword wrap plan");
+        assert_eq!(one_dw_plan.nop_pad_dwords, 1);
+        assert_eq!(one_dw_plan.emitted_bytes, 4 + 16);
+        assert_eq!(one_dw_plan.new_wptr_bytes, 80);
+        assert_eq!(
+            u32::from_le_bytes(one_dw_plan.bytes[0..4].try_into().unwrap()),
+            encode_sdma_nop_header(1).unwrap()
+        );
+
+        // Case 4: Oversized batch exceeding ring_bytes returns QueueFull.
+        let mut huge = SdmaRingEncoder::new();
+        huge.push_copy_linear(0x1000, 0x2000, 128);
+        huge.push_copy_linear(0x2000, 0x3000, 128);
+        huge.push_copy_linear(0x3000, 0x4000, 128);
+        assert_eq!(
+            plan_sdma_ring_submission(&huge, 0, 64),
+            Err(HalError::QueueFull)
+        );
+    }
+
+    #[test]
+    fn mock_submit_dma_copy_signal_chaining_bounds_and_default_backend_impl() {
+        let backend = MockBackend::with_isa(IsaTarget::Gfx942);
+
+        let ptx = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry fill_seq(.param .u64 out_ptr) {
+                .reg .b32 %r<3>;
+                .reg .b64 %rd<4>;
+                ld.param.u64 %rd1, [out_ptr];
+                cvta.to.global.u64 %rd2, %rd1;
+                mov.u32 %r0, %tid.x;
+                add.u32 %r1, %r0, 100;
+                mul.wide.u32 %rd3, %r0, 4;
+                add.u64 %rd2, %rd2, %rd3;
+                st.global.u32 [%rd2], %r1;
+                ret;
+            }
+        "#;
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler.compile_ptx(ptx, IsaTarget::Gfx942).unwrap();
+        let obj = backend.load_code_object(0, &art.hsaco).unwrap();
+        let (khandle, kmeta) = backend.get_kernel(obj, "fill_seq").unwrap();
+
+        let buf_a = backend.alloc_vram(0, 16, 256).unwrap();
+        let buf_b = backend.alloc_vram(0, 16, 256).unwrap();
+        let kernarg = backend
+            .alloc_vram(0, kmeta.kernarg_segment_size as usize, 64)
+            .unwrap();
+        backend.copy_htod(0, kernarg, &buf_a.to_le_bytes()).unwrap();
+
+        let pending_sig = backend.create_signal(1).unwrap();
+        let dma_sig = backend.create_signal(1).unwrap();
+
+        // Waiting on an unsatisfied upstream signal fails cleanly without mutating stats.
+        assert!(matches!(
+            backend.submit_dma_copy(0, buf_b, buf_a, 16, Some(pending_sig), dma_sig),
+            Err(HalError::ExecutionError(_))
+        ));
+        assert_eq!(backend.stats().sdma_copies, 0);
+        assert_eq!(backend.signal_load(dma_sig).unwrap(), 1);
+
+        // Invalid completion signal fails before mutating memory or stats.
+        assert_eq!(
+            backend.submit_dma_copy(0, buf_b, buf_a, 16, None, SignalId(999_999)),
+            Err(HalError::InvalidHandle("completion signal"))
+        );
+
+        // Out-of-bounds MMU check on `submit_dma_copy`.
+        assert!(matches!(
+            backend.submit_dma_copy(0, buf_b, buf_a, 32, None, dma_sig),
+            Err(HalError::MemoryAccessFault { .. })
+        ));
+
+        // Dispatch compute kernel signaling `pending_sig`, then chain `submit_dma_copy` -> `dma_sig`.
+        let queue = backend.create_queue(0, 16).unwrap();
+        let pkt = KernelDispatchPacket {
+            header: encode_aql_header(
+                AqlPacketType::KernelDispatch,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            setup: 1,
+            workgroup_size_x: 4,
+            workgroup_size_y: 1,
+            workgroup_size_z: 1,
+            reserved0: 0,
+            grid_size_x: 4,
+            grid_size_y: 1,
+            grid_size_z: 1,
+            private_segment_size: 0,
+            group_segment_size: kmeta.group_segment_fixed_size,
+            kernel_object: khandle.0,
+            kernarg_address: kernarg,
+            reserved2: 0,
+            completion_signal: pending_sig.0,
+        };
+        backend.submit_aql_packet(queue, &pkt.to_bytes()).unwrap();
+
+        backend
+            .submit_dma_copy(0, buf_b, buf_a, 16, Some(pending_sig), dma_sig)
+            .unwrap();
+        backend.signal_wait(dma_sig, 0).unwrap();
+
+        let mut host_out = [0u8; 16];
+        backend.copy_dtoh(0, &mut host_out, buf_b).unwrap();
+        let words: [u32; 4] = [
+            u32::from_le_bytes(host_out[0..4].try_into().unwrap()),
+            u32::from_le_bytes(host_out[4..8].try_into().unwrap()),
+            u32::from_le_bytes(host_out[8..12].try_into().unwrap()),
+            u32::from_le_bytes(host_out[12..16].try_into().unwrap()),
+        ];
+        assert_eq!(words, [100, 101, 102, 103]);
+        assert_eq!(backend.stats().sdma_copies, 1);
+        assert_eq!(backend.stats().sdma_bytes, 16);
+
+        let (_, kern_end) = backend.signal_timestamps_ns(pending_sig).unwrap().unwrap();
+        let (dma_start, dma_end) = backend.signal_timestamps_ns(dma_sig).unwrap().unwrap();
+        assert!(dma_end >= dma_start);
+        assert!(dma_start >= kern_end);
+
+        // Verify default `DeviceBackend::submit_dma_copy` trait method delegates cleanly.
+        struct ForwardingBackend(MockBackend);
+        impl DeviceBackend for ForwardingBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.0.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.0.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.0.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.0.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.0.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.0.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.0.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.0.destroy_queue(q)
+            }
+            fn create_signal(&self, v: i64) -> Result<SignalId, HalError> {
+                self.0.create_signal(v)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.0.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.0.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.0.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, e: i64) -> Result<(), HalError> {
+                self.0.signal_wait(s, e)
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.0.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.0.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.0.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                self.0.submit_aql_packet(q, p)
+            }
+        }
+
+        let fwd = ForwardingBackend(MockBackend::with_isa(IsaTarget::Gfx1100));
+        let s_ptr = fwd.alloc_vram(0, 8, 256).unwrap();
+        let d_ptr = fwd.alloc_vram(0, 8, 256).unwrap();
+        fwd.copy_htod(0, s_ptr, &[9, 8, 7, 6, 5, 4, 3, 2]).unwrap();
+        let w = fwd.create_signal(0).unwrap();
+        let c = fwd.create_signal(1).unwrap();
+        fwd.submit_dma_copy(0, d_ptr, s_ptr, 8, Some(w), c).unwrap();
+        assert_eq!(fwd.signal_load(c).unwrap(), 0);
+        let mut check = [0u8; 8];
+        fwd.copy_dtoh(0, &mut check, d_ptr).unwrap();
+        assert_eq!(check, [9, 8, 7, 6, 5, 4, 3, 2]);
     }
 }

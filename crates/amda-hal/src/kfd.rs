@@ -73,6 +73,10 @@ pub const AMD_QUEUE_PROPERTIES_OFFSET: usize = 180;
 pub const AMD_QUEUE_STRUCT_SIZE: usize = 192;
 pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 1;
 
+// KFD user-mode SDMA queue pointer offsets inside the coherent 4 KiB pointers page
+pub const KFD_SDMA_RING_WPTR_OFFSET: usize = 0;
+pub const KFD_SDMA_RING_RPTR_OFFSET: usize = 64;
+
 /// `AMD_SIGNAL_KIND_USER` (HSA user-mode coherent signal).
 pub const AMD_SIGNAL_KIND_USER: i64 = 1;
 
@@ -327,6 +331,36 @@ pub const fn select_kfd_alloc_flags(
 /// Returns `true` when pushing at `write_idx` will not overwrite an unread AQL ring slot.
 pub const fn aql_ring_has_space(write_idx: u64, read_idx: u64, ring_cap: usize) -> bool {
     write_idx.wrapping_sub(read_idx) < (ring_cap as u64)
+}
+
+/// Builds `KfdIoctlCreateQueueArgs` for a user-mode `KFD_IOC_QUEUE_TYPE_SDMA` queue.
+///
+/// Per Linux `amdkfd` (`kfd_queue_acquire_buffers` in `kfd_queue.c`), SDMA queues acquire only
+/// `wptr_bo` (`ptrs_gpu_va + 0`), `rptr_bo` (`ptrs_gpu_va + 64`), and `ring_bo` (`1x` GTT mapping),
+/// requiring `eop_buffer_*`, `ctx_save_restore_*`, and `ctl_stack_size` to be zero.
+pub const fn build_kfd_sdma_create_queue_args(
+    gpu_id: u32,
+    ring_gpu_va: u64,
+    ring_bytes: u32,
+    ptrs_gpu_va: u64,
+) -> KfdIoctlCreateQueueArgs {
+    KfdIoctlCreateQueueArgs {
+        ring_base_address: ring_gpu_va,
+        write_pointer_address: ptrs_gpu_va + KFD_SDMA_RING_WPTR_OFFSET as u64,
+        read_pointer_address: ptrs_gpu_va + KFD_SDMA_RING_RPTR_OFFSET as u64,
+        doorbell_offset: 0,
+        ring_size: ring_bytes,
+        gpu_id,
+        queue_type: KFD_IOC_QUEUE_TYPE_SDMA,
+        queue_percentage: 100,
+        queue_priority: 7,
+        queue_id: 0,
+        eop_buffer_address: 0,
+        eop_buffer_size: 0,
+        ctx_save_restore_address: 0,
+        ctx_save_restore_size: 0,
+        ctl_stack_size: 0,
+    }
 }
 
 /// Patches a 64-byte `AmdhsaKernelDescriptor` so `kernel_code_entry_byte_offset` (`[16..24]`)
@@ -1140,12 +1174,16 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
 pub mod linux {
     use super::*;
     use crate::backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
+    use crate::sdma::{
+        sdma_ring_has_space_for, SdmaEventNotification, SdmaRingEncoder, SDMA_DEFAULT_RING_BYTES,
+        SDMA_DTOD_THRESHOLD_BYTES, SDMA_STAGE_THRESHOLD_BYTES, SDMA_STAGING_BUFFER_BYTES,
+    };
     use amda_elf::{parse_hsaco, KernelMetadata};
     use core::sync::atomic::{fence, AtomicU16, AtomicU64, Ordering};
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
-    use std::sync::{Mutex, OnceLock, RwLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
     static ACQUIRED_KFD_DRM_FDS: OnceLock<Mutex<HashMap<u32, c_int>>> = OnceLock::new();
@@ -1236,6 +1274,45 @@ pub mod linux {
         gpu_va: u64,
         host_addr: usize,
         event_id: Option<u32>,
+        sdma_event: Option<SdmaEventNotification>,
+    }
+
+    struct KfdSdmaRingState {
+        wptr_bytes: u64,
+        next_fence_seq: u64,
+    }
+
+    struct KfdSdmaQueue {
+        isa: IsaTarget,
+        kfd_queue_id: u32,
+        gpu_va_ring: u64,
+        gpu_va_ptrs: u64,
+        gpu_va_staging: u64,
+        gpu_va_fence: u64,
+        ring_bytes: usize,
+        ring_host: usize,
+        wptr_host: usize,
+        rptr_host: usize,
+        doorbell_page_host: usize,
+        doorbell_mmap_len: usize,
+        doorbell_offset_in_page: usize,
+        staging_host: usize,
+        staging_bytes: usize,
+        fence_host: usize,
+        fence_event: Option<SdmaEventNotification>,
+        ring_state: Mutex<KfdSdmaRingState>,
+        staging_lock: Mutex<()>,
+    }
+
+    enum KfdSdmaInitState {
+        Uninitialized,
+        Unavailable,
+        Active(Arc<KfdSdmaQueue>),
+    }
+
+    struct KfdResolvedSlice {
+        host_ptr: *mut u8,
+        mapped_on_gpu: bool,
     }
 
     struct KfdEventPageState {
@@ -1255,13 +1332,14 @@ pub mod linux {
         metadata: KernelMetadata,
     }
 
-    /// Direct Linux `/dev/kfd` + DRM + user-space AQL queue + doorbell backend.
+    /// Direct Linux `/dev/kfd` + DRM + user-space AQL/SDMA queue + doorbell backend.
     pub struct KfdBackend {
         kfd_fd: c_int,
         devices: Vec<DeviceInfo>,
         dev_rt: Vec<KfdDeviceRuntime>,
         shared_va_alloc: Option<Mutex<KfdGpuVaAllocator>>,
         va_allocs: Vec<Mutex<KfdGpuVaAllocator>>,
+        sdma_queues: Vec<Mutex<KfdSdmaInitState>>,
         event_page: Mutex<Option<KfdEventPageState>>,
         allocations: RwLock<BTreeMap<u64, KfdAllocation>>,
         queues: RwLock<HashMap<u64, KfdQueue>>,
@@ -1464,12 +1542,17 @@ pub mod linux {
                 .filter(|&v| v > 0)
                 .unwrap_or(5000);
 
+            let sdma_queues: Vec<Mutex<KfdSdmaInitState>> = (0..dev_rt.len())
+                .map(|_| Mutex::new(KfdSdmaInitState::Uninitialized))
+                .collect();
+
             Ok(Self {
                 kfd_fd: fd,
                 devices,
                 dev_rt,
                 shared_va_alloc,
                 va_allocs,
+                sdma_queues,
                 event_page: Mutex::new(None),
                 allocations: RwLock::new(BTreeMap::new()),
                 queues: RwLock::new(HashMap::new()),
@@ -2032,7 +2115,12 @@ pub mod linux {
             })
         }
 
-        fn host_slice_mut(&self, addr: u64, len: usize) -> Result<(*mut u8, usize), HalError> {
+        fn resolve_gpu_slice(
+            &self,
+            addr: u64,
+            len: usize,
+            target_gpu_id: u32,
+        ) -> Result<KfdResolvedSlice, HalError> {
             let allocs = self.allocations.read().expect("allocations read lock");
             let (&base, rec) = allocs
                 .range(..=addr)
@@ -2055,17 +2143,500 @@ pub mod linux {
                     reason: "KFD access exceeds allocation bounds".to_owned(),
                 });
             }
-            if rec.host_addr == 0 {
+            let host_ptr = if rec.host_addr == 0 {
+                core::ptr::null_mut()
+            } else {
+                (rec.host_addr + off) as *mut u8
+            };
+            let mapped_on_gpu = rec.mapped_gpu_ids.contains(&target_gpu_id);
+            Ok(KfdResolvedSlice {
+                host_ptr,
+                mapped_on_gpu,
+            })
+        }
+
+        fn sdma_disabled_by_env() -> bool {
+            std::env::var("AMDA_DISABLE_SDMA").is_ok_and(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+            })
+        }
+
+        /// Allocates a `1x`-mapped (`aql_queue_mem = false`) coherent GTT SDMA ring buffer
+        /// with `EXECUTABLE | UNCACHED | COHERENT` permissions required by `kfd_queue_acquire_buffers`.
+        fn alloc_sdma_ring_buffer(
+            &self,
+            device: usize,
+            ring_bytes: usize,
+        ) -> Result<KfdAllocation, HalError> {
+            self.alloc_kfd_buffer_with_flags(
+                device,
+                ring_bytes,
+                PAGE_SIZE,
+                true,
+                true,
+                KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+                1,
+                false,
+            )
+            .or_else(|_| {
+                self.alloc_kfd_buffer_with_flags(
+                    device, ring_bytes, PAGE_SIZE, true, true, 0, 1, false,
+                )
+            })
+        }
+
+        fn mmap_kfd_doorbell(&self, doorbell_offset: u64) -> Result<(usize, usize, usize), HalError> {
+            let slice_mask = (KFD_DOORBELL_PROCESS_SLICE as u64) - 1;
+            let slice_off = (doorbell_offset & !slice_mask) as c_long;
+            let mut in_page_off = (doorbell_offset & slice_mask) as usize;
+            let mut doorbell_mmap_len = KFD_DOORBELL_PROCESS_SLICE;
+            let mut db_ptr = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    KFD_DOORBELL_PROCESS_SLICE,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    self.kfd_fd,
+                    slice_off,
+                )
+            };
+            if db_ptr as usize == MAP_FAILED {
+                let page_off = (doorbell_offset & !((PAGE_SIZE as u64) - 1)) as c_long;
+                in_page_off = (doorbell_offset & ((PAGE_SIZE as u64) - 1)) as usize;
+                doorbell_mmap_len = PAGE_SIZE;
+                db_ptr = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        PAGE_SIZE,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.kfd_fd,
+                        page_off,
+                    )
+                };
+            }
+            if db_ptr as usize == MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                return Err(HalError::KfdError(format!(
+                    "mmap for KFD doorbell failed ({err})"
+                )));
+            }
+            Ok((db_ptr as usize, doorbell_mmap_len, in_page_off))
+        }
+
+        fn create_device_sdma_queue(&self, device: usize) -> Result<KfdSdmaQueue, HalError> {
+            let rt = self.check_device(device)?.clone();
+            let isa = self.devices[device].isa;
+            let ring_bytes = SDMA_DEFAULT_RING_BYTES;
+
+            let ring_alloc = self.alloc_sdma_ring_buffer(device, ring_bytes)?;
+            let ptrs_alloc =
+                match self.alloc_coherent_control_buffer(device, PAGE_SIZE, PAGE_SIZE, false) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                        return Err(e);
+                    }
+                };
+            let staging_alloc = match self.alloc_coherent_control_buffer(
+                device,
+                SDMA_STAGING_BUFFER_BYTES,
+                PAGE_SIZE,
+                false,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                    return Err(e);
+                }
+            };
+            let fence_alloc =
+                match self.alloc_coherent_control_buffer(device, PAGE_SIZE, PAGE_SIZE, false) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(staging_alloc.gpu_va);
+                        return Err(e);
+                    }
+                };
+
+            if ring_alloc.host_addr == 0
+                || ptrs_alloc.host_addr == 0
+                || staging_alloc.host_addr == 0
+                || fence_alloc.host_addr == 0
+            {
+                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(staging_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(fence_alloc.gpu_va);
                 return Err(HalError::KfdError(
-                    "GPU allocation lacks host mmap access".to_owned(),
+                    "failed to host-map KFD SDMA queue ring, pointers, or staging buffers"
+                        .to_owned(),
                 ));
             }
-            Ok(((rec.host_addr + off) as *mut u8, off))
+
+            unsafe {
+                core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
+                core::ptr::write_bytes(ptrs_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
+                core::ptr::write_bytes(fence_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
+            }
+
+            let mut create_args = build_kfd_sdma_create_queue_args(
+                rt.gpu_id,
+                ring_alloc.gpu_va,
+                ring_bytes as u32,
+                ptrs_alloc.gpu_va,
+            );
+            let rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
+                    &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(staging_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(fence_alloc.gpu_va);
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_CREATE_QUEUE (SDMA) failed ({err})"
+                )));
+            }
+
+            let (db_page_host, doorbell_mmap_len, in_page_off) =
+                match self.mmap_kfd_doorbell(create_args.doorbell_offset) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let d_args = KfdIoctlDestroyQueueArgs {
+                            queue_id: create_args.queue_id,
+                            pad: 0,
+                        };
+                        unsafe {
+                            ioctl(
+                                self.kfd_fd,
+                                c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
+                                &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
+                            );
+                        }
+                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(staging_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(fence_alloc.gpu_va);
+                        return Err(e);
+                    }
+                };
+
+            let fence_event = self.try_create_signal_event().map(|ev| SdmaEventNotification {
+                mailbox_gpu_va: ev.mailbox_gpu_va,
+                trigger_data: ev.trigger_data,
+                event_id: ev.event_id,
+            });
+
+            Ok(KfdSdmaQueue {
+                isa,
+                kfd_queue_id: create_args.queue_id,
+                gpu_va_ring: ring_alloc.gpu_va,
+                gpu_va_ptrs: ptrs_alloc.gpu_va,
+                gpu_va_staging: staging_alloc.gpu_va,
+                gpu_va_fence: fence_alloc.gpu_va,
+                ring_bytes,
+                ring_host: ring_alloc.host_addr,
+                wptr_host: ptrs_alloc.host_addr + KFD_SDMA_RING_WPTR_OFFSET,
+                rptr_host: ptrs_alloc.host_addr + KFD_SDMA_RING_RPTR_OFFSET,
+                doorbell_page_host: db_page_host,
+                doorbell_mmap_len,
+                doorbell_offset_in_page: in_page_off,
+                staging_host: staging_alloc.host_addr,
+                staging_bytes: SDMA_STAGING_BUFFER_BYTES,
+                fence_host: fence_alloc.host_addr,
+                fence_event,
+                ring_state: Mutex::new(KfdSdmaRingState {
+                    wptr_bytes: 0,
+                    next_fence_seq: 1,
+                }),
+                staging_lock: Mutex::new(()),
+            })
+        }
+
+        fn destroy_sdma_queue(&self, sdma_q: &KfdSdmaQueue) {
+            let d_args = KfdIoctlDestroyQueueArgs {
+                queue_id: sdma_q.kfd_queue_id,
+                pad: 0,
+            };
+            unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
+                    &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
+                );
+                if sdma_q.doorbell_page_host != 0 {
+                    munmap(
+                        sdma_q.doorbell_page_host as *mut c_void,
+                        sdma_q.doorbell_mmap_len,
+                    );
+                }
+            }
+            if let Some(ev) = sdma_q.fence_event {
+                let ev_destroy = KfdIoctlDestroyEventArgs {
+                    event_id: ev.event_id,
+                    pad: 0,
+                };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_DESTROY_EVENT),
+                        &ev_destroy as *const KfdIoctlDestroyEventArgs as *mut c_void,
+                    );
+                }
+            }
+            let _ = self.free_kfd_buffer(sdma_q.gpu_va_ring);
+            let _ = self.free_kfd_buffer(sdma_q.gpu_va_ptrs);
+            let _ = self.free_kfd_buffer(sdma_q.gpu_va_staging);
+            let _ = self.free_kfd_buffer(sdma_q.gpu_va_fence);
+        }
+
+        /// Lazily initializes `device`'s hardware SDMA queue unless `AMDA_DISABLE_SDMA=1` is set.
+        /// If `AMDKFD_IOC_CREATE_QUEUE` fails (e.g. restricted VF / unsupported kernel), marks SDMA
+        /// permanently unavailable on `device` and returns `None` so callers fall back to host `memcpy`.
+        fn ensure_sdma_queue(&self, device: usize) -> Option<Arc<KfdSdmaQueue>> {
+            if Self::sdma_disabled_by_env() {
+                return None;
+            }
+            let slot = self.sdma_queues.get(device)?;
+            let mut guard = slot.lock().expect("sdma_queues lock");
+            match &*guard {
+                KfdSdmaInitState::Active(q) => Some(Arc::clone(q)),
+                KfdSdmaInitState::Unavailable => None,
+                KfdSdmaInitState::Uninitialized => match self.create_device_sdma_queue(device) {
+                    Ok(q) => {
+                        let arc_q = Arc::new(q);
+                        *guard = KfdSdmaInitState::Active(Arc::clone(&arc_q));
+                        Some(arc_q)
+                    }
+                    Err(_) => {
+                        *guard = KfdSdmaInitState::Unavailable;
+                        None
+                    }
+                },
+            }
+        }
+
+        fn active_sdma_queue(&self, device: usize) -> Option<Arc<KfdSdmaQueue>> {
+            if Self::sdma_disabled_by_env() {
+                return None;
+            }
+            let slot = self.sdma_queues.get(device)?;
+            let guard = slot.lock().expect("sdma_queues lock");
+            match &*guard {
+                KfdSdmaInitState::Active(q) => Some(Arc::clone(q)),
+                KfdSdmaInitState::Uninitialized | KfdSdmaInitState::Unavailable => None,
+            }
+        }
+
+        fn submit_encoder_to_sdma_ring(
+            &self,
+            sdma_q: &KfdSdmaQueue,
+            encoder: &SdmaRingEncoder,
+            ring_state: &mut KfdSdmaRingState,
+        ) -> Result<(), HalError> {
+            const MAX_PACKETS_PER_RING_BATCH: usize = 1024;
+
+            let total_pkts = encoder.packet_count();
+            if total_pkts == 0 {
+                return Ok(());
+            }
+
+            let rptr_atom = unsafe { &*(sdma_q.rptr_host as *const AtomicU64) };
+            let mut batch_start = 0usize;
+            while batch_start < total_pkts {
+                let batch_end = (batch_start + MAX_PACKETS_PER_RING_BATCH).min(total_pkts);
+                let plan = encoder.plan_range_submission(
+                    batch_start..batch_end,
+                    ring_state.wptr_bytes,
+                    sdma_q.ring_bytes,
+                )?;
+                if plan.emitted_bytes > 0 {
+                    if !sdma_ring_has_space_for(
+                        ring_state.wptr_bytes,
+                        rptr_atom.load(Ordering::Acquire),
+                        plan.emitted_bytes,
+                        sdma_q.ring_bytes,
+                    ) {
+                        let start = Instant::now();
+                        let timeout = Duration::from_millis(self.watchdog_ms);
+                        let mut spins = 0u32;
+                        while !sdma_ring_has_space_for(
+                            ring_state.wptr_bytes,
+                            rptr_atom.load(Ordering::Acquire),
+                            plan.emitted_bytes,
+                            sdma_q.ring_bytes,
+                        ) {
+                            if start.elapsed() >= timeout {
+                                let observed_rptr = rptr_atom.load(Ordering::Acquire);
+                                return Err(HalError::ExecutionError(format!(
+                                    "SDMA queue {} full after {}ms timeout (wptr_bytes={}, rptr_bytes={observed_rptr}, ring_bytes={})",
+                                    sdma_q.kfd_queue_id,
+                                    self.watchdog_ms,
+                                    ring_state.wptr_bytes,
+                                    sdma_q.ring_bytes
+                                )));
+                            }
+                            spins += 1;
+                            if spins < 256 {
+                                core::hint::spin_loop();
+                            } else if spins < 1024 {
+                                std::thread::yield_now();
+                            } else {
+                                std::thread::sleep(Duration::from_micros(50));
+                            }
+                        }
+                    }
+
+                    // SAFETY: `sdma_ring_has_space_for` verified `[wptr_bytes .. new_wptr_bytes)`
+                    // is free in `[ring_host .. ring_host + ring_bytes)`.
+                    unsafe {
+                        plan.write_to_ring_ptr(sdma_q.ring_host as *mut u8, sdma_q.ring_bytes)?;
+
+                        let new_wptr_bytes = plan.new_wptr_bytes;
+                        let wptr_atom = &*(sdma_q.wptr_host as *const AtomicU64);
+                        wptr_atom.store(new_wptr_bytes, Ordering::Release);
+                        fence(Ordering::SeqCst);
+
+                        let doorbell_ptr = (sdma_q.doorbell_page_host
+                            + sdma_q.doorbell_offset_in_page)
+                            as *mut u64;
+                        core::ptr::write_volatile(doorbell_ptr, new_wptr_bytes);
+                    }
+                    ring_state.wptr_bytes = plan.new_wptr_bytes;
+                }
+                batch_start = batch_end;
+            }
+            Ok(())
+        }
+
+        fn wait_sdma_internal_fence(
+            &self,
+            sdma_q: &KfdSdmaQueue,
+            target_seq: u64,
+        ) -> Result<(), HalError> {
+            let fence_atom = unsafe { &*(sdma_q.fence_host as *const AtomicU64) };
+            for _ in 0..512 {
+                if fence_atom.load(Ordering::Acquire) >= target_seq {
+                    return Ok(());
+                }
+                core::hint::spin_loop();
+            }
+
+            let mut kfd_event_id = sdma_q.fence_event.map(|ev| ev.event_id);
+            let start = Instant::now();
+            let timeout = Duration::from_millis(self.watchdog_ms);
+            let mut fallback_spins = 0u32;
+            loop {
+                let cur = fence_atom.load(Ordering::Acquire);
+                if cur >= target_seq {
+                    return Ok(());
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(HalError::ExecutionError(format!(
+                        "SDMA queue {} watchdog timeout after {}ms waiting for fence {target_seq} (observed {cur})",
+                        sdma_q.kfd_queue_id, self.watchdog_ms
+                    )));
+                }
+
+                if let Some(ev_id) = kfd_event_id {
+                    let rem = timeout.saturating_sub(elapsed);
+                    let remaining_ms = (rem.as_nanos().div_ceil(1_000_000)) as u64;
+                    let slice_ms = remaining_ms.clamp(1, 5) as u32;
+                    let mut ev_data = KfdEventData {
+                        event_id: ev_id,
+                        ..KfdEventData::default()
+                    };
+                    let mut wait_args = KfdIoctlWaitEventsArgs {
+                        events_ptr: (&mut ev_data as *mut KfdEventData) as u64,
+                        num_events: 1,
+                        wait_for_all: 1,
+                        timeout: slice_ms,
+                        wait_result: 0,
+                    };
+                    if fence_atom.load(Ordering::Acquire) >= target_seq {
+                        return Ok(());
+                    }
+                    let rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_WAIT_EVENTS),
+                            &mut wait_args as *mut KfdIoctlWaitEventsArgs as *mut c_void,
+                        )
+                    };
+                    if fence_atom.load(Ordering::Acquire) >= target_seq {
+                        return Ok(());
+                    }
+                    if rc < 0 {
+                        const EINTR: i32 = 4;
+                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if errno != EINTR {
+                            kfd_event_id = None;
+                        }
+                    }
+                    continue;
+                }
+
+                fallback_spins += 1;
+                if fallback_spins < 256 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+        }
+
+        fn sdma_copy_sync(
+            &self,
+            sdma_q: &KfdSdmaQueue,
+            dst: u64,
+            src: u64,
+            len: usize,
+        ) -> Result<(), HalError> {
+            let chunks = len.div_ceil(crate::sdma::SDMA_MAX_COPY_CHUNK_BYTES);
+            let mut encoder = SdmaRingEncoder::with_capacity(chunks + 4);
+            encoder.push_copy_linear(src, dst, len);
+
+            let seq = {
+                let mut ring_state = sdma_q.ring_state.lock().expect("sdma ring_state lock");
+                let seq = ring_state.next_fence_seq;
+                ring_state.next_fence_seq = ring_state.next_fence_seq.wrapping_add(1);
+                encoder.push_hsa_signal_completion(
+                    sdma_q.isa,
+                    sdma_q.gpu_va_fence,
+                    seq as i64,
+                    sdma_q.fence_event,
+                );
+                self.submit_encoder_to_sdma_ring(sdma_q, &encoder, &mut ring_state)?;
+                seq
+            };
+
+            self.wait_sdma_internal_fence(sdma_q, seq)
         }
     }
 
     impl Drop for KfdBackend {
         fn drop(&mut self) {
+            for slot in &self.sdma_queues {
+                let state = core::mem::replace(
+                    &mut *slot.lock().expect("sdma_queues lock"),
+                    KfdSdmaInitState::Unavailable,
+                );
+                if let KfdSdmaInitState::Active(sdma_q) = state {
+                    self.destroy_sdma_queue(&sdma_q);
+                }
+            }
+
             let queue_ids: Vec<u64> = self
                 .queues
                 .read()
@@ -2139,44 +2710,216 @@ pub mod linux {
         }
 
         fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
-            self.check_device(device)?;
+            let rt = self.check_device(device)?;
             if src.is_empty() {
                 return Ok(());
             }
-            let (host_dst, _) = self.host_slice_mut(dst, src.len())?;
+            let dst_info = self.resolve_gpu_slice(dst, src.len(), rt.gpu_id)?;
+            if dst_info.mapped_on_gpu
+                && ((!rt.is_apu && src.len() >= SDMA_STAGE_THRESHOLD_BYTES)
+                    || dst_info.host_ptr.is_null())
+            {
+                if let Some(sdma_q) = self.ensure_sdma_queue(device) {
+                    let _stage_guard = sdma_q.staging_lock.lock().expect("sdma staging_lock");
+                    let mut offset = 0usize;
+                    while offset < src.len() {
+                        let chunk_len = (src.len() - offset).min(sdma_q.staging_bytes);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                src[offset..].as_ptr(),
+                                sdma_q.staging_host as *mut u8,
+                                chunk_len,
+                            );
+                        }
+                        fence(Ordering::Release);
+                        self.sdma_copy_sync(
+                            &sdma_q,
+                            dst + offset as u64,
+                            sdma_q.gpu_va_staging,
+                            chunk_len,
+                        )?;
+                        offset += chunk_len;
+                    }
+                    return Ok(());
+                }
+            }
+            if dst_info.host_ptr.is_null() {
+                return Err(HalError::KfdError(
+                    "GPU allocation lacks host mmap access".to_owned(),
+                ));
+            }
             unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), host_dst, src.len());
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_info.host_ptr, src.len());
             }
             Ok(())
         }
 
         fn copy_dtoh(&self, device: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
-            self.check_device(device)?;
+            let rt = self.check_device(device)?;
             if dst.is_empty() {
                 return Ok(());
             }
-            let (host_src, _) = self.host_slice_mut(src, dst.len())?;
+            let src_info = self.resolve_gpu_slice(src, dst.len(), rt.gpu_id)?;
+            if src_info.mapped_on_gpu
+                && ((!rt.is_apu && dst.len() >= SDMA_STAGE_THRESHOLD_BYTES)
+                    || src_info.host_ptr.is_null())
+            {
+                if let Some(sdma_q) = self.ensure_sdma_queue(device) {
+                    let _stage_guard = sdma_q.staging_lock.lock().expect("sdma staging_lock");
+                    let mut offset = 0usize;
+                    while offset < dst.len() {
+                        let chunk_len = (dst.len() - offset).min(sdma_q.staging_bytes);
+                        self.sdma_copy_sync(
+                            &sdma_q,
+                            sdma_q.gpu_va_staging,
+                            src + offset as u64,
+                            chunk_len,
+                        )?;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                sdma_q.staging_host as *const u8,
+                                dst[offset..].as_mut_ptr(),
+                                chunk_len,
+                            );
+                        }
+                        offset += chunk_len;
+                    }
+                    return Ok(());
+                }
+            }
+            if src_info.host_ptr.is_null() {
+                return Err(HalError::KfdError(
+                    "GPU allocation lacks host mmap access".to_owned(),
+                ));
+            }
             unsafe {
-                core::ptr::copy_nonoverlapping(host_src as *const u8, dst.as_mut_ptr(), dst.len());
+                core::ptr::copy_nonoverlapping(
+                    src_info.host_ptr as *const u8,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
             }
             Ok(())
         }
 
         fn copy_dtod(&self, device: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
-            self.check_device(device)?;
+            let rt = self.check_device(device)?;
             if len == 0 {
                 return Ok(());
             }
-            let (host_src, _) = self.host_slice_mut(src, len)?;
-            let mut tmp = vec![0u8; len];
-            unsafe {
-                core::ptr::copy_nonoverlapping(host_src as *const u8, tmp.as_mut_ptr(), len);
+            let src_info = self.resolve_gpu_slice(src, len, rt.gpu_id)?;
+            let dst_info = self.resolve_gpu_slice(dst, len, rt.gpu_id)?;
+            if dst == src {
+                return Ok(());
             }
-            let (host_dst, _) = self.host_slice_mut(dst, len)?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(tmp.as_ptr(), host_dst, len);
+            if src_info.mapped_on_gpu && dst_info.mapped_on_gpu {
+                let maybe_sdma = if len >= SDMA_DTOD_THRESHOLD_BYTES
+                    || src_info.host_ptr.is_null()
+                    || dst_info.host_ptr.is_null()
+                {
+                    self.ensure_sdma_queue(device)
+                } else {
+                    self.active_sdma_queue(device)
+                };
+                if let Some(sdma_q) = maybe_sdma {
+                    return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                }
+            }
+            if src_info.host_ptr.is_null() || dst_info.host_ptr.is_null() {
+                return Err(HalError::KfdError(
+                    "GPU allocation lacks host mmap access".to_owned(),
+                ));
+            }
+            if len <= 4096 {
+                let mut stack_tmp = [0u8; 4096];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_info.host_ptr as *const u8,
+                        stack_tmp.as_mut_ptr(),
+                        len,
+                    );
+                    core::ptr::copy_nonoverlapping(stack_tmp.as_ptr(), dst_info.host_ptr, len);
+                }
+            } else {
+                let mut tmp = vec![0u8; len];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_info.host_ptr as *const u8,
+                        tmp.as_mut_ptr(),
+                        len,
+                    );
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_info.host_ptr, len);
+                }
             }
             Ok(())
+        }
+
+        fn submit_dma_copy(
+            &self,
+            device: usize,
+            dst: u64,
+            src: u64,
+            len: usize,
+            wait_signal: Option<SignalId>,
+            completion_signal: SignalId,
+        ) -> Result<(), HalError> {
+            let rt = self.check_device(device)?;
+            let gpu_id = rt.gpu_id;
+
+            let both_mapped = if len > 0 {
+                let src_info = self.resolve_gpu_slice(src, len, gpu_id)?;
+                let dst_info = self.resolve_gpu_slice(dst, len, gpu_id)?;
+                src_info.mapped_on_gpu && dst_info.mapped_on_gpu
+            } else {
+                true
+            };
+
+            let value_off = core::mem::offset_of!(HsaSignalStruct, value) as u64;
+            let (wait_value_va, comp_value_va, comp_host_addr, comp_event) = {
+                let guard = self.signals.read().expect("signals read lock");
+                let w_va = if let Some(w) = wait_signal {
+                    let ws = guard
+                        .get(&w.0)
+                        .ok_or(HalError::InvalidHandle("KFD signal"))?;
+                    Some(ws.gpu_va + value_off)
+                } else {
+                    None
+                };
+                let cs = guard
+                    .get(&completion_signal.0)
+                    .ok_or(HalError::InvalidHandle("KFD signal"))?;
+                (w_va, cs.gpu_va + value_off, cs.host_addr, cs.sdma_event)
+            };
+
+            if both_mapped {
+                if let Some(sdma_q) = self.ensure_sdma_queue(device) {
+                    if comp_host_addr != 0 {
+                        unsafe {
+                            let sig_ptr = comp_host_addr as *mut HsaSignalStruct;
+                            core::ptr::write_volatile(&mut (*sig_ptr).start_ts, 0);
+                            core::ptr::write_volatile(&mut (*sig_ptr).end_ts, 0);
+                        }
+                    }
+                    let chunks = len.div_ceil(crate::sdma::SDMA_MAX_COPY_CHUNK_BYTES);
+                    let mut encoder = SdmaRingEncoder::with_capacity(chunks + 5);
+                    if let Some(w_va) = wait_value_va {
+                        encoder.push_poll_mem_eq(w_va, 0);
+                    }
+                    if len > 0 && dst != src {
+                        encoder.push_copy_linear(src, dst, len);
+                    }
+                    encoder.push_hsa_signal_completion(sdma_q.isa, comp_value_va, 0, comp_event);
+
+                    let mut ring_state = sdma_q.ring_state.lock().expect("sdma ring_state lock");
+                    return self.submit_encoder_to_sdma_ring(&sdma_q, &encoder, &mut ring_state);
+                }
+            }
+
+            if let Some(w) = wait_signal {
+                self.signal_wait(w, 0)?;
+            }
+            self.copy_dtod(device, dst, src, len)?;
+            self.signal_store(completion_signal, 0)
         }
 
         fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
@@ -2404,6 +3147,11 @@ pub mod linux {
             }
             let event_info = self.try_create_signal_event();
             let kfd_event_id = event_info.map(|ev| ev.event_id);
+            let sdma_event = event_info.map(|ev| SdmaEventNotification {
+                mailbox_gpu_va: ev.mailbox_gpu_va,
+                trigger_data: ev.trigger_data,
+                event_id: ev.event_id,
+            });
             unsafe {
                 let sig = alloc.host_addr as *mut HsaSignalStruct;
                 core::ptr::write_bytes(sig as *mut u8, 0, size_of::<HsaSignalStruct>());
@@ -2426,6 +3174,7 @@ pub mod linux {
                     gpu_va: sig_va,
                     host_addr: alloc.host_addr,
                     event_id: kfd_event_id,
+                    sdma_event,
                 },
             );
             Ok(SignalId(sig_va))
@@ -2913,6 +3662,19 @@ pub mod linux {
 
         fn copy_dtod(&self, device: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
             self.0.copy_dtod(device, dst, src, len)
+        }
+
+        fn submit_dma_copy(
+            &self,
+            device: usize,
+            dst: u64,
+            src: u64,
+            len: usize,
+            wait_signal: Option<SignalId>,
+            completion_signal: SignalId,
+        ) -> Result<(), HalError> {
+            self.0
+                .submit_dma_copy(device, dst, src, len, wait_signal, completion_signal)
         }
 
         fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {

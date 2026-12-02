@@ -40,6 +40,25 @@ pub trait DeviceBackend: Send + Sync {
     /// Copies `len` bytes between two device VRAM buffers.
     fn copy_dtod(&self, device: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError>;
 
+    /// Submits an asynchronous device-to-device DMA copy on `device`'s SDMA engine,
+    /// optionally waiting on `wait_signal` (`value == 0`) before reading `src`, and
+    /// signaling `completion_signal` (`value = 0`) once all copied bytes are visible.
+    fn submit_dma_copy(
+        &self,
+        device: usize,
+        dst: u64,
+        src: u64,
+        len: usize,
+        wait_signal: Option<SignalId>,
+        completion_signal: SignalId,
+    ) -> Result<(), HalError> {
+        if let Some(w) = wait_signal {
+            self.signal_wait(w, 0)?;
+        }
+        self.copy_dtod(device, dst, src, len)?;
+        self.signal_store(completion_signal, 0)
+    }
+
     /// Creates a user-mode AQL queue with at least `ring_size` packet slots.
     fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError>;
 

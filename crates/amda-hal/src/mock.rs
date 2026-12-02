@@ -30,6 +30,8 @@ pub struct MockStats {
     pub bytes_copied_htod: u64,
     pub bytes_copied_dtoh: u64,
     pub bytes_copied_dtod: u64,
+    pub sdma_copies: u64,
+    pub sdma_bytes: u64,
 }
 
 #[derive(Default)]
@@ -1674,6 +1676,38 @@ impl DeviceBackend for MockBackend {
             st.bytes_copied_dtod += len as u64;
         }
         Ok(())
+    }
+
+    fn submit_dma_copy(
+        &self,
+        device: usize,
+        dst: u64,
+        src: u64,
+        len: usize,
+        wait_signal: Option<SignalId>,
+        completion_signal: SignalId,
+    ) -> Result<(), HalError> {
+        self.check_device(device)?;
+        {
+            let guard = self.signals.read().expect("signals read lock");
+            if !guard.contains_key(&completion_signal.0) {
+                return Err(HalError::InvalidHandle("completion signal"));
+            }
+        }
+        if let Some(w) = wait_signal {
+            self.signal_wait(w, 0)?;
+        }
+        let start_ns = self.now_ns();
+        self.mmu
+            .write()
+            .expect("mmu write lock")
+            .copy_dtod(dst, src, len)?;
+        let end_ns = self.now_ns().max(start_ns);
+        if let Ok(mut st) = self.stats.lock() {
+            st.sdma_copies += 1;
+            st.sdma_bytes += len as u64;
+        }
+        self.complete_signal(completion_signal.0, (start_ns, end_ns))
     }
 
     fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
