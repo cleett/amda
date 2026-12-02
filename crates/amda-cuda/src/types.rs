@@ -14,6 +14,9 @@ pub type CUgraphNode = *mut c_void;
 pub type CUgraphExec = *mut c_void;
 pub type CudaStreamT = *mut c_void;
 pub type CudaEventT = *mut c_void;
+pub type CudaGraphT = *mut c_void;
+pub type CudaGraphExecT = *mut c_void;
+pub type CudaGraphNodeT = *mut c_void;
 
 /// CUDA Driver API result code (`CUresult`).
 #[allow(non_camel_case_types)]
@@ -30,6 +33,8 @@ pub enum CUresult {
     CUDA_ERROR_NOT_FOUND = 500,
     CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_LAUNCH_FAILED = 719,
+    CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
+    CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
     CUDA_ERROR_UNKNOWN = 999,
 }
 
@@ -43,18 +48,155 @@ pub enum CudaErrorT {
     CudaErrorInitializationError = 3,
     CudaErrorInvalidDeviceFunction = 98,
     CudaErrorInvalidDevice = 101,
+    CudaErrorInvalidResourceHandle = 400,
     CudaErrorNotReady = 600,
     CudaErrorLaunchFailure = 719,
+    CudaErrorStreamCaptureUnsupported = 900,
+    CudaErrorStreamCaptureInvalidated = 901,
     CudaErrorUnknown = 999,
 }
 
-/// CUDA device property record populated by `cudaGetDeviceProperties`.
+/// Stream capture state returned by `cuStreamIsCapturing` / `cudaStreamIsCapturing`.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUstreamCaptureStatus {
+    CU_STREAM_CAPTURE_STATUS_NONE = 0,
+    CU_STREAM_CAPTURE_STATUS_ACTIVE = 1,
+    CU_STREAM_CAPTURE_STATUS_INVALIDATED = 2,
+}
+
+/// Stream capture mode passed to `cuStreamBeginCapture` / `cuStreamBeginCapture_v2`.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUstreamCaptureMode {
+    CU_STREAM_CAPTURE_MODE_GLOBAL = 0,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    CU_STREAM_CAPTURE_MODE_RELAXED = 2,
+}
+
+/// CUDA Runtime stream capture state returned by `cudaStreamIsCapturing`.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CudaStreamCaptureStatus {
+    cudaStreamCaptureStatusNone = 0,
+    cudaStreamCaptureStatusActive = 1,
+    cudaStreamCaptureStatusInvalidated = 2,
+}
+
+/// CUDA Runtime stream capture mode passed to `cudaStreamBeginCapture`.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CudaStreamCaptureMode {
+    cudaStreamCaptureModeGlobal = 0,
+    cudaStreamCaptureModeThreadLocal = 1,
+    cudaStreamCaptureModeRelaxed = 2,
+}
+
+/// Driver executable graph update result code.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUgraphExecUpdateResult {
+    CU_GRAPH_EXEC_UPDATE_SUCCESS = 0,
+    CU_GRAPH_EXEC_UPDATE_ERROR = 1,
+    CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED = 2,
+    CU_GRAPH_EXEC_UPDATE_ERROR_NODE_TYPE_CHANGED = 3,
+    CU_GRAPH_EXEC_UPDATE_ERROR_FUNCTION_CHANGED = 4,
+    CU_GRAPH_EXEC_UPDATE_ERROR_PARAMETERS_CHANGED = 5,
+    CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED = 6,
+    CU_GRAPH_EXEC_UPDATE_ERROR_UNSUPPORTED_FUNCTION_CHANGE = 7,
+    CU_GRAPH_EXEC_UPDATE_ERROR_ATTRIBUTES_CHANGED = 8,
+}
+
+/// Runtime executable graph update result code.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CudaGraphExecUpdateResult {
+    cudaGraphExecUpdateSuccess = 0,
+    cudaGraphExecUpdateError = 1,
+    cudaGraphExecUpdateErrorTopologyChanged = 2,
+    cudaGraphExecUpdateErrorNodeTypeChanged = 3,
+    cudaGraphExecUpdateErrorFunctionChanged = 4,
+    cudaGraphExecUpdateErrorParametersChanged = 5,
+    cudaGraphExecUpdateErrorNotSupported = 6,
+    cudaGraphExecUpdateErrorUnsupportedFunctionChange = 7,
+    cudaGraphExecUpdateErrorAttributesChanged = 8,
+}
+
+/// Diagnostic result record filled by `cuGraphExecUpdate_v2`.
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CUgraphExecUpdateResultInfo {
+    pub result: CUgraphExecUpdateResult,
+    pub errorNode: *mut c_void,
+    pub errorFromNode: *mut c_void,
+}
+
+/// Diagnostic result record filled by `cudaGraphExecUpdate`.
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaGraphExecUpdateResultInfo {
+    pub result: CudaGraphExecUpdateResult,
+    pub errorNode: *mut c_void,
+    pub errorFromNode: *mut c_void,
+}
+
+/// Kernel function attribute selector passed to `cudaFuncSetAttribute`.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CudaFuncAttribute {
+    cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
+    cudaFuncAttributePreferredSharedMemoryCarveout = 9,
+    cudaFuncAttributeClusterDimMustBeSet = 10,
+    cudaFuncAttributeRequiredClusterWidth = 11,
+    cudaFuncAttributeRequiredClusterHeight = 12,
+    cudaFuncAttributeRequiredClusterDepth = 13,
+    cudaFuncAttributeNonPortableClusterSizeAllowed = 14,
+    cudaFuncAttributeClusterSchedulingPolicyPreference = 15,
+    cudaFuncAttributeMax = 16,
+}
+
+/// Kernel function resource attributes populated by `cudaFuncGetAttributes`.
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct CudaFuncAttributes {
+    pub sharedSizeBytes: usize,
+    pub constSizeBytes: usize,
+    pub localSizeBytes: usize,
+    pub maxThreadsPerBlock: c_int,
+    pub numRegs: c_int,
+    pub ptxVersion: c_int,
+    pub binaryVersion: c_int,
+    pub cacheModeCA: c_int,
+    pub maxDynamicSharedSizeBytes: c_int,
+    pub preferredShmemCarveout: c_int,
+    pub clusterDimMustBeSet: c_int,
+    pub requiredClusterWidth: c_int,
+    pub requiredClusterHeight: c_int,
+    pub requiredClusterDepth: c_int,
+    pub clusterSchedulingPolicyPreference: c_int,
+    pub nonPortableClusterSizeAllowed: c_int,
+    pub reserved: [c_int; 16],
+}
+
+/// CUDA 12 LP64 device property record (`1032` bytes) populated by `cudaGetDeviceProperties`.
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct CudaDeviceProp {
     pub name: [core::ffi::c_char; 256],
     pub uuid: [u8; 16],
+    pub luid: [core::ffi::c_char; 8],
+    pub luidDeviceNodeMask: c_uint,
     pub totalGlobalMem: usize,
     pub sharedMemPerBlock: usize,
     pub regsPerBlock: c_int,
@@ -67,18 +209,86 @@ pub struct CudaDeviceProp {
     pub totalConstMem: usize,
     pub major: c_int,
     pub minor: c_int,
+    pub textureAlignment: usize,
+    pub texturePitchAlignment: usize,
+    pub deviceOverlap: c_int,
     pub multiProcessorCount: c_int,
+    pub kernelExecTimeoutEnabled: c_int,
     pub integrated: c_int,
     pub canMapHostMemory: c_int,
     pub computeMode: c_int,
+    pub maxTexture1D: c_int,
+    pub maxTexture1DMipmap: c_int,
+    pub maxTexture1DLinear: c_int,
+    pub maxTexture2D: [c_int; 2],
+    pub maxTexture2DMipmap: [c_int; 2],
+    pub maxTexture2DLinear: [c_int; 3],
+    pub maxTexture2DGather: [c_int; 2],
+    pub maxTexture3D: [c_int; 3],
+    pub maxTexture3DAlt: [c_int; 3],
+    pub maxTextureCubemap: c_int,
+    pub maxTexture1DLayered: [c_int; 2],
+    pub maxTexture2DLayered: [c_int; 3],
+    pub maxTextureCubemapLayered: [c_int; 2],
+    pub maxSurface1D: c_int,
+    pub maxSurface2D: [c_int; 2],
+    pub maxSurface3D: [c_int; 3],
+    pub maxSurface1DLayered: [c_int; 2],
+    pub maxSurface2DLayered: [c_int; 3],
+    pub maxSurfaceCubemap: c_int,
+    pub maxSurfaceCubemapLayered: [c_int; 2],
+    pub surfaceAlignment: usize,
     pub concurrentKernels: c_int,
+    pub ECCEnabled: c_int,
+    pub pciBusID: c_int,
+    pub pciDeviceID: c_int,
+    pub pciDomainID: c_int,
+    pub tccDriver: c_int,
+    pub asyncEngineCount: c_int,
+    pub unifiedAddressing: c_int,
     pub memoryClockRate: c_int,
     pub memoryBusWidth: c_int,
     pub l2CacheSize: c_int,
+    pub persistingL2CacheMaxSize: c_int,
     pub maxThreadsPerMultiProcessor: c_int,
-    pub unifiedAddressing: c_int,
+    pub streamPrioritiesSupported: c_int,
+    pub globalL1CacheSupported: c_int,
+    pub localL1CacheSupported: c_int,
+    pub sharedMemPerMultiprocessor: usize,
+    pub regsPerMultiprocessor: c_int,
     pub managedMemory: c_int,
-    pub asyncEngineCount: c_int,
+    pub isMultiGpuBoard: c_int,
+    pub multiGpuBoardGroupID: c_int,
+    pub hostNativeAtomicSupported: c_int,
+    pub singleToDoublePrecisionPerfRatio: c_int,
+    pub pageableMemoryAccess: c_int,
+    pub concurrentManagedAccess: c_int,
+    pub computePreemptionSupported: c_int,
+    pub canUseHostPointerForRegisteredMem: c_int,
+    pub cooperativeLaunch: c_int,
+    pub cooperativeMultiDeviceLaunch: c_int,
+    pub sharedMemPerBlockOptin: usize,
+    pub pageableMemoryAccessUsesHostPageTables: c_int,
+    pub directManagedMemAccessFromHost: c_int,
+    pub maxBlocksPerMultiProcessor: c_int,
+    pub accessPolicyMaxWindowSize: c_int,
+    pub reservedSharedMemPerBlock: usize,
+    pub hostRegisterSupported: c_int,
+    pub sparseCudaArraySupported: c_int,
+    pub hostRegisterReadOnlySupported: c_int,
+    pub timelineSemaphoreInteropSupported: c_int,
+    pub memoryPoolsSupported: c_int,
+    pub gpuDirectRDMASupported: c_int,
+    pub gpuDirectRDMAFlushWritesOptions: c_uint,
+    pub gpuDirectRDMAWritesOrdering: c_int,
+    pub memoryPoolSupportedHandleTypes: c_uint,
+    pub deferredMappingCudaArraySupported: c_int,
+    pub ipcEventSupported: c_int,
+    pub clusterLaunch: c_int,
+    pub unifiedFunctionPointers: c_int,
+    pub reserved2: [c_int; 2],
+    pub reserved1: [c_int; 1],
+    pub reserved: [c_int; 60],
 }
 
 impl Default for CudaDeviceProp {
@@ -86,6 +296,8 @@ impl Default for CudaDeviceProp {
         Self {
             name: [0; 256],
             uuid: [0; 16],
+            luid: [0; 8],
+            luidDeviceNodeMask: 0,
             totalGlobalMem: 0,
             sharedMemPerBlock: 0,
             regsPerBlock: 0,
@@ -98,21 +310,100 @@ impl Default for CudaDeviceProp {
             totalConstMem: 0,
             major: 0,
             minor: 0,
+            textureAlignment: 0,
+            texturePitchAlignment: 0,
+            deviceOverlap: 0,
             multiProcessorCount: 0,
+            kernelExecTimeoutEnabled: 0,
             integrated: 0,
             canMapHostMemory: 0,
             computeMode: 0,
+            maxTexture1D: 0,
+            maxTexture1DMipmap: 0,
+            maxTexture1DLinear: 0,
+            maxTexture2D: [0; 2],
+            maxTexture2DMipmap: [0; 2],
+            maxTexture2DLinear: [0; 3],
+            maxTexture2DGather: [0; 2],
+            maxTexture3D: [0; 3],
+            maxTexture3DAlt: [0; 3],
+            maxTextureCubemap: 0,
+            maxTexture1DLayered: [0; 2],
+            maxTexture2DLayered: [0; 3],
+            maxTextureCubemapLayered: [0; 2],
+            maxSurface1D: 0,
+            maxSurface2D: [0; 2],
+            maxSurface3D: [0; 3],
+            maxSurface1DLayered: [0; 2],
+            maxSurface2DLayered: [0; 3],
+            maxSurfaceCubemap: 0,
+            maxSurfaceCubemapLayered: [0; 2],
+            surfaceAlignment: 0,
             concurrentKernels: 0,
+            ECCEnabled: 0,
+            pciBusID: 0,
+            pciDeviceID: 0,
+            pciDomainID: 0,
+            tccDriver: 0,
+            asyncEngineCount: 0,
+            unifiedAddressing: 0,
             memoryClockRate: 0,
             memoryBusWidth: 0,
             l2CacheSize: 0,
+            persistingL2CacheMaxSize: 0,
             maxThreadsPerMultiProcessor: 0,
-            unifiedAddressing: 0,
+            streamPrioritiesSupported: 0,
+            globalL1CacheSupported: 0,
+            localL1CacheSupported: 0,
+            sharedMemPerMultiprocessor: 0,
+            regsPerMultiprocessor: 0,
             managedMemory: 0,
-            asyncEngineCount: 0,
+            isMultiGpuBoard: 0,
+            multiGpuBoardGroupID: 0,
+            hostNativeAtomicSupported: 0,
+            singleToDoublePrecisionPerfRatio: 0,
+            pageableMemoryAccess: 0,
+            concurrentManagedAccess: 0,
+            computePreemptionSupported: 0,
+            canUseHostPointerForRegisteredMem: 0,
+            cooperativeLaunch: 0,
+            cooperativeMultiDeviceLaunch: 0,
+            sharedMemPerBlockOptin: 0,
+            pageableMemoryAccessUsesHostPageTables: 0,
+            directManagedMemAccessFromHost: 0,
+            maxBlocksPerMultiProcessor: 0,
+            accessPolicyMaxWindowSize: 0,
+            reservedSharedMemPerBlock: 0,
+            hostRegisterSupported: 0,
+            sparseCudaArraySupported: 0,
+            hostRegisterReadOnlySupported: 0,
+            timelineSemaphoreInteropSupported: 0,
+            memoryPoolsSupported: 0,
+            gpuDirectRDMASupported: 0,
+            gpuDirectRDMAFlushWritesOptions: 0,
+            gpuDirectRDMAWritesOrdering: 0,
+            memoryPoolSupportedHandleTypes: 0,
+            deferredMappingCudaArraySupported: 0,
+            ipcEventSupported: 0,
+            clusterLaunch: 0,
+            unifiedFunctionPointers: 0,
+            reserved2: [0; 2],
+            reserved1: [0; 1],
+            reserved: [0; 60],
         }
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<CudaDeviceProp>() == 1032);
+    assert!(core::mem::offset_of!(CudaDeviceProp, totalGlobalMem) == 288);
+    assert!(core::mem::offset_of!(CudaDeviceProp, multiProcessorCount) == 388);
+    assert!(core::mem::offset_of!(CudaDeviceProp, concurrentKernels) == 576);
+    assert!(core::mem::offset_of!(CudaDeviceProp, maxThreadsPerMultiProcessor) == 624);
+    assert!(core::mem::offset_of!(CudaDeviceProp, memoryPoolsSupported) == 744);
+    assert!(core::mem::offset_of!(CudaDeviceProp, reserved) == 792);
+};
 
 /// CUDA 3D launch dimension (`dim3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +476,8 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
 pub const CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 83;
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 
 pub const CU_POINTER_ATTRIBUTE_CONTEXT: c_int = 1;
 pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_int = 2;
@@ -196,3 +489,119 @@ pub const CU_MEMORYTYPE_HOST: c_int = 1;
 pub const CU_MEMORYTYPE_DEVICE: c_int = 2;
 pub const CU_MEMORYTYPE_ARRAY: c_int = 3;
 pub const CU_MEMORYTYPE_UNIFIED: c_int = 4;
+
+pub const CU_EVENT_DEFAULT: c_uint = 0x0;
+pub const CU_EVENT_BLOCKING_SYNC: c_uint = 0x1;
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
+pub const CU_EVENT_INTERPROCESS: c_uint = 0x4;
+
+#[allow(non_upper_case_globals)]
+pub const cudaEventDefault: c_uint = 0x00;
+#[allow(non_upper_case_globals)]
+pub const cudaEventBlockingSync: c_uint = 0x01;
+#[allow(non_upper_case_globals)]
+pub const cudaEventDisableTiming: c_uint = 0x02;
+#[allow(non_upper_case_globals)]
+pub const cudaEventInterprocess: c_uint = 0x04;
+
+pub const CU_LAUNCH_PARAM_END: *mut c_void = core::ptr::null_mut();
+pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = core::ptr::without_provenance_mut(1);
+pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = core::ptr::without_provenance_mut(2);
+
+/// Opaque physical memory allocation handle for CUDA Virtual Memory Management (`cuMemCreate`).
+pub type CUmemGenericAllocationHandle = u64;
+
+/// Physical allocation type (`CUmemAllocationType`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUmemAllocationType {
+    CU_MEM_ALLOCATION_TYPE_INVALID = 0x0,
+    CU_MEM_ALLOCATION_TYPE_PINNED = 0x1,
+    CU_MEM_ALLOCATION_TYPE_MAX = 0x7FFF_FFFF,
+}
+
+/// Shareable handle export type (`CUmemAllocationHandleType`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUmemAllocationHandleType {
+    CU_MEM_HANDLE_TYPE_NONE = 0x0,
+    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 0x1,
+    CU_MEM_HANDLE_TYPE_WIN32 = 0x2,
+    CU_MEM_HANDLE_TYPE_WIN32_KMT = 0x4,
+    CU_MEM_HANDLE_TYPE_FABRIC = 0x8,
+    CU_MEM_HANDLE_TYPE_MAX = 0x7FFF_FFFF,
+}
+
+/// Physical memory residence location kind (`CUmemLocationType`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUmemLocationType {
+    CU_MEM_LOCATION_TYPE_INVALID = 0x0,
+    CU_MEM_LOCATION_TYPE_DEVICE = 0x1,
+    CU_MEM_LOCATION_TYPE_HOST = 0x2,
+    CU_MEM_LOCATION_TYPE_HOST_NUMA = 0x3,
+    CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT = 0x4,
+    CU_MEM_LOCATION_TYPE_MAX = 0x7FFF_FFFF,
+}
+
+/// Physical memory location (`CUmemLocation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemLocation {
+    pub type_: CUmemLocationType,
+    pub id: c_int,
+}
+
+/// Allocation flag sub-struct inside [`CUmemAllocationProp`].
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemAllocationPropAllocFlags {
+    pub compressionType: u8,
+    pub gpuDirectRDMACapable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+/// Properties describing a physical VMM allocation (`CUmemAllocationProp`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CUmemAllocationProp {
+    pub type_: CUmemAllocationType,
+    pub requestedHandleTypes: CUmemAllocationHandleType,
+    pub location: CUmemLocation,
+    pub win32HandleMetaData: *mut c_void,
+    pub allocFlags: CUmemAllocationPropAllocFlags,
+}
+
+/// Granularity query selector (`CUmemAllocationGranularity_flags`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUmemAllocationGranularity_flags {
+    CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0x0,
+    CU_MEM_ALLOC_GRANULARITY_RECOMMENDED = 0x1,
+}
+
+/// VMM virtual range access protection flags (`CUmemAccess_flags`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CUmemAccess_flags {
+    CU_MEM_ACCESS_FLAGS_PROT_NONE = 0x0,
+    CU_MEM_ACCESS_FLAGS_PROT_READ = 0x1,
+    CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 0x3,
+    CU_MEM_ACCESS_FLAGS_PROT_MAX = 0x7FFF_FFFF,
+}
+
+/// VMM access descriptor passed to `cuMemSetAccess` (`CUmemAccessDesc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemAccessDesc {
+    pub location: CUmemLocation,
+    pub flags: CUmemAccess_flags,
+}

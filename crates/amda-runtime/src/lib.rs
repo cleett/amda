@@ -15,10 +15,16 @@ pub use diff::{
     DiffMismatch, DiffReport, DiffTolerance,
 };
 pub use error::RuntimeError;
-pub use graph::{ExecutableGraph, ExecutionGraph, GraphNode};
-pub use memory::{MemoryPool, MemoryStats, VmmRegistry, VmmReservation};
+pub use graph::{ExecutableGraph, ExecutionGraph, GraphNode, GraphNodeKind};
+pub use memory::{
+    MemoryPool, MemoryStats, VmmAccessProt, VmmMapping, VmmPhysicalHandle, VmmRegistry,
+    VmmReservation, VMM_GRANULARITY,
+};
 pub use module::{pack_kernargs, KernelFunction, LoadedModule};
-pub use stream::{Event, Stream};
+pub use stream::{
+    Event, Stream, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
+    CU_EVENT_INTERPROCESS,
+};
 pub use trace::{format_hex_preview, parse_trace_flag, trace_enabled, trace_log};
 
 #[cfg(test)]
@@ -155,12 +161,29 @@ mod tests {
             ctx.kernel_tier(func.handle),
             Some((0, amda_compiler::CompileTier::Tier0Fast))
         );
+        assert_eq!(ctx.active_kernel_handle(&func), func.handle);
+        assert_eq!(
+            ctx.active_kernel_tier(&func),
+            amda_compiler::CompileTier::Tier0Fast
+        );
 
         let n = 64u32;
         let bytes = (n as usize) * 4;
         let da = ctx.alloc(bytes).unwrap();
         let db = ctx.alloc(bytes).unwrap();
         let dc = ctx.alloc(bytes).unwrap();
+        let ha: Vec<f32> = (0..n).map(|i| (i as f32) + 1.0).collect();
+        let hb: Vec<f32> = (0..n).map(|i| (i as f32) * 3.0).collect();
+        ctx.copy_htod(
+            da,
+            &ha.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ctx.copy_htod(
+            db,
+            &hb.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let arg_a = da.to_le_bytes();
         let arg_b = db.to_le_bytes();
         let arg_c = dc.to_le_bytes();
@@ -182,7 +205,11 @@ mod tests {
                 amda_compiler::CompileTier::Tier1Optimizing
             };
             assert_eq!(ctx.kernel_tier(func.handle), Some((launch_idx, expected_tier)));
+            assert_eq!(ctx.active_kernel_tier(&func), expected_tier);
         }
+
+        let promoted_handle = ctx.active_kernel_handle(&func);
+        assert_ne!(promoted_handle, func.handle);
 
         let stats = ctx.tier_stats();
         assert_eq!(stats.tier0_compiles, 1);
@@ -194,6 +221,119 @@ mod tests {
         ctx.free(db).unwrap();
         ctx.free(dc).unwrap();
         ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn promoted_tier1_kernel_handle_dispatches_live_on_subsequent_launches() {
+        use amda_hal::DeviceBackend;
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_promote_threshold(2);
+
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+        let tier0_handle = func.handle;
+
+        let n = 128u32;
+        let bytes = (n as usize) * 4;
+        let da = ctx.alloc(bytes).unwrap();
+        let db = ctx.alloc(bytes).unwrap();
+        let dc = ctx.alloc(bytes).unwrap();
+
+        let ha1: Vec<f32> = (0..n).map(|i| i as f32 * 2.0).collect();
+        let hb1: Vec<f32> = (0..n).map(|i| i as f32 + 5.0).collect();
+        ctx.copy_htod(
+            da,
+            &ha1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ctx.copy_htod(
+            db,
+            &hb1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let arg_a = da.to_le_bytes();
+        let arg_b = db.to_le_bytes();
+        let arg_c = dc.to_le_bytes();
+        let arg_n = n.to_le_bytes();
+
+        // Launch 1: stays Tier 0
+        ctx.launch_kernel(
+            &func,
+            [2, 1, 1],
+            [64, 1, 1],
+            0,
+            None,
+            &[&arg_a, &arg_b, &arg_c, &arg_n],
+        )
+        .unwrap();
+        assert_eq!(ctx.active_kernel_handle(&func), tier0_handle);
+        assert_eq!(
+            ctx.active_kernel_tier(&func),
+            amda_compiler::CompileTier::Tier0Fast
+        );
+
+        // Launch 2: reaches threshold=2 and promotes to live Tier 1 code object & handle
+        ctx.launch_kernel(
+            &func,
+            [2, 1, 1],
+            [64, 1, 1],
+            0,
+            None,
+            &[&arg_a, &arg_b, &arg_c, &arg_n],
+        )
+        .unwrap();
+        let tier1_handle = ctx.active_kernel_handle(&func);
+        assert_ne!(tier1_handle, tier0_handle);
+        assert_eq!(
+            ctx.active_kernel_tier(&func),
+            amda_compiler::CompileTier::Tier1Optimizing
+        );
+
+        // Unload the original Tier 0 code object on MockBackend to prove Launch 3 dispatches
+        // the newly loaded Tier 1 KernelHandle rather than the stale Tier 0 handle.
+        mock.unload_code_object(module.code_object).unwrap();
+
+        let ha2: Vec<f32> = (0..n).map(|i| (i as f32) * 7.5 - 3.0).collect();
+        let hb2: Vec<f32> = (0..n).map(|i| (i as f32) * -1.5 + 10.0).collect();
+        ctx.copy_htod(
+            da,
+            &ha2.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ctx.copy_htod(
+            db,
+            &hb2.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        // Launch 3: dispatches Tier 1 promoted handle and produces exact output
+        ctx.launch_kernel(
+            &func,
+            [2, 1, 1],
+            [64, 1, 1],
+            0,
+            None,
+            &[&arg_a, &arg_b, &arg_c, &arg_n],
+        )
+        .unwrap();
+
+        let mut out_bytes = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut out_bytes, dc).unwrap();
+        for (i, chunk) in out_bytes.chunks_exact(4).enumerate() {
+            let got = f32::from_le_bytes(chunk.try_into().unwrap());
+            let exp = ha2[i] + hb2[i];
+            assert!((got - exp).abs() < 1e-5, "idx {i}: got {got}, expected {exp}");
+        }
+        assert_eq!(ctx.tier_stats().hot_promotions, 1);
+        assert_eq!(ctx.tier_stats().total_launches, 3);
+
+        ctx.free(da).unwrap();
+        ctx.free(db).unwrap();
+        ctx.free(dc).unwrap();
     }
 
     #[test]
@@ -338,6 +478,557 @@ mod tests {
         ctx.free(d_out_unfused).unwrap();
         ctx.free(d_out_fused).unwrap();
         ctx.unload_module(mod_vadd).unwrap();
+        ctx.unload_module(mod_relu).unwrap();
+    }
+
+    #[test]
+    fn graph_replay_synchronizes_pending_aql_before_host_copies_and_memset() {
+        use amda_hal::{
+            decode_aql_header, AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::Mutex;
+
+        /// Wrapper backend that defers `KernelDispatch` AQL packets until a `BarrierAnd` packet
+        /// (from `stream.synchronize`) flushes the queue, modeling `/dev/kfd`'s asynchronous CP ring.
+        struct DeferredQueueBackend {
+            inner: Arc<MockBackend>,
+            deferred: Mutex<Vec<(QueueId, [u8; 64])>>,
+        }
+
+        impl DeviceBackend for DeferredQueueBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(device, size, align)
+            }
+            fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {
+                self.inner.free_vram(device, ptr)
+            }
+            fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(device, dst, src)
+            }
+            fn copy_dtoh(&self, device: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(device, dst, src)
+            }
+            fn copy_dtod(&self, device: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(device, dst, src, len)
+            }
+            fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(device, ring_size)
+            }
+            fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(queue)
+            }
+            fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(initial_value)
+            }
+            fn destroy_signal(&self, signal: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(signal)
+            }
+            fn signal_store(&self, signal: SignalId, value: i64) -> Result<(), HalError> {
+                self.inner.signal_store(signal, value)
+            }
+            fn signal_load(&self, signal: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(signal)
+            }
+            fn signal_wait(&self, signal: SignalId, expected: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(signal, expected)
+            }
+            fn load_code_object(&self, device: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.inner.load_code_object(device, hsaco)
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(
+                &self,
+                obj: CodeObjectId,
+                name: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
+                let (pkt_type, _, _, _) =
+                    decode_aql_header(u16::from_le_bytes([packet[0], packet[1]]));
+                if pkt_type == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = amda_hal::KernelDispatchPacket::from_bytes(packet);
+                    if pkt.completion_signal == 0 {
+                        // Graph AQL packets have completion_signal == 0: hold in flight until barrier!
+                        self.deferred
+                            .lock()
+                            .expect("deferred lock")
+                            .push((queue, *packet));
+                        return Ok(());
+                    }
+                }
+                let pending: Vec<(QueueId, [u8; 64])> = std::mem::take(
+                    &mut *self.deferred.lock().expect("deferred lock"),
+                );
+                for (q, p) in pending {
+                    self.inner.submit_aql_packet(q, &p)?;
+                }
+                self.inner.submit_aql_packet(queue, packet)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100));
+        let deferred = Arc::new(DeferredQueueBackend {
+            inner: Arc::clone(&mock),
+            deferred: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(deferred as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+        let mod_relu = ctx.load_module(RELU_SCALE_PTX.as_bytes()).unwrap();
+        let fn_relu = mod_relu.get_function("relu_scale").unwrap();
+
+        let n = 64u32;
+        let bytes = (n as usize) * 4;
+        let d_a = ctx.alloc(bytes).unwrap();
+        let d_b = ctx.alloc(bytes).unwrap();
+        let d_mid1 = ctx.alloc(bytes).unwrap();
+        let d_mid2 = ctx.alloc(bytes).unwrap();
+        let d_out = ctx.alloc(bytes).unwrap();
+
+        let hb: Vec<f32> = (0..n).map(|i| (i as f32) + 2.5).collect();
+        let hb_bytes: Vec<u8> = hb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // Pre-poison d_a with non-zero bytes so MemsetD8(0) -> Kernel must clear d_a first.
+        ctx.copy_htod(d_a, &vec![0xFFu8; bytes]).unwrap();
+
+        let scale = 2.0f32;
+        let arg_a = d_a.to_le_bytes();
+        let arg_b = d_b.to_le_bytes();
+        let arg_mid1 = d_mid1.to_le_bytes();
+        let arg_mid2 = d_mid2.to_le_bytes();
+        let arg_out = d_out.to_le_bytes();
+        let arg_scale = scale.to_le_bytes();
+        let arg_n = n.to_le_bytes();
+
+        let ka_vadd =
+            pack_kernargs(&fn_vadd.metadata, &[&arg_a, &arg_b, &arg_mid1, &arg_n]).unwrap();
+        let ka_relu =
+            pack_kernargs(&fn_relu.metadata, &[&arg_mid2, &arg_out, &arg_scale, &arg_n]).unwrap();
+
+        let mut host_readback = vec![0u8; bytes];
+
+        // Graph: MemsetD8(d_a = 0) -> MemcpyHtoD(d_b = hb) -> Kernel(vadd -> d_mid1)
+        //        -> MemcpyDtoD(d_mid2 <- d_mid1) -> Kernel(relu -> d_out) -> MemcpyDtoH(host <- d_out)
+        let mut graph = ExecutionGraph::new();
+        let s0 = graph.add_memset_d8_node(d_a, 0, bytes, &[]).unwrap();
+        let s1 = graph.add_memcpy_htod_node(d_b, hb_bytes, &[s0]).unwrap();
+        let s2 = graph
+            .add_kernel_node(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_vadd, &[s1])
+            .unwrap();
+        let s3 = graph
+            .add_memcpy_dtod_node(d_mid2, d_mid1, bytes, &[s2])
+            .unwrap();
+        let s4 = graph
+            .add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_relu, &[s3])
+            .unwrap();
+        graph
+            .add_memcpy_dtoh_node(host_readback.as_mut_ptr() as usize, d_out, bytes, &[s4])
+            .unwrap();
+
+        let exec = ctx.instantiate_graph(&graph).unwrap();
+        let barriers_before = mock.stats().barriers_processed;
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        // At least 2 barriers synchronized in-flight kernels before MemcpyDtoD and MemcpyDtoH (+ final sync).
+        assert!(mock.stats().barriers_processed - barriers_before >= 2);
+
+        for (i, chunk) in host_readback.chunks_exact(4).enumerate() {
+            let got = f32::from_le_bytes(chunk.try_into().unwrap());
+            let exp = (0.0f32 + hb[i]).max(0.0) * scale;
+            assert!((got - exp).abs() < 1e-5, "idx {i}: got {got}, expected {exp}");
+        }
+
+        ctx.free(d_a).unwrap();
+        ctx.free(d_b).unwrap();
+        ctx.free(d_mid1).unwrap();
+        ctx.free(d_mid2).unwrap();
+        ctx.free(d_out).unwrap();
+        ctx.unload_module(mod_vadd).unwrap();
+        ctx.unload_module(mod_relu).unwrap();
+    }
+
+    #[test]
+    fn event_elapsed_prefers_hardware_signal_timestamps_and_checks_readiness() {
+        use amda_hal::{
+            CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct TimestampMockBackend {
+            inner: MockBackend,
+            timestamps: Mutex<HashMap<SignalId, (u64, u64)>>,
+        }
+
+        impl DeviceBackend for TimestampMockBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(init)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn signal_timestamps_ns(&self, s: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+                Ok(self.timestamps.lock().unwrap().get(&s).copied())
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.inner.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.inner.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                self.inner.submit_aql_packet(q, p)
+            }
+        }
+
+        let ts_backend = Arc::new(TimestampMockBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx1100),
+            timestamps: Mutex::new(HashMap::new()),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&ts_backend) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let ev_start = ctx.create_event(0).unwrap();
+        let ev_end = ctx.create_event(0).unwrap();
+        assert_eq!(ev_start.current_signal_id(), None);
+        ctx.record_event(&ev_start, None).unwrap();
+        ctx.record_event(&ev_end, None).unwrap();
+
+        let start_sig = ev_start.current_signal_id().unwrap();
+        let end_sig = ev_end.current_signal_id().unwrap();
+
+        // Simulate in-flight end event -> must return NotReady
+        ts_backend.signal_store(end_sig, 1).unwrap();
+        assert_eq!(
+            ctx.event_elapsed_ms(&ev_start, &ev_end),
+            Err(RuntimeError::NotReady)
+        );
+
+        // Mark completed and inject exact hardware timestamps including end_t0 == 0 and signed delta
+        ts_backend.signal_store(end_sig, 0).unwrap();
+        ts_backend
+            .timestamps
+            .lock()
+            .unwrap()
+            .insert(start_sig, (0, 0));
+        ts_backend
+            .timestamps
+            .lock()
+            .unwrap()
+            .insert(end_sig, (5_000_000, 12_500_000));
+
+        let ms = ctx.event_elapsed_ms(&ev_start, &ev_end).unwrap();
+        assert!((ms - 12.5).abs() < 1e-4, "expected 12.5 ms, got {ms}");
+        let rev_ms = ctx.event_elapsed_ms(&ev_end, &ev_start).unwrap();
+        assert!((rev_ms + 12.5).abs() < 1e-4, "expected -12.5 ms, got {rev_ms}");
+
+        // Re-recording an in-flight event retires old_sig and allocates a fresh signal
+        ts_backend.signal_store(end_sig, 1).unwrap();
+        ctx.record_event(&ev_end, None).unwrap();
+        let new_end_sig = ev_end.current_signal_id().unwrap();
+        assert_ne!(new_end_sig, end_sig);
+        assert_eq!(ts_backend.signal_load(end_sig).unwrap(), 1);
+        ts_backend.signal_store(end_sig, 0).unwrap();
+
+        let ev_notime = ctx.create_event(CU_EVENT_DISABLE_TIMING).unwrap();
+        ctx.record_event(&ev_notime, None).unwrap();
+        assert!(matches!(
+            ctx.event_elapsed_ms(&ev_start, &ev_notime),
+            Err(RuntimeError::InvalidHandle(_))
+        ));
+        ctx.destroy_event(ev_notime).unwrap();
+
+        ctx.destroy_event(ev_start).unwrap();
+        ctx.destroy_event(ev_end).unwrap();
+    }
+
+    #[test]
+    fn dirty_queues_stay_async_across_launches_and_flush_on_host_ops_and_fusion_guards() {
+        use amda_hal::{
+            decode_aql_header, AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct CountingDeferredBackend {
+            inner: Arc<MockBackend>,
+            deferred: Mutex<Vec<(QueueId, [u8; 64])>>,
+            signals_created: AtomicUsize,
+            fail_next_wait: Mutex<bool>,
+        }
+
+        impl DeviceBackend for CountingDeferredBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> {
+                self.signals_created.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_signal(init)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                let mut fail = self.fail_next_wait.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(HalError::ExecutionError("simulated wait timeout".to_owned()));
+                }
+                drop(fail);
+                self.inner.signal_wait(s, exp)
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.inner.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.inner.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
+                let (pkt_type, _, _, _) =
+                    decode_aql_header(u16::from_le_bytes([packet[0], packet[1]]));
+                if pkt_type == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = amda_hal::KernelDispatchPacket::from_bytes(packet);
+                    if pkt.completion_signal == 0 {
+                        self.deferred.lock().unwrap().push((queue, *packet));
+                        return Ok(());
+                    }
+                }
+                let pending: Vec<(QueueId, [u8; 64])> =
+                    std::mem::take(&mut *self.deferred.lock().unwrap());
+                for (q, p) in pending {
+                    self.inner.submit_aql_packet(q, &p)?;
+                }
+                self.inner.submit_aql_packet(queue, packet)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100));
+        let backend = Arc::new(CountingDeferredBackend {
+            inner: Arc::clone(&mock),
+            deferred: Mutex::new(Vec::new()),
+            signals_created: AtomicUsize::new(0),
+            fail_next_wait: Mutex::new(false),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&backend) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_promote_threshold(2);
+
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+        let mod_relu = ctx.load_module(RELU_SCALE_PTX.as_bytes()).unwrap();
+        let fn_relu = mod_relu.get_function("relu_scale").unwrap();
+
+        let n = 64u32;
+        let bytes = (n as usize) * 4;
+        let d_a = ctx.alloc(bytes).unwrap();
+        let d_b = ctx.alloc(bytes).unwrap();
+        let d_tmp = ctx.alloc(bytes).unwrap();
+        let d_out = ctx.alloc(bytes).unwrap();
+
+        let ha: Vec<f32> = (0..n).map(|i| i as f32 + 1.0).collect();
+        let hb: Vec<f32> = (0..n).map(|i| i as f32 * 2.0).collect();
+        ctx.copy_htod(
+            d_a,
+            &ha.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ctx.copy_htod(
+            d_b,
+            &hb.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let arg_a = d_a.to_le_bytes();
+        let arg_b = d_b.to_le_bytes();
+        let arg_tmp = d_tmp.to_le_bytes();
+        let arg_out = d_out.to_le_bytes();
+        let scale = 1.5f32;
+        let arg_scale = scale.to_le_bytes();
+        let arg_n = n.to_le_bytes();
+
+        // Signal pooling across repeated launches + Tier 1 promotion
+        ctx.launch_kernel(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, None, &[&arg_a, &arg_b, &arg_tmp, &arg_n])
+            .unwrap();
+        let sigs_after_first = backend.signals_created.load(Ordering::Relaxed);
+        ctx.launch_kernel(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, None, &[&arg_a, &arg_b, &arg_tmp, &arg_n])
+            .unwrap();
+        assert_eq!(backend.signals_created.load(Ordering::Relaxed), sigs_after_first);
+        assert_eq!(ctx.pooled_signal_count(), 1);
+        assert_eq!(
+            ctx.active_kernel_tier(&fn_vadd),
+            amda_compiler::CompileTier::Tier1Optimizing
+        );
+
+        // Quarantining signal & kernarg_ptr on signal_wait error
+        let active_before_err = ctx.memory_stats().active_allocations;
+        *backend.fail_next_wait.lock().unwrap() = true;
+        assert!(ctx
+            .launch_kernel(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, None, &[&arg_a, &arg_b, &arg_tmp, &arg_n])
+            .is_err());
+        assert_eq!(ctx.pooled_signal_count(), 0);
+        assert_eq!(ctx.memory_stats().active_allocations, active_before_err + 1);
+
+        // Graph fusion guard: interior slice `d_tmp + 16` in MemcpyDtoH must block fusion AND not bump TierStats!
+        let stats_before_graph = ctx.tier_stats();
+        let ka_prod = pack_kernargs(&fn_vadd.metadata, &[&arg_a, &arg_b, &arg_tmp, &arg_n]).unwrap();
+        let ka_cons = pack_kernargs(&fn_relu.metadata, &[&arg_tmp, &arg_out, &arg_scale, &arg_n]).unwrap();
+        let mut slice_readback = [0u8; 16];
+        let mut g_interior = ExecutionGraph::new();
+        let n0 = g_interior
+            .add_kernel_node(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_prod.clone(), &[])
+            .unwrap();
+        let n1 = g_interior
+            .add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_cons.clone(), &[n0])
+            .unwrap();
+        g_interior
+            .add_memcpy_dtoh_node(slice_readback.as_mut_ptr() as usize, d_tmp + 16, 16, &[n1])
+            .unwrap();
+        let exec_interior = ctx.instantiate_graph_with_fusion(&g_interior, true).unwrap();
+        assert_eq!(exec_interior.fused_pairs(), 0);
+        assert_eq!(ctx.tier_stats(), stats_before_graph);
+
+        // Conflicting incoming edge `(0, 2)` on pair `(1, 2)` must also block fusion
+        let mut g_edge = ExecutionGraph::new();
+        let e0 = g_edge.add_barrier_node(&[]).unwrap();
+        let e1 = g_edge
+            .add_kernel_node(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_prod, &[e0])
+            .unwrap();
+        g_edge
+            .add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_cons, &[e0, e1])
+            .unwrap();
+        let exec_edge = ctx.instantiate_graph_with_fusion(&g_edge, true).unwrap();
+        assert_eq!(exec_edge.fused_pairs(), 0);
+
+        // Pure-GPU graph using promoted fn_vadd stays async across back-to-back launches, then flushes before copy_dtoh!
+        mock.unload_code_object(mod_vadd.code_object).unwrap();
+        let mut g_async = ExecutionGraph::new();
+        let raw_args = vec![
+            arg_a.to_vec(),
+            arg_b.to_vec(),
+            arg_out.to_vec(),
+            arg_n.to_vec(),
+        ];
+        let ka_out = pack_kernargs(&fn_vadd.metadata, &[&arg_a, &arg_b, &arg_out, &arg_n]).unwrap();
+        g_async
+            .add_kernel_node_with_args(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_out, raw_args, &[])
+            .unwrap();
+        let exec_async = ctx.instantiate_graph_with_fusion(&g_async, false).unwrap();
+
+        let barriers_before = mock.stats().barriers_processed;
+        ctx.launch_graph(&exec_async, None).unwrap();
+        ctx.launch_graph(&exec_async, None).unwrap();
+        assert_eq!(ctx.dirty_queue_count(), 1);
+        // Zero barriers emitted during back-to-back async launches!
+        assert_eq!(mock.stats().barriers_processed, barriers_before);
+        assert_eq!(backend.deferred.lock().unwrap().len(), 2);
+
+        // Host copy_dtoh automatically flushes dirty_queues before reading d_out!
+        let mut host_out = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut host_out, d_out).unwrap();
+        assert_eq!(ctx.dirty_queue_count(), 0);
+        assert_eq!(backend.deferred.lock().unwrap().len(), 0);
+        for (i, chunk) in host_out.chunks_exact(4).enumerate() {
+            let got = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!((got - (ha[i] + hb[i])).abs() < 1e-5);
+        }
+
+        // VMM safety checks on Context::free and huge vmm_address_reserve
+        let va = ctx.vmm_address_reserve(VMM_GRANULARITY, 0).unwrap();
+        assert!(matches!(ctx.free(va), Err(RuntimeError::InvalidArgument(_))));
+        let too_huge = (ctx.device_info().vram_bytes as usize) + VMM_GRANULARITY;
+        assert!(matches!(
+            ctx.vmm_address_reserve(too_huge, 0),
+            Err(RuntimeError::Hal(HalError::OutOfMemory(_)))
+        ));
+        ctx.vmm_address_free(va, VMM_GRANULARITY).unwrap();
+
+        ctx.free(d_a).unwrap();
+        ctx.free(d_b).unwrap();
+        ctx.free(d_tmp).unwrap();
+        ctx.free(d_out).unwrap();
         ctx.unload_module(mod_relu).unwrap();
     }
 }

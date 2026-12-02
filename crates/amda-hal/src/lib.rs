@@ -16,11 +16,16 @@ pub use backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
 pub use device::{DeviceInfo, HardwareFeatures};
 pub use error::HalError;
 pub use kfd::{
-    aql_ring_has_space, compute_kfd_queue_buffer_sizes, decode_gfx_target_version,
-    device_info_from_kfd, parse_kfd_mem_bank_properties, parse_kfd_topology_properties,
-    patch_kernel_descriptor_entry_offset, resolve_kernel_text_entry_offset,
-    select_kfd_alloc_flags, try_open_kfd_backend, HsaSignalStruct, KfdGpuVaAllocator,
-    KfdNodeProps, KfdQueueBufferSizes,
+    aql_ring_has_space, compute_hsaco_load_layout, compute_kfd_ioc_alloc_size,
+    compute_kfd_queue_buffer_sizes, decode_gfx_target_version, device_info_from_kfd,
+    parse_kfd_mem_bank_properties, parse_kfd_topology_properties,
+    patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
+    resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
+    HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoctlCreateEventArgs,
+    KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
+    AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_OFFSET,
+    AMD_QUEUE_READ_DISPATCH_ID_OFFSET, AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
+    KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL, KFD_SIGNAL_EVENT_LIMIT,
 };
 pub use mock::{MockBackend, MockStats};
 
@@ -339,5 +344,243 @@ size_in_bytes 65536
             resolve_kernel_text_entry_offset(0x3000, 0x1000, 0x2000, 64, 0x0900),
             0x0900
         );
+    }
+
+    #[test]
+    fn kfd_event_data_uapi_layout_and_mock_signal_timestamps() {
+        // Verify Linux `uapi/linux/kfd_ioctl.h` `struct kfd_event_data` ABI layout
+        assert_eq!(core::mem::size_of::<KfdEventData>(), 48);
+        assert_eq!(core::mem::align_of::<KfdEventData>(), 8);
+        assert_eq!(core::mem::offset_of!(KfdEventData, payload), 0);
+        assert_eq!(core::mem::offset_of!(KfdEventData, kfd_event_data_ext), 32);
+        assert_eq!(core::mem::offset_of!(KfdEventData, event_id), 40);
+        assert_eq!(core::mem::offset_of!(KfdEventData, pad), 44);
+        assert_eq!(KFD_IOC_EVENT_SIGNAL, 0);
+        assert_eq!(KFD_SIGNAL_EVENT_LIMIT, 4096);
+
+        // Verify MockBackend::signal_timestamps_ns across KernelDispatch and BarrierAnd packets
+        let backend = MockBackend::with_isa(IsaTarget::Gfx1100);
+        assert!(matches!(
+            backend.signal_timestamps_ns(SignalId(999_999)),
+            Err(HalError::InvalidHandle("signal"))
+        ));
+
+        let ptx = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry write_one(.param .u64 out_ptr) {
+                .reg .b32 %r<2>;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd1, [out_ptr];
+                cvta.to.global.u64 %rd2, %rd1;
+                mov.u32 %r1, 42;
+                st.global.u32 [%rd2], %r1;
+                ret;
+            }
+        "#;
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler.compile_ptx(ptx, IsaTarget::Gfx1100).unwrap();
+        let obj = backend.load_code_object(0, &art.hsaco).unwrap();
+        let (khandle, kmeta) = backend.get_kernel(obj, "write_one").unwrap();
+
+        let out_ptr = backend.alloc_vram(0, 16, 256).unwrap();
+        let kernarg_ptr = backend
+            .alloc_vram(0, kmeta.kernarg_segment_size as usize, 64)
+            .unwrap();
+        backend
+            .copy_htod(0, kernarg_ptr, &out_ptr.to_le_bytes())
+            .unwrap();
+
+        let queue = backend.create_queue(0, 16).unwrap();
+        let dispatch_sig = backend.create_signal(1).unwrap();
+        let barrier_sig = backend.create_signal(1).unwrap();
+
+        // Newly created signals have no timestamps yet.
+        assert_eq!(backend.signal_timestamps_ns(dispatch_sig).unwrap(), None);
+        assert_eq!(backend.signal_timestamps_ns(barrier_sig).unwrap(), None);
+
+        let dispatch_pkt = KernelDispatchPacket {
+            header: encode_aql_header(
+                AqlPacketType::KernelDispatch,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            setup: 1,
+            workgroup_size_x: 1,
+            workgroup_size_y: 1,
+            workgroup_size_z: 1,
+            reserved0: 0,
+            grid_size_x: 1,
+            grid_size_y: 1,
+            grid_size_z: 1,
+            private_segment_size: 0,
+            group_segment_size: kmeta.group_segment_fixed_size,
+            kernel_object: khandle.0,
+            kernarg_address: kernarg_ptr,
+            reserved2: 0,
+            completion_signal: dispatch_sig.0,
+        };
+        backend
+            .submit_aql_packet(queue, &dispatch_pkt.to_bytes())
+            .unwrap();
+        backend.signal_wait(dispatch_sig, 0).unwrap();
+
+        let (d_start, d_end) = backend
+            .signal_timestamps_ns(dispatch_sig)
+            .unwrap()
+            .expect("dispatch signal timestamps must be recorded");
+        assert!(d_end >= d_start);
+
+        let barrier_pkt = BarrierAndPacket {
+            header: encode_aql_header(
+                AqlPacketType::BarrierAnd,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            reserved0: 0,
+            reserved1: 0,
+            dep_signal: [dispatch_sig.0, 0, 0, 0, 0],
+            reserved2: 0,
+            completion_signal: barrier_sig.0,
+        };
+        backend
+            .submit_aql_packet(queue, &barrier_pkt.to_bytes())
+            .unwrap();
+        backend.signal_wait(barrier_sig, 0).unwrap();
+
+        let (b_start, b_end) = backend
+            .signal_timestamps_ns(barrier_sig)
+            .unwrap()
+            .expect("barrier signal timestamps must be recorded");
+        assert!(b_end >= b_start);
+        assert!(b_start >= d_end);
+
+        // Resetting a signal to pending clears prior completion timestamps.
+        backend.signal_store(dispatch_sig, 1).unwrap();
+        assert_eq!(backend.signal_timestamps_ns(dispatch_sig).unwrap(), None);
+    }
+
+    #[test]
+    fn kfd_uapi_create_event_offsets_aql_alloc_size_and_hsaco_vaddr_layout() {
+        use amda_elf::{ElfSection, HsacoImage, KernelMetadata};
+
+        // 1. `compute_kfd_ioc_alloc_size`: `AQL_QUEUE_MEM` passes `2 * map_len` (`va_reserve_len`)
+        //    so Linux `amdgpu_amdkfd_gpuvm.c` (`size >>= 1`) allocates the full `map_len` physical BO.
+        let base_flags = select_kfd_alloc_flags(false, false, true);
+        assert_eq!(compute_kfd_ioc_alloc_size(4096, 8192, base_flags), 4096);
+        let aql_flags = base_flags | kfd::KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM;
+        assert_eq!(compute_kfd_ioc_alloc_size(4096, 8192, aql_flags), 8192);
+        assert_eq!(KFD_DOORBELL_PROCESS_SLICE, 8192);
+        assert_eq!(AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET, 64);
+        assert_eq!(AMD_QUEUE_READ_DISPATCH_ID_OFFSET, 128);
+        assert_eq!(AMD_QUEUE_PROPERTIES_OFFSET, 180);
+        assert_eq!(AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, 1 << 1);
+
+        // 2. `KfdIoctlCreateEventArgs` exact `include/uapi/linux/kfd_ioctl.h` field offsets
+        assert_eq!(core::mem::size_of::<KfdIoctlCreateEventArgs>(), 32);
+        assert_eq!(core::mem::align_of::<KfdIoctlCreateEventArgs>(), 8);
+        assert_eq!(
+            core::mem::offset_of!(KfdIoctlCreateEventArgs, event_page_offset),
+            0
+        );
+        assert_eq!(
+            core::mem::offset_of!(KfdIoctlCreateEventArgs, event_trigger_data),
+            8
+        );
+        assert_eq!(
+            core::mem::offset_of!(KfdIoctlCreateEventArgs, event_type),
+            12
+        );
+        assert_eq!(
+            core::mem::offset_of!(KfdIoctlCreateEventArgs, auto_reset),
+            16
+        );
+        assert_eq!(core::mem::offset_of!(KfdIoctlCreateEventArgs, node_id), 20);
+        assert_eq!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_id), 24);
+        assert_eq!(
+            core::mem::offset_of!(KfdIoctlCreateEventArgs, event_slot_index),
+            28
+        );
+
+        // 3. HSACO `.rodata` / `.text` virtual-address layout preservation
+        let kmeta = KernelMetadata {
+            name: "fused_k".to_owned(),
+            symbol: "fused_k.kd".to_owned(),
+            kernarg_segment_size: 16,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: Vec::new(),
+        };
+        let lld_image = HsacoImage {
+            isa: IsaTarget::Gfx942,
+            kernels: vec![kmeta.clone()],
+            kernel_descriptors: Vec::new(),
+            amda_ir_payload: None,
+            sections: vec![
+                ElfSection {
+                    name: ".rodata".to_owned(),
+                    sh_type: 1,
+                    sh_flags: 0x2,
+                    addr: 0x1E80,
+                    offset: 0x1E80,
+                    data: vec![0xAA; 128],
+                },
+                ElfSection {
+                    name: ".text".to_owned(),
+                    sh_type: 1,
+                    sh_flags: 0x6,
+                    addr: 0x3000,
+                    offset: 0x3000,
+                    data: vec![0xBF; 512],
+                },
+            ],
+        };
+        let layout = compute_hsaco_load_layout(&lld_image).expect("lld layout");
+        assert!(layout.preserve_vaddr);
+        assert_eq!(layout.vaddr_base, 0x1000);
+        assert_eq!(layout.rodata_alloc_offset, 0x0E80);
+        assert_eq!(layout.rodata_capacity, 128);
+        assert_eq!(layout.text_alloc_offset, 0x2000);
+        assert_eq!(
+            (layout.text_alloc_offset as i64) - (layout.rodata_alloc_offset as i64),
+            0x3000i64 - 0x1E80i64
+        );
+        assert_eq!(layout.total_size, 0x2000 + 512);
+
+        // Unlinked / zero-`sh_addr` fallback packs `.rodata` (256B aligned) followed by `.text`
+        let unlinked_image = HsacoImage {
+            isa: IsaTarget::Gfx1100,
+            kernels: vec![kmeta],
+            kernel_descriptors: Vec::new(),
+            amda_ir_payload: None,
+            sections: vec![
+                ElfSection {
+                    name: ".rodata".to_owned(),
+                    sh_type: 1,
+                    sh_flags: 0x2,
+                    addr: 0,
+                    offset: 64,
+                    data: vec![0u8; 64],
+                },
+                ElfSection {
+                    name: ".text".to_owned(),
+                    sh_type: 1,
+                    sh_flags: 0x6,
+                    addr: 0,
+                    offset: 128,
+                    data: vec![0xBF; 64],
+                },
+            ],
+        };
+        let fb_layout = compute_hsaco_load_layout(&unlinked_image).expect("fallback layout");
+        assert!(!fb_layout.preserve_vaddr);
+        assert_eq!(fb_layout.rodata_alloc_offset, 0);
+        assert_eq!(fb_layout.text_alloc_offset, 256);
+        assert_eq!(fb_layout.total_size, 256 + 64);
     }
 }

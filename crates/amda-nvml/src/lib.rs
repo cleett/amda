@@ -3,10 +3,12 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 use amda_elf::IsaTarget;
-use amda_hal::DeviceInfo;
+use amda_hal::{parse_kfd_topology_properties, DeviceInfo};
 use amda_runtime::Runtime;
 use core::ffi::{c_char, c_uint, c_ulonglong, c_void};
+use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub type NvmlDeviceT = *mut c_void;
@@ -142,47 +144,327 @@ fn amd_pci_device_id(isa: IsaTarget) -> c_uint {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn probe_linux_drm_telemetry(dev_idx: usize) -> (Option<u64>, Option<c_uint>, Option<c_uint>) {
-    use std::fs;
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
-        return (None, None, None);
+/// Parsed PCI `domain:bus:device.function` address extracted from Linux `PCI_SLOT_NAME`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPciBdf {
+    pub domain: u32,
+    pub bus: u32,
+    pub device: u32,
+    pub function: u32,
+    pub bus_id: String,
+    pub bus_id_legacy: String,
+}
+
+/// Parses a PCI BDF (`domain:bus:device.function`, e.g. `"0000:c1:00.0"`) or a Linux `uevent`
+/// payload containing a `PCI_SLOT_NAME=...` line into structured NVML fields.
+pub fn parse_pci_slot_name(input: &str) -> Option<ParsedPciBdf> {
+    let raw = if input.contains("PCI_SLOT_NAME=") || input.contains('\n') {
+        input.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("PCI_SLOT_NAME=")
+                .map(str::trim)
+        })?
+    } else {
+        input.trim().strip_prefix("PCI_SLOT_NAME=").unwrap_or(input.trim())
     };
-    let mut cards: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| {
-            name.starts_with("card") && name[4..].chars().all(|c| c.is_ascii_digit())
-        })
-        .collect();
-    cards.sort();
-    let Some(card) = cards.get(dev_idx) else {
-        return (None, None, None);
+
+    let mut colon_parts = raw.split(':');
+    let domain_str = colon_parts.next()?;
+    let bus_str = colon_parts.next()?;
+    let dev_fn_str = colon_parts.next()?;
+    if colon_parts.next().is_some() {
+        return None;
+    }
+
+    let (dev_str, fn_str) = dev_fn_str.split_once('.')?;
+    if domain_str.is_empty()
+        || domain_str.len() > 8
+        || !domain_str.chars().all(|c| c.is_ascii_hexdigit())
+        || bus_str.is_empty()
+        || bus_str.len() > 2
+        || !bus_str.chars().all(|c| c.is_ascii_hexdigit())
+        || dev_str.is_empty()
+        || dev_str.len() > 2
+        || !dev_str.chars().all(|c| c.is_ascii_hexdigit())
+        || fn_str.len() != 1
+        || !fn_str.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+
+    let domain = u32::from_str_radix(domain_str, 16).ok()?;
+    let bus = u32::from_str_radix(bus_str, 16).ok()?;
+    let device = u32::from_str_radix(dev_str, 16).ok()?;
+    let function = u32::from_str_radix(fn_str, 16).ok()?;
+    if bus > 0xFF || device > 0x1F || function > 0x7 {
+        return None;
+    }
+
+    let bus_id = if domain > 0xFFFF {
+        format!("{domain:08x}:{bus:02x}:{device:02x}.{function:x}")
+    } else {
+        format!("{domain:04x}:{bus:02x}:{device:02x}.{function:x}")
     };
-    let base = format!("/sys/class/drm/{card}/device");
-    let vram_used = fs::read_to_string(format!("{base}/mem_info_vram_used"))
+    let bus_id_legacy = format!("{:04x}:{bus:02x}:{device:02x}.{function:x}", domain & 0xFFFF);
+
+    Some(ParsedPciBdf {
+        domain,
+        bus,
+        device,
+        function,
+        bus_id,
+        bus_id_legacy,
+    })
+}
+
+/// Filters `/sys/class/drm` `(entry_name, vendor_sysfs_text)` pairs to AMD GPUs (`0x1002`),
+/// ignoring non-AMD BMC/iGPU cards (`card0` ASPEED/Matrox) and connector entries (`card1-DP-1`),
+/// and sorts `card<N>` **numerically** by `<N>` (`card2` before `card10`).
+pub fn filter_and_sort_drm_cards<S1: AsRef<str>, S2: AsRef<str>>(
+    entries: &[(S1, Option<S2>)],
+) -> Vec<String> {
+    let mut matched: Vec<(u32, String)> = Vec::new();
+    for (name_ref, vendor_opt) in entries {
+        let name = name_ref.as_ref().trim();
+        let Some(num_str) = name.strip_prefix("card") else {
+            continue;
+        };
+        if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(card_idx) = num_str.parse::<u32>() else {
+            continue;
+        };
+        let is_amd = vendor_opt
+            .as_ref()
+            .is_some_and(|v| v.as_ref().trim().eq_ignore_ascii_case("0x1002"));
+        if is_amd {
+            matched.push((card_idx, name.to_owned()));
+        }
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matched.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Extracts `drm_render_minor` numbers from `/sys/class/kfd/kfd/topology/nodes/<N>/properties`
+/// `(node_dir_name, properties_text)` pairs sorted **numerically** by `<N>`, skipping CPU-only
+/// nodes (`simd_count == 0` or `gfx_target_version == 0`) and unsupported GPU targets identically
+/// to `KfdBackend`.
+pub fn resolve_kfd_render_minors<S1: AsRef<str>, S2: AsRef<str>>(
+    nodes: &[(S1, S2)],
+) -> Vec<u32> {
+    let mut numbered: Vec<(u32, &str)> = Vec::new();
+    for (dir_name, props_text) in nodes {
+        let trimmed = dir_name.as_ref().trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(node_num) = trimmed.parse::<u32>() {
+            numbered.push((node_num, props_text.as_ref()));
+        }
+    }
+    numbered.sort_by_key(|&(n, _)| n);
+
+    let mut minors = Vec::new();
+    for (_, props_text) in numbered {
+        if let Some(props) = parse_kfd_topology_properties(props_text) {
+            if props.drm_render_minor > 0
+                && amda_hal::decode_gfx_target_version(props.gfx_target_version).ok().is_some()
+            {
+                minors.push(props.drm_render_minor);
+            }
+        }
+    }
+    minors
+}
+
+fn parse_sysfs_hex_u16(text: &str) -> Option<u16> {
+    let t = text.trim();
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if hex.is_empty() || hex.len() > 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn parse_sysfs_pci_id_pair(vendor_text: &str, device_text: &str) -> Option<c_uint> {
+    let vendor = u32::from(parse_sysfs_hex_u16(vendor_text)?);
+    let device = u32::from(parse_sysfs_hex_u16(device_text)?);
+    Some((device << 16) | vendor)
+}
+
+fn resolve_drm_device_dir_in(sysfs_root: &Path, dev_idx: usize) -> Option<PathBuf> {
+    // 1. Prefer KFD topology `/sys/class/kfd/kfd/topology/nodes/<N>/properties` -> `renderD{minor}/device`
+    let kfd_nodes_dir = sysfs_root.join("class/kfd/kfd/topology/nodes");
+    if let Ok(entries) = fs::read_dir(&kfd_nodes_dir) {
+        let mut raw_nodes: Vec<(String, String)> = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Ok(props_text) = fs::read_to_string(entry.path().join("properties")) {
+                raw_nodes.push((name, props_text));
+            }
+        }
+        let minors = resolve_kfd_render_minors(&raw_nodes);
+        if let Some(&minor) = minors.get(dev_idx) {
+            let render_dev = sysfs_root.join(format!("class/drm/renderD{minor}/device"));
+            if render_dev.exists() {
+                return Some(render_dev);
+            }
+        }
+    }
+
+    // 2. Fall back to `/sys/class/drm/card<N>` sorted numerically and filtered to AMD `0x1002`.
+    let drm_dir = sysfs_root.join("class/drm");
+    if let Ok(entries) = fs::read_dir(&drm_dir) {
+        let mut raw_cards: Vec<(String, Option<String>)> = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with("card") {
+                continue;
+            }
+            let vendor = fs::read_to_string(entry.path().join("device/vendor")).ok();
+            raw_cards.push((name, vendor));
+        }
+        let sorted_amd_cards = filter_and_sort_drm_cards(&raw_cards);
+        if let Some(card) = sorted_amd_cards.get(dev_idx) {
+            let card_dev = drm_dir.join(card).join("device");
+            if card_dev.exists() {
+                return Some(card_dev);
+            }
+        }
+    }
+
+    None
+}
+
+fn linux_sysfs_root() -> Option<&'static Path> {
+    if cfg!(target_os = "linux") {
+        Some(Path::new("/sys"))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrmTelemetry {
+    vram_used: Option<u64>,
+    gpu_busy: Option<c_uint>,
+    mem_busy: Option<c_uint>,
+    temp_c: Option<c_uint>,
+}
+
+fn probe_drm_telemetry_in(sysfs_root: &Path, dev_idx: usize) -> DrmTelemetry {
+    let Some(base) = resolve_drm_device_dir_in(sysfs_root, dev_idx) else {
+        return DrmTelemetry::default();
+    };
+    let vram_used_raw = fs::read_to_string(base.join("mem_info_vram_used"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let gpu_busy = fs::read_to_string(format!("{base}/gpu_busy_percent"))
+    let gtt_used_raw = fs::read_to_string(base.join("mem_info_gtt_used"))
         .ok()
-        .and_then(|s| s.trim().parse::<c_uint>().ok());
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let vram_used = vram_used_raw
+        .filter(|&v| v > 0)
+        .or(gtt_used_raw)
+        .or(vram_used_raw);
+    let gpu_busy = fs::read_to_string(base.join("gpu_busy_percent"))
+        .ok()
+        .and_then(|s| s.trim().parse::<c_uint>().ok())
+        .map(|v| v.min(100));
+    let mem_busy = fs::read_to_string(base.join("mem_busy_percent"))
+        .ok()
+        .and_then(|s| s.trim().parse::<c_uint>().ok())
+        .map(|v| v.min(100));
     let mut temp_c = None;
-    if let Ok(hwmons) = fs::read_dir(format!("{base}/hwmon")) {
-        for hw in hwmons.filter_map(Result::ok) {
-            if let Ok(raw) = fs::read_to_string(hw.path().join("temp1_input")) {
-                if let Ok(millic) = raw.trim().parse::<u32>() {
-                    temp_c = Some(millic / 1000);
+    if let Ok(hwmons) = fs::read_dir(base.join("hwmon")) {
+        let mut hw_paths: Vec<PathBuf> = hwmons.filter_map(Result::ok).map(|h| h.path()).collect();
+        hw_paths.sort();
+        for hw in hw_paths {
+            if let Ok(raw) = fs::read_to_string(hw.join("temp1_input")) {
+                if let Ok(millic) = raw.trim().parse::<i32>() {
+                    temp_c = Some((millic.max(0) as c_uint) / 1000);
                     break;
                 }
             }
         }
     }
-    (vram_used, gpu_busy, temp_c)
+    DrmTelemetry {
+        vram_used,
+        gpu_busy,
+        mem_busy,
+        temp_c,
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn probe_linux_drm_telemetry(_dev_idx: usize) -> (Option<u64>, Option<c_uint>, Option<c_uint>) {
-    (None, None, None)
+fn probe_linux_drm_telemetry(dev_idx: usize) -> DrmTelemetry {
+    let Some(root) = linux_sysfs_root() else {
+        return DrmTelemetry::default();
+    };
+    probe_drm_telemetry_in(root, dev_idx)
+}
+
+fn probe_pci_info_in(
+    sysfs_root: Option<&Path>,
+    dev_idx: usize,
+    fallback_isa: IsaTarget,
+) -> NvmlPciInfoT {
+    let fallback_bus = ((dev_idx + 1) & 0xFF) as c_uint;
+    let fallback_bdf = format!("0000:{fallback_bus:02x}:00.0");
+
+    let mut domain: c_uint = 0;
+    let mut bus: c_uint = fallback_bus;
+    let mut device_num: c_uint = 0;
+    let mut bus_id_str = fallback_bdf.clone();
+    let mut bus_id_legacy_str = fallback_bdf;
+    let mut pci_device_id = amd_pci_device_id(fallback_isa);
+    let mut pci_subsys_id: c_uint = 0x0B0C_1002;
+
+    if let Some(base) = sysfs_root.and_then(|root| resolve_drm_device_dir_in(root, dev_idx)) {
+        if let Ok(uevent) = fs::read_to_string(base.join("uevent")) {
+            if let Some(parsed) = parse_pci_slot_name(&uevent) {
+                domain = parsed.domain;
+                bus = parsed.bus;
+                device_num = parsed.device;
+                bus_id_str = parsed.bus_id;
+                bus_id_legacy_str = parsed.bus_id_legacy;
+            }
+        }
+        if let (Ok(ven), Ok(dev)) = (
+            fs::read_to_string(base.join("vendor")),
+            fs::read_to_string(base.join("device")),
+        ) {
+            if let Some(combined) = parse_sysfs_pci_id_pair(&ven, &dev) {
+                pci_device_id = combined;
+            }
+        }
+        if let (Ok(sven), Ok(sdev)) = (
+            fs::read_to_string(base.join("subsystem_vendor")),
+            fs::read_to_string(base.join("subsystem_device")),
+        ) {
+            if let Some(combined) = parse_sysfs_pci_id_pair(&sven, &sdev) {
+                pci_subsys_id = combined;
+            }
+        }
+    }
+
+    let mut out = NvmlPciInfoT {
+        domain,
+        bus,
+        device: device_num,
+        pciDeviceId: pci_device_id,
+        pciSubSystemId: pci_subsys_id,
+        ..NvmlPciInfoT::default()
+    };
+    write_fixed_cstr(&mut out.busId, &bus_id_str);
+    write_fixed_cstr(&mut out.busIdLegacy, &bus_id_legacy_str);
+    out
 }
 
 #[no_mangle]
@@ -308,7 +590,14 @@ pub extern "C" fn nvmlDeviceGetMemoryInfo(
         }
         let (idx, info) = get_runtime_and_device(device)?;
         let total = info.vram_bytes;
-        let used = probe_linux_drm_telemetry(idx).0.unwrap_or(0).min(total);
+        let used = if info.backend_name == "mock-virtual-gpu" {
+            0
+        } else {
+            probe_linux_drm_telemetry(idx)
+                .vram_used
+                .unwrap_or(0)
+                .min(total)
+        };
         let free = total.saturating_sub(used);
         unsafe {
             *memory = NvmlMemoryT { total, free, used };
@@ -340,8 +629,12 @@ pub extern "C" fn nvmlDeviceGetTemperature(
         if temp.is_null() || sensorType != NvmlTemperatureSensorsT::NVML_TEMPERATURE_GPU {
             return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
         }
-        let (idx, _) = get_runtime_and_device(device)?;
-        let reading = probe_linux_drm_telemetry(idx).2.unwrap_or(42);
+        let (idx, info) = get_runtime_and_device(device)?;
+        let reading = if info.backend_name == "mock-virtual-gpu" {
+            42
+        } else {
+            probe_linux_drm_telemetry(idx).temp_c.unwrap_or(42)
+        };
         unsafe {
             *temp = reading;
         }
@@ -358,10 +651,38 @@ pub extern "C" fn nvmlDeviceGetUtilizationRates(
         if utilization.is_null() {
             return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
         }
-        let (idx, _) = get_runtime_and_device(device)?;
-        let gpu = probe_linux_drm_telemetry(idx).1.unwrap_or(0);
+        let (idx, info) = get_runtime_and_device(device)?;
+        let (gpu, memory) = if info.backend_name == "mock-virtual-gpu" {
+            (0, 0)
+        } else {
+            let tel = probe_linux_drm_telemetry(idx);
+            (tel.gpu_busy.unwrap_or(0), tel.mem_busy.unwrap_or(0))
+        };
         unsafe {
-            *utilization = NvmlUtilizationT { gpu, memory: 0 };
+            *utilization = NvmlUtilizationT { gpu, memory };
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetPciInfo_v3(
+    device: NvmlDeviceT,
+    pci: *mut NvmlPciInfoT,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if pci.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let (idx, info) = get_runtime_and_device(device)?;
+        let sysfs = if info.backend_name == "mock-virtual-gpu" {
+            None
+        } else {
+            linux_sysfs_root()
+        };
+        let out = probe_pci_info_in(sysfs, idx, info.isa);
+        unsafe {
+            *pci = out;
         }
         Ok(())
     })
@@ -372,28 +693,7 @@ pub extern "C" fn nvmlDeviceGetPciInfo_v2(
     device: NvmlDeviceT,
     pci: *mut NvmlPciInfoT,
 ) -> NvmlReturnT {
-    nvml_try(|| {
-        if pci.is_null() {
-            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
-        }
-        let (idx, info) = get_runtime_and_device(device)?;
-        let bus = ((idx + 1) & 0xFF) as c_uint;
-        let bdf = format!("0000:{bus:02x}:00.0");
-        let mut out = NvmlPciInfoT {
-            domain: 0,
-            bus,
-            device: 0,
-            pciDeviceId: amd_pci_device_id(info.isa),
-            pciSubSystemId: 0x0B0C_1002,
-            ..NvmlPciInfoT::default()
-        };
-        write_fixed_cstr(&mut out.busId, &bdf);
-        write_fixed_cstr(&mut out.busIdLegacy, &bdf);
-        unsafe {
-            *pci = out;
-        }
-        Ok(())
-    })
+    nvmlDeviceGetPciInfo_v3(device, pci)
 }
 
 #[no_mangle]
@@ -478,7 +778,7 @@ mod tests {
             nvmlDeviceGetTemperature(dev, NvmlTemperatureSensorsT::NVML_TEMPERATURE_GPU, &mut temp),
             NvmlReturnT::NVML_SUCCESS
         );
-        assert!(temp > 0);
+        assert!(temp < 200);
 
         let mut util = NvmlUtilizationT { gpu: 99, memory: 99 };
         assert_eq!(nvmlDeviceGetUtilizationRates(dev, &mut util), NvmlReturnT::NVML_SUCCESS);
@@ -490,7 +790,15 @@ mod tests {
         let bus_id = unsafe { CStr::from_ptr(pci.busId.as_ptr()) }
             .to_str()
             .expect("utf8");
-        assert!(bus_id.starts_with("0000:"));
+        assert!(parse_pci_slot_name(bus_id).is_some());
+
+        let mut pci_v3 = NvmlPciInfoT::default();
+        assert_eq!(
+            nvmlDeviceGetPciInfo_v3(dev, &mut pci_v3),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(pci_v3.pciDeviceId, pci.pciDeviceId);
+        assert_eq!(pci_v3.busId, pci.busId);
 
         let ok_str = unsafe { CStr::from_ptr(nvmlErrorString(NvmlReturnT::NVML_SUCCESS)) }
             .to_str()
@@ -501,5 +809,214 @@ mod tests {
         // Second init still active
         assert_eq!(nvmlDeviceGetCount_v2(&mut cnt), NvmlReturnT::NVML_SUCCESS);
         assert_eq!(nvmlShutdown(), NvmlReturnT::NVML_SUCCESS);
+    }
+
+    #[test]
+    fn drm_card_filtering_and_numeric_sorting_skips_bmc() {
+        let entries = [
+            ("card10", Some("0x1002\n")),
+            ("card0", Some("0x1a03\n")), // ASPEED BMC
+            ("card2", Some("0x1002\n")),
+            ("card1", Some("0x102b\n")), // Matrox BMC
+            ("card3", Some("0x1002")),
+            ("card3-DP-1", Some("0x1002\n")), // DRM connector, not a card<N>
+            ("renderD128", Some("0x1002\n")),
+            ("card9", None),
+        ];
+        let sorted = filter_and_sort_drm_cards(&entries);
+        assert_eq!(sorted, vec!["card2", "card3", "card10"]);
+    }
+
+    #[test]
+    fn kfd_topology_render_minors_numeric_order_and_cpu_filter() {
+        let cpu0 = "cpu_cores_count 64\nsimd_count 0\ngfx_target_version 0\n";
+        let cpu1 = "cpu_cores_count 64\nsimd_count 0\ngfx_target_version 0\n";
+        // Unsupported Ryzen Raphael/Granite Ridge iGPU (`gfx1036` = `100306`) must be skipped
+        // identically to `KfdBackend` so `dev_idx 0` resolves to the supported dGPU (`renderD129`).
+        let ryzen_igpu_node_1 = "\
+gpu_id 12001
+simd_count 4
+simd_per_cu 2
+gfx_target_version 100306
+drm_render_minor 128
+";
+        let gpu_node_2 = "\
+gpu_id 50001
+simd_count 1216
+simd_per_cu 4
+gfx_target_version 90402
+drm_render_minor 129
+";
+        let gpu_node_10 = "\
+gpu_id 50009
+simd_count 1216
+simd_per_cu 4
+gfx_target_version 90402
+drm_render_minor 137
+";
+        // Provide out-of-order directory names ("10" before "2") to verify numeric sorting.
+        let nodes = [
+            ("10", gpu_node_10),
+            ("0", cpu0),
+            ("1", ryzen_igpu_node_1),
+            ("2", gpu_node_2),
+            ("3", cpu1),
+            ("non_numeric", gpu_node_2),
+        ];
+        let minors = resolve_kfd_render_minors(&nodes);
+        assert_eq!(minors, vec![129, 137]);
+    }
+
+    #[test]
+    fn pci_slot_name_hex_bdf_and_uevent_parsing() {
+        let bdf = parse_pci_slot_name("0000:c1:00.0").expect("valid hex BDF");
+        assert_eq!(bdf.domain, 0x0000);
+        assert_eq!(bdf.bus, 0xC1);
+        assert_eq!(bdf.device, 0x00);
+        assert_eq!(bdf.function, 0);
+        assert_eq!(bdf.bus_id, "0000:c1:00.0");
+        assert_eq!(bdf.bus_id_legacy, "0000:c1:00.0");
+
+        let uevent = "\
+DRIVER=amdgpu
+PCI_CLASS=38000
+PCI_ID=1002:74A1
+PCI_SUBSYS_ID=1002:0C34
+PCI_SLOT_NAME=0000:8a:1f.3
+MODALIAS=pci:v00001002d000074A1
+";
+        let from_uevent = parse_pci_slot_name(uevent).expect("uevent PCI_SLOT_NAME");
+        assert_eq!(from_uevent.domain, 0);
+        assert_eq!(from_uevent.bus, 0x8A);
+        assert_eq!(from_uevent.device, 0x1F);
+        assert_eq!(from_uevent.function, 3);
+        assert_eq!(from_uevent.bus_id, "0000:8a:1f.3");
+
+        let wide_domain = parse_pci_slot_name("00010000:04:00.0").expect("32-bit PCI domain");
+        assert_eq!(wide_domain.domain, 0x0001_0000);
+        assert_eq!(wide_domain.bus, 4);
+        assert_eq!(wide_domain.bus_id, "00010000:04:00.0");
+        assert_eq!(wide_domain.bus_id_legacy, "0000:04:00.0");
+
+        assert!(parse_pci_slot_name("").is_none());
+        assert!(parse_pci_slot_name("DRIVER=amdgpu\n").is_none());
+        assert!(parse_pci_slot_name("0000:zz:00.0").is_none());
+        assert!(parse_pci_slot_name("0000:c1:20.0").is_none()); // PCI slot device > 0x1F (5-bit max)
+        assert!(parse_pci_slot_name("0000:c1:00.9").is_none()); // function > 7
+        assert!(parse_pci_slot_name("0000:c1:00").is_none());
+    }
+
+    #[test]
+    fn synthetic_sysfs_kfd_render_minor_and_drm_fallback_end_to_end() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "amda_nvml_sysfs_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // Build KFD topology: node 0 (CPU), node 2 (renderD129), node 10 (renderD137)
+        let kfd_base = tmp_root.join("class/kfd/kfd/topology/nodes");
+        fs::create_dir_all(kfd_base.join("0")).unwrap();
+        fs::write(
+            kfd_base.join("0/properties"),
+            "simd_count 0\ngfx_target_version 0\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(kfd_base.join("2")).unwrap();
+        fs::write(
+            kfd_base.join("2/properties"),
+            "gpu_id 100\nsimd_count 1216\nsimd_per_cu 4\ngfx_target_version 90402\ndrm_render_minor 129\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(kfd_base.join("10")).unwrap();
+        fs::write(
+            kfd_base.join("10/properties"),
+            "gpu_id 101\nsimd_count 1216\nsimd_per_cu 4\ngfx_target_version 90402\ndrm_render_minor 137\n",
+        )
+        .unwrap();
+
+        // Populate renderD129/device and renderD137/device with real PCI uevent & telemetry
+        let r129 = tmp_root.join("class/drm/renderD129/device");
+        fs::create_dir_all(r129.join("hwmon/hwmon0")).unwrap();
+        fs::write(r129.join("vendor"), "0x1002\n").unwrap();
+        fs::write(r129.join("device"), "0x74a1\n").unwrap();
+        fs::write(r129.join("subsystem_vendor"), "0x1002\n").unwrap();
+        fs::write(r129.join("subsystem_device"), "0x0c34\n").unwrap();
+        fs::write(r129.join("uevent"), "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:c1:00.0\n").unwrap();
+        fs::write(r129.join("mem_info_vram_used"), "4294967296\n").unwrap();
+        fs::write(r129.join("gpu_busy_percent"), "73\n").unwrap();
+        fs::write(r129.join("mem_busy_percent"), "41\n").unwrap();
+        fs::write(r129.join("hwmon/hwmon0/temp1_input"), "58000\n").unwrap();
+
+        let r137 = tmp_root.join("class/drm/renderD137/device");
+        fs::create_dir_all(r137.join("hwmon/hwmon0")).unwrap();
+        fs::write(r137.join("vendor"), "0x1002\n").unwrap();
+        fs::write(r137.join("device"), "0x74a1\n").unwrap();
+        fs::write(r137.join("uevent"), "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:e3:00.0\n").unwrap();
+        fs::write(r137.join("mem_info_vram_used"), "0\n").unwrap();
+        fs::write(r137.join("mem_info_gtt_used"), "1073741824\n").unwrap();
+        fs::write(r137.join("hwmon/hwmon0/temp1_input"), "-2000\n").unwrap();
+
+        assert_eq!(
+            probe_drm_telemetry_in(&tmp_root, 0),
+            DrmTelemetry {
+                vram_used: Some(4_294_967_296),
+                gpu_busy: Some(73),
+                mem_busy: Some(41),
+                temp_c: Some(58),
+            }
+        );
+        assert_eq!(
+            probe_drm_telemetry_in(&tmp_root, 1),
+            DrmTelemetry {
+                vram_used: Some(1_073_741_824),
+                gpu_busy: None,
+                mem_busy: None,
+                temp_c: Some(0),
+            }
+        );
+        let pci0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx942);
+        assert_eq!(pci0.domain, 0);
+        assert_eq!(pci0.bus, 0xC1);
+        assert_eq!(pci0.device, 0);
+        assert_eq!(pci0.pciDeviceId, 0x74A1_1002);
+        assert_eq!(pci0.pciSubSystemId, 0x0C34_1002);
+        let bus0 = unsafe { CStr::from_ptr(pci0.busId.as_ptr()) }.to_str().unwrap();
+        assert_eq!(bus0, "0000:c1:00.0");
+
+        let pci1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx942);
+        assert_eq!(pci1.bus, 0xE3);
+        let bus1 = unsafe { CStr::from_ptr(pci1.busId.as_ptr()) }.to_str().unwrap();
+        assert_eq!(bus1, "0000:e3:00.0");
+
+        // Remove KFD tree and verify `/sys/class/drm/card<N>` fallback skips BMC `card0` and sorts `card2` before `card10`.
+        fs::remove_dir_all(tmp_root.join("class/kfd")).unwrap();
+        let c0 = tmp_root.join("class/drm/card0/device");
+        let c2 = tmp_root.join("class/drm/card2/device");
+        let c10 = tmp_root.join("class/drm/card10/device");
+        fs::create_dir_all(&c0).unwrap();
+        fs::create_dir_all(&c2).unwrap();
+        fs::create_dir_all(&c10).unwrap();
+        fs::write(c0.join("vendor"), "0x1a03\n").unwrap(); // BMC ignored
+        fs::write(c2.join("vendor"), "0x1002\n").unwrap();
+        fs::write(c2.join("device"), "0x744c\n").unwrap();
+        fs::write(c2.join("uevent"), "PCI_SLOT_NAME=0000:03:00.0\n").unwrap();
+        fs::write(c10.join("vendor"), "0x1002\n").unwrap();
+        fs::write(c10.join("device"), "0x744c\n").unwrap();
+        fs::write(c10.join("uevent"), "PCI_SLOT_NAME=0000:45:00.0\n").unwrap();
+
+        let fb0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx1100);
+        assert_eq!(fb0.bus, 0x03);
+        assert_eq!(fb0.pciDeviceId, 0x744C_1002);
+        let fb1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx1100);
+        assert_eq!(fb1.bus, 0x45);
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

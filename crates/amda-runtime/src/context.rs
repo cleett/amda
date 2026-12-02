@@ -1,20 +1,32 @@
 //! Core AMDA Runtime and Context managing devices, memory, modules, streams, and graphs.
 
 use crate::error::RuntimeError;
-use crate::graph::{ExecutableGraph, ExecutionGraph};
-use crate::memory::{MemoryPool, MemoryStats, VmmRegistry};
+use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap};
+use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{pack_kernargs, KernelFunction, LoadedModule};
-use crate::stream::{Event, Stream};
+use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
 use crate::trace::{format_hex_preview, trace_enabled, trace_log};
 use amda_compiler::{promote_threshold_from_env, CompileTier, Compiler, IrModule};
+use amda_elf::KernelMetadata;
 use amda_hal::{
-    encode_aql_header, try_open_kfd_backend, AqlPacketType, DeviceBackend, DeviceInfo,
-    FenceScope, KernelDispatchPacket, KernelHandle, MockBackend, QueueId,
+    encode_aql_header, try_open_kfd_backend, AqlPacketType, CodeObjectId, DeviceBackend,
+    DeviceInfo, FenceScope, HalError, KernelDispatchPacket, KernelHandle, MockBackend, QueueId,
+    SignalId,
 };
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+const CONTEXT_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct PromotedKernel {
+    handle: KernelHandle,
+    metadata: KernelMetadata,
+    code_object: CodeObjectId,
+}
 
 /// Cumulative tiered JIT compilation and hot-promotion counters for a [`Context`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,9 +103,13 @@ impl Runtime {
             backend: Arc::clone(&self.backend),
             compiler: Arc::clone(&self.compiler),
             memory: Arc::new(MemoryPool::new()),
-            vmm: Mutex::new(VmmRegistry::new()),
+            vmm: VmmRegistry::new(),
             default_queue,
+            dirty_queues: Arc::new(Mutex::new(HashSet::new())),
+            signal_pool: Arc::new(Mutex::new(Vec::new())),
+            retired_signals: Mutex::new(Vec::new()),
             kernel_tiers: Mutex::new(HashMap::new()),
+            promoted_kernels: Mutex::new(HashMap::new()),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
         }))
@@ -107,9 +123,13 @@ pub struct Context {
     backend: Arc<dyn DeviceBackend>,
     compiler: Arc<Compiler>,
     memory: Arc<MemoryPool>,
-    vmm: Mutex<VmmRegistry>,
+    vmm: VmmRegistry,
     default_queue: QueueId,
+    dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
+    signal_pool: Arc<Mutex<Vec<SignalId>>>,
+    retired_signals: Mutex<Vec<SignalId>>,
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
+    promoted_kernels: Mutex<HashMap<KernelHandle, PromotedKernel>>,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
 }
@@ -143,13 +163,76 @@ impl Context {
         }
     }
 
+    /// Synchronizes and clears any queues with in-flight async graph AQL dispatches.
+    pub fn flush_dirty_queues(&self) -> Result<(), RuntimeError> {
+        let pending: Vec<QueueId> = {
+            let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+            if dq.is_empty() {
+                return Ok(());
+            }
+            dq.drain().collect()
+        };
+        for (idx, qid) in pending.iter().copied().enumerate() {
+            if let Err(e) = (Stream {
+                queue_id: qid,
+                flags: 0,
+            })
+            .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))
+            {
+                let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+                for &rem in &pending[idx..] {
+                    dq.insert(rem);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the number of queues currently marked dirty with in-flight async graph work.
+    pub fn dirty_queue_count(&self) -> usize {
+        self.dirty_queues.lock().expect("dirty queues lock").len()
+    }
+
+    /// Returns the number of reusable completion signals currently cached in this context's pool.
+    pub fn pooled_signal_count(&self) -> usize {
+        self.signal_pool.lock().expect("signal pool lock").len()
+    }
+
+    /// Attaches `allocs` (from stream-captured `cudaMallocAsync`) to `graph` using an RAII guard
+    /// bound to this context's `MemoryPool` and `dirty_queues`.
+    pub fn attach_captured_allocs(&self, graph: &mut ExecutionGraph, allocs: Vec<u64>) {
+        if allocs.is_empty() {
+            return;
+        }
+        let guard = Arc::new(CapturedAllocsGuard::new(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.memory),
+            Arc::clone(&self.dirty_queues),
+            Arc::clone(&self.signal_pool),
+            self.device_index,
+            allocs,
+        ));
+        graph.set_captured_allocs(guard);
+    }
+
     /// Allocates `size` bytes of GPU VRAM using the caching slab allocator.
     pub fn alloc(&self, size: usize) -> Result<u64, RuntimeError> {
         self.memory.alloc(&*self.backend, self.device_index, size, 256)
     }
 
-    /// Frees a GPU VRAM buffer back into the slab pool.
+    /// Frees a GPU VRAM buffer back into the slab pool (rejecting VMM reserved virtual addresses).
     pub fn free(&self, ptr: u64) -> Result<(), RuntimeError> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        if self.vmm.contains_va(ptr) {
+            return Err(RuntimeError::InvalidArgument(
+                "cannot free a VMM reserved virtual address with cuMemFree; use cuMemAddressFree"
+                    .to_owned(),
+            ));
+        }
+        self.flush_dirty_queues()?;
         self.memory.free(&*self.backend, self.device_index, ptr)
     }
 
@@ -183,34 +266,219 @@ impl Context {
             .copied()
     }
 
+    /// Returns the currently dispatched [`KernelHandle`] for `func`
+    /// (its live Tier 1 handle if hot-promoted, otherwise `func.handle`).
+    pub fn active_kernel_handle(&self, func: &KernelFunction) -> KernelHandle {
+        self.promoted_kernels
+            .lock()
+            .expect("promoted kernels lock")
+            .get(&func.handle)
+            .map(|p| p.handle)
+            .unwrap_or(func.handle)
+    }
+
+    /// Returns the currently active [`CompileTier`] for `func`.
+    pub fn active_kernel_tier(&self, func: &KernelFunction) -> CompileTier {
+        if self
+            .promoted_kernels
+            .lock()
+            .expect("promoted kernels lock")
+            .contains_key(&func.handle)
+        {
+            return CompileTier::Tier1Optimizing;
+        }
+        self.kernel_tiers
+            .lock()
+            .expect("kernel tiers lock")
+            .get(&func.handle)
+            .map(|&(_, tier)| tier)
+            .unwrap_or(func.tier)
+    }
+
+    /// Returns the VMM registry associated with this context.
+    pub fn vmm(&self) -> &VmmRegistry {
+        &self.vmm
+    }
+
+    /// Reserves `size` bytes of contiguous device-backed VMM virtual address space aligned to
+    /// `align.max(65536)` so kernels and copies can directly read/write mapped subranges.
+    pub fn vmm_address_reserve(&self, size: usize, align: usize) -> Result<u64, RuntimeError> {
+        if size == 0 || !size.is_multiple_of(VMM_GRANULARITY) {
+            return Err(RuntimeError::InvalidArgument(
+                "VMM reservation size must be a non-zero multiple of 64 KiB".to_owned(),
+            ));
+        }
+        if align != 0 && !align.is_power_of_two() {
+            return Err(RuntimeError::InvalidArgument(
+                "VMM reservation alignment must be a power of two".to_owned(),
+            ));
+        }
+        if (size as u64) > self.device_info.vram_bytes {
+            return Err(RuntimeError::Hal(HalError::OutOfMemory(format!(
+                "VMM reservation of {size} bytes exceeds device VRAM ({} bytes)",
+                self.device_info.vram_bytes
+            ))));
+        }
+        let actual_align = align.max(VMM_GRANULARITY);
+        let va = self
+            .memory
+            .alloc(&*self.backend, self.device_index, size, actual_align)?;
+        if let Err(e) = self.vmm.register_backed_reservation(va, size) {
+            let _ = self.memory.free(&*self.backend, self.device_index, va);
+            return Err(e);
+        }
+        Ok(va)
+    }
+
+    /// Frees a VMM virtual address reservation and returns its underlying device buffer.
+    pub fn vmm_address_free(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
+        let res = self.vmm.free_reservation(va, Some(size))?;
+        if res.pool_backed {
+            self.memory.free(&*self.backend, self.device_index, va)?;
+        }
+        Ok(())
+    }
+
+    /// Creates a physical VMM allocation handle on this context's device.
+    pub fn vmm_create_physical(&self, size: usize) -> Result<u64, RuntimeError> {
+        if size > 0 && size.is_multiple_of(VMM_GRANULARITY) && (size as u64) > self.device_info.vram_bytes {
+            return Err(RuntimeError::Hal(HalError::OutOfMemory(format!(
+                "VMM physical allocation of {size} bytes exceeds device VRAM ({} bytes)",
+                self.device_info.vram_bytes
+            ))));
+        }
+        self.vmm.create_physical(size, self.device_index)
+    }
+
+    /// Releases a physical VMM allocation handle.
+    pub fn vmm_release_physical(&self, handle: u64) -> Result<(), RuntimeError> {
+        self.vmm.release_physical(handle)
+    }
+
+    /// Maps `[offset, offset + size)` of `handle` into reserved virtual range `[va, va + size)`,
+    /// restoring any previously snapshotted physical handle data via `copy_htod`.
+    pub fn vmm_map(
+        &self,
+        va: u64,
+        size: usize,
+        offset: usize,
+        handle: u64,
+    ) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
+        self.vmm.map(va, size, offset, handle)?;
+        if let Some(shadow_bytes) = self.vmm.read_shadow_slice(handle, offset, size) {
+            self.backend
+                .copy_htod(self.device_index, va, &shadow_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Unmaps `[va, va + size)` from the context's VMM registry, snapshotting live GPU data
+    /// into each mapped physical handle's `shadow_data` via `copy_dtoh`.
+    pub fn vmm_unmap(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
+        let segments = self.vmm.unmap_returning_segments(va, size)?;
+        for (seg_va, seg_size, handle, seg_offset) in segments {
+            let mut snapshot = vec![0u8; seg_size];
+            self.backend
+                .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
+            self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
+        }
+        Ok(())
+    }
+
+    /// Sets access permissions across mapped VMM range `[va, va + size)`.
+    pub fn vmm_set_access(
+        &self,
+        va: u64,
+        size: usize,
+        access: VmmAccessProt,
+    ) -> Result<(), RuntimeError> {
+        self.vmm.set_access(va, size, access)
+    }
+
     /// Reserves a VMM virtual address range.
     pub fn vmm_reserve(&self, size: usize, align: usize) -> Result<u64, RuntimeError> {
-        self.vmm
-            .lock()
-            .expect("vmm lock")
-            .reserve_va(size, align)
+        let aligned_size = size.max(VMM_GRANULARITY).div_ceil(VMM_GRANULARITY) * VMM_GRANULARITY;
+        self.vmm_address_reserve(aligned_size, align)
     }
 
     /// Frees a VMM virtual address reservation.
     pub fn vmm_free(&self, va: u64) -> Result<(), RuntimeError> {
-        self.vmm.lock().expect("vmm lock").free_va(va)
+        self.flush_dirty_queues()?;
+        let res = self.vmm.free_reservation(va, None)?;
+        if res.pool_backed {
+            self.memory.free(&*self.backend, self.device_index, va)?;
+        }
+        Ok(())
     }
 
-    /// Copies bytes from host slice to GPU buffer.
+    /// Copies bytes from host slice to GPU buffer after synchronizing any dirty graph queues.
     pub fn copy_htod(&self, dst: u64, src: &[u8]) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
         self.backend.copy_htod(self.device_index, dst, src)?;
         Ok(())
     }
 
-    /// Copies bytes from GPU buffer into host slice.
+    /// Copies bytes from GPU buffer into host slice after synchronizing any dirty graph queues.
     pub fn copy_dtoh(&self, dst: &mut [u8], src: u64) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
         self.backend.copy_dtoh(self.device_index, dst, src)?;
         Ok(())
     }
 
-    /// Copies `len` bytes between two GPU buffers.
+    /// Copies `len` bytes between two GPU buffers after synchronizing any dirty graph queues.
     pub fn copy_dtod(&self, dst: u64, src: u64, len: usize) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
         self.backend.copy_dtod(self.device_index, dst, src, len)?;
+        Ok(())
+    }
+
+    /// Fills `count` bytes starting at `dst` with `value` after synchronizing any dirty graph queues.
+    pub fn memset_d8(&self, dst: u64, value: u8, count: usize) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
+        if count == 0 {
+            return Ok(());
+        }
+        let chunk_len = count.min(CONTEXT_MEMSET_CHUNK_BYTES);
+        let buf = vec![value; chunk_len];
+        let mut offset = 0usize;
+        while offset < count {
+            let step = (count - offset).min(CONTEXT_MEMSET_CHUNK_BYTES);
+            let addr = dst.checked_add(offset as u64).ok_or_else(|| {
+                RuntimeError::InvalidArgument("memset_d8 address overflow".to_owned())
+            })?;
+            self.backend.copy_htod(self.device_index, addr, &buf[..step])?;
+            offset += step;
+        }
+        Ok(())
+    }
+
+    /// Fills `count` 32-bit words starting at `dst` with `value` after synchronizing any dirty graph queues.
+    pub fn memset_d32(&self, dst: u64, value: u32, count: usize) -> Result<(), RuntimeError> {
+        let total_bytes = count.checked_mul(4).ok_or_else(|| {
+            RuntimeError::InvalidArgument("memset_d32 byte size overflow".to_owned())
+        })?;
+        self.flush_dirty_queues()?;
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let word = value.to_le_bytes();
+        let chunk_words = count.clamp(1, CONTEXT_MEMSET_CHUNK_BYTES / 4);
+        let mut buf = Vec::with_capacity(chunk_words * 4);
+        for _ in 0..chunk_words {
+            buf.extend_from_slice(&word);
+        }
+        let mut offset = 0usize;
+        while offset < total_bytes {
+            let step = (total_bytes - offset).min(buf.len());
+            let addr = dst.checked_add(offset as u64).ok_or_else(|| {
+                RuntimeError::InvalidArgument("memset_d32 address overflow".to_owned())
+            })?;
+            self.backend.copy_htod(self.device_index, addr, &buf[..step])?;
+            offset += step;
+        }
         Ok(())
     }
 
@@ -257,11 +525,21 @@ impl Context {
 
     /// Unloads a previously loaded module from the HAL backend.
     pub fn unload_module(&self, module: LoadedModule) -> Result<(), RuntimeError> {
-        {
+        self.flush_dirty_queues()?;
+        let promoted_objs: Vec<CodeObjectId> = {
+            let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+            let mut objs = Vec::new();
             for kf in module.kernels.values() {
                 kt.remove(&kf.handle);
+                if let Some(p) = pk.remove(&kf.handle) {
+                    objs.push(p.code_object);
+                }
             }
+            objs
+        };
+        for obj in promoted_objs {
+            let _ = self.backend.unload_code_object(obj);
         }
         self.backend.unload_code_object(module.code_object)?;
         Ok(())
@@ -273,8 +551,9 @@ impl Context {
         Ok(Stream { queue_id, flags })
     }
 
-    /// Destroys a stream.
+    /// Destroys a stream after synchronizing any dirty queues.
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
         if stream.queue_id != self.default_queue {
             self.backend.destroy_queue(stream.queue_id)?;
         }
@@ -283,29 +562,56 @@ impl Context {
 
     /// Synchronizes all prior work on `stream`.
     pub fn synchronize_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
-        stream.synchronize(&*self.backend)
+        stream.synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .remove(&stream.queue_id);
+        Ok(())
     }
 
-    /// Synchronizes all work on the context's default stream.
+    /// Synchronizes all work on the context's default stream and any dirty streams.
     pub fn synchronize(&self) -> Result<(), RuntimeError> {
-        self.default_stream().synchronize(&*self.backend)
+        self.default_stream()
+            .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .remove(&self.default_queue);
+        self.flush_dirty_queues()
     }
 
-    /// Creates an HSA signal-backed event.
+    /// Creates an HSA signal-backed event lazily (no signal allocated until `record_event`).
     pub fn create_event(&self, flags: u32) -> Result<Event, RuntimeError> {
-        let sig = self.backend.create_signal(0)?;
-        Ok(Event::new(sig, flags))
+        Ok(Event::new_unrecorded(flags))
     }
 
-    /// Destroys an event.
+    /// Destroys an event, retiring any still-in-flight signal rather than freeing it under a live GPU.
     pub fn destroy_event(&self, event: Event) -> Result<(), RuntimeError> {
-        self.backend.destroy_signal(event.signal_id)?;
+        if let Some(sig) = event.take_signal_id() {
+            match self.backend.signal_load(sig) {
+                Ok(v) if v > 0 => {
+                    self.retired_signals
+                        .lock()
+                        .expect("retired signals lock")
+                        .push(sig);
+                }
+                _ => {
+                    self.backend.destroy_signal(sig)?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Records `event` on `stream`.
     pub fn record_event(&self, event: &Event, stream: Option<Stream>) -> Result<(), RuntimeError> {
-        event.record(&*self.backend, stream.unwrap_or_else(|| self.default_stream()))
+        event.record_with_pool(
+            &*self.backend,
+            stream.unwrap_or_else(|| self.default_stream()),
+            Some(&self.signal_pool),
+            Some(&self.retired_signals),
+        )
     }
 
     /// Waits for `event` completion.
@@ -316,6 +622,11 @@ impl Context {
     /// Non-blocking check whether `event` has completed.
     pub fn query_event(&self, event: &Event) -> Result<bool, RuntimeError> {
         event.query(&*self.backend)
+    }
+
+    /// Computes elapsed milliseconds between two completed events, preferring hardware timestamps.
+    pub fn event_elapsed_ms(&self, start: &Event, end: &Event) -> Result<f32, RuntimeError> {
+        Event::elapsed_ms_with_backend(start, end, &*self.backend)
     }
 
     /// Makes `stream` (or the context's default stream) wait for `event`.
@@ -347,12 +658,23 @@ impl Context {
         }
 
         let target_stream = stream.unwrap_or_else(|| self.default_stream());
-        let kernarg_bytes = pack_kernargs(&func.metadata, arg_slices)?;
-        let kernarg_ptr = if func.metadata.kernarg_segment_size > 0 {
+        let promoted = self
+            .promoted_kernels
+            .lock()
+            .expect("promoted kernels lock")
+            .get(&func.handle)
+            .cloned();
+        let (active_handle, active_meta) = match &promoted {
+            Some(p) => (p.handle, &p.metadata),
+            None => (func.handle, &func.metadata),
+        };
+
+        let kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
+        let kernarg_ptr = if active_meta.kernarg_segment_size > 0 {
             let ptr = self.memory.alloc(
                 &*self.backend,
                 self.device_index,
-                func.metadata.kernarg_segment_size as usize,
+                active_meta.kernarg_segment_size as usize,
                 64,
             )?;
             if let Err(e) = self.backend.copy_htod(self.device_index, ptr, &kernarg_bytes) {
@@ -364,7 +686,12 @@ impl Context {
             0
         };
 
-        let sig = self.backend.create_signal(1)?;
+        let sig = acquire_pooled_signal(
+            &*self.backend,
+            Some(&self.signal_pool),
+            Some(&self.retired_signals),
+            1,
+        )?;
         let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
             3
         } else if grid_dim[1] > 1 || block_dim[1] > 1 {
@@ -400,30 +727,35 @@ impl Context {
             grid_size_z: grid_dim[2]
                 .checked_mul(block_dim[2])
                 .ok_or_else(|| RuntimeError::InvalidArgument("grid_size_z overflow".to_owned()))?,
-            private_segment_size: func.metadata.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(func.metadata.group_segment_fixed_size),
-            kernel_object: func.handle.0,
+            private_segment_size: active_meta.private_segment_fixed_size,
+            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            kernel_object: active_handle.0,
             kernarg_address: kernarg_ptr,
             reserved2: 0,
             completion_signal: sig.0,
         };
 
         let t0 = trace_enabled().then(Instant::now);
-        let submit_res = self
+        if let Err(submit_err) = self
             .backend
-            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes());
-        let wait_res = if submit_res.is_ok() {
-            self.backend.signal_wait(sig, 0)
-        } else {
-            Ok(())
-        };
+            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())
+        {
+            release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+            if kernarg_ptr != 0 {
+                let _ = self.memory.free(&*self.backend, self.device_index, kernarg_ptr);
+            }
+            return Err(submit_err.into());
+        }
 
-        let _ = self.backend.destroy_signal(sig);
+        if let Err(wait_err) = self.backend.signal_wait(sig, 0) {
+            // Quarantine/leak `sig` and `kernarg_ptr` while a hung GPU might still access them!
+            return Err(wait_err.into());
+        }
+
+        release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
         if kernarg_ptr != 0 {
             let _ = self.memory.free(&*self.backend, self.device_index, kernarg_ptr);
         }
-        submit_res?;
-        wait_res?;
 
         if let Some(start) = t0 {
             trace_log(
@@ -460,19 +792,58 @@ impl Context {
 
         if should_promote {
             if let Some(ir_kernel) = &func.ir_kernel {
+                if self
+                    .promoted_kernels
+                    .lock()
+                    .expect("promoted kernels lock")
+                    .contains_key(&func.handle)
+                {
+                    return Ok(());
+                }
                 let single_mod = IrModule {
                     target: self.device_info.isa,
                     kernels: vec![(**ir_kernel).clone()],
                 };
-                let _promoted = self.compiler.compile_ir_at_tier(
+                let promoted = self.compiler.compile_ir_at_tier(
                     &single_mod,
                     self.device_info.isa,
                     CompileTier::Tier1Optimizing,
                 )?;
-                let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
-                if let Some(entry) = kt.get_mut(&func.handle) {
-                    entry.1 = CompileTier::Tier1Optimizing;
+                let code_obj = self
+                    .backend
+                    .load_code_object(self.device_index, &promoted.hsaco)?;
+                let (new_handle, new_meta) = match self.backend.get_kernel(code_obj, &func.name) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.backend.unload_code_object(code_obj);
+                        return Err(e.into());
+                    }
+                };
+
+                let inserted = {
+                    let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+                    let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+                    if let Some(kt_entry) = kt.get_mut(&func.handle) {
+                        if let Entry::Vacant(slot) = pk.entry(func.handle) {
+                            slot.insert(PromotedKernel {
+                                handle: new_handle,
+                                metadata: new_meta,
+                                code_object: code_obj,
+                            });
+                            kt_entry.1 = CompileTier::Tier1Optimizing;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if !inserted {
+                    let _ = self.backend.unload_code_object(code_obj);
+                    return Ok(());
                 }
+
                 let mut st = self.tier_stats.lock().expect("tier stats lock");
                 st.hot_promotions += 1;
                 st.tier1_compiles += 1;
@@ -494,18 +865,28 @@ impl Context {
         graph: &ExecutionGraph,
         enable_fusion: bool,
     ) -> Result<ExecutableGraph, RuntimeError> {
-        let exec = graph.instantiate_with_compiler(
+        let promoted_snapshot: PromotedKernelMap = self
+            .promoted_kernels
+            .lock()
+            .expect("promoted kernels lock")
+            .iter()
+            .map(|(&k, v)| (k, (v.handle, v.metadata.clone())))
+            .collect();
+        let exec = graph.instantiate_from_context(
             Arc::clone(&self.backend),
             Arc::clone(&self.memory),
             &self.compiler,
             self.device_info.isa,
             self.device_index,
             enable_fusion,
+            &promoted_snapshot,
+            Arc::clone(&self.dirty_queues),
+            Arc::clone(&self.signal_pool),
         )?;
-        if exec.fused_pairs() > 0 || !exec.fusion_candidates.is_empty() {
+        if exec.fused_pairs() > 0 {
             let mut st = self.tier_stats.lock().expect("tier stats lock");
-            st.hot_promotions += exec.fused_pairs().max(1) as u64;
-            st.tier1_compiles += exec.fused_pairs().max(1) as u64;
+            st.hot_promotions += exec.fused_pairs() as u64;
+            st.tier1_compiles += exec.fused_pairs() as u64;
         }
         Ok(exec)
     }
@@ -535,7 +916,28 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        let _ = self.flush_dirty_queues();
+        if let Ok(mut pk) = self.promoted_kernels.lock() {
+            for (_, promoted) in pk.drain() {
+                let _ = self.backend.unload_code_object(promoted.code_object);
+            }
+        }
+        for va in self.vmm.drain_pool_backed_vas() {
+            let _ = self.memory.free(&*self.backend, self.device_index, va);
+        }
         let _ = self.memory.trim(&*self.backend, self.device_index);
+        if let Ok(mut pool) = self.signal_pool.lock() {
+            for sig in pool.drain(..) {
+                let _ = self.backend.destroy_signal(sig);
+            }
+        }
+        if let Ok(mut ret) = self.retired_signals.lock() {
+            for sig in ret.drain(..) {
+                if self.backend.signal_load(sig).is_ok_and(|v| v <= 0) {
+                    let _ = self.backend.destroy_signal(sig);
+                }
+            }
+        }
         let _ = self.backend.destroy_queue(self.default_queue);
     }
 }

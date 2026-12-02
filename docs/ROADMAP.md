@@ -43,18 +43,19 @@ M0 (Done) ──► M1 (Live MI300X Bringup) ──► M2 (llama.cpp 61-virtual 
   - Tier 0 native AMDGPU ISA backend (`GFX9/10/11/12`, `s[0:1]` dispatch / `s[2:3]` kernarg ABI, CDNA2/3 VGPR gran 8 + `rsrc3`) and Tier 1 SSA LLVM IR + `opt -O2` + `llc` + `ld.lld` + `llvm-objdump` Stage 0 validation.
   - Cross-kernel elementwise IR fusion ([fusion.rs](../crates/amda-compiler/src/fusion.rs)) in `ExecutionGraph`, pure-Rust LZ4 fatbin + `nvcc` registration ABI ([fatbin.rs](../crates/amda-compiler/src/fatbin.rs)), drop-in shims ([install_dropin_shims.sh](../scripts/install_dropin_shims.sh)), Apache-2.0 licensing ([LICENSE](../LICENSE), [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - **Verified Status**:
-  - **41/41** workspace tests pass under both `MockBackend` and real LLVM 22 Stage 0 (`RUSTFLAGS="-D warnings"`), `x86_64-unknown-linux-gnu` check and `clippy --all-targets -- -D warnings` pass cleanly.
+  - Full workspace test suite passes under both `MockBackend` and real LLVM 22 Stage 0 (`RUSTFLAGS="-D warnings"`), `x86_64-unknown-linux-gnu` cross-check and `clippy --all-targets -- -D warnings` pass cleanly.
 
 ---
 
 ### M1 — Stage 1 Physical Silicon Bringup (`MI300X gfx942` Live `/dev/kfd`)
 **Goal**: Prove end-to-end execution on real AMD Instinct MI300X (`gfx942`) hardware through AMDA's userspace `/dev/kfd` + AQL stack and eliminate software emulation as the sole truth source.
 
-- **Key Work**:
+- **Pre-Flight Hardening Complete**:
+  - Multi-XCC AQL queue sizing (`KfdQueueBufferSizes` with 8× XCC EOP/CWSR alignment and 2× `AQL_QUEUE_MEM` VA reservation), `mem_banks` 192 GiB discovery, `read_dispatch_id` wrap backpressure, multi-GPU coherent signal mapping (`AMDKFD_IOC_MAP_MEMORY_TO_GPU` across all GPU nodes), and hardware `HsaSignalStruct` timestamps (`signal_timestamps_ns`).
+  - Hybrid short-spin + interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` blocking in [kfd.rs](../crates/amda-hal/src/kfd.rs) (48-byte Linux UAPI `KfdEventData` + lazy 32 KiB `KFD_SIGNAL_EVENT_LIMIT` coherent event page), plus KFD `drm_render_minor` & real `PCI_SLOT_NAME` BDF resolution in [amda-nvml](../crates/amda-nvml/src/lib.rs).
+- **Remaining Live Silicon Validation**:
   - Provision a single-GPU MI300X Droplet (`gfx942`, 192 GB HBM3, 304 CUs, `num_xcc = 8`) on AMD Developer Cloud and run [mi300x_stage1.sh](../scripts/mi300x_stage1.sh).
-  - Validate multi-XCC AQL queue creation (`KfdQueueBufferSizes` with 8× XCC EOP/CWSR alignment and 2× `AQL_QUEUE_MEM` VA reservation), `mem_banks` 192 GiB discovery, coherent doorbell ringing, **`GTT | COHERENT | UNCACHED` control rings/signals vs. `VRAM | PUBLIC` HBM allocations**, `read_dispatch_id` wrap backpressure, and `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU` flags on live silicon.
-  - Verify both **Tier 1 (`AMDA_TIER=1`)** and **Tier 0 (`AMDA_TIER=0`)** compiled `.text` + `AmdhsaKernelDescriptor` execution (`c_vector_add`, `c_nvcc_abi`, `c_llama_mvp`, `amda demo`).
-  - Upgrade `signal_wait` in [kfd.rs](../crates/amda-hal/src/kfd.rs) from pure CPU spin/sleep to hybrid short-spin + `AMDKFD_IOC_WAIT_EVENTS` interrupt blocking, and harden CWSR / fault diagnostics cleanly without hanging the node.
+  - Verify live **`GTT | COHERENT | UNCACHED` control rings/signals vs. `VRAM | PUBLIC` HBM allocations**, doorbell wakeups, `AMDKFD_IOC_WAIT_EVENTS` completion interrupts, and both **Tier 1 (`AMDA_TIER=1`)** and **Tier 0 (`AMDA_TIER=0`)** execution (`c_vector_add`, `c_nvcc_abi`, `c_llama_mvp`, `amda demo`).
   - Add a **Measured Physical MI300X Hardware** section to [BENCHMARKS.md](BENCHMARKS.md).
 - **Exit Gate**:
   - **10 consecutive runs** of `./scripts/mi300x_stage1.sh` pass cleanly (`AMDA_TIER=1` and `AMDA_TIER=0`) with **zero** `amdgpu` VM page faults (`UTCL2`) or queue preemption timeouts in `dmesg`.
@@ -64,12 +65,13 @@ M0 (Done) ──► M1 (Live MI300X Bringup) ──► M2 (llama.cpp 61-virtual 
 ### M2 — Binary Drop-In Parity & Hardware SDMA Engine (`llama.cpp` via PTX)
 **Goal**: Run unmodified `llama.cpp` source built with PTX embedded (`-DCMAKE_CUDA_ARCHITECTURES="61-virtual" -DGGML_CUDA_FORCE_CUBLAS=ON`) on MI300X via `LD_LIBRARY_PATH=dist/lib` with hardware DMA memory copies. *(Defers `sm_80` Tensor-Core `mma.sync` / `cp.async` / `mmq` lowering to M3.)*
 
-- **Key Work**:
-  - **Exact CUDA 12 ABI Struct Parity**: Expand [CudaDeviceProp](../crates/amda-cuda/src/types.rs) and [amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h) to match NVIDIA CUDA 12 binary struct offsets/sizes exactly (today's 26-field struct will misalign compiled third-party binaries calling `cudaGetDeviceProperties`).
-  - **Expand C ABI Surface for `llama.cpp`**: Implement missing Driver/Runtime/cuBLAS symbols observed when linking `llama.cpp` (including `cudaStreamBeginCapture` / `EndCapture`, `cudaGraphExecUpdate`, multi-TU `__cudaRegisterFatBinary`, `cudaMemcpy2D` / `cudaMemcpy2DAsync`, `cudaMallocAsync` / `cudaFreeAsync`, `cudaFuncSetAttribute`, `cudaGetSymbolAddress`, `cublasGemmBatchedEx`, and minimal `cublasLt` entrypoints).
+- **Completed in M2 Sprint A**:
+  - **Exact CUDA 12 ABI Struct Parity *(Complete)***: Expanded [CudaDeviceProp](../crates/amda-cuda/src/types.rs) and [amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h) to exact **1032-byte LP64** NVIDIA CUDA 12 binary struct offsets/sizes (`cudaGetDeviceProperties` / `cudaGetDeviceProperties_v2`).
+  - **Expanded C ABI Surface for `llama.cpp` *(Complete)***: Implemented stream capture & graph updates (`cudaStreamBeginCapture` / `EndCapture` / `IsCapturing`, `cudaGraphExecUpdate` / `cuGraphExecUpdate_v2`), multi-TU `__cudaRegisterFatBinary` & `__cudaRegisterVar`, `cudaMemcpy2D` / `cudaMemcpy2DAsync`, async memory pools (`cudaMallocAsync` / `cudaFreeAsync`), `cudaFuncSetAttribute` / `cudaFuncGetAttributes`, symbol globals (`cudaGetSymbolAddress`, `cudaMemcpyToSymbol` / `FromSymbol`), Driver VMM (`cuMemAddressReserve` / `cuMemMap`), pointer-array batched GEMMs (`cublasSgemmBatched`, `cublasHgemmBatched`, `cublasGemmBatchedEx`), and `cublasLt` (`cublasLtMatmul` + descriptors/layouts/preferences/heuristics).
+- **Remaining in M2 (Sprint B)**:
   - **Hardware SDMA Copy Engine & Compute–DMA Overlap**: Replace host-mapped CPU `memcpy` in `KfdBackend::{copy_htod, copy_dtoh, copy_dtod}` ([kfd.rs](../crates/amda-hal/src/kfd.rs))—especially `copy_dtod`'s GPU→host `Vec`→GPU bounce—with real `KFD_IOC_QUEUE_TYPE_SDMA` async hardware DMA rings overlapped concurrently with AQL compute queues via `BarrierAndPacket` signal chains.
   - **Static Activation Lifetime Aliasing**: Analyze graph buffer lifespans across [graph.rs](../crates/amda-runtime/src/graph.rs) and [memory.rs](../crates/amda-runtime/src/memory.rs) to alias non-overlapping activation buffers in shared physical HBM3 ranges, freeing maximum VRAM headroom for KV caches.
-  - **Non-Tensor-Core PTX & Fatbin Completeness**: Add any missing PTX `dp4a`/scalar instructions/modifiers encountered in `61-virtual` `llama.cpp` GGML CUDA kernels and Zlib/Zstd decompression in [fatbin.rs](../crates/amda-compiler/src/fatbin.rs).
+  - **Non-Tensor-Core PTX & Fatbin Completeness**: Add Zlib/Zstd fatbin decompression in [fatbin.rs](../crates/amda-compiler/src/fatbin.rs) and any remaining `61-virtual` PTX scalar/vector modifiers encountered in `llama.cpp` GGML CUDA kernels.
 - **Exit Gate**:
   - Unmodified **`llama.cpp` source built with `-DCMAKE_CUDA_ARCHITECTURES="61-virtual" -DGGML_CUDA_FORCE_CUBLAS=ON`** (`llama-cli` / `llama-bench`) runs a 7B–8B `Q4_0` GGUF model end-to-end on MI300X via `LD_LIBRARY_PATH=dist/lib` with token output parity against CPU reference.
   - Hardware SDMA copies achieve **>20 GB/s PCIe H2D/D2H** and **>1 TB/s HBM D2D** (eliminating CPU copy bottlenecks).

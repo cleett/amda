@@ -33,7 +33,7 @@ groups | grep -qE '\b(render|video)\b' || sudo usermod -aG render,video "$USER"
 ./scripts/mi300x_stage1.sh
 ```
 
-[mi300x_stage1.sh](../scripts/mi300x_stage1.sh) automatically checks `/dev/kfd`, `/dev/dri/renderD*`, `num_xcc`, and `mem_banks`, discovers `opt` / `llc` / `ld.lld` / `llvm-objdump` (`/opt/rocm/llvm/bin` or Rust `ld.lld`), runs `cargo test --workspace`, builds release drop-in CUDA/cuBLAS/NVML shims into `dist/lib`, probes live hardware via `amda info`, progressively validates `c_vector_add` (both `AMDA_TIER=1` and `AMDA_TIER=0`), `c_nvcc_abi`, and `c_llama_mvp`, and completes with `amda demo` against `AMDA_BACKEND=kfd`.
+[mi300x_stage1.sh](../scripts/mi300x_stage1.sh) automatically checks `/dev/kfd`, `/dev/dri/renderD*`, `num_xcc`, and `mem_banks`, discovers `opt` / `llc` / `ld.lld` / `llvm-objdump` (`/opt/rocm/llvm/bin` or Rust `ld.lld`), runs `cargo test --workspace`, builds release drop-in CUDA 12 (`1032`B `cudaDeviceProp`) / `cublas` / `cublasLt` / KFD-aligned `nvml` (`drm_render_minor` + real `PCI_SLOT_NAME` BDF) shims into `dist/lib`, probes live hardware via `amda info`, progressively validates `c_vector_add` (both `AMDA_TIER=1` and `AMDA_TIER=0`), `c_nvcc_abi`, and `c_llama_mvp`, and completes with `amda demo` (including interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` synchronization and live Tier 0 -> Tier 1 code-object hot-swap) against `AMDA_BACKEND=kfd`.
 
 Other cloud providers with intermittent MI300X capacity for comparison:
 

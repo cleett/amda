@@ -135,6 +135,244 @@ cublasStatus_t cublasGemmStridedBatchedEx(
     cublasGemmAlgo_t algo
 );
 
+typedef void *cublasLtHandle_t;
+typedef void *cublasLtMatmulDesc_t;
+typedef void *cublasLtMatrixLayout_t;
+typedef void *cublasLtMatmulPreference_t;
+
+typedef enum cublasPointerMode_enum {
+    CUBLAS_POINTER_MODE_HOST = 0,
+    CUBLAS_POINTER_MODE_DEVICE = 1
+} cublasPointerMode_t;
+
+typedef enum cublasLtOrder_enum {
+    CUBLASLT_ORDER_COL = 0,
+    CUBLASLT_ORDER_ROW = 1,
+    CUBLASLT_ORDER_COL32 = 2,
+    CUBLASLT_ORDER_COL4_4R2_8C = 3,
+    CUBLASLT_ORDER_COL32_2R_4R4 = 4
+} cublasLtOrder_t;
+
+typedef enum cublasLtMatmulDescAttributes_enum {
+    CUBLASLT_MATMUL_DESC_COMPUTE_TYPE = 0,
+    CUBLASLT_MATMUL_DESC_SCALE_TYPE = 1,
+    CUBLASLT_MATMUL_DESC_POINTER_MODE = 2,
+    CUBLASLT_MATMUL_DESC_TRANSA = 3,
+    CUBLASLT_MATMUL_DESC_TRANSB = 4,
+    CUBLASLT_MATMUL_DESC_TRANSC = 5,
+    CUBLASLT_MATMUL_DESC_FILL_MODE = 6,
+    CUBLASLT_MATMUL_DESC_EPILOGUE = 7,
+    CUBLASLT_MATMUL_DESC_BIAS_POINTER = 8,
+    CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = 9
+} cublasLtMatmulDescAttributes_t;
+
+typedef enum cublasLtMatrixLayoutAttribute_enum {
+    CUBLASLT_MATRIX_LAYOUT_TYPE = 0,
+    CUBLASLT_MATRIX_LAYOUT_ORDER = 1,
+    CUBLASLT_MATRIX_LAYOUT_ROWS = 2,
+    CUBLASLT_MATRIX_LAYOUT_COLS = 3,
+    CUBLASLT_MATRIX_LAYOUT_LD = 4,
+    CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5,
+    CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET = 6
+} cublasLtMatrixLayoutAttribute_t;
+
+typedef enum cublasLtMatmulPreferenceAttributes_enum {
+    CUBLASLT_MATMUL_PREF_SEARCH_MODE = 0,
+    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1,
+    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK = 2,
+    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES = 3,
+    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES = 4,
+    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES = 5,
+    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES = 6,
+    CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT = 7,
+    CUBLASLT_MATMUL_PREF_IMPL_MASK = 8
+} cublasLtMatmulPreferenceAttributes_t;
+
+typedef struct cublasLtMatmulAlgo_st {
+    uint64_t data[8];
+} cublasLtMatmulAlgo_t;
+
+typedef struct cublasLtMatmulHeuristicResult_st {
+    cublasLtMatmulAlgo_t algo;
+    size_t workspaceSize;
+    cublasStatus_t state;
+    float wavesCount;
+    int reserved[4];
+} cublasLtMatmulHeuristicResult_t;
+
+cublasStatus_t cublasSgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const float *alpha,
+    const float *const Aarray[],
+    int lda,
+    const float *const Barray[],
+    int ldb,
+    const float *beta,
+    float *const Carray[],
+    int ldc,
+    int batchCount
+);
+
+cublasStatus_t cublasHgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const void *alpha,
+    const void *const Aarray[],
+    int lda,
+    const void *const Barray[],
+    int ldb,
+    const void *beta,
+    void *const Carray[],
+    int ldc,
+    int batchCount
+);
+
+cublasStatus_t cublasHgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const void *alpha,
+    const void *A,
+    int lda,
+    long long int strideA,
+    const void *B,
+    int ldb,
+    long long int strideB,
+    const void *beta,
+    void *C,
+    int ldc,
+    long long int strideC,
+    int batchCount
+);
+
+cublasStatus_t cublasGemmBatchedEx(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const void *alpha,
+    const void *const Aarray[],
+    cudaDataType_t Atype,
+    int lda,
+    const void *const Barray[],
+    cudaDataType_t Btype,
+    int ldb,
+    const void *beta,
+    void *const Carray[],
+    cudaDataType_t Ctype,
+    int ldc,
+    int batchCount,
+    cublasComputeType_t computeType,
+    cublasGemmAlgo_t algo
+);
+
+cublasStatus_t cublasLtCreate(cublasLtHandle_t *lightHandle);
+cublasStatus_t cublasLtDestroy(cublasLtHandle_t lightHandle);
+
+cublasStatus_t cublasLtMatmulDescCreate(
+    cublasLtMatmulDesc_t *matmulDesc,
+    cublasComputeType_t computeType,
+    cudaDataType_t scaleType
+);
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t matmulDesc);
+cublasStatus_t cublasLtMatmulDescSetAttribute(
+    cublasLtMatmulDesc_t matmulDesc,
+    int attr,
+    const void *buf,
+    size_t sizeInBytes
+);
+cublasStatus_t cublasLtMatmulDescGetAttribute(
+    cublasLtMatmulDesc_t matmulDesc,
+    int attr,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten
+);
+
+cublasStatus_t cublasLtMatrixLayoutCreate(
+    cublasLtMatrixLayout_t *matLayout,
+    cudaDataType_t dataType,
+    uint64_t rows,
+    uint64_t cols,
+    int64_t ld
+);
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout);
+cublasStatus_t cublasLtMatrixLayoutSetAttribute(
+    cublasLtMatrixLayout_t matLayout,
+    int attr,
+    const void *buf,
+    size_t sizeInBytes
+);
+cublasStatus_t cublasLtMatrixLayoutGetAttribute(
+    cublasLtMatrixLayout_t matLayout,
+    int attr,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten
+);
+
+cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref);
+cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref);
+cublasStatus_t cublasLtMatmulPreferenceSetAttribute(
+    cublasLtMatmulPreference_t pref,
+    int attr,
+    const void *buf,
+    size_t sizeInBytes
+);
+cublasStatus_t cublasLtMatmulPreferenceGetAttribute(
+    cublasLtMatmulPreference_t pref,
+    int attr,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten
+);
+
+cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
+    cublasLtHandle_t lightHandle,
+    cublasLtMatmulDesc_t operationDesc,
+    cublasLtMatrixLayout_t Adesc,
+    cublasLtMatrixLayout_t Bdesc,
+    cublasLtMatrixLayout_t Cdesc,
+    cublasLtMatrixLayout_t Ddesc,
+    cublasLtMatmulPreference_t preference,
+    int requestedAlgoCount,
+    cublasLtMatmulHeuristicResult_t heuristicResultsArray[],
+    int *returnAlgoCount
+);
+
+cublasStatus_t cublasLtMatmul(
+    cublasLtHandle_t lightHandle,
+    cublasLtMatmulDesc_t computeDesc,
+    const void *alpha,
+    const void *A,
+    cublasLtMatrixLayout_t Adesc,
+    const void *B,
+    cublasLtMatrixLayout_t Bdesc,
+    const void *beta,
+    const void *C,
+    cublasLtMatrixLayout_t Cdesc,
+    void *D,
+    cublasLtMatrixLayout_t Ddesc,
+    const cublasLtMatmulAlgo_t *algo,
+    void *workspace,
+    size_t workspaceSizeInBytes,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

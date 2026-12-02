@@ -3,7 +3,7 @@
 
 use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
-use amda_elf::IsaTarget;
+use amda_elf::{HsacoImage, IsaTarget, KernelMetadata};
 use core::mem::size_of;
 use core::sync::atomic::AtomicI64;
 use std::collections::BTreeMap;
@@ -59,6 +59,19 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED: u32 = 1 << 25;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0;
 pub const KFD_IOC_QUEUE_TYPE_SDMA: u32 = 1;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 2;
+
+// KFD event types, doorbell slice, amd_queue_t offsets, & signal slot limits (`uapi/linux/kfd_ioctl.h`)
+pub const PAGE_SIZE: usize = 4096;
+pub const KFD_DOORBELL_PROCESS_SLICE: usize = 2 * PAGE_SIZE; // 8192
+pub const KFD_IOC_EVENT_SIGNAL: u32 = 0;
+pub const KFD_SIGNAL_EVENT_LIMIT: usize = 4096;
+
+// HSA user-mode `amd_queue_t` (192B) layout & profiling flag
+pub const AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET: usize = 64;
+pub const AMD_QUEUE_READ_DISPATCH_ID_OFFSET: usize = 128;
+pub const AMD_QUEUE_PROPERTIES_OFFSET: usize = 180;
+pub const AMD_QUEUE_STRUCT_SIZE: usize = 192;
+pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 1;
 
 /// `AMD_SIGNAL_KIND_USER` (HSA user-mode coherent signal).
 pub const AMD_SIGNAL_KIND_USER: i64 = 1;
@@ -117,17 +130,17 @@ pub struct KfdIoctlDestroyQueueArgs {
     pub pad: u32,
 }
 
-/// `kfd_ioctl_create_event_args` (32 bytes)
-#[derive(Debug, Clone, Copy, Default)]
+/// `kfd_ioctl_create_event_args` (32 bytes; `include/uapi/linux/kfd_ioctl.h`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KfdIoctlCreateEventArgs {
     pub event_page_offset: u64,
-    pub event_slot_index: u32,
+    pub event_trigger_data: u32,
     pub event_type: u32,
     pub auto_reset: u32,
     pub node_id: u32,
     pub event_id: u32,
-    pub event_trigger_data: u32,
+    pub event_slot_index: u32,
 }
 
 /// `kfd_ioctl_destroy_event_args` (8 bytes)
@@ -146,12 +159,14 @@ pub struct KfdIoctlSetEventArgs {
     pub pad: u32,
 }
 
-/// `kfd_event_data` (24 bytes)
+/// `kfd_event_data` (48 bytes; `uapi/linux/kfd_ioctl.h`)
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct KfdEventData {
-    pub data: [u64; 2],
+    pub payload: [u64; 4],
     pub kfd_event_data_ext: u64,
+    pub event_id: u32,
+    pub pad: u32,
 }
 
 /// `kfd_ioctl_wait_events_args` (24 bytes)
@@ -236,9 +251,18 @@ pub struct KfdIoctlUnmapMemoryFromGpuArgs {
 }
 
 const _: () = assert!(size_of::<KfdIoctlCreateEventArgs>() == 32);
+const _: () = assert!(core::mem::align_of::<KfdIoctlCreateEventArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_page_offset) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_trigger_data) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_type) == 12);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, auto_reset) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, node_id) == 20);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_id) == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_slot_index) == 28);
 const _: () = assert!(size_of::<KfdIoctlDestroyEventArgs>() == 8);
 const _: () = assert!(size_of::<KfdIoctlSetEventArgs>() == 8);
-const _: () = assert!(size_of::<KfdEventData>() == 24);
+const _: () = assert!(size_of::<KfdEventData>() == 48);
+const _: () = assert!(core::mem::offset_of!(KfdEventData, event_id) == 40);
 const _: () = assert!(size_of::<KfdIoctlWaitEventsArgs>() == 24);
 const _: () = assert!(size_of::<KfdProcessDeviceApertures>() == 56);
 const _: () = assert!(size_of::<KfdIoctlGetProcessAperturesNewArgs>() == 16);
@@ -265,6 +289,22 @@ pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: u32 =
 
 // Keep IOC_NONE referenced without dead-code warnings across targets.
 const _: u32 = ioc(IOC_NONE, KFD_IOCTL_BASE, 0, 0);
+
+/// Computes `kfd_ioctl_alloc_memory_of_gpu_args.size` according to Linux `amdgpu_amdkfd_gpuvm.c`:
+/// when `KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM` is set, the kernel halves `args->size` when
+/// allocating the physical GEM BO (`size >>= 1`) and double-maps it across `va_reserve_len`
+/// (`2 * ring_bytes`), whereas host `mmap` still maps `map_len` (`ring_bytes`).
+pub const fn compute_kfd_ioc_alloc_size(
+    map_len: usize,
+    va_reserve_len: usize,
+    flags: u32,
+) -> u64 {
+    if (flags & KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM) != 0 {
+        va_reserve_len as u64
+    } else {
+        map_len as u64
+    }
+}
 
 /// Selects `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU` flags for APU vs discrete GPU and coherent/executable uses.
 pub const fn select_kfd_alloc_flags(
@@ -323,6 +363,43 @@ impl KfdGpuVaAllocator {
             limit: aligned_limit.max(aligned_base),
             cursor: aligned_base,
             free_blocks: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an allocator seeded exclusively with disjoint page-aligned `[start, end)` ranges.
+    pub fn from_ranges(ranges: &[(u64, u64)]) -> Self {
+        let mut raw_blocks = BTreeMap::new();
+        let mut min_base = u64::MAX;
+        let mut max_limit = 0u64;
+        for &(raw_base, raw_limit) in ranges {
+            let aligned_base = (raw_base.max(0x1_0000)).div_ceil(4096) * 4096;
+            let aligned_limit = (raw_limit / 4096) * 4096;
+            if aligned_limit > aligned_base {
+                min_base = min_base.min(aligned_base);
+                max_limit = max_limit.max(aligned_limit);
+                raw_blocks.insert(aligned_base, aligned_limit - aligned_base);
+            }
+        }
+        if min_base == u64::MAX {
+            min_base = 0x1_0000;
+            max_limit = 0x1_0000;
+        }
+        let mut merged: BTreeMap<u64, u64> = BTreeMap::new();
+        for (s, len) in raw_blocks {
+            if let Some((&prev_s, &prev_len)) = merged.range(..s).next_back() {
+                if prev_s + prev_len == s {
+                    merged.insert(prev_s, prev_len + len);
+                    continue;
+                }
+            }
+            merged.insert(s, len);
+        }
+        Self {
+            base: min_base,
+            limit: max_limit,
+            // Disable bump cursor so allocations draw strictly from the assigned disjoint ranges.
+            cursor: max_limit,
+            free_blocks: merged,
         }
     }
 
@@ -560,6 +637,388 @@ pub fn compute_kfd_queue_buffer_sizes(
     }
 }
 
+/// Partitioned GPUVM `[base, limit)` aperture result: `(shared_common_aperture, per_device_disjoint_ranges)`.
+pub type KfdAperturePartition = (Option<(u64, u64)>, Vec<Vec<(u64, u64)>>);
+
+/// Partitions per-device KFD GPUVM `[base, limit)` apertures across a single host process.
+///
+/// Returns `(shared_common_aperture, disjoint_per_device_ranges)`. When all devices share at least
+/// 1 GiB of common GPUVM VA space (or there is a single device), `shared_common_aperture` is `Some`
+/// so all devices draw from one unified allocator. Even when `shared_common_aperture` is `None`,
+/// `disjoint_per_device_ranges` splits any overlapping sub-intervals into strictly pairwise-disjoint
+/// page-aligned slices so two devices never hand out colliding `gpu_va` / host `MAP_FIXED` addresses.
+pub fn partition_kfd_device_apertures(ap_bounds: &[(u64, u64)]) -> KfdAperturePartition {
+    if ap_bounds.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let norm: Vec<(u64, u64)> = ap_bounds
+        .iter()
+        .map(|&(b, l)| {
+            let ab = (b.max(0x1_0000)).div_ceil(4096) * 4096;
+            let al = (l / 4096) * 4096;
+            (ab, al.max(ab))
+        })
+        .collect();
+
+    let common_base = norm.iter().map(|&(b, _)| b).max().unwrap_or(0x1_0000);
+    let common_limit = norm.iter().map(|&(_, l)| l).min().unwrap_or(0x1_0000);
+
+    let shared = if (norm.len() == 1 && common_limit > common_base)
+        || common_limit > common_base.saturating_add(1 << 30)
+    {
+        Some((common_base, common_limit))
+    } else {
+        None
+    };
+
+    let mut endpoints = Vec::with_capacity(norm.len() * 2);
+    for &(b, l) in &norm {
+        if l > b {
+            endpoints.push(b);
+            endpoints.push(l);
+        }
+    }
+    endpoints.sort_unstable();
+    endpoints.dedup();
+
+    let mut per_dev: Vec<Vec<(u64, u64)>> = vec![Vec::new(); norm.len()];
+    for win in endpoints.windows(2) {
+        let (seg_start, seg_end) = (win[0], win[1]);
+        if seg_end <= seg_start {
+            continue;
+        }
+        let owners: Vec<usize> = (0..norm.len())
+            .filter(|&i| norm[i].0 <= seg_start && seg_end <= norm[i].1)
+            .collect();
+        if owners.is_empty() {
+            continue;
+        }
+        let total_pages = (seg_end - seg_start) / 4096;
+        let k = owners.len() as u64;
+        let base_pages = total_pages / k;
+        let rem_pages = total_pages % k;
+        let mut cursor = seg_start;
+        for (ord, &dev_idx) in owners.iter().enumerate() {
+            let pages = base_pages + u64::from((ord as u64) < rem_pages);
+            if pages > 0 {
+                let next = cursor + pages * 4096;
+                if let Some(last) = per_dev[dev_idx].last_mut() {
+                    if last.1 == cursor {
+                        last.1 = next;
+                        cursor = next;
+                        continue;
+                    }
+                }
+                per_dev[dev_idx].push((cursor, next));
+                cursor = next;
+            }
+        }
+    }
+
+    (shared, per_dev)
+}
+
+/// Computed GPU memory placement for an HSACO ELF64 code object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HsacoLoadLayout {
+    /// Total byte size to allocate for the code object in GPU memory.
+    pub total_size: usize,
+    /// Page-aligned base virtual address subtracted from section `sh_addr`s when `preserve_vaddr` is true.
+    pub vaddr_base: u64,
+    /// Whether `SHF_ALLOC` sections are placed at `sec.addr - vaddr_base`, preserving relative VAs.
+    pub preserve_vaddr: bool,
+    /// Byte offset inside the allocation where `.rodata` (or synthetic descriptor space) begins.
+    pub rodata_alloc_offset: usize,
+    /// Available byte capacity at `rodata_alloc_offset` for `.rodata` / kernel descriptors.
+    pub rodata_capacity: usize,
+    /// Byte offset inside the allocation where `.text` begins.
+    pub text_alloc_offset: usize,
+}
+
+/// Computes the GPU memory layout for `image`, preserving exact relative virtual addresses between
+/// `.rodata`, `.text`, and other `SHF_ALLOC` sections whenever non-zero `sh_addr`s are present
+/// so PC-relative `.rodata` constant loads in Tier 1 `llc` kernels resolve accurately.
+pub fn compute_hsaco_load_layout(image: &HsacoImage) -> Result<HsacoLoadLayout, HalError> {
+    const SHF_ALLOC_FLAG: u64 = 0x2;
+    const MAX_VADDR_SPAN: u64 = 256 * 1024 * 1024;
+
+    let rodata_sec = image.sections.iter().find(|s| s.name == ".rodata");
+    let text_sec = image.sections.iter().find(|s| s.name == ".text");
+
+    let rodata_bytes = rodata_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
+    let text_bytes = text_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
+    if text_bytes.is_empty() {
+        return Err(HalError::InvalidCodeObject(
+            "HSACO lacks .text machine code section".to_owned(),
+        ));
+    }
+
+    let text_sh_addr = text_sec.map_or(0, |s| s.addr);
+    let rodata_sh_addr = rodata_sec.map_or(0, |s| s.addr);
+
+    let sections_non_overlapping = if !rodata_bytes.is_empty() && text_sh_addr > 0 && rodata_sh_addr > 0
+    {
+        let t_end = text_sh_addr.saturating_add(text_bytes.len() as u64);
+        let r_end = rodata_sh_addr.saturating_add(rodata_bytes.len() as u64);
+        t_end <= rodata_sh_addr || r_end <= text_sh_addr
+    } else {
+        true
+    };
+
+    if text_sh_addr > 0
+        && (rodata_bytes.is_empty() || rodata_sh_addr > 0)
+        && sections_non_overlapping
+    {
+        let alloc_secs: Vec<_> = image
+            .sections
+            .iter()
+            .filter(|s| {
+                !s.data.is_empty()
+                    && s.addr > 0
+                    && ((s.sh_flags & SHF_ALLOC_FLAG) != 0
+                        || s.name == ".text"
+                        || s.name == ".rodata")
+            })
+            .collect();
+
+        if let Some(min_addr) = alloc_secs.iter().map(|s| s.addr).min() {
+            let vaddr_base = min_addr & !((PAGE_SIZE as u64) - 1);
+            let max_end = alloc_secs
+                .iter()
+                .map(|s| s.addr.saturating_add(s.data.len() as u64))
+                .max()
+                .unwrap_or(min_addr);
+            let span = max_end.saturating_sub(vaddr_base);
+            if span > 0 && span <= MAX_VADDR_SPAN {
+                let text_alloc_offset = (text_sh_addr - vaddr_base) as usize;
+                if !rodata_bytes.is_empty() {
+                    let rodata_alloc_offset = (rodata_sh_addr - vaddr_base) as usize;
+                    return Ok(HsacoLoadLayout {
+                        total_size: span as usize,
+                        vaddr_base,
+                        preserve_vaddr: true,
+                        rodata_alloc_offset,
+                        rodata_capacity: rodata_bytes.len(),
+                        text_alloc_offset,
+                    });
+                }
+                let rodata_alloc_offset = (span as usize).div_ceil(64) * 64;
+                let rodata_capacity = 64 * image.kernels.len().max(1);
+                return Ok(HsacoLoadLayout {
+                    total_size: rodata_alloc_offset + rodata_capacity,
+                    vaddr_base,
+                    preserve_vaddr: true,
+                    rodata_alloc_offset,
+                    rodata_capacity,
+                    text_alloc_offset,
+                });
+            }
+        }
+    }
+
+    let rodata_padded = if rodata_bytes.is_empty() {
+        64 * image.kernels.len().max(1)
+    } else {
+        rodata_bytes.len().div_ceil(256) * 256
+    };
+    Ok(HsacoLoadLayout {
+        total_size: rodata_padded + text_bytes.len(),
+        vaddr_base: 0,
+        preserve_vaddr: false,
+        rodata_alloc_offset: 0,
+        rodata_capacity: rodata_padded,
+        text_alloc_offset: rodata_padded,
+    })
+}
+
+/// Resolved `.rodata` descriptor offset and optional `.text` symbol offset for an HSACO kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedKernelSymbol {
+    /// Byte offset of `<kernel>.kd` relative to the start of `.rodata`.
+    pub kd_offset_in_rodata: usize,
+    /// Optional `.text`-relative byte offset resolved from `<kernel>` in `.symtab` / `.dynsym`.
+    pub text_symbol_offset: Option<u64>,
+}
+
+/// Resolves `<kernel>.kd` descriptor offsets in `.rodata` (and optional `<kernel>` entry symbols
+/// in `.text`) from the ELF64 symbol tables (`.symtab` / `.dynsym`), falling back to `idx * 64`
+/// when no symbol table is present.
+pub fn resolve_hsaco_kernel_symbols(
+    hsaco: &[u8],
+    kernels: &[KernelMetadata],
+    rodata_sh_addr: u64,
+    rodata_len: usize,
+    text_sh_addr: u64,
+    text_len: u64,
+) -> Vec<ResolvedKernelSymbol> {
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_DYNSYM: u32 = 11;
+
+    let read_u16 = |b: &[u8], off: usize| -> Option<u16> {
+        let s = b.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |b: &[u8], off: usize| -> Option<u32> {
+        let s = b.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |b: &[u8], off: usize| -> Option<u64> {
+        let s = b.get(off..off + 8)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+    fn read_cstr(tab: &[u8], off: usize) -> Option<&str> {
+        let tail = tab.get(off..)?;
+        let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+        core::str::from_utf8(&tail[..end]).ok()
+    }
+
+    let mut symbols: Vec<(String, u64, u16)> = Vec::new();
+    let mut rodata_shndx: Option<u16> = None;
+    let mut text_shndx: Option<u16> = None;
+
+    if hsaco.len() >= 64 && &hsaco[0..4] == b"\x7FELF" && hsaco[4] == 2 && hsaco[5] == 1 {
+        if let (Some(e_shoff), Some(e_shentsize), Some(e_shnum), Some(e_shstrndx)) = (
+            read_u64(hsaco, 40).map(|v| v as usize),
+            read_u16(hsaco, 58).map(usize::from),
+            read_u16(hsaco, 60).map(usize::from),
+            read_u16(hsaco, 62).map(usize::from),
+        ) {
+            if e_shnum > 0 && e_shentsize >= 64 {
+                type Shdr = (u32, u32, u64, usize, usize, usize, usize);
+                let mut shdrs: Vec<Shdr> = Vec::with_capacity(e_shnum);
+                let mut valid_shdrs = true;
+                for i in 0..e_shnum {
+                    let Some(off) = i.checked_mul(e_shentsize).and_then(|v| e_shoff.checked_add(v))
+                    else {
+                        valid_shdrs = false;
+                        break;
+                    };
+                    if off.checked_add(64).is_none_or(|end| end > hsaco.len()) {
+                        valid_shdrs = false;
+                        break;
+                    }
+                    let sh_name = read_u32(hsaco, off).unwrap_or(0);
+                    let sh_type = read_u32(hsaco, off + 4).unwrap_or(0);
+                    let sh_addr = read_u64(hsaco, off + 16).unwrap_or(0);
+                    let sh_offset = read_u64(hsaco, off + 24).unwrap_or(0) as usize;
+                    let sh_size = read_u64(hsaco, off + 32).unwrap_or(0) as usize;
+                    let sh_link = read_u32(hsaco, off + 40).unwrap_or(0) as usize;
+                    let sh_entsize = read_u64(hsaco, off + 56).unwrap_or(0) as usize;
+                    shdrs.push((
+                        sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize,
+                    ));
+                }
+
+                if valid_shdrs {
+                    if let Some(&(_, _, _, str_off, str_sz, _, _)) = shdrs.get(e_shstrndx) {
+                        if let Some(shstrtab) =
+                            str_off.checked_add(str_sz).and_then(|end| hsaco.get(str_off..end))
+                        {
+                            for (idx, &(sh_name, _, _, _, _, _, _)) in shdrs.iter().enumerate() {
+                                if let Some(sec_name) = read_cstr(shstrtab, sh_name as usize) {
+                                    if sec_name == ".rodata" {
+                                        rodata_shndx = u16::try_from(idx).ok();
+                                    } else if sec_name == ".text" {
+                                        text_shndx = u16::try_from(idx).ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Prefer SHT_SYMTAB first, then SHT_DYNSYM.
+                    for target_type in [SHT_SYMTAB, SHT_DYNSYM] {
+                        for &(_, sh_type, _, sym_off, sym_sz, sh_link, sh_entsize) in &shdrs {
+                            if sh_type != target_type || sym_sz == 0 {
+                                continue;
+                            }
+                            let Some(&(_, _, _, str_off, str_sz, _, _)) = shdrs.get(sh_link) else {
+                                continue;
+                            };
+                            let (Some(symtab), Some(strtab)) = (
+                                sym_off.checked_add(sym_sz).and_then(|e| hsaco.get(sym_off..e)),
+                                str_off.checked_add(str_sz).and_then(|e| hsaco.get(str_off..e)),
+                            ) else {
+                                continue;
+                            };
+                            let step = sh_entsize.max(24);
+                            let mut pos = 0usize;
+                            while pos.saturating_add(24) <= symtab.len() {
+                                let st_name = read_u32(symtab, pos).unwrap_or(0) as usize;
+                                let st_shndx = read_u16(symtab, pos + 6).unwrap_or(0);
+                                let st_value = read_u64(symtab, pos + 8).unwrap_or(0);
+                                if st_shndx != 0 {
+                                    if let Some(name) = read_cstr(strtab, st_name) {
+                                        if !name.is_empty() {
+                                            symbols.push((name.to_owned(), st_value, st_shndx));
+                                        }
+                                    }
+                                }
+                                pos = pos.saturating_add(step);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let kd_count = (rodata_len / 64).max(kernels.len());
+    kernels
+        .iter()
+        .enumerate()
+        .map(|(idx, meta)| {
+            let fallback_kd = idx.min(kd_count.saturating_sub(1)) * 64;
+            let alt_kd_name = format!("{}.kd", meta.name);
+
+            let kd_offset_in_rodata = symbols
+                .iter()
+                .find_map(|(sym_name, st_value, st_shndx)| {
+                    if sym_name != &meta.symbol && sym_name != &alt_kd_name {
+                        return None;
+                    }
+                    if rodata_sh_addr > 0 && *st_value >= rodata_sh_addr {
+                        let rel = st_value - rodata_sh_addr;
+                        if rel.saturating_add(64) <= rodata_len as u64 {
+                            return usize::try_from(rel).ok();
+                        }
+                    } else if rodata_sh_addr == 0
+                        && Some(*st_shndx) == rodata_shndx
+                        && st_value.saturating_add(64) <= rodata_len as u64
+                    {
+                        return usize::try_from(*st_value).ok();
+                    }
+                    None
+                })
+                .unwrap_or(fallback_kd);
+
+            let text_symbol_offset = symbols.iter().find_map(|(sym_name, st_value, st_shndx)| {
+                if sym_name != &meta.name {
+                    return None;
+                }
+                if text_sh_addr > 0
+                    && *st_value >= text_sh_addr
+                    && *st_value < text_sh_addr.saturating_add(text_len)
+                {
+                    return Some(*st_value - text_sh_addr);
+                }
+                if text_sh_addr == 0 && Some(*st_shndx) == text_shndx && *st_value < text_len {
+                    return Some(*st_value);
+                }
+                None
+            });
+
+            ResolvedKernelSymbol {
+                kd_offset_in_rodata,
+                text_symbol_offset,
+            }
+        })
+        .collect()
+}
+
 /// Resolves a kernel descriptor's `kernel_code_entry_byte_offset` into a `.text`-relative byte
 /// offset for both raw `ld.lld` HSACOs (where `.rodata` precedes `.text` and offset is VA delta)
 /// and repacked AMDA HSACOs (where `kernel_code_entry_byte_offset` is already `.text`-relative).
@@ -621,8 +1080,14 @@ pub mod linux {
     use std::fs;
     use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
     use std::path::Path;
-    use std::sync::{Mutex, RwLock};
+    use std::sync::{Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
+
+    static ACQUIRED_KFD_DRM_FDS: OnceLock<Mutex<HashMap<u32, c_int>>> = OnceLock::new();
+
+    fn acquired_drm_fds() -> &'static Mutex<HashMap<u32, c_int>> {
+        ACQUIRED_KFD_DRM_FDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     const O_RDWR: c_int = 2;
     const O_CLOEXEC: c_int = 0o2000000;
@@ -633,8 +1098,14 @@ pub mod linux {
     const MAP_PRIVATE: c_int = 2;
     const MAP_FIXED: c_int = 0x10;
     const MAP_ANONYMOUS: c_int = 0x20;
+    const MAP_FIXED_NOREPLACE: c_int = 0x10_0000;
     const MAP_FAILED: usize = usize::MAX;
-    const PAGE_SIZE: usize = 4096;
+    const ENOMEM: i32 = 12;
+    const EBUSY: i32 = 16;
+    const EEXIST: i32 = 17;
+    const EINVAL: i32 = 22;
+    const ENOSPC: i32 = 28;
+    const EOPNOTSUPP: i32 = 95;
 
     extern "C" {
         fn open(pathname: *const c_char, flags: c_int) -> c_int;
@@ -655,13 +1126,14 @@ pub mod linux {
     struct KfdDeviceRuntime {
         gpu_id: u32,
         drm_fd: c_int,
+        owns_drm_fd: bool,
         is_apu: bool,
         num_xcc: u32,
         cu_count: u32,
         max_waves_per_cu: u32,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct KfdAllocation {
         device: usize,
         gpu_va: u64,
@@ -670,6 +1142,7 @@ pub mod linux {
         kfd_handle: u64,
         host_addr: usize,
         has_gpuvm_reservation: bool,
+        mapped_gpu_ids: Vec<u32>,
     }
 
     struct KfdQueue {
@@ -683,13 +1156,29 @@ pub mod linux {
         wptr_host: usize,
         rptr_host: usize,
         doorbell_page_host: usize,
+        doorbell_mmap_len: usize,
         doorbell_offset_in_page: usize,
         write_idx: Mutex<u64>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct KfdSignalEvent {
+        event_id: u32,
+        trigger_data: u32,
+        mailbox_gpu_va: u64,
     }
 
     struct KfdSignal {
         gpu_va: u64,
         host_addr: usize,
+        event_id: Option<u32>,
+    }
+
+    struct KfdEventPageState {
+        gpu_va: u64,
+        kfd_handle: u64,
+        registered_with_kfd: bool,
+        disabled: bool,
     }
 
     struct KfdCodeObject {
@@ -707,7 +1196,9 @@ pub mod linux {
         kfd_fd: c_int,
         devices: Vec<DeviceInfo>,
         dev_rt: Vec<KfdDeviceRuntime>,
+        shared_va_alloc: Option<Mutex<KfdGpuVaAllocator>>,
         va_allocs: Vec<Mutex<KfdGpuVaAllocator>>,
+        event_page: Mutex<Option<KfdEventPageState>>,
         allocations: RwLock<BTreeMap<u64, KfdAllocation>>,
         queues: RwLock<HashMap<u64, KfdQueue>>,
         signals: RwLock<HashMap<u64, KfdSignal>>,
@@ -750,7 +1241,19 @@ pub mod linux {
             let topo_root = Path::new("/sys/class/kfd/kfd/topology/nodes");
             if let Ok(entries) = fs::read_dir(topo_root) {
                 let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-                sorted_paths.sort();
+                sorted_paths.sort_by(|a, b| {
+                    let key_a = a
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    let key_b = b
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    key_a.cmp(&key_b).then_with(|| a.cmp(b))
+                });
                 for node_path in sorted_paths {
                     let prop_path = node_path.join("properties");
                     if let Ok(text) = fs::read_to_string(&prop_path) {
@@ -790,52 +1293,78 @@ pub mod linux {
             // Open /dev/dri/renderD<N> per GPU and bind KFD VM context.
             let mut dev_rt: Vec<KfdDeviceRuntime> = Vec::with_capacity(node_props.len());
             for (idx, props) in node_props.iter().enumerate() {
-                let render_minor = if props.drm_render_minor >= 128 {
-                    props.drm_render_minor
-                } else {
-                    128 + idx as u32
-                };
-                let render_path = CString::new(format!("/dev/dri/renderD{render_minor}"))
-                    .map_err(|_| HalError::KfdError("invalid renderD path".to_owned()))?;
-                let drm_fd = unsafe { open(render_path.as_ptr(), O_RDWR | O_CLOEXEC) };
-                if drm_fd < 0 {
-                    let err = std::io::Error::last_os_error();
-                    for rt in &dev_rt {
-                        unsafe { close(rt.drm_fd) };
-                    }
-                    unsafe { close(fd) };
-                    return Err(HalError::KfdError(format!(
-                        "failed to open /dev/dri/renderD{render_minor} ({err})"
-                    )));
-                }
+                let cached_fd = acquired_drm_fds()
+                    .lock()
+                    .expect("acquired_drm_fds lock")
+                    .get(&props.gpu_id)
+                    .copied();
 
-                let acq = KfdIoctlAcquireVmArgs {
-                    drm_fd: drm_fd as u32,
-                    gpu_id: props.gpu_id,
-                };
-                let acq_rc = unsafe {
-                    ioctl(
-                        fd,
-                        c_ulong::from(AMDKFD_IOC_ACQUIRE_VM),
-                        &acq as *const KfdIoctlAcquireVmArgs as *mut c_void,
-                    )
-                };
-                if acq_rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    unsafe { close(drm_fd) };
-                    for rt in &dev_rt {
-                        unsafe { close(rt.drm_fd) };
+                let (drm_fd, owns_drm_fd) = if let Some(existing_fd) = cached_fd {
+                    (existing_fd, false)
+                } else {
+                    let render_minor = if props.drm_render_minor >= 128 {
+                        props.drm_render_minor
+                    } else {
+                        128 + idx as u32
+                    };
+                    let render_path = CString::new(format!("/dev/dri/renderD{render_minor}"))
+                        .map_err(|_| HalError::KfdError("invalid renderD path".to_owned()))?;
+                    let opened_fd = unsafe { open(render_path.as_ptr(), O_RDWR | O_CLOEXEC) };
+                    if opened_fd < 0 {
+                        let err = std::io::Error::last_os_error();
+                        for rt in &dev_rt {
+                            if rt.owns_drm_fd {
+                                unsafe { close(rt.drm_fd) };
+                            }
+                        }
+                        unsafe { close(fd) };
+                        return Err(HalError::KfdError(format!(
+                            "failed to open /dev/dri/renderD{render_minor} ({err})"
+                        )));
                     }
-                    unsafe { close(fd) };
-                    return Err(HalError::KfdError(format!(
-                        "AMDKFD_IOC_ACQUIRE_VM failed for gpu_id {} ({err})",
-                        props.gpu_id
-                    )));
-                }
+
+                    let acq = KfdIoctlAcquireVmArgs {
+                        drm_fd: opened_fd as u32,
+                        gpu_id: props.gpu_id,
+                    };
+                    let acq_rc = unsafe {
+                        ioctl(
+                            fd,
+                            c_ulong::from(AMDKFD_IOC_ACQUIRE_VM),
+                            &acq as *const KfdIoctlAcquireVmArgs as *mut c_void,
+                        )
+                    };
+                    if acq_rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        let errno = err.raw_os_error().unwrap_or(0);
+                        // Another AMDA cdylib in the same process may have already bound this KFD process VM.
+                        if errno != EINVAL && errno != EBUSY && errno != EEXIST {
+                            unsafe { close(opened_fd) };
+                            for rt in &dev_rt {
+                                if rt.owns_drm_fd {
+                                    unsafe { close(rt.drm_fd) };
+                                }
+                            }
+                            unsafe { close(fd) };
+                            return Err(HalError::KfdError(format!(
+                                "AMDKFD_IOC_ACQUIRE_VM failed for gpu_id {} ({err})",
+                                props.gpu_id
+                            )));
+                        }
+                        (opened_fd, true)
+                    } else {
+                        acquired_drm_fds()
+                            .lock()
+                            .expect("acquired_drm_fds lock")
+                            .insert(props.gpu_id, opened_fd);
+                        (opened_fd, false)
+                    }
+                };
 
                 dev_rt.push(KfdDeviceRuntime {
                     gpu_id: props.gpu_id,
                     drm_fd,
+                    owns_drm_fd,
                     is_apu: devices[idx].features.unified_memory,
                     num_xcc: props.num_xcc.max(1),
                     cu_count: devices[idx].features.compute_units,
@@ -858,7 +1387,7 @@ pub mod linux {
                 )
             };
 
-            let mut va_allocs = Vec::with_capacity(dev_rt.len());
+            let mut ap_bounds = Vec::with_capacity(dev_rt.len());
             for rt in &dev_rt {
                 let mut found = None;
                 if ap_rc >= 0 {
@@ -871,8 +1400,16 @@ pub mod linux {
                     }
                 }
                 let (base, limit) = found.unwrap_or((0x0000_0010_0000_0000, 0x0000_0F00_0000_0000));
-                va_allocs.push(Mutex::new(KfdGpuVaAllocator::new(base, limit)));
+                ap_bounds.push((base, limit));
             }
+
+            let (shared_bounds, partitioned_ranges) = partition_kfd_device_apertures(&ap_bounds);
+            let shared_va_alloc =
+                shared_bounds.map(|(b, l)| Mutex::new(KfdGpuVaAllocator::new(b, l)));
+            let va_allocs: Vec<Mutex<KfdGpuVaAllocator>> = partitioned_ranges
+                .into_iter()
+                .map(|ranges| Mutex::new(KfdGpuVaAllocator::from_ranges(&ranges)))
+                .collect();
 
             let watchdog_ms = std::env::var("AMDA_WATCHDOG_MS")
                 .ok()
@@ -884,7 +1421,9 @@ pub mod linux {
                 kfd_fd: fd,
                 devices,
                 dev_rt,
+                shared_va_alloc,
                 va_allocs,
+                event_page: Mutex::new(None),
                 allocations: RwLock::new(BTreeMap::new()),
                 queues: RwLock::new(HashMap::new()),
                 signals: RwLock::new(HashMap::new()),
@@ -905,6 +1444,28 @@ pub mod linux {
                 .ok_or(HalError::DeviceNotFound(device))
         }
 
+        fn alloc_gpu_va(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
+            if let Some(shared) = &self.shared_va_alloc {
+                shared
+                    .lock()
+                    .expect("shared_va_alloc lock")
+                    .alloc(size, align)
+            } else {
+                self.va_allocs[device]
+                    .lock()
+                    .expect("va_alloc lock")
+                    .alloc(size, align)
+            }
+        }
+
+        fn free_gpu_va(&self, device: usize, va: u64, size: usize) {
+            if let Some(shared) = &self.shared_va_alloc {
+                shared.lock().expect("shared_va_alloc lock").free(va, size);
+            } else if let Some(va_alloc) = self.va_allocs.get(device) {
+                va_alloc.lock().expect("va_alloc lock").free(va, size);
+            }
+        }
+
         fn alloc_kfd_buffer(
             &self,
             device: usize,
@@ -921,6 +1482,7 @@ pub mod linux {
                 host_coherent_gtt,
                 0,
                 1,
+                false,
             )
         }
 
@@ -950,6 +1512,17 @@ pub mod linux {
             align: usize,
             aql_queue_mem: bool,
         ) -> Result<KfdAllocation, HalError> {
+            self.alloc_coherent_control_buffer_ext(device, size, align, aql_queue_mem, false)
+        }
+
+        fn alloc_coherent_control_buffer_ext(
+            &self,
+            device: usize,
+            size: usize,
+            align: usize,
+            aql_queue_mem: bool,
+            map_all_gpus: bool,
+        ) -> Result<KfdAllocation, HalError> {
             if aql_queue_mem {
                 self.alloc_kfd_buffer_with_flags(
                     device,
@@ -959,6 +1532,7 @@ pub mod linux {
                     true,
                     KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED | KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM,
                     2,
+                    map_all_gpus,
                 )
                 .or_else(|_| {
                     self.alloc_kfd_buffer_with_flags(
@@ -969,6 +1543,7 @@ pub mod linux {
                         true,
                         KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM,
                         2,
+                        map_all_gpus,
                     )
                 })
                 .or_else(|_| {
@@ -980,9 +1555,21 @@ pub mod linux {
                         true,
                         KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                         1,
+                        map_all_gpus,
                     )
                 })
-                .or_else(|_| self.alloc_kfd_buffer(device, size, align, false, true))
+                .or_else(|_| {
+                    self.alloc_kfd_buffer_with_flags(
+                        device,
+                        size,
+                        align,
+                        false,
+                        true,
+                        0,
+                        1,
+                        map_all_gpus,
+                    )
+                })
             } else {
                 self.alloc_kfd_buffer_with_flags(
                     device,
@@ -992,11 +1579,88 @@ pub mod linux {
                     true,
                     KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                     1,
+                    map_all_gpus,
                 )
-                .or_else(|_| self.alloc_kfd_buffer(device, size, align, false, true))
+                .or_else(|_| {
+                    self.alloc_kfd_buffer_with_flags(
+                        device,
+                        size,
+                        align,
+                        false,
+                        true,
+                        0,
+                        1,
+                        map_all_gpus,
+                    )
+                })
             }
         }
 
+        fn reserve_host_gpu_va(
+            &self,
+            device: usize,
+            va_reserve_len: usize,
+            align: usize,
+        ) -> Result<u64, HalError> {
+            for _ in 0..64 {
+                let gpu_va = self.alloc_gpu_va(device, va_reserve_len, align)?;
+                let noreplace = unsafe {
+                    mmap(
+                        gpu_va as *mut c_void,
+                        va_reserve_len,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                if noreplace as usize == gpu_va as usize {
+                    return Ok(gpu_va);
+                }
+                if noreplace as usize != MAP_FAILED {
+                    unsafe { munmap(noreplace, va_reserve_len) };
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    let errno = err.raw_os_error().unwrap_or(0);
+                    if errno == EEXIST {
+                        // Host VMA already occupies this range; keep it retired in `va_alloc`
+                        // and advance to the next non-overlapping GPUVM range.
+                        continue;
+                    }
+                    if errno != EINVAL && errno != EOPNOTSUPP {
+                        self.free_gpu_va(device, gpu_va, va_reserve_len);
+                        return Err(HalError::OutOfMemory(format!(
+                            "mmap(PROT_NONE) reservation failed for GPUVM ({err})"
+                        )));
+                    }
+                }
+
+                // Kernel < 4.17 fallback where MAP_FIXED_NOREPLACE is unrecognized.
+                let fixed = unsafe {
+                    mmap(
+                        gpu_va as *mut c_void,
+                        va_reserve_len,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                if fixed as usize == MAP_FAILED {
+                    let err = std::io::Error::last_os_error();
+                    self.free_gpu_va(device, gpu_va, va_reserve_len);
+                    return Err(HalError::OutOfMemory(format!(
+                        "mmap(PROT_NONE) reservation failed for GPUVM ({err})"
+                    )));
+                }
+                return Ok(gpu_va);
+            }
+            Err(HalError::OutOfMemory(
+                "unable to find unmapped host VMA range inside KFD GPUVM aperture".to_owned(),
+            ))
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn alloc_kfd_buffer_with_flags(
             &self,
             device: usize,
@@ -1006,43 +1670,26 @@ pub mod linux {
             host_visible: bool,
             extra_flags: u32,
             va_reserve_multiplier: usize,
+            map_all_gpus: bool,
         ) -> Result<KfdAllocation, HalError> {
             let rt = self.check_device(device)?;
+            if map_all_gpus && self.dev_rt.len() > 1 && self.shared_va_alloc.is_none() {
+                return Err(HalError::KfdError(
+                    "multi-GPU shared KFD allocation requires a common GPUVM aperture across all devices"
+                        .to_owned(),
+                ));
+            }
             let map_len = size.max(1).div_ceil(PAGE_SIZE) * PAGE_SIZE;
             let va_reserve_len = map_len
                 .checked_mul(va_reserve_multiplier.max(1))
                 .ok_or_else(|| HalError::OutOfMemory("KFD VA reservation size overflow".to_owned()))?;
-            let gpu_va = self.va_allocs[device]
-                .lock()
-                .expect("va_alloc lock")
-                .alloc(va_reserve_len, align)?;
-
-            // Reserve virtual address space with PROT_NONE before binding KFD backing store.
-            let reserved = unsafe {
-                mmap(
-                    gpu_va as *mut c_void,
-                    va_reserve_len,
-                    PROT_NONE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-                    -1,
-                    0,
-                )
-            };
-            if reserved as usize == MAP_FAILED {
-                let err = std::io::Error::last_os_error();
-                self.va_allocs[device]
-                    .lock()
-                    .expect("va_alloc lock")
-                    .free(gpu_va, va_reserve_len);
-                return Err(HalError::OutOfMemory(format!(
-                    "mmap(PROT_NONE) reservation failed for GPUVM ({err})"
-                )));
-            }
+            let gpu_va = self.reserve_host_gpu_va(device, va_reserve_len, align)?;
 
             let flags = select_kfd_alloc_flags(rt.is_apu, executable, host_visible) | extra_flags;
+            let ioc_alloc_size = compute_kfd_ioc_alloc_size(map_len, va_reserve_len, flags);
             let mut alloc_args = KfdIoctlAllocMemoryOfGpuArgs {
                 va_addr: gpu_va,
-                size: map_len as u64,
+                size: ioc_alloc_size,
                 handle: 0,
                 mmap_offset: 0,
                 gpu_id: rt.gpu_id,
@@ -1058,20 +1705,27 @@ pub mod linux {
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 unsafe { munmap(gpu_va as *mut c_void, va_reserve_len) };
-                self.va_allocs[device]
-                    .lock()
-                    .expect("va_alloc lock")
-                    .free(gpu_va, va_reserve_len);
+                self.free_gpu_va(device, gpu_va, va_reserve_len);
                 return Err(HalError::KfdError(format!(
                     "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (flags=0x{flags:08x}: {err})"
                 )));
             }
 
-            let mut dev_id = rt.gpu_id;
+            let mut target_gpu_ids =
+                Vec::with_capacity(if map_all_gpus { self.dev_rt.len() } else { 1 });
+            target_gpu_ids.push(rt.gpu_id);
+            if map_all_gpus {
+                for dev in &self.dev_rt {
+                    if dev.gpu_id != rt.gpu_id {
+                        target_gpu_ids.push(dev.gpu_id);
+                    }
+                }
+            }
+
             let mut map_args = KfdIoctlMapMemoryToGpuArgs {
                 handle: alloc_args.handle,
-                device_ids_array_ptr: (&mut dev_id as *mut u32) as u64,
-                n_devices: 1,
+                device_ids_array_ptr: target_gpu_ids.as_mut_ptr() as u64,
+                n_devices: target_gpu_ids.len() as u32,
                 n_success: 0,
             };
             let map_rc = unsafe {
@@ -1081,8 +1735,24 @@ pub mod linux {
                     &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
                 )
             };
-            if map_rc < 0 {
+            if map_rc < 0 || (map_all_gpus && (map_args.n_success as usize) < target_gpu_ids.len()) {
                 let err = std::io::Error::last_os_error();
+                let mapped_n = (map_args.n_success as usize).min(target_gpu_ids.len());
+                if mapped_n > 0 {
+                    let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
+                        handle: alloc_args.handle,
+                        device_ids_array_ptr: target_gpu_ids.as_mut_ptr() as u64,
+                        n_devices: mapped_n as u32,
+                        n_success: 0,
+                    };
+                    unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU),
+                            &mut unmap_args as *mut KfdIoctlUnmapMemoryFromGpuArgs as *mut c_void,
+                        );
+                    }
+                }
                 let free_args = KfdIoctlFreeMemoryOfGpuArgs {
                     handle: alloc_args.handle,
                 };
@@ -1094,12 +1764,10 @@ pub mod linux {
                     );
                     munmap(gpu_va as *mut c_void, va_reserve_len);
                 }
-                self.va_allocs[device]
-                    .lock()
-                    .expect("va_alloc lock")
-                    .free(gpu_va, va_reserve_len);
+                self.free_gpu_va(device, gpu_va, va_reserve_len);
                 return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed ({err})"
+                    "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed (mapped {mapped_n}/{} GPUs: {err})",
+                    target_gpu_ids.len()
                 )));
             }
 
@@ -1145,28 +1813,28 @@ pub mod linux {
                 kfd_handle: alloc_args.handle,
                 host_addr,
                 has_gpuvm_reservation: true,
+                mapped_gpu_ids: target_gpu_ids,
             };
             self.allocations
                 .write()
                 .expect("allocations lock")
-                .insert(gpu_va, rec);
+                .insert(gpu_va, rec.clone());
             Ok(rec)
         }
 
         fn free_kfd_buffer(&self, gpu_va: u64) -> Result<(), HalError> {
-            let rec = self
+            let mut rec = self
                 .allocations
                 .write()
                 .expect("allocations lock")
                 .remove(&gpu_va)
                 .ok_or(HalError::InvalidHandle("KFD allocation"))?;
 
-            if let Some(rt) = self.dev_rt.get(rec.device) {
-                let mut dev_id = rt.gpu_id;
+            if !rec.mapped_gpu_ids.is_empty() {
                 let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
                     handle: rec.kfd_handle,
-                    device_ids_array_ptr: (&mut dev_id as *mut u32) as u64,
-                    n_devices: 1,
+                    device_ids_array_ptr: rec.mapped_gpu_ids.as_mut_ptr() as u64,
+                    n_devices: rec.mapped_gpu_ids.len() as u32,
                     n_success: 0,
                 };
                 unsafe {
@@ -1190,16 +1858,133 @@ pub mod linux {
                     munmap(rec.gpu_va as *mut c_void, rec.va_reserve_len);
                 }
             }
-            if let Some(va_alloc) = self.va_allocs.get(rec.device) {
-                va_alloc
-                    .lock()
-                    .expect("va_alloc lock")
-                    .free(rec.gpu_va, rec.va_reserve_len);
-            }
+            self.free_gpu_va(rec.device, rec.gpu_va, rec.va_reserve_len);
             Ok(())
         }
 
-        fn host_slice_mut<'a>(&self, addr: u64, len: usize) -> Result<(*mut u8, usize), HalError> {
+        /// Lazily allocates the 32 KiB coherent KFD signal event page (`KFD_SIGNAL_EVENT_LIMIT * 8`B)
+        /// mapped across all GPUs and creates a signal event slot via `AMDKFD_IOC_CREATE_EVENT`.
+        fn try_create_signal_event(&self) -> Option<KfdSignalEvent> {
+            let mut ep_guard = self.event_page.lock().expect("event_page lock");
+            if ep_guard.is_none() {
+                let event_page_bytes = KFD_SIGNAL_EVENT_LIMIT * 8;
+                match self.alloc_coherent_control_buffer_ext(
+                    0,
+                    event_page_bytes,
+                    PAGE_SIZE,
+                    false,
+                    true,
+                ) {
+                    Ok(alloc) => {
+                        if alloc.host_addr != 0 {
+                            unsafe {
+                                core::ptr::write_bytes(
+                                    alloc.host_addr as *mut u8,
+                                    0,
+                                    event_page_bytes,
+                                );
+                            }
+                        }
+                        *ep_guard = Some(KfdEventPageState {
+                            gpu_va: alloc.gpu_va,
+                            kfd_handle: alloc.kfd_handle,
+                            registered_with_kfd: false,
+                            disabled: false,
+                        });
+                    }
+                    Err(_) => {
+                        *ep_guard = Some(KfdEventPageState {
+                            gpu_va: 0,
+                            kfd_handle: 0,
+                            registered_with_kfd: false,
+                            disabled: true,
+                        });
+                        return None;
+                    }
+                }
+            }
+
+            let st = ep_guard.as_mut().expect("event_page initialized");
+            if st.disabled {
+                return None;
+            }
+
+            let mut ev_args = KfdIoctlCreateEventArgs {
+                event_page_offset: if st.registered_with_kfd {
+                    0
+                } else {
+                    st.kfd_handle
+                },
+                event_trigger_data: 0,
+                event_type: KFD_IOC_EVENT_SIGNAL,
+                auto_reset: 1,
+                node_id: 0,
+                event_id: 0,
+                event_slot_index: 0,
+            };
+            let mut rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_CREATE_EVENT),
+                    &mut ev_args as *mut KfdIoctlCreateEventArgs as *mut c_void,
+                )
+            };
+            if rc < 0 && !st.registered_with_kfd {
+                let first_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if first_errno == EBUSY {
+                    // On APUs where KFD pre-allocated `p->signal_page`, passing a user BO handle
+                    // returns `-EBUSY`; retry with `event_page_offset = 0`.
+                    ev_args = KfdIoctlCreateEventArgs {
+                        event_page_offset: 0,
+                        event_trigger_data: 0,
+                        event_type: KFD_IOC_EVENT_SIGNAL,
+                        auto_reset: 1,
+                        node_id: 0,
+                        event_id: 0,
+                        event_slot_index: 0,
+                    };
+                    rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_CREATE_EVENT),
+                            &mut ev_args as *mut KfdIoctlCreateEventArgs as *mut c_void,
+                        )
+                    };
+                }
+            }
+            if rc < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // Do not permanently disable events if all 4,096 slots are merely busy right now.
+                if !st.registered_with_kfd && errno != ENOSPC && errno != ENOMEM {
+                    st.disabled = true;
+                }
+                return None;
+            }
+            if (ev_args.event_slot_index as usize) >= KFD_SIGNAL_EVENT_LIMIT {
+                let d_args = KfdIoctlDestroyEventArgs {
+                    event_id: ev_args.event_id,
+                    pad: 0,
+                };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_DESTROY_EVENT),
+                        &d_args as *const KfdIoctlDestroyEventArgs as *mut c_void,
+                    );
+                }
+                return None;
+            }
+
+            st.registered_with_kfd = true;
+            let mailbox_gpu_va = st.gpu_va + 8 * u64::from(ev_args.event_slot_index);
+            Some(KfdSignalEvent {
+                event_id: ev_args.event_id,
+                trigger_data: ev_args.event_trigger_data,
+                mailbox_gpu_va,
+            })
+        }
+
+        fn host_slice_mut(&self, addr: u64, len: usize) -> Result<(*mut u8, usize), HalError> {
             let allocs = self.allocations.read().expect("allocations read lock");
             let (&base, rec) = allocs
                 .range(..=addr)
@@ -1266,6 +2051,8 @@ pub mod linux {
                 let _ = self.unload_code_object(CodeObjectId(oid));
             }
 
+            *self.event_page.lock().expect("event_page lock") = None;
+
             let remaining: Vec<u64> = self
                 .allocations
                 .read()
@@ -1278,7 +2065,7 @@ pub mod linux {
             }
 
             for rt in &self.dev_rt {
-                if rt.drm_fd >= 0 {
+                if rt.owns_drm_fd && rt.drm_fd >= 0 {
                     unsafe { close(rt.drm_fd) };
                 }
             }
@@ -1398,10 +2185,13 @@ pub mod linux {
             unsafe {
                 core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
                 core::ptr::write_bytes(ptrs_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
+                let q_props_ptr =
+                    (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
+                core::ptr::write_volatile(q_props_ptr, AMD_QUEUE_PROPERTIES_ENABLE_PROFILING);
             }
 
-            let wptr_va = ptrs_alloc.gpu_va;
-            let rptr_va = ptrs_alloc.gpu_va + 64;
+            let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
+            let rptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_READ_DISPATCH_ID_OFFSET as u64;
             let mut create_args = KfdIoctlCreateQueueArgs {
                 ring_base_address: ring_alloc.gpu_va,
                 write_pointer_address: wptr_va,
@@ -1438,18 +2228,36 @@ pub mod linux {
                 )));
             }
 
-            let page_off = (create_args.doorbell_offset & !((PAGE_SIZE as u64) - 1)) as c_long;
-            let in_page_off = (create_args.doorbell_offset & ((PAGE_SIZE as u64) - 1)) as usize;
-            let db_ptr = unsafe {
+            let slice_mask = (KFD_DOORBELL_PROCESS_SLICE as u64) - 1;
+            let slice_off = (create_args.doorbell_offset & !slice_mask) as c_long;
+            let slice_in_off = (create_args.doorbell_offset & slice_mask) as usize;
+            let mut doorbell_mmap_len = KFD_DOORBELL_PROCESS_SLICE;
+            let mut in_page_off = slice_in_off;
+            let mut db_ptr = unsafe {
                 mmap(
                     core::ptr::null_mut(),
-                    PAGE_SIZE,
+                    KFD_DOORBELL_PROCESS_SLICE,
                     PROT_READ | PROT_WRITE,
                     MAP_SHARED,
                     self.kfd_fd,
-                    page_off,
+                    slice_off,
                 )
             };
+            if db_ptr as usize == MAP_FAILED {
+                let page_off = (create_args.doorbell_offset & !((PAGE_SIZE as u64) - 1)) as c_long;
+                in_page_off = (create_args.doorbell_offset & ((PAGE_SIZE as u64) - 1)) as usize;
+                doorbell_mmap_len = PAGE_SIZE;
+                db_ptr = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        PAGE_SIZE,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.kfd_fd,
+                        page_off,
+                    )
+                };
+            }
             if db_ptr as usize == MAP_FAILED {
                 let err = std::io::Error::last_os_error();
                 let d_args = KfdIoctlDestroyQueueArgs {
@@ -1483,9 +2291,10 @@ pub mod linux {
                     kfd_queue_id: create_args.queue_id,
                     ring_cap,
                     ring_host: ring_alloc.host_addr,
-                    wptr_host: ptrs_alloc.host_addr,
-                    rptr_host: ptrs_alloc.host_addr + 64,
+                    wptr_host: ptrs_alloc.host_addr + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
+                    rptr_host: ptrs_alloc.host_addr + AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
                     doorbell_page_host: db_ptr as usize,
+                    doorbell_mmap_len,
                     doorbell_offset_in_page: in_page_off,
                     write_idx: Mutex::new(0),
                 },
@@ -1512,7 +2321,7 @@ pub mod linux {
                     &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
                 );
                 if q.doorbell_page_host != 0 {
-                    munmap(q.doorbell_page_host as *mut c_void, PAGE_SIZE);
+                    munmap(q.doorbell_page_host as *mut c_void, q.doorbell_mmap_len);
                 }
             }
             let _ = self.free_kfd_buffer(q.gpu_va_ring);
@@ -1523,17 +2332,29 @@ pub mod linux {
         }
 
         fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
-            let alloc = self.alloc_coherent_control_buffer(0, PAGE_SIZE, 64, false)?;
+            let alloc =
+                self.alloc_coherent_control_buffer_ext(0, PAGE_SIZE, 64, false, true)?;
             if alloc.host_addr == 0 {
                 let _ = self.free_kfd_buffer(alloc.gpu_va);
                 return Err(HalError::KfdError(
                     "failed to host-map coherent HSA signal memory".to_owned(),
                 ));
             }
+            let event_info = self.try_create_signal_event();
+            let kfd_event_id = event_info.map(|ev| ev.event_id);
             unsafe {
                 let sig = alloc.host_addr as *mut HsaSignalStruct;
                 core::ptr::write_bytes(sig as *mut u8, 0, size_of::<HsaSignalStruct>());
                 (*sig).kind = AMD_SIGNAL_KIND_USER;
+                if let Some(KfdSignalEvent {
+                    event_id: _,
+                    trigger_data,
+                    mailbox_gpu_va,
+                }) = event_info
+                {
+                    (*sig).event_mailbox_ptr = mailbox_gpu_va;
+                    (*sig).event_id = trigger_data;
+                }
                 (*sig).value.store(initial_value, Ordering::Release);
             }
             let sig_va = alloc.gpu_va;
@@ -1542,6 +2363,7 @@ pub mod linux {
                 KfdSignal {
                     gpu_va: sig_va,
                     host_addr: alloc.host_addr,
+                    event_id: kfd_event_id,
                 },
             );
             Ok(SignalId(sig_va))
@@ -1554,17 +2376,50 @@ pub mod linux {
                 .expect("signals write lock")
                 .remove(&signal.0)
                 .ok_or(HalError::InvalidHandle("KFD signal"))?;
+            if let Some(ev_id) = s.event_id {
+                let d_args = KfdIoctlDestroyEventArgs {
+                    event_id: ev_id,
+                    pad: 0,
+                };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_DESTROY_EVENT),
+                        &d_args as *const KfdIoctlDestroyEventArgs as *mut c_void,
+                    );
+                }
+            }
             self.free_kfd_buffer(s.gpu_va)
         }
 
         fn signal_store(&self, signal: SignalId, value: i64) -> Result<(), HalError> {
-            let guard = self.signals.read().expect("signals read lock");
-            let s = guard
-                .get(&signal.0)
-                .ok_or(HalError::InvalidHandle("KFD signal"))?;
+            let (host_addr, event_id) = {
+                let guard = self.signals.read().expect("signals read lock");
+                let s = guard
+                    .get(&signal.0)
+                    .ok_or(HalError::InvalidHandle("KFD signal"))?;
+                (s.host_addr, s.event_id)
+            };
             unsafe {
-                let ptr = s.host_addr as *const HsaSignalStruct;
+                let ptr = host_addr as *mut HsaSignalStruct;
+                if value > 0 {
+                    core::ptr::write_volatile(&mut (*ptr).start_ts, 0);
+                    core::ptr::write_volatile(&mut (*ptr).end_ts, 0);
+                }
                 (*ptr).value.store(value, Ordering::Release);
+                if value <= 0 {
+                    if let Some(ev_id) = event_id {
+                        let set_args = KfdIoctlSetEventArgs {
+                            event_id: ev_id,
+                            pad: 0,
+                        };
+                        let _ = ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_SET_EVENT),
+                            &set_args as *const KfdIoctlSetEventArgs as *mut c_void,
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -1582,34 +2437,81 @@ pub mod linux {
         }
 
         fn signal_wait(&self, signal: SignalId, expected: i64) -> Result<(), HalError> {
-            let host_addr = {
+            let (host_addr, mut kfd_event_id) = {
                 let guard = self.signals.read().expect("signals read lock");
-                guard
+                let s = guard
                     .get(&signal.0)
-                    .ok_or(HalError::InvalidHandle("KFD signal"))?
-                    .host_addr
+                    .ok_or(HalError::InvalidHandle("KFD signal"))?;
+                (s.host_addr, s.event_id)
             };
+            let load_val = || unsafe {
+                let ptr = host_addr as *const HsaSignalStruct;
+                (*ptr).value.load(Ordering::Acquire)
+            };
+
+            for _ in 0..64 {
+                if load_val() == expected {
+                    return Ok(());
+                }
+                core::hint::spin_loop();
+            }
+
             let start = Instant::now();
             let timeout = Duration::from_millis(self.watchdog_ms);
-            let mut spins = 0u32;
+            let mut fallback_spins = 0u32;
             loop {
-                let cur = unsafe {
-                    let ptr = host_addr as *const HsaSignalStruct;
-                    (*ptr).value.load(Ordering::Acquire)
-                };
+                let cur = load_val();
                 if cur == expected {
                     return Ok(());
                 }
-                if start.elapsed() >= timeout {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
                     return Err(HalError::ExecutionError(format!(
                         "GPU watchdog timeout after {}ms waiting for signal 0x{:x} (observed {cur}, expected {expected})",
                         self.watchdog_ms, signal.0
                     )));
                 }
-                spins += 1;
-                if spins < 256 {
-                    core::hint::spin_loop();
-                } else if spins < 1024 {
+
+                if let Some(ev_id) = kfd_event_id {
+                    let rem = timeout.saturating_sub(elapsed);
+                    let remaining_ms = (rem.as_nanos().div_ceil(1_000_000)) as u64;
+                    let slice_ms = remaining_ms.clamp(1, 10) as u32;
+                    let mut ev_data = KfdEventData {
+                        event_id: ev_id,
+                        ..KfdEventData::default()
+                    };
+                    let mut wait_args = KfdIoctlWaitEventsArgs {
+                        events_ptr: (&mut ev_data as *mut KfdEventData) as u64,
+                        num_events: 1,
+                        wait_for_all: 1,
+                        timeout: slice_ms,
+                        wait_result: 0,
+                    };
+                    if load_val() == expected {
+                        return Ok(());
+                    }
+                    let rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_WAIT_EVENTS),
+                            &mut wait_args as *mut KfdIoctlWaitEventsArgs as *mut c_void,
+                        )
+                    };
+                    if load_val() == expected {
+                        return Ok(());
+                    }
+                    if rc < 0 {
+                        const EINTR: i32 = 4;
+                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if errno != EINTR {
+                            kfd_event_id = None;
+                        }
+                    }
+                    continue;
+                }
+
+                fallback_spins += 1;
+                if fallback_spins < 256 {
                     std::thread::yield_now();
                 } else {
                     std::thread::sleep(Duration::from_micros(50));
@@ -1617,29 +2519,46 @@ pub mod linux {
             }
         }
 
+        fn signal_timestamps_ns(&self, signal: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+            let guard = self.signals.read().expect("signals read lock");
+            let s = guard
+                .get(&signal.0)
+                .ok_or(HalError::InvalidHandle("KFD signal"))?;
+            let (val, start_ts, end_ts) = unsafe {
+                let ptr = s.host_addr as *const HsaSignalStruct;
+                let val = (*ptr).value.load(Ordering::Acquire);
+                let start_ts = core::ptr::read_volatile(&(*ptr).start_ts);
+                let end_ts = core::ptr::read_volatile(&(*ptr).end_ts);
+                (val, start_ts, end_ts)
+            };
+            if val > 0 {
+                return Ok(None);
+            }
+            if end_ts != 0 && end_ts >= start_ts {
+                Ok(Some((
+                    start_ts.saturating_mul(10),
+                    end_ts.saturating_mul(10),
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+
         fn load_code_object(&self, device: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+            const SHF_ALLOC_FLAG: u64 = 0x2;
+
             self.check_device(device)?;
             let image = parse_hsaco(hsaco)
                 .map_err(|e| HalError::InvalidCodeObject(format!("HSACO parse error: {e}")))?;
 
+            let layout = compute_hsaco_load_layout(&image)?;
             let rodata_sec = image.sections.iter().find(|s| s.name == ".rodata");
             let text_sec = image.sections.iter().find(|s| s.name == ".text");
-
             let rodata_bytes = rodata_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
             let text_bytes = text_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
-            if text_bytes.is_empty() {
-                return Err(HalError::InvalidCodeObject(
-                    "HSACO lacks .text machine code section".to_owned(),
-                ));
-            }
 
-            let rodata_padded = if rodata_bytes.is_empty() {
-                64 * image.kernels.len().max(1)
-            } else {
-                rodata_bytes.len().div_ceil(256) * 256
-            };
-            let total_size = rodata_padded + text_bytes.len();
-            let alloc = self.alloc_dgpu_vram_with_host_fallback(device, total_size, PAGE_SIZE, true)?;
+            let alloc =
+                self.alloc_dgpu_vram_with_host_fallback(device, layout.total_size, PAGE_SIZE, true)?;
             if alloc.host_addr == 0 {
                 let _ = self.free_kfd_buffer(alloc.gpu_va);
                 return Err(HalError::KfdError(
@@ -1647,37 +2566,72 @@ pub mod linux {
                 ));
             }
 
-            let text_gpu_va = alloc.gpu_va + rodata_padded as u64;
             let host_base = alloc.host_addr as *mut u8;
             unsafe {
-                core::ptr::write_bytes(host_base, 0, rodata_padded);
-                if !rodata_bytes.is_empty() {
-                    core::ptr::copy_nonoverlapping(rodata_bytes.as_ptr(), host_base, rodata_bytes.len());
+                core::ptr::write_bytes(host_base, 0, alloc.map_len);
+                if layout.preserve_vaddr {
+                    for sec in &image.sections {
+                        if sec.data.is_empty() || sec.addr < layout.vaddr_base {
+                            continue;
+                        }
+                        if (sec.sh_flags & SHF_ALLOC_FLAG) != 0
+                            || sec.name == ".text"
+                            || sec.name == ".rodata"
+                        {
+                            let sec_off = (sec.addr - layout.vaddr_base) as usize;
+                            if sec_off.saturating_add(sec.data.len()) <= layout.total_size {
+                                core::ptr::copy_nonoverlapping(
+                                    sec.data.as_ptr(),
+                                    host_base.add(sec_off),
+                                    sec.data.len(),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    if !rodata_bytes.is_empty() {
+                        core::ptr::copy_nonoverlapping(
+                            rodata_bytes.as_ptr(),
+                            host_base.add(layout.rodata_alloc_offset),
+                            rodata_bytes.len(),
+                        );
+                    }
+                    core::ptr::copy_nonoverlapping(
+                        text_bytes.as_ptr(),
+                        host_base.add(layout.text_alloc_offset),
+                        text_bytes.len(),
+                    );
                 }
-                core::ptr::copy_nonoverlapping(
-                    text_bytes.as_ptr(),
-                    host_base.add(rodata_padded),
-                    text_bytes.len(),
-                );
             }
 
-            let text_sh_addr = text_sec.map(|s| s.addr).unwrap_or(0);
-            let rodata_sh_addr = rodata_sec.map(|s| s.addr).unwrap_or(0);
+            let text_gpu_va = alloc.gpu_va + layout.text_alloc_offset as u64;
+            let text_sh_addr = text_sec.map_or(0, |s| s.addr);
+            let rodata_sh_addr = rodata_sec.map_or(0, |s| s.addr);
             let text_len_u64 = text_bytes.len() as u64;
 
-            let kd_count = (rodata_bytes.len() / 64).max(image.kernels.len());
+            let resolved_syms = resolve_hsaco_kernel_symbols(
+                hsaco,
+                &image.kernels,
+                rodata_sh_addr,
+                rodata_bytes.len(),
+                text_sh_addr,
+                text_len_u64,
+            );
             let mut patched_entries = Vec::with_capacity(image.kernels.len());
 
             for (idx, meta) in image.kernels.iter().enumerate() {
-                let kd_idx = idx.min(kd_count.saturating_sub(1));
-                let kd_off = kd_idx * 64;
-                let kd_gpu_va = alloc.gpu_va + kd_off as u64;
+                let sym = resolved_syms[idx];
+                let kd_off_in_rodata = sym.kd_offset_in_rodata;
+                let kd_alloc_off = layout.rodata_alloc_offset + kd_off_in_rodata;
+                let kd_gpu_va = alloc.gpu_va + kd_alloc_off as u64;
 
-                if kd_off + 64 <= rodata_padded {
+                if kd_off_in_rodata + 64 <= layout.rodata_capacity
+                    && kd_alloc_off + 64 <= layout.total_size
+                {
                     let mut kd_buf = [0u8; 64];
                     unsafe {
                         core::ptr::copy_nonoverlapping(
-                            host_base.add(kd_off),
+                            host_base.add(kd_alloc_off),
                             kd_buf.as_mut_ptr(),
                             64,
                         );
@@ -1686,13 +2640,15 @@ pub mod linux {
                         kd_buf[16], kd_buf[17], kd_buf[18], kd_buf[19], kd_buf[20], kd_buf[21],
                         kd_buf[22], kd_buf[23],
                     ]);
-                    let rel_in_text = resolve_kernel_text_entry_offset(
-                        rodata_sh_addr,
-                        text_sh_addr,
-                        text_len_u64,
-                        kd_off,
-                        orig_entry_off,
-                    );
+                    let rel_in_text = sym.text_symbol_offset.unwrap_or_else(|| {
+                        resolve_kernel_text_entry_offset(
+                            rodata_sh_addr,
+                            text_sh_addr,
+                            text_len_u64,
+                            kd_off_in_rodata,
+                            orig_entry_off,
+                        )
+                    });
                     let entry_gpu_va = text_gpu_va + rel_in_text;
                     if let Err(e) =
                         patch_kernel_descriptor_entry_offset(&mut kd_buf, kd_gpu_va, entry_gpu_va)
@@ -1701,7 +2657,11 @@ pub mod linux {
                         return Err(e);
                     }
                     unsafe {
-                        core::ptr::copy_nonoverlapping(kd_buf.as_ptr(), host_base.add(kd_off), 64);
+                        core::ptr::copy_nonoverlapping(
+                            kd_buf.as_ptr(),
+                            host_base.add(kd_alloc_off),
+                            64,
+                        );
                     }
                 }
 

@@ -1,6 +1,9 @@
 //! Tiered JIT compilation policy and tier selection heuristics.
 
-use crate::ir::{IrModule, WaveMode};
+use crate::backend::{allocate_registers, analyze_divergence, Divergence};
+use crate::ir::{AtomicOp, BinOp, IrKernel, IrModule, IrOp, IrOperand, IrType, SpecialReg, WaveMode};
+use amda_elf::IsaTarget;
+use std::collections::HashMap;
 
 /// Compilation backend tier used to emit an HSACO artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,17 +59,98 @@ impl TierPolicy {
     }
 }
 
-/// Reads `AMDA_PROMOTE_THRESHOLD` (number of launches before Tier 0 promotes to Tier 1).
+/// Reads `AMDA_PROMOTE_THRESHOLD` (number of launches before Tier 0 promotes to Tier 1;
+/// `0` promotes immediately on first launch when explicitly configured).
 pub fn promote_threshold_from_env() -> u64 {
     std::env::var("AMDA_PROMOTE_THRESHOLD")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
         .unwrap_or(16)
 }
 
 /// Maximum IR instruction count kept on Tier 0 before escalating directly to Tier 1.
 const TIER0_MAX_INSTS: usize = 256;
+
+const fn is_sub32_ty(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::F16 | IrType::Bf16 | IrType::I8 | IrType::U8 | IrType::I16 | IrType::U16
+    )
+}
+
+fn operand_needs_tier1(op: &IrOperand) -> bool {
+    matches!(
+        op,
+        IrOperand::Special(SpecialReg::NctaIdX | SpecialReg::NctaIdY | SpecialReg::NctaIdZ)
+    )
+}
+
+fn inst_has_tier1_special(op: &IrOp) -> bool {
+    match op {
+        IrOp::Load { base, .. }
+        | IrOp::CvtaToGlobal { src: base, .. }
+        | IrOp::CvtaToShared { src: base, .. }
+        | IrOp::Mov { src: base, .. }
+        | IrOp::Cvt { src: base, .. }
+        | IrOp::Neg { src: base, .. }
+        | IrOp::Abs { src: base, .. }
+        | IrOp::UnaryMath { src: base, .. } => operand_needs_tier1(base),
+        IrOp::Store { base, src, .. }
+        | IrOp::Bin {
+            lhs: base,
+            rhs: src,
+            ..
+        }
+        | IrOp::Setp {
+            lhs: base,
+            rhs: src,
+            ..
+        }
+        | IrOp::Selp {
+            a: base, b: src, ..
+        }
+        | IrOp::WarpShuffle {
+            src: base,
+            lane_delta: src,
+            ..
+        } => operand_needs_tier1(base) || operand_needs_tier1(src),
+        IrOp::Mad { a, b, c, .. }
+        | IrOp::Prmt { a, b, sel: c, .. }
+        | IrOp::Dp4a { a, b, c, .. }
+        | IrOp::Bfe {
+            src: a,
+            pos: b,
+            len: c,
+            ..
+        } => operand_needs_tier1(a) || operand_needs_tier1(b) || operand_needs_tier1(c),
+        IrOp::Bfi {
+            insert,
+            base,
+            pos,
+            len,
+            ..
+        } => {
+            operand_needs_tier1(insert)
+                || operand_needs_tier1(base)
+                || operand_needs_tier1(pos)
+                || operand_needs_tier1(len)
+        }
+        IrOp::Atomic {
+            base, val, cmp, ..
+        } => {
+            operand_needs_tier1(base)
+                || operand_needs_tier1(val)
+                || cmp.as_ref().is_some_and(operand_needs_tier1)
+        }
+        IrOp::LoadParam { .. }
+        | IrOp::WarpVote { .. }
+        | IrOp::Label(_)
+        | IrOp::Branch(_)
+        | IrOp::Barrier
+        | IrOp::MemBar
+        | IrOp::Return => false,
+    }
+}
 
 /// Selects the appropriate [`CompileTier`] for an [`IrModule`] given runtime signals.
 pub fn select_tier(
@@ -80,16 +164,314 @@ pub fn select_tier(
         TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
         TierPolicy::ForceTier1 => CompileTier::Tier1Optimizing,
         TierPolicy::Auto => {
-            if in_fusion_graph || launch_count >= promote_threshold {
+            if in_fusion_graph
+                || launch_count >= promote_threshold
+                || matches!(
+                    ir.target,
+                    IsaTarget::Gfx1030 | IsaTarget::Gfx1200 | IsaTarget::Gfx1201
+                )
+            {
                 return CompileTier::Tier1Optimizing;
             }
             for k in &ir.kernels {
-                if k.wave_mode == WaveMode::EmulatedWave32OnWave64 || k.insts.len() > TIER0_MAX_INSTS
+                if k.wave_mode == WaveMode::EmulatedWave32OnWave64
+                    || k.insts.len() > TIER0_MAX_INSTS
+                    || kernel_requires_tier1(k, ir.target)
                 {
                     return CompileTier::Tier1Optimizing;
                 }
             }
             CompileTier::Tier0Fast
+        }
+    }
+}
+
+fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
+    let is_gfx11 = matches!(
+        target,
+        IsaTarget::Gfx1100 | IsaTarget::Gfx1101 | IsaTarget::Gfx1102 | IsaTarget::Gfx1103
+    );
+
+    for inst in &kernel.insts {
+        if inst_has_tier1_special(&inst.op) {
+            return true;
+        }
+        let needs_tier1 = match &inst.op {
+            IrOp::LoadParam {
+                ty,
+                param_idx,
+                offset,
+                ..
+            } => {
+                let unaligned = kernel
+                    .params
+                    .get(*param_idx as usize)
+                    .is_some_and(|p| ((p.offset + *offset) & 3) != 0);
+                *ty == IrType::F64 || is_sub32_ty(*ty) || unaligned
+            }
+            IrOp::Mov { ty, .. } | IrOp::Selp { ty, .. } => *ty == IrType::F64,
+            IrOp::Load { ty, .. } | IrOp::Store { ty, .. } => {
+                matches!(ty, IrType::F64 | IrType::I8 | IrType::U8)
+            }
+            IrOp::Neg { ty, .. }
+            | IrOp::Abs { ty, .. }
+            | IrOp::Mad { ty, .. }
+            | IrOp::Setp { ty, .. }
+            | IrOp::UnaryMath { ty, .. } => *ty == IrType::F64 || is_sub32_ty(*ty),
+            IrOp::Cvt { dst_ty, src_ty, .. } => {
+                *dst_ty == IrType::F64
+                    || *src_ty == IrType::F64
+                    || matches!(dst_ty, IrType::I8 | IrType::U8)
+                    || matches!(src_ty, IrType::I8 | IrType::U8)
+            }
+            IrOp::Bin { op, ty, .. } => {
+                *ty == IrType::F64
+                    || is_sub32_ty(*ty)
+                    || *op == BinOp::Rem
+                    || (*op == BinOp::Div && *ty != IrType::F32)
+                    || (matches!(ty, IrType::U64 | IrType::I64)
+                        && !matches!(op, BinOp::Add | BinOp::MulWide))
+            }
+            IrOp::Bfi { .. } | IrOp::Prmt { .. } | IrOp::WarpShuffle { .. } => true,
+            IrOp::Dp4a {
+                a_signed, b_signed, ..
+            } => !is_gfx11 && (*a_signed != *b_signed),
+            IrOp::Atomic { op, ty, .. } => {
+                *op == AtomicOp::Cas
+                    || matches!(
+                        ty,
+                        IrType::U64
+                            | IrType::I64
+                            | IrType::F64
+                            | IrType::F32
+                            | IrType::F16
+                            | IrType::Bf16
+                            | IrType::I16
+                            | IrType::U16
+                            | IrType::I8
+                            | IrType::U8
+                    )
+            }
+            _ => false,
+        };
+        if needs_tier1 {
+            return true;
+        }
+    }
+
+    if has_complex_divergent_cfg(kernel) {
+        return true;
+    }
+
+    // Kernels with <= 40 virtual registers can need at most 80 physical registers (even if all pairs),
+    // which fits inside Tier 0's 86-SGPR / 244-VGPR pools without running linear-scan liveness.
+    if kernel.reg_types.len() > 40 && allocate_registers(kernel, target).is_err() {
+        return true;
+    }
+
+    false
+}
+
+fn has_complex_divergent_cfg(kernel: &IrKernel) -> bool {
+    let mut has_any_branch = false;
+    let mut label_pcs = HashMap::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        match &inst.op {
+            IrOp::Label(lbl) => {
+                label_pcs.insert(lbl.as_str(), pc);
+            }
+            IrOp::Branch(_) => {
+                has_any_branch = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_any_branch {
+        return false;
+    }
+
+    let div = analyze_divergence(kernel);
+    let mut div_spans: Vec<(usize, usize)> = Vec::new();
+
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Branch(lbl) = &inst.op {
+            let br_div = inst
+                .pred
+                .and_then(|pg| div.get(pg.reg as usize).copied())
+                .unwrap_or(Divergence::Uniform);
+            if br_div == Divergence::Divergent {
+                let Some(&target_pc) = label_pcs.get(lbl.as_str()) else {
+                    return true;
+                };
+                // Backward divergent branch (divergent loop back-edge) requires full SIMT reconvergence.
+                if target_pc <= pc {
+                    return true;
+                }
+                // Any branch, barrier, or predicated return inside `(pc + 1)..target_pc` indicates
+                // nested divergent branches, multi-exit overwrites of `s[8:9]`, `if/else` diamonds
+                // (`bra $L_END` jumping over `$L_ELSE`), or loop edges crossing the mask restore.
+                for inner in &kernel.insts[(pc + 1)..target_pc] {
+                    if matches!(inner.op, IrOp::Branch(_) | IrOp::Barrier)
+                        || (matches!(inner.op, IrOp::Return) && inner.pred.is_some())
+                    {
+                        return true;
+                    }
+                }
+                div_spans.push((pc, target_pc));
+            }
+        }
+    }
+
+    if !div_spans.is_empty() {
+        for (pc, inst) in kernel.insts.iter().enumerate() {
+            if let IrOp::Branch(lbl) = &inst.op {
+                if let Some(&target_pc) = label_pcs.get(lbl.as_str()) {
+                    for &(d_start, d_end) in &div_spans {
+                        if pc != d_start && target_pc > d_start && target_pc < d_end {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower_ptx_to_ir, parse_ptx};
+
+    fn tier_for_body(body: &str, target: IsaTarget) -> CompileTier {
+        let ptx = format!(
+            r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry k(.param .u64 out_ptr, .param .u32 n) {{
+                .reg .pred %p<2>;
+                .reg .b32 %r<8>;
+                .reg .b64 %rd<6>;
+                .reg .f32 %f<6>;
+                .reg .f64 %fd<4>;
+                ld.param.u64 %rd1, [out_ptr];
+                ld.param.u32 %r1, [n];
+                mov.u32 %r2, %tid.x;
+                cvta.to.global.u64 %rd2, %rd1;
+                {body}
+                ret;
+            }}
+            "#
+        );
+        let parsed = parse_ptx(&ptx).expect("PTX must parse");
+        let ir = lower_ptx_to_ir(&parsed, target).expect("IR must lower");
+        select_tier(&ir, TierPolicy::Auto, 0, false, 16)
+    }
+
+    #[test]
+    fn auto_policy_escalates_ieee_64bit_shuffle_bfi_and_cas_ops_to_tier1() {
+        for target in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+            // Simple f32 division and 32-bit integer atomics stay on fast Tier 0
+            assert_eq!(
+                tier_for_body(
+                    "cvt.rn.f32.u32 %f1, %r2;\n div.rn.f32 %f2, %f1, 0f40000000;\n st.global.f32 [%rd2], %f2;",
+                    target,
+                ),
+                CompileTier::Tier0Fast
+            );
+            assert_eq!(
+                tier_for_body("atom.global.min.s32 %r3, [%rd2], %r2;", target),
+                CompileTier::Tier0Fast
+            );
+
+            // Integer div/rem, F64 arithmetic, bfi, warp shuffle, CAS, and 64-bit atomics escalate to Tier 1
+            assert_eq!(
+                tier_for_body("div.u32 %r3, %r2, %r1;\n st.global.u32 [%rd2], %r3;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body("rem.s32 %r3, %r2, %r1;\n st.global.s32 [%rd2], %r3;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body(
+                    "ld.global.f64 %fd1, [%rd2];\n add.f64 %fd2, %fd1, %fd1;\n st.global.f64 [%rd2], %fd2;",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body("bfi.b32 %r3, %r2, %r1, 4, 8;\n st.global.u32 [%rd2], %r3;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body(
+                    "shfl.sync.down.b32 %r3, %r2, 1, 31, 0xffffffff;\n st.global.u32 [%rd2], %r3;",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body("atom.global.cas.b32 %r3, [%rd2], 0, %r2;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body(
+                    "cvt.u64.u32 %rd3, %r2;\n atom.global.add.u64 %rd4, [%rd2], %rd3;",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+
+            // Mixed-precision f16/bf16 load -> cvt f32 -> f32 ALU -> cvt f16/bf16 -> store stays on Tier 0
+            assert_eq!(
+                tier_for_body(
+                    ".reg .b16 %h<3>;\n ld.global.b16 %h1, [%rd2];\n cvt.f32.f16 %f1, %h1;\n add.f32 %f2, %f1, 0f3f800000;\n cvt.rn.f16.f32 %h2, %f2;\n st.global.b16 [%rd2], %h2;",
+                    target,
+                ),
+                CompileTier::Tier0Fast
+            );
+
+            // Sub-32-bit ALU, prmt, nctaid, backward divergent loops, nested divergent branches, and if/else diamonds escalate
+            assert_eq!(
+                tier_for_body(
+                    ".reg .b16 %h<4>;\n ld.global.f16 %h1, [%rd2];\n add.f16 %h2, %h1, %h1;\n st.global.f16 [%rd2], %h2;",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body("prmt.b32 %r3, %r2, %r1, 0x3210;\n st.global.u32 [%rd2], %r3;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body("mov.u32 %r3, %nctaid.x;\n st.global.u32 [%rd2], %r3;", target),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body(
+                    "$L_LP:\n add.u32 %r2, %r2, 1;\n setp.lt.u32 %p1, %r2, %r1;\n @%p1 bra $L_LP;\n st.global.u32 [%rd2], %r2;",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+            assert_eq!(
+                tier_for_body(
+                    "setp.lt.u32 %p1, %r2, %r1;\n @!%p1 bra $L_ELSE;\n st.global.u32 [%rd2], 1;\n bra $L_JOIN;\n $L_ELSE:\n st.global.u32 [%rd2], 2;\n $L_JOIN:",
+                    target,
+                ),
+                CompileTier::Tier1Optimizing
+            );
+        }
+
+        // Gfx1030 and Gfx1200/Gfx1201 escalate under Auto
+        for target in [IsaTarget::Gfx1030, IsaTarget::Gfx1200, IsaTarget::Gfx1201] {
+            assert_eq!(
+                tier_for_body("st.global.u32 [%rd2], %r2;", target),
+                CompileTier::Tier1Optimizing
+            );
         }
     }
 }

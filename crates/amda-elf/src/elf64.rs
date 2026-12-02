@@ -334,7 +334,7 @@ pub fn parse_hsaco(bytes: &[u8]) -> Result<HsacoImage, ElfError> {
 
     for (sh_name, sh_type, sh_flags, sh_addr, sh_offset, data) in raw_sections {
         let name = read_c_string(&shstrtab, sh_name as usize);
-        if kernels.is_none() && sh_type == SHT_NOTE {
+        if (kernels.is_none() || name == ".note.amda") && sh_type == SHT_NOTE {
             if let Some(parsed) = parse_note_segment(&data)? {
                 kernels = Some(parsed);
             }
@@ -424,7 +424,17 @@ pub fn build_hsaco_with_rodata(
 
     let text_offset = align_up(headers_end, 16);
     let text_vaddr: u64 = 0x1000;
-    let fallback_endpgm: [u8; 4] = if isa.is_rdna() {
+    // Only RDNA3/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
+    // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
+    let fallback_endpgm: [u8; 4] = if matches!(
+        isa,
+        IsaTarget::Gfx1100
+            | IsaTarget::Gfx1101
+            | IsaTarget::Gfx1102
+            | IsaTarget::Gfx1103
+            | IsaTarget::Gfx1200
+            | IsaTarget::Gfx1201
+    ) {
         0xBFB0_0000u32.to_le_bytes()
     } else {
         0xBF81_0000u32.to_le_bytes()
@@ -632,6 +642,136 @@ pub fn build_hsaco_with_rodata(
     out
 }
 
+/// Appends non-alloc `.note.amda` (carrying AMDA `KernelMetadata`) and optional `.amda.ir`
+/// sections onto an already-linked `ld.lld` ELF64 HSACO without altering any `PT_LOAD` segment,
+/// `SHF_ALLOC` section virtual address (`sh_addr`), `.rodata` constant pool, or `.symtab`/`.dynsym`.
+pub fn append_amda_sections_to_hsaco(
+    llvm_hsaco: &[u8],
+    kernels: &[KernelMetadata],
+    amda_ir_payload: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if llvm_hsaco.len() < ELF64_EHDR_SIZE || llvm_hsaco[0..4] != ELF_MAGIC {
+        return None;
+    }
+    let e_shoff = read_u64_le(llvm_hsaco, 40).ok()? as usize;
+    let e_shentsize = read_u16_le(llvm_hsaco, 58).ok()? as usize;
+    let e_shnum = read_u16_le(llvm_hsaco, 60).ok()? as usize;
+    let e_shstrndx = read_u16_le(llvm_hsaco, 62).ok()? as usize;
+    if e_shnum == 0 || e_shentsize != ELF64_SHDR_SIZE || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let sh_table_end = e_shoff.checked_add(e_shnum.checked_mul(ELF64_SHDR_SIZE)?)?;
+    if sh_table_end > llvm_hsaco.len() {
+        return None;
+    }
+
+    let mut orig_shdrs: Vec<[u8; ELF64_SHDR_SIZE]> = Vec::with_capacity(e_shnum);
+    for i in 0..e_shnum {
+        let off = e_shoff + i * ELF64_SHDR_SIZE;
+        let mut sh = [0u8; ELF64_SHDR_SIZE];
+        sh.copy_from_slice(&llvm_hsaco[off..off + ELF64_SHDR_SIZE]);
+        orig_shdrs.push(sh);
+    }
+
+    let shstr_hdr = &orig_shdrs[e_shstrndx];
+    let shstr_off = read_u64_le(shstr_hdr, 24).ok()? as usize;
+    let shstr_len = read_u64_le(shstr_hdr, 32).ok()? as usize;
+    let shstr_end = shstr_off.checked_add(shstr_len)?;
+    if shstr_end > llvm_hsaco.len() {
+        return None;
+    }
+
+    let mut shstrtab = llvm_hsaco[shstr_off..shstr_end].to_vec();
+    if shstrtab.is_empty() {
+        shstrtab.push(0);
+    }
+    let push_name = |buf: &mut Vec<u8>, s: &str| -> u32 {
+        let idx = buf.len() as u32;
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        idx
+    };
+
+    let msgpack = encode_amdhsa_metadata(kernels);
+    let note_bytes = build_amdgpu_note(&msgpack);
+    let idx_note_amda = push_name(&mut shstrtab, ".note.amda");
+    let has_ir = amda_ir_payload.is_some_and(|b| !b.is_empty());
+    let idx_amda_ir = has_ir.then(|| push_name(&mut shstrtab, ".amda.ir"));
+
+    let mut out = llvm_hsaco.to_vec();
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
+    let note_offset = out.len();
+    out.extend_from_slice(&note_bytes);
+
+    let ir_offset = if let Some(payload) = amda_ir_payload.filter(|b| !b.is_empty()) {
+        while (out.len() & 7) != 0 {
+            out.push(0);
+        }
+        let off = out.len();
+        out.extend_from_slice(payload);
+        Some((off, payload.len()))
+    } else {
+        None
+    };
+
+    let new_shstr_off = out.len();
+    out.extend_from_slice(&shstrtab);
+    while (out.len() & 7) != 0 {
+        out.push(0);
+    }
+    let new_shoff = out.len();
+
+    write_u64_le(&mut orig_shdrs[e_shstrndx], 24, new_shstr_off as u64);
+    write_u64_le(&mut orig_shdrs[e_shstrndx], 32, shstrtab.len() as u64);
+
+    let extra_secs = 1 + usize::from(ir_offset.is_some());
+    let new_shnum = e_shnum.checked_add(extra_secs)?;
+    if new_shnum > usize::from(u16::MAX) {
+        return None;
+    }
+
+    out.resize(new_shoff + new_shnum * ELF64_SHDR_SIZE, 0);
+    for (i, sh) in orig_shdrs.iter().enumerate() {
+        let dst = new_shoff + i * ELF64_SHDR_SIZE;
+        out[dst..dst + ELF64_SHDR_SIZE].copy_from_slice(sh);
+    }
+
+    let mut cur_idx = e_shnum;
+    {
+        let dst = new_shoff + cur_idx * ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut out[dst..dst + ELF64_SHDR_SIZE],
+            idx_note_amda,
+            SHT_NOTE,
+            0,
+            0,
+            note_offset as u64,
+            note_bytes.len() as u64,
+            4,
+        );
+        cur_idx += 1;
+    }
+    if let (Some(name_idx), Some((sec_off, sec_len))) = (idx_amda_ir, ir_offset) {
+        let dst = new_shoff + cur_idx * ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut out[dst..dst + ELF64_SHDR_SIZE],
+            name_idx,
+            SHT_PROGBITS,
+            0,
+            0,
+            sec_off as u64,
+            sec_len as u64,
+            8,
+        );
+    }
+
+    write_u64_le(&mut out, 40, new_shoff as u64);
+    write_u16_le(&mut out, 60, new_shnum as u16);
+    Some(out)
+}
+
 fn build_amdgpu_note(desc: &[u8]) -> Vec<u8> {
     const NAME: &[u8] = b"AMDGPU\0";
     let namesz = NAME.len() as u32;
@@ -777,4 +917,41 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
 
 fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_text_fallback_endpgm_matches_hardware_isa_encoding() {
+        for (isa, expected_endpgm) in [
+            (IsaTarget::Gfx942, 0xBF81_0000u32),
+            (IsaTarget::Gfx1030, 0xBF81_0000u32),
+            (IsaTarget::Gfx1100, 0xBFB0_0000u32),
+        ] {
+            let meta = [KernelMetadata {
+                name: "noop".to_owned(),
+                symbol: "noop.kd".to_owned(),
+                kernarg_segment_size: 0,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: isa.native_wave_size(),
+                max_flat_workgroup_size: 256,
+                args: Vec::new(),
+            }];
+            let hsaco = build_hsaco(isa, &meta, &[], None);
+            let parsed = parse_hsaco(&hsaco).expect("empty-text HSACO must parse");
+            let text_sec = parsed
+                .sections
+                .iter()
+                .find(|s| s.name == ".text")
+                .expect(".text section must exist");
+            assert_eq!(
+                text_sec.data.as_slice(),
+                &expected_endpgm.to_le_bytes(),
+                "unexpected fallback s_endpgm encoding for {isa}"
+            );
+        }
+    }
 }

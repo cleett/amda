@@ -61,6 +61,12 @@ pub trait DeviceBackend: Send + Sync {
     /// Blocks until the signal reaches `expected`.
     fn signal_wait(&self, signal: SignalId, expected: i64) -> Result<(), HalError>;
 
+    /// Returns optional `(start_ns, end_ns)` timestamps recorded on `signal` by the backend,
+    /// or `Ok(None)` if hardware/backend timestamps have not been recorded for this signal.
+    fn signal_timestamps_ns(&self, _signal: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+        Ok(None)
+    }
+
     /// Loads an HSACO ELF64 code object onto `device`.
     fn load_code_object(&self, device: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError>;
 

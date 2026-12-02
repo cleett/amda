@@ -5,7 +5,7 @@
 //! lane-divergent values (`%tid`, element indices, loaded data) live in vector `VGPR`s.
 
 use crate::error::CompileError;
-use crate::ir::{AddressSpace, IrKernel, IrOp, IrOperand, IrType, SpecialReg};
+use crate::ir::{IrKernel, IrOp, IrOperand, IrType, SpecialReg};
 use amda_elf::IsaTarget;
 use std::collections::HashMap;
 
@@ -78,31 +78,57 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
     let n = kernel.reg_types.len();
     let mut div = vec![Divergence::Uniform; n];
 
+    let mut label_pcs = HashMap::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Label(name) = &inst.op {
+            label_pcs.insert(name.as_str(), pc);
+        }
+    }
+
+    let mut in_div_branch_span = vec![false; kernel.insts.len()];
+
     let mut changed = true;
     while changed {
         changed = false;
-        for inst in &kernel.insts {
+        in_div_branch_span.fill(false);
+        for (pc, inst) in kernel.insts.iter().enumerate() {
+            if let IrOp::Branch(lbl) = &inst.op {
+                let br_div = inst
+                    .pred
+                    .and_then(|pg| div.get(pg.reg as usize).copied())
+                    .unwrap_or(Divergence::Uniform);
+                if br_div == Divergence::Divergent {
+                    if let Some(&target_pc) = label_pcs.get(lbl.as_str()) {
+                        let lo = pc.min(target_pc);
+                        let hi = pc.max(target_pc);
+                        for flag in &mut in_div_branch_span[lo..=hi] {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (pc, inst) in kernel.insts.iter().enumerate() {
             let pred_div = match inst.pred {
                 Some(pg) => div.get(pg.reg as usize).copied().unwrap_or(Divergence::Uniform),
                 None => Divergence::Uniform,
             };
+            let ctrl_div = if in_div_branch_span[pc] {
+                Divergence::Divergent
+            } else {
+                Divergence::Uniform
+            };
 
             let (dst_opt, rhs_div) = match &inst.op {
                 IrOp::LoadParam { dst, .. } => (Some(*dst), Divergence::Uniform),
-                IrOp::Load {
-                    dst, space, base, ..
-                } => {
-                    let base_div = operand_div(base, &div);
-                    // Shared memory loads or loads with divergent bases produce divergent results;
-                    // uniform global loads stay uniform only if predicate & base are uniform.
-                    let op_div = if *space == AddressSpace::Shared || base_div == Divergence::Divergent
-                    {
-                        Divergence::Divergent
-                    } else {
-                        Divergence::Uniform
-                    };
-                    (Some(*dst), op_div)
-                }
+                // Non-param loads, VOP3 Mad/Bfe/Bfi/Prmt/Dp4a, Atomics, and Warp ops always write VGPRs.
+                IrOp::Load { dst, .. }
+                | IrOp::Mad { dst, .. }
+                | IrOp::Bfe { dst, .. }
+                | IrOp::Bfi { dst, .. }
+                | IrOp::Prmt { dst, .. }
+                | IrOp::Dp4a { dst, .. } => (Some(*dst), Divergence::Divergent),
                 IrOp::CvtaToGlobal { dst, src } | IrOp::CvtaToShared { dst, src } => {
                     (Some(*dst), operand_div(src, &div))
                 }
@@ -113,44 +139,6 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
                 | IrOp::UnaryMath { dst, src, .. } => (Some(*dst), operand_div(src, &div)),
                 IrOp::Bin { dst, lhs, rhs, .. } | IrOp::Setp { dst, lhs, rhs, .. } => {
                     let d = combine_div(operand_div(lhs, &div), operand_div(rhs, &div));
-                    (Some(*dst), d)
-                }
-                IrOp::Mad { dst, a, b, c, .. } => {
-                    let d = combine_div(
-                        operand_div(a, &div),
-                        combine_div(operand_div(b, &div), operand_div(c, &div)),
-                    );
-                    (Some(*dst), d)
-                }
-                IrOp::Bfe { dst, src, pos, len, .. } => {
-                    let d = combine_div(
-                        operand_div(src, &div),
-                        combine_div(operand_div(pos, &div), operand_div(len, &div)),
-                    );
-                    (Some(*dst), d)
-                }
-                IrOp::Bfi { dst, insert, base, pos, len } => {
-                    let d = combine_div(
-                        operand_div(insert, &div),
-                        combine_div(
-                            operand_div(base, &div),
-                            combine_div(operand_div(pos, &div), operand_div(len, &div)),
-                        ),
-                    );
-                    (Some(*dst), d)
-                }
-                IrOp::Prmt { dst, a, b, sel } => {
-                    let d = combine_div(
-                        operand_div(a, &div),
-                        combine_div(operand_div(b, &div), operand_div(sel, &div)),
-                    );
-                    (Some(*dst), d)
-                }
-                IrOp::Dp4a { dst, a, b, c, .. } => {
-                    let d = combine_div(
-                        operand_div(a, &div),
-                        combine_div(operand_div(b, &div), operand_div(c, &div)),
-                    );
                     (Some(*dst), d)
                 }
                 IrOp::Atomic { dst, .. } => (*dst, Divergence::Divergent),
@@ -174,7 +162,7 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
             };
 
             if let Some(dst) = dst_opt {
-                let final_div = combine_div(pred_div, rhs_div);
+                let final_div = combine_div(ctrl_div, combine_div(pred_div, rhs_div));
                 if let Some(slot) = div.get_mut(dst as usize) {
                     if *slot != final_div && final_div == Divergence::Divergent {
                         *slot = Divergence::Divergent;
@@ -371,16 +359,19 @@ pub fn allocate_registers(
     intervals.sort_by_key(|&(s, e, idx)| (s, e, idx));
 
     // ABI reservations:
-    // SGPRs: s[0:1] dispatch_ptr, s[2:3] kernarg, s4..s6 workgroup_id_{x,y,z}, s7 unused, s[8:9] scratch
-    // Allocatable SGPR pool starts at s10 (max 101 so VCC/EXEC remain untouched)
-    // VGPRs: v0..v2 workitem_id_{x,y,z}, v3 unused (keeps scratch pair even-aligned), v4..v5 scratch
-    // Allocatable VGPR pool starts at v6 (max 251)
+    // SGPRs: s[0:1] dispatch_ptr, s[2:3] kernarg, s4..s6 workgroup_id_{x,y,z}, s7 pad,
+    //        s[8:9] branch EXEC_SAVE, s[10:11] predicated-inst EXEC_SAVE, s12..s15 scratch
+    // Allocatable SGPR pool starts at s16 (max 101 so FLAT_SCRATCH/VCC/EXEC remain untouched)
+    // VGPRs: v0..v2 workitem_id_{x,y,z}, v3 pad, v4..v5 scratch data, v6..v7 scratch addr
+    // Allocatable VGPR pool starts at v8 (max 251)
+    const FIRST_ALLOC_SGPR: usize = 16;
+    const FIRST_ALLOC_VGPR: usize = 8;
     let mut sgpr_free_until = [0usize; 102];
     let mut vgpr_free_until = [0usize; 252];
-    let mut reg_map = vec![PhysReg::Sgpr(10); n_regs];
+    let mut reg_map = vec![PhysReg::Sgpr(FIRST_ALLOC_SGPR as u8); n_regs];
 
-    let mut max_sgpr_used: u8 = 9;
-    let mut max_vgpr_used: u8 = 5;
+    let mut max_sgpr_used: u8 = (FIRST_ALLOC_SGPR - 1) as u8;
+    let mut max_vgpr_used: u8 = (FIRST_ALLOC_VGPR - 1) as u8;
 
     for (start, end, vreg) in intervals {
         let ir_ty = kernel.reg_types[vreg];
@@ -388,40 +379,41 @@ pub fn allocate_registers(
         let is_pred = ir_ty == IrType::Pred;
         let is_divergent = divergence[vreg] == Divergence::Divergent;
 
-        if is_pred && is_divergent {
-            // Divergent predicates allocate an SGPR pair on Wave64 (or SGPR on Wave32) to store lane masks
+        if is_pred {
+            // Every predicate (uniform or divergent) stores a full wavefront lane mask copied
+            // to/from VCC (`s[106:107]` on Wave64, `vcc_lo` on Wave32).
             if target.native_wave_size() == 64 {
-                let s = alloc_pair(&mut sgpr_free_until, 10, start, end + 1)?;
+                let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
                 reg_map[vreg] = PhysReg::SgprPair(s);
             } else {
-                let s = alloc_single(&mut sgpr_free_until, 10, start, end + 1)?;
+                let s = alloc_single(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s);
                 reg_map[vreg] = PhysReg::Sgpr(s);
             }
         } else if !is_divergent {
             if is_64 {
-                let s = alloc_pair(&mut sgpr_free_until, 10, start, end + 1)?;
+                let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
                 reg_map[vreg] = PhysReg::SgprPair(s);
             } else {
-                let s = alloc_single(&mut sgpr_free_until, 10, start, end + 1)?;
+                let s = alloc_single(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s);
                 reg_map[vreg] = PhysReg::Sgpr(s);
             }
         } else if is_64 {
-            let v = alloc_pair(&mut vgpr_free_until, 6, start, end + 1)?;
+            let v = alloc_pair(&mut vgpr_free_until, FIRST_ALLOC_VGPR, start, end + 1)?;
             max_vgpr_used = max_vgpr_used.max(v + 1);
             reg_map[vreg] = PhysReg::VgprPair(v);
         } else {
-            let v = alloc_single(&mut vgpr_free_until, 6, start, end + 1)?;
+            let v = alloc_single(&mut vgpr_free_until, FIRST_ALLOC_VGPR, start, end + 1)?;
             max_vgpr_used = max_vgpr_used.max(v);
             reg_map[vreg] = PhysReg::Vgpr(v);
         }
     }
 
     let sgpr_count = u32::from(max_sgpr_used) + 1;
-    let vgpr_count = u32::from(max_vgpr_used) + 1;
+    let vgpr_count = (u32::from(max_vgpr_used) + 1).max(3);
 
     let uniform_ir_regs = divergence
         .iter()
@@ -494,4 +486,13 @@ fn alloc_pair(
     Err(CompileError::LoweringError(
         "Tier 0 linear-scan allocator ran out of physical register pairs".to_owned(),
     ))
+}
+
+/// Returns `true` if `err` was raised because Tier 0's non-spilling SGPR/VGPR pool was exhausted.
+pub(crate) fn is_regalloc_exhausted(err: &CompileError) -> bool {
+    matches!(
+        err,
+        CompileError::LoweringError(msg)
+            if msg.starts_with("Tier 0 linear-scan allocator ran out of physical")
+    )
 }

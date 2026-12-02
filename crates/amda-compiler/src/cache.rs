@@ -1,6 +1,7 @@
 //! Pure-Rust SHA-256 hasher and persistent in-memory + optional disk artifact cache.
 
 use crate::error::CompileError;
+use crate::llvm_toolchain::LlvmToolchain;
 use crate::tier::CompileTier;
 use amda_elf::IsaTarget;
 use std::collections::HashMap;
@@ -9,7 +10,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.1.0";
+const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.2.0";
+
+pub(crate) fn tier1_has_external_llvm() -> bool {
+    std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
+        && LlvmToolchain::discover().has_codegen_tools()
+}
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -138,17 +144,48 @@ impl ArtifactCache {
         }
     }
 
-    /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, source_bytes)`.
+    /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, llvm_avail, source_bytes)`.
     pub fn compute_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 24 + source.len());
+        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 26 + source.len());
         buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
         buf.push(0);
         buf.extend_from_slice(target.as_str().as_bytes());
         buf.push(0);
         buf.push(tier.as_tag());
         buf.push(0);
+        if tier == CompileTier::Tier1Optimizing {
+            buf.push(u8::from(tier1_has_external_llvm()));
+            buf.push(0);
+        }
         buf.extend_from_slice(source);
         sha256(&buf)
+    }
+
+    /// Speculatively probes memory and disk cache without incrementing `misses` when absent.
+    pub(crate) fn probe_cached(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        if let Ok(guard) = self.mem.read() {
+            if let Some(bytes) = guard.get(key) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(bytes.clone());
+            }
+        }
+
+        if let Some(dir) = &self.disk_dir {
+            let path = dir.join(format!("{}.hsaco", to_hex(key)));
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(mut guard) = self.mem.write() {
+                    guard.insert(*key, bytes.clone());
+                }
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(bytes);
+            }
+        }
+
+        None
+    }
+
+    pub(crate) fn record_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Looks up a cached HSACO artifact by key.

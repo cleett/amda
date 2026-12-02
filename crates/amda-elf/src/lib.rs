@@ -10,8 +10,8 @@ pub use descriptor::{
     AMDHSA_PROP_ENABLE_SGPR_KERNARG_SEGMENT_PTR, AMDHSA_PROP_ENABLE_WAVEFRONT_SIZE32,
 };
 pub use elf64::{
-    build_hsaco, build_hsaco_with_rodata, parse_hsaco, ElfSection, HsacoImage, IsaTarget,
-    ELF_MAGIC, EM_AMDGPU, NT_AMDGPU_METADATA,
+    append_amda_sections_to_hsaco, build_hsaco, build_hsaco_with_rodata, parse_hsaco, ElfSection,
+    HsacoImage, IsaTarget, ELF_MAGIC, EM_AMDGPU, NT_AMDGPU_METADATA,
 };
 pub use error::ElfError;
 pub use metadata::{
@@ -119,20 +119,32 @@ mod tests {
         assert_eq!(decoded_rdna, desc_rdna);
         assert!(decoded_rdna.is_wave32());
         assert_eq!(decoded_rdna.granulated_vgprs(), 1); // ceil(12/8)-1 = 1
+        assert_eq!(decoded_rdna.group_segment_fixed_size, 256);
+        assert_eq!((decoded_rdna.compute_pgm_rsrc2 >> 15) & 0x1ff, 0);
         assert_eq!(decoded_rdna.kernel_code_entry_byte_offset, -4096);
 
         let desc_cdna1 = AmdhsaKernelDescriptor::new(IsaTarget::Gfx908, 12, 16, 256, 28, -4096);
         assert!(!desc_cdna1.is_wave32());
         assert_eq!(desc_cdna1.granulated_vgprs(), 2); // ceil(12/4)-1 = 2 on gfx908
-        assert_eq!(desc_cdna1.granulated_sgprs(), 1); // ceil(16/8)-1 = 1
+        assert_eq!(desc_cdna1.granulated_sgprs(), 2); // ceil((16+6)/8)-1 = 2
+        assert_eq!(desc_cdna1.group_segment_fixed_size, 256);
+        assert_eq!((desc_cdna1.compute_pgm_rsrc2 >> 15) & 0x1ff, 0);
         assert_eq!(desc_cdna1.compute_pgm_rsrc3, 0);
 
         let desc_mi300x = AmdhsaKernelDescriptor::new(IsaTarget::Gfx942, 56, 30, 0, 76, 0);
         assert!(!desc_mi300x.is_wave32());
         assert_eq!(desc_mi300x.granulated_vgprs(), 6); // ceil(56/8)-1 = 6 on gfx942
-        assert_eq!(desc_mi300x.granulated_sgprs(), 3); // ceil(30/8)-1 = 3
+        assert_eq!(desc_mi300x.granulated_sgprs(), 4); // ceil((30+6)/8)-1 = 4
         assert_eq!(desc_mi300x.compute_pgm_rsrc3, 13); // ceil(56/4)-1 = 13
-        assert_eq!(desc_mi300x.compute_pgm_rsrc1, 0x00AF_00C6);
+        assert_eq!(desc_mi300x.compute_pgm_rsrc1, 0x00AF_0106);
+
+        for gfx12 in [IsaTarget::Gfx1200, IsaTarget::Gfx1201] {
+            let desc_gfx12 = AmdhsaKernelDescriptor::new(gfx12, 16, 24, 512, 32, 0);
+            assert!(desc_gfx12.is_wave32());
+            assert_eq!(desc_gfx12.compute_pgm_rsrc1 & ((1 << 21) | (1 << 23)), 0);
+            assert_eq!((desc_gfx12.compute_pgm_rsrc2 >> 15) & 0x1ff, 0);
+            assert_eq!(desc_gfx12.group_segment_fixed_size, 512);
+        }
 
         let code = 0xBFB0_0000u32.to_le_bytes();
         let hsaco = build_hsaco_with_rodata(

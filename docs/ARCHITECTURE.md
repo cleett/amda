@@ -8,10 +8,12 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Layer 5: CUDA / cuBLAS / NVML C ABI Shims                                  │
-│  • libamda_cuda (crates/amda-cuda): libcuda / libcudart + nvcc fatbin ABI  │
-│  • libamda_cublas (crates/amda-cublas): SGEMM/HGEMM/GemmEx via GPU PTX     │
-│  • libamda_nvml (crates/amda-nvml): libnvidia-ml device & DRM telemetry    │
+│ Layer 5: CUDA / cuBLAS / cuBLASLt / NVML C ABI Shims                       │
+│  • libamda_cuda (crates/amda-cuda): 1032B LP64 cudaDeviceProp, stream      │
+│    capture, VMM (cuMemMap), async pools, symbol globals & nvcc fatbin ABI  │
+│  • libamda_cublas (crates/amda-cublas): SGEMM/HGEMM/GemmEx, batched GEMMs, │
+│    & cublasLtMatmul via GPU PTX over C ABI / CudaDispatchTable             │
+│  • libamda_nvml (crates/amda-nvml): KFD drm_render_minor & PCI BDF NVML    │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 4: Tiered JIT Compiler & Fusion Engine (crates/amda-compiler)        │
 │  • Fatbin unpacker (uncompressed + pure-Rust LZ4) & PTX parser/lowerer     │
@@ -19,7 +21,8 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 │    dp4a/prmt/bfe/bfi, atomics, shfl.sync/vote.sync (Wave32-on-Wave64 CDNA) │
 │  • Cross-Kernel IR Fusion pass (fusion.rs): elides intermediate HBM stores │
 │  • Tier 0 (zero-LLVM): fixed-point divergence + SGPR/VGPR regalloc -> ISA  │
-│  • Tier 1 (Optimizing): AMDGPU SSA LLVM IR + optional llc/ld.lld + SHA-256 │
+│  • Tier 1 (Optimizing): AMDGPU SSA LLVM IR + optional llc/ld.lld + fast    │
+│    SHA-256 HSACO cache hydration                                           │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 3: AMDGPU HSACO Binary & Metadata Layer (crates/amda-elf)            │
 │  • ELF64 ET_DYN / EM_AMDGPU (224) builder & parser (.text, .rodata, .note) │
@@ -27,15 +30,16 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 │  • Embedded .amda.ir section for portable JIT & virtual execution          │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 2: AMD-Native Core Execution Runtime (crates/amda-runtime)           │
-│  • Power-of-two slab VRAM allocator, VMM registry, Streams & HSA Events    │
-│  • Launch-counter Tier 0 -> Tier 1 hot promotion & AMDA_TRACE=1 telemetry  │
-│  • Auto-fusing ExecutionGraph instantiation into pre-baked AQL packets     │
-│  • Dual-Backend Differential Oracle (diff.rs)                              │
+│  • Slab VRAM allocator, VMM address/mapping registry, async memory pools   │
+│  • Streams, stream capture, CUDA graph exec updates & HSA-timed Events     │
+│  • Live Tier 0 -> Tier 1 code-object hot-swap & AMDA_TRACE=1 telemetry     │
+│  • Auto-fusing ExecutionGraph instantiation & Differential Oracle (diff.rs)│
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1: Direct Hardware Abstraction Layer (crates/amda-hal)               │
 │  • 64B HSA AQL packets (KernelDispatchPacket, BarrierAndPacket)            │
 │  • Lock-free user-space AQL ring buffer + coalescing KfdGpuVaAllocator     │
-│  • Live Linux /dev/kfd + DRM renderD* GPUVM, AQL queues & user signals     │
+│  • Live Linux /dev/kfd + DRM renderD*: multi-GPU coherent signals,         │
+│    interrupt-driven AMDKFD_IOC_WAIT_EVENTS & hardware signal timestamps    │
 │  • Cross-platform Virtual AMD GPU (MockBackend) for RDNA2/3/4 & CDNA1/2/3  │
 └────────────────────────────────────────────────────────────────────────────┘
                                      │
@@ -48,12 +52,14 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 ## 2. Core Differentiators & Design Pillars
 
 1. **Cross-Boundary IR Fusion (`amda-compiler/src/fusion.rs` + `ExecutionGraph`)**
-   - Flows forward register provenance through elementwise PTX kernels, pairs producer stores and consumer loads sharing an intermediate global buffer (`find_fusible_buffer_params`), merges parameter layouts (`pack_fused_kernargs`), bridges the value in an SSA register (`v_bridge`) guarded by `v_prod_wrote`, and compiles a single AQL dispatch packet — eliminating intermediate VRAM/HBM round-trips automatically inside `ExecutionGraph::instantiate_with_compiler`.
-2. **Tiered JIT Compilation (Zero-LLVM Fast Path + Optimizing LLVM Promotion)**
+   - Flows forward register provenance through elementwise PTX kernels, pairs producer stores and consumer loads sharing an intermediate global buffer (`find_fusible_buffer_params`), merges parameter layouts (`pack_fused_kernargs`), bridges the value in an SSA register (`v_bridge`) guarded by `v_prod_wrote`, and compiles a single AQL dispatch packet — eliminating intermediate VRAM/HBM round-trips automatically inside `ExecutionGraph::instantiate_with_compiler` (including graphs captured via `cudaStreamBeginCapture` / `EndCapture`).
+2. **Tiered JIT Compilation, Live Code-Object Hot-Swap, & Fast HSACO Cache Hydration**
    - **Tier 0 (`Tier0Fast`)**: Pure-Rust fixed-point divergence analysis (`Uniform` -> SGPR, `Divergent` -> VGPR), linear-scan register allocation, and direct AMDGPU binary ISA emission (`GFX9/10/11/12` `.text` + `.rodata` descriptor) without invoking LLVM.
    - **Tier 1 (`Tier1Optimizing`)**: Escalates hot kernels (`AMDA_PROMOTE_THRESHOLD`), large kernels, CDNA Wave64 warp-emulation kernels, and fused graph pipelines to SSA AMDGPU LLVM IR (`amdgcn-amd-amdhsa`), optionally invoking external `llc`/`ld.lld` when present on host (`AMDA_DISABLE_EXTERNAL_LLVM=1` overrides).
-3. **Hermetic Linux `/dev/kfd` + Direct AQL Execution (`amda-hal/src/kfd.rs`)**
-   - Bypasses the multi-layer ROCm stack by opening `/dev/kfd` + `/dev/dri/renderD*` directly, allocating GPUVM apertures (`KfdGpuVaAllocator`), patching `amdhsa_kernel_descriptor_t` entry offsets for loaded HSACOs, ringing hardware AQL queue doorbells, and awaiting coherent 64-byte `HsaSignalStruct` completion with `AMDA_WATCHDOG_MS` timeout protection.
+   - **Live Tier 0 -> Tier 1 Hot-Swap & Fast Cache Hydration**: Warm SHA-256 disk cache hits hydrate pre-built HSACO artifacts directly without re-parsing or re-lowering PTX, and hot kernels promoted at runtime seamlessly swap their loaded backend `CodeObjectId` / `KernelHandle` onto live streams while keeping prior dispatches safe.
+3. **Hermetic Linux `/dev/kfd` + Interrupt-Driven AQL Execution (`amda-hal/src/kfd.rs`)**
+   - Bypasses the multi-layer ROCm stack by opening `/dev/kfd` + `/dev/dri/renderD*` directly, allocating unified SVM GPUVM apertures (`KfdGpuVaAllocator`), patching `amdhsa_kernel_descriptor_t` entry offsets for loaded HSACOs, and ringing hardware AQL queue doorbells.
+   - Maps coherent 64-byte `HsaSignalStruct` buffers and a lazy 32 KiB `KFD_SIGNAL_EVENT_LIMIT` event page across all GPUs (`AMDKFD_IOC_MAP_MEMORY_TO_GPU`), pairs a short user-space atomic spin with interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` (48-byte Linux UAPI `KfdEventData` slices bounded by `AMDA_WATCHDOG_MS`), and reads 100 MHz GPU `start_ts`/`end_ts` realtime counters via `signal_timestamps_ns`.
 4. **Built-In Correctness & Differential Oracle (`amda-runtime/src/diff.rs` + `amda diff`)**
    - Runs identical PTX modules & host fixtures across Wave32 RDNA (`gfx1100`), APU (`gfx1103`), and Wave64 CDNA (`gfx942`) virtual GPUs (or live hardware vs. `MockBackend`) and validates against CPU reference tolerances down to FP rounding noise.
 
@@ -62,28 +68,28 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 ## 3. Crate Dependency Graph
 
 ```text
-                       ┌──► amda-cublas (C ABI; runtime dlsym / table to host CUDA)
-                       │
-amda-cli ──────────────┼──► amda-cuda ──┐
-                       │                ▼
-                       └──► amda-nvml ──► amda-runtime ──► amda-hal ──► amda-compiler ──► amda-elf
+amda-cublas (standalone C ABI; resolves host CUDA via dlsym / CudaDispatchTable)
+     ▲
+     │
+amda-cli ──► amda-cuda ──┐
+                         ▼
+amda-nvml ─────────► amda-runtime ──► amda-hal ──► amda-compiler ──► amda-elf
 ```
 
 - **`amda-elf`**: ELF64 `EM_AMDGPU` HSACO reader/writer, 64-byte `AmdhsaKernelDescriptor` (`.rodata`), MsgPack `.note` codec.
-- **`amda-compiler`**: Uncompressed + LZ4 fatbin unpacker, PTX parser/lowerer, Wave32-on-Wave64 legalization, cross-kernel IR fusion pass, Tier 0 native ISA emitter + machine code decoder, Tier 1 LLVM IR emitter, SHA-256 cache.
-- **`amda-hal`**: `DeviceBackend` trait, 64-byte AQL packet codecs/ring, complete Linux `/dev/kfd` backend, and `MockBackend` supporting cooperative warp shuffle/vote/barrier simulation.
-- **`amda-runtime`**: Caching slab allocator, VMM registry, streams/events, hot promotion, auto-fusing `ExecutionGraph`, differential oracle, `AMDA_TRACE=1`.
-- **`amda-cuda`**: `libamda_cuda` Driver + Runtime + `nvcc` fatbin registration C ABI.
-- **`amda-cublas`**: `libamda_cublas` BLAS C ABI backed by GPU FP32/FP16/BF16 GEMM PTX kernels (process-shared host CUDA resolution via `dlsym` or `register_cuda_dispatch`).
-- **`amda-nvml`**: `libamda_nvml` NVML telemetry C ABI with Linux sysfs DRM probes.
+- **`amda-compiler`**: Uncompressed + LZ4 fatbin unpacker, PTX parser/lowerer, Wave32-on-Wave64 legalization, cross-kernel IR fusion pass, Tier 0 native ISA emitter + machine code decoder, Tier 1 LLVM IR emitter, fast-hydrating SHA-256 HSACO cache.
+- **`amda-hal`**: `DeviceBackend` trait (including `signal_timestamps_ns`), 64-byte AQL packet codecs/ring, complete Linux `/dev/kfd` backend (multi-GPU coherent signals + interrupt-driven `AMDKFD_IOC_WAIT_EVENTS`), and `MockBackend` supporting cooperative warp shuffle/vote/barrier simulation.
+- **`amda-runtime`**: Caching slab allocator, VMM reservation & mapping registry, async memory pools, streams, stream capture & graph exec updates, symbol globals, live Tier 0 -> Tier 1 code-object hot-swap, auto-fusing `ExecutionGraph`, differential oracle, `AMDA_TRACE=1`.
+- **`amda-cuda`**: `libamda_cuda` Driver + Runtime + `nvcc` fatbin/variable registration C ABI (CUDA 12 `1032`-byte LP64 `cudaDeviceProp`, stream capture, VMM `cuMemAddressReserve`/`cuMemMap`, `cudaMallocAsync`/`cudaFreeAsync`, `cudaMemcpy2D`, symbol globals).
+- **`amda-cublas`**: `libamda_cublas` / `libcublasLt` BLAS C ABI (`cublasSgemm`, `cublasHgemm`, `cublasGemmEx`, strided & pointer-array batched GEMMs, and `cublasLtMatmul` descriptors/layouts/heuristics) with zero internal Rust crate dependencies — binding to host CUDA solely via `dlsym` or `register_cuda_dispatch`.
+- **`amda-nvml`**: `libamda_nvml` NVML telemetry C ABI matching KFD `drm_render_minor` topology (with numeric AMD `0x1002` DRM `card<N>` fallback) and real sysfs `PCI_SLOT_NAME` BDF resolution.
 - **`amda-cli`**: CLI tool (`info`, `compile`, `demo`, `diff`, `bench`).
 
 ---
 
 ## 4. Milestone Status & Roadmap
 
-- **Sprint 1 (Complete)**: Workspace architecture, HSACO ELF64/MsgPack codec, LZ4 fatbin codec, PTX -> SSA LLVM IR + optional external `llc`/`ld.lld`, Tier 0 divergence + regalloc + native AMDGPU ISA + verifier, `nvcc` fatbin registration ABI, live Linux `/dev/kfd` execution backend, and `AMDA_TRACE=1` telemetry.
-- **Sprint 2 (Complete)**: Expanded PTX ops (`bf16`, `f16x2`, `v2`/`v4`, `.func` inlining, `.local`/`.const`/`.extern .shared`, math/bitwise/atomic/`shfl.sync`/`vote.sync`), Wave32-on-Wave64 CDNA legalization, full CUDA Driver/Runtime surface (`cudaGetDeviceProperties`, pinned host memory, events, occupancy, context stack, `cuPointerGetAttributes`), CUDA sample tests, and `install_dropin_shims.sh`.
-- **Sprint 3 (Complete)**: `amda-cublas` (`cublasSgemm`, `cublasHgemm`, `cublasGemmEx`, strided batched GEMM on GPU), `amda-nvml`, GGML Q4_0 × Q8_1 (`dp4a`+`prmt`+`shfl.sync`) quantized MatVec across RDNA3 & CDNA3, and Dual-Backend Differential Oracle (`amda diff`).
-- **Sprint 4 (Complete)**: Real Cross-Kernel IR Fusion (`amda-compiler/src/fusion.rs`) + automatic `ExecutionGraph` pipeline fusion, `amda bench` suite + `docs/BENCHMARKS.md`, and standalone C99 Mini-LLM MVP (`examples/c_llama_mvp.c`).
-- **Next (Milestones M1–M5)**: Live `/dev/kfd` validation on Instinct MI300X (`gfx942`), CUDA 12 ABI parity + hardware SDMA queues for unmodified `llama.cpp`, MFMA/WMMA/FP8 Tile IR lowering, multi-SKU RDNA/Strix Halo packaging, and source `.cu` frontend + 8× MI300X xGMI scaling. See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.
+- **M0 — Foundation & Stage 0 Toolchain Validation (Complete)**: Pure-Rust 8-crate stack, HSACO ELF64/MsgPack codec, LZ4 fatbin codec, Tier 0 native AMDGPU ISA + verifier, Tier 1 SSA LLVM IR + Stage 0 `opt`/`llc`/`ld.lld` verification, cross-kernel IR fusion (`fusion.rs`) + auto-fusing `ExecutionGraph`, `amda diff` & `amda bench`, and C99 Mini-LLM MVP (`examples/c_llama_mvp.c`).
+- **M1 Pre-Flight Hardening (Complete; Ready for Live MI300X Silicon Run)**: Multi-XCC queue/CWSR sizing, `mem_banks` VRAM discovery, multi-GPU coherent signal mapping, interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` (48B `KfdEventData` + 32 KiB event page), hardware `HsaSignalStruct` timestamps, and KFD-aligned NVML `drm_render_minor` + real PCI BDF telemetry.
+- **M2 Sprint A — CUDA 12 C ABI & `cublasLt` Surface (Complete)**: Exact `1032`-byte LP64 `cudaDeviceProp`, stream capture (`cudaStreamBeginCapture`/`EndCapture`, `cudaGraphExecUpdate`), async memory pools (`cudaMallocAsync`/`cudaFreeAsync`), `cudaMemcpy2D`, module symbol globals (`__cudaRegisterVar`, `cudaMemcpyToSymbol`/`FromSymbol`), Driver VMM (`cuMemAddressReserve`/`cuMemMap`), pointer-array batched GEMMs, and `cublasLt` (`cublasLtMatmul` + heuristics).
+- **Next (M1 Silicon Gate, M2 Sprint B, & M3–M5)**: Live MI300X (`gfx942`) Stage 1 bringup (`mi300x_stage1.sh`), hardware SDMA queues (`KFD_IOC_QUEUE_TYPE_SDMA`) + static activation aliasing + Zlib/Zstd fatbin decompression for unmodified `llama.cpp`, MFMA/WMMA/FP8 Tile IR lowering, multi-SKU RDNA/Strix Halo packaging, and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling. See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.

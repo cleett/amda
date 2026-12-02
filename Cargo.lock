@@ -28,8 +28,6 @@ dependencies = [
  "amda-compiler",
  "amda-cuda",
  "amda-elf",
- "amda-hal",
- "amda-runtime",
 ]
 
 [[package]]

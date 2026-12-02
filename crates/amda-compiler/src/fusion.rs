@@ -294,6 +294,8 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
                             .entry(pidx)
                             .or_default()
                             .push((idx, *ty, rel));
+                    } else {
+                        disallowed_ops = true;
                     }
                 }
                 reg_origin.remove(dst);
@@ -317,6 +319,8 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
                             .entry(pidx)
                             .or_default()
                             .push((idx, *ty, rel));
+                    } else {
+                        disallowed_ops = true;
                     }
                 }
             }
@@ -443,12 +447,81 @@ pub fn find_fusible_buffer_params(
             if loads
                 .iter()
                 .all(|(_, ty, off)| *ty == stores[0].1 && off.as_ref() == Some(prod_off))
+                && !has_cross_kernel_hazard(
+                    producer,
+                    consumer,
+                    &prod_acc,
+                    &cons_acc,
+                    prod_kernargs,
+                    cons_kernargs,
+                    pidx_u32,
+                    cidx_u32,
+                )
             {
                 return Some((pidx_u32, cidx_u32, ptr));
             }
         }
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn has_cross_kernel_hazard(
+    producer: &IrKernel,
+    consumer: &IrKernel,
+    prod_acc: &KernelAccessSummary,
+    cons_acc: &KernelAccessSummary,
+    prod_kernargs: &[u8],
+    cons_kernargs: &[u8],
+    prod_out_param: u32,
+    cons_in_param: u32,
+) -> bool {
+    let mut prod_ptrs = Vec::new();
+    for (pidx, param) in producer.params.iter().enumerate() {
+        let p = pidx as u32;
+        if p == prod_out_param || !param.is_global_ptr {
+            continue;
+        }
+        let reads = prod_acc.loads_by_param.contains_key(&p);
+        let writes = prod_acc.stores_by_param.contains_key(&p);
+        if !reads && !writes {
+            continue;
+        }
+        let Some(p_ptr) = read_global_ptr_from_kernargs(producer, p, prod_kernargs) else {
+            return true;
+        };
+        if p_ptr == 0 {
+            return true;
+        }
+        prod_ptrs.push((p_ptr, writes));
+    }
+
+    for (cidx, param) in consumer.params.iter().enumerate() {
+        let c = cidx as u32;
+        if c == cons_in_param || !param.is_global_ptr {
+            continue;
+        }
+        let c_reads = cons_acc.loads_by_param.contains_key(&c);
+        let c_writes = cons_acc.stores_by_param.contains_key(&c);
+        if !c_reads && !c_writes {
+            continue;
+        }
+        let Some(c_ptr) = read_global_ptr_from_kernargs(consumer, c, cons_kernargs) else {
+            return true;
+        };
+        if c_ptr == 0 {
+            return true;
+        }
+        for &(p_ptr, p_writes) in &prod_ptrs {
+            if p_ptr == c_ptr && (p_writes || c_writes) {
+                // Reject WAR (`p_reads && c_writes`), WAW (`p_writes && c_writes`),
+                // and unfused RAW (`p_writes && c_reads`); allow pure RAR (`!p_writes && !c_writes`).
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn shift_operand_regs(op: &IrOperand, reg_offset: u32, param_remap: &HashMap<u32, u32>) -> IrOperand {
@@ -713,8 +786,15 @@ fn remap_inst(
 const fn align_up(val: u32, align: u32) -> u32 {
     if align <= 1 {
         val
-    } else {
+    } else if align.is_power_of_two() {
         (val + align - 1) & !(align - 1)
+    } else {
+        let rem = val % align;
+        if rem == 0 {
+            val
+        } else {
+            val + (align - rem)
+        }
     }
 }
 
@@ -813,7 +893,7 @@ pub fn fuse_elementwise_kernels(
         prod_param_remap.insert(idx_u32, fused_idx);
         param_sources.push(FusedParamSource::ProducerParam(idx_u32));
 
-        let align = p.size.clamp(1, 8);
+        let align = p.size.min(8).next_power_of_two().clamp(1, 8);
         offset = align_up(offset, align);
         let name = format!("p{idx_u32}_{}", p.name);
         fused_params.push(IrParam {
@@ -845,7 +925,7 @@ pub fn fuse_elementwise_kernels(
         cons_param_remap.insert(idx_u32, fused_idx);
         param_sources.push(FusedParamSource::ConsumerParam(idx_u32));
 
-        let align = p.size.clamp(1, 8);
+        let align = p.size.min(8).next_power_of_two().clamp(1, 8);
         offset = align_up(offset, align);
         let name = format!("c{idx_u32}_{}", p.name);
         fused_params.push(IrParam {
@@ -1328,7 +1408,18 @@ mod tests {
             None
         );
 
-        // Case 3: disjoint -> allowed.
+        // Case 3: cross-parameter WAR (`consumer` output `out` overwrites `producer` input `a`) -> must refuse!
+        write_u64(&mut prod_ka, prod.params[0].offset, ptr_a);
+        write_u64(&mut prod_ka, prod.params[1].offset, ptr_b);
+        write_u64(&mut prod_ka, prod.params[2].offset, ptr_tmp);
+        write_u64(&mut cons_ka, cons.params[0].offset, ptr_tmp);
+        write_u64(&mut cons_ka, cons.params[1].offset, ptr_a);
+        assert_eq!(
+            find_fusible_buffer_params(prod, cons, &prod_ka, &cons_ka),
+            None
+        );
+
+        // Case 4: disjoint -> allowed.
         write_u64(&mut cons_ka, cons.params[1].offset, ptr_out);
         assert_eq!(
             find_fusible_buffer_params(prod, cons, &prod_ka, &cons_ka),

@@ -58,18 +58,27 @@ impl AmdhsaKernelDescriptor {
             .div_ceil(vgpr_gran_step)
             .saturating_sub(1)
             .min(0x3f);
-        let gran_sgpr = sgpr_count.max(1).div_ceil(8).saturating_sub(1).min(0x0f);
+        // GFX9 SPI reserves the top 6 SGPRs (VCC/XNACK_MASK/FLAT_SCRATCH) out of the granulated block.
+        let gran_sgpr = sgpr_count
+            .max(1)
+            .saturating_add(6)
+            .div_ceil(8)
+            .saturating_sub(1)
+            .min(0x0f);
 
         // COMPUTE_PGM_RSRC1:
         //  [5:0]   = GRANULATED_WORKITEM_VGPR_COUNT
         //  [9:6]   = GRANULATED_WAVEFRONT_SGPR_COUNT (used on GFX9; 0 on GFX10/11/12)
         //  [19:16] = FLOAT_MODE (0x0F: round-to-nearest-even + denormals enabled)
-        //  [21]    = DX10_CLAMP
-        //  [23]    = IEEE_MODE
+        //  [21]    = DX10_CLAMP (reserved-zero on GFX12)
+        //  [23]    = IEEE_MODE (reserved-zero on GFX12)
         //  [29]    = WGP_MODE (on GFX10/11+)
         //  [30]    = MEM_ORDERED (on GFX10/11+)
         //  [31]    = FWD_PROGRESS (on GFX10/11+)
-        let mut rsrc1 = gran_vgpr | (0x0f << 16) | (1 << 21) | (1 << 23);
+        let mut rsrc1 = gran_vgpr | (0x0f << 16);
+        if !matches!(isa, IsaTarget::Gfx1200 | IsaTarget::Gfx1201) {
+            rsrc1 |= (1 << 21) | (1 << 23);
+        }
         if isa.is_rdna() {
             rsrc1 |= (1 << 29) | (1 << 30) | (1 << 31);
         } else {
@@ -82,10 +91,8 @@ impl AmdhsaKernelDescriptor {
         //  [8]     = ENABLE_SGPR_WORKGROUP_ID_Y
         //  [9]     = ENABLE_SGPR_WORKGROUP_ID_Z
         //  [12:11] = ENABLE_VGPR_WORKITEM_ID (2 => X, Y, Z)
-        //  [23:15] = LDS_SIZE (granularity 512B on RDNA, 256B on CDNA)
-        let lds_gran = if isa.is_rdna() { 512 } else { 256 };
-        let lds_blocks = lds_bytes.div_ceil(lds_gran).min(0x1ff);
-        let rsrc2 = (4 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11) | (lds_blocks << 15);
+        //  [23:15] = ENABLE_LDS_SIZE = 0 under AMDHSA ABI (`group_segment_fixed_size` feeds AQL packet)
+        let rsrc2 = (4 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11);
 
         let rsrc3 = match isa {
             // CDNA2/3 (gfx90a/gfx942): [5:0] ACCUM_OFFSET = ceil(arch_vgprs / 4) - 1 when AGPRs == 0

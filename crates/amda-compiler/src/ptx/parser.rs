@@ -664,7 +664,7 @@ impl Parser {
                     _ => self.err(next_tok.span, "expected register after '!'"),
                 }
             }
-            TokenKind::Ident(s) => Ok(PtxOperand::Ident(s)),
+            TokenKind::Ident(s) | TokenKind::Directive(s) => Ok(PtxOperand::Ident(s)),
             TokenKind::Int(v) => Ok(PtxOperand::ImmInt(i128::from(v))),
             TokenKind::Float(v, _) => Ok(PtxOperand::ImmFloat(v)),
             TokenKind::Minus => {

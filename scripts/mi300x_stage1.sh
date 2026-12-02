@@ -21,7 +21,7 @@ echo "User   : $(id -un) (groups: $(id -Gn))"
 # [1/6] Kernel /dev/kfd + DRM + sysfs topology preflight
 # ------------------------------------------------------------------
 echo ""
-echo "[1/6] Checking /dev/kfd, /dev/dri/renderD*, and KFD topology..."
+echo "[1/6] Checking /dev/kfd, KFD drm_render_minor nodes, and GPU topology..."
 if [[ ! -e /dev/kfd ]]; then
     echo "error: /dev/kfd does not exist (amdgpu kernel driver not loaded?)" >&2
     exit 1
@@ -31,21 +31,37 @@ if [[ ! -r /dev/kfd || ! -w /dev/kfd ]]; then
     exit 1
 fi
 
-RENDER_NODES=(/dev/dri/renderD*)
-if [[ ! -e "${RENDER_NODES[0]}" ]]; then
-    echo "error: no /dev/dri/renderD* nodes found" >&2
-    exit 1
-fi
-if [[ ! -r "${RENDER_NODES[0]}" || ! -w "${RENDER_NODES[0]}" ]]; then
-    echo "error: insufficient permissions for ${RENDER_NODES[0]} (check render group membership)" >&2
-    exit 1
-fi
+MI300X_COUNT=0
+SUPPORTED_GPU_COUNT=0
+DISCOVERED_MINORS=()
 
 for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
     [[ -f "${prop}" ]] || continue
-    if grep -qE '^gfx_target_version[[:space:]]+90402$' "${prop}"; then
+    gfx_ver="$(awk '$1 == "gfx_target_version" { print $2; exit }' "${prop}")"
+    simd_cnt="$(awk '$1 == "simd_count" { print $2; exit }' "${prop}")"
+    render_minor="$(awk '$1 == "drm_render_minor" { print $2; exit }' "${prop}")"
+    if [[ -z "${gfx_ver}" || "${gfx_ver}" == "0" || -z "${simd_cnt}" || "${simd_cnt}" == "0" ]]; then
+        continue
+    fi
+    case "${gfx_ver}" in
+        90008|90010|90402|100300|110000|110001|110002|110003|120000|120100)
+            SUPPORTED_GPU_COUNT=$((SUPPORTED_GPU_COUNT + 1))
+            if [[ -n "${render_minor}" && "${render_minor}" -ge 128 ]]; then
+                DISCOVERED_MINORS+=("${render_minor}")
+            fi
+            ;;
+        *)
+            continue
+            ;;
+    esac
+
+    if [[ "${gfx_ver}" == "90402" ]]; then
+        MI300X_COUNT=$((MI300X_COUNT + 1))
+    fi
+
+    if [[ "${gfx_ver}" == "90402" || "${AMDA_ALLOW_ANY_KFD_GPU:-0}" == "1" ]]; then
         node_dir="$(dirname "${prop}")"
-        echo "Found MI300X (gfx942) topology node: ${node_dir}"
+        echo "Found supported KFD GPU topology node (gfx_target_version=${gfx_ver}): ${node_dir}"
         grep -E '^(gpu_id|simd_count|simd_per_cu|max_waves_per_simd|lds_size_in_kb|gfx_target_version|drm_render_minor|num_xcc|local_mem_size)[[:space:]]' "${prop}" || true
         for bank_prop in "${node_dir}"/mem_banks/*/properties; do
             [[ -f "${bank_prop}" ]] || continue
@@ -53,6 +69,30 @@ for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
                 echo "  mem_bank $(basename "$(dirname "${bank_prop}")"): $(grep -E '^(heap_type|size_in_bytes)[[:space:]]' "${bank_prop}" | tr '\n' ' ')"
             fi
         done
+    fi
+done
+
+if [[ "${AMDA_ALLOW_ANY_KFD_GPU:-0}" != "1" && "${MI300X_COUNT}" -lt 1 ]]; then
+    echo "error: expected >= 1 MI300X KFD topology node (gfx_target_version 90402), found ${MI300X_COUNT} (set AMDA_ALLOW_ANY_KFD_GPU=1 to test on another supported AMD GPU)" >&2
+    exit 1
+fi
+if [[ "${SUPPORTED_GPU_COUNT}" -lt 1 ]]; then
+    echo "error: no supported AMD GPU nodes found in /sys/class/kfd/kfd/topology/nodes" >&2
+    exit 1
+fi
+if [[ "${#DISCOVERED_MINORS[@]}" -eq 0 ]]; then
+    echo "error: no valid drm_render_minor (>= 128) discovered in KFD GPU topology nodes" >&2
+    exit 1
+fi
+for minor in "${DISCOVERED_MINORS[@]}"; do
+    render_dev="/dev/dri/renderD${minor}"
+    if [[ ! -e "${render_dev}" ]]; then
+        echo "error: KFD topology references ${render_dev}, which does not exist" >&2
+        exit 1
+    fi
+    if [[ ! -r "${render_dev}" || ! -w "${render_dev}" ]]; then
+        echo "error: insufficient permissions for ${render_dev} (try: sudo usermod -aG render,video \$USER)" >&2
+        exit 1
     fi
 done
 
@@ -82,7 +122,9 @@ if [[ -z "${AMDA_LLC:-}" ]]; then
     AMDA_LLC="$(find_llvm_bin llc llc-22 llc-21 llc-20 llc-19 llc-18 llc-17 || true)"
 fi
 if [[ -z "${AMDA_OPT:-}" ]]; then
-    if [[ -n "${AMDA_LLC}" && -x "$(dirname "${AMDA_LLC}")/opt" ]]; then
+    if [[ -n "${AMDA_LLC}" && "${AMDA_LLC}" == *llc* && -x "${AMDA_LLC/llc/opt}" ]]; then
+        AMDA_OPT="${AMDA_LLC/llc/opt}"
+    elif [[ -n "${AMDA_LLC}" && -x "$(dirname "${AMDA_LLC}")/opt" ]]; then
         AMDA_OPT="$(dirname "${AMDA_LLC}")/opt"
     else
         AMDA_OPT="$(find_llvm_bin opt opt-22 opt-21 opt-20 opt-19 opt-18 opt-17 || true)"
@@ -114,11 +156,11 @@ if [[ -z "${AMDA_LLC}" || -z "${AMDA_LLD}" ]]; then
 fi
 
 # ------------------------------------------------------------------
-# [3/6] Stage 0 compiler & ISA verification tests
+# [3/6] Stage 0 compiler & virtual-GPU verification tests
 # ------------------------------------------------------------------
 echo ""
-echo "[3/6] Running cargo test --workspace..."
-RUSTFLAGS="-D warnings" cargo test --workspace
+echo "[3/6] Running Stage 0 workspace tests (AMDA_BACKEND=mock)..."
+AMDA_BACKEND=mock RUSTFLAGS="-D warnings" cargo test --workspace
 
 # ------------------------------------------------------------------
 # [4/6] Build release libraries + drop-in CUDA/cuBLAS/NVML shims
@@ -138,7 +180,7 @@ export AMDA_TRACE="${AMDA_TRACE:-1}"
 # [5/6] Hardware bringup: amda info + progressive C99 tests
 # ------------------------------------------------------------------
 echo ""
-echo "[5/6] Probing MI300X via KfdBackend (amda info)..."
+echo "[5/6] Probing KFD topology (amda info) & running C99 hardware bringup tests..."
 "${AMDA_CLI}" info
 
 CC_BIN="${CC:-}"
@@ -169,11 +211,11 @@ echo "Compiling C99 hardware bringup examples with ${CC_BIN}..."
 "${CC_BIN}" "${CFLAGS[@]}" examples/c_llama_mvp.c "${LDFLAGS[@]}" -o "${BUILD_TMP}/c_llama_mvp"
 
 echo ""
-echo "  (5a) c_vector_add (Tier 1 LLVM codegen on live MI300X)..."
+echo "  (5a) c_vector_add (Tier 1 LLVM codegen over CUDA Driver API on live KFD)..."
 AMDA_TIER=1 "${BUILD_TMP}/c_vector_add"
 
 echo ""
-echo "  (5b) c_vector_add (Tier 0 zero-LLVM native gfx942 ISA on live MI300X)..."
+echo "  (5b) c_vector_add (Tier 0 zero-LLVM native ISA over CUDA Driver API on live KFD)..."
 AMDA_TIER=0 "${BUILD_TMP}/c_vector_add"
 
 echo ""
@@ -185,13 +227,13 @@ echo "  (5d) c_llama_mvp (Tier 1 cublasSgemm_v2 + row_softmax + NVML telemetry).
 AMDA_TIER=1 "${BUILD_TMP}/c_llama_mvp"
 
 # ------------------------------------------------------------------
-# [6/6] Full AMDA CLI demo on live MI300X
+# [6/6] Full AMDA CLI demo on live KFD
 # ------------------------------------------------------------------
 echo ""
-echo "[6/6] Running full AMDA demo on live MI300X (Driver/Runtime/Hot-Promote/Fusion/Q4_0/cuBLAS)..."
+echo "[6/6] Running AMDA CLI demo on live KFD (Tiered JIT + Driver API + CUDA Graph Replay + Hot Promotion)..."
 AMDA_TRACE=0 "${AMDA_CLI}" demo
 
 echo ""
 echo "================================================================"
-echo " Stage 1 MI300X (gfx942) Bringup PASSED"
+echo " Stage 1 Hardware Bringup PASSED"
 echo "================================================================"

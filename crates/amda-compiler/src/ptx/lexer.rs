@@ -187,7 +187,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             continue;
         }
 
-        // Directive: .name
+        // Directive (`.version`, `.reg`, ...) or NVPTX local label (`.LBB0_1:` / `bra .LBB0_1;`)
         if ch == b'.' {
             let start = i;
             i += 1;
@@ -204,10 +204,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                     message: "unexpected standalone '.'".to_owned(),
                 });
             }
-            tokens.push(Token {
-                kind: TokenKind::Directive(text.to_owned()),
-                span,
-            });
+            let mut look = i;
+            while look < bytes.len() && (bytes[look] == b' ' || bytes[look] == b'\t') {
+                look += 1;
+            }
+            let followed_by_colon = look < bytes.len() && bytes[look] == b':';
+            let kind = if text.starts_with(".L") || followed_by_colon {
+                TokenKind::Ident(text.to_owned())
+            } else {
+                TokenKind::Directive(text.to_owned())
+            };
+            tokens.push(Token { kind, span });
             continue;
         }
 

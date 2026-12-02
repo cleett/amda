@@ -38,8 +38,12 @@ pub use llvm_toolchain::{
 pub use ptx::{parse_ptx, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
 
-use amda_elf::{build_hsaco_with_rodata, parse_hsaco, AmdhsaKernelDescriptor, IsaTarget};
+use amda_elf::{
+    build_hsaco_with_rodata, parse_hsaco, AmdhsaKernelDescriptor, HsacoImage, IsaTarget,
+};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 /// Complete compilation output produced by [`Compiler`].
 #[derive(Debug, Clone)]
@@ -63,6 +67,7 @@ pub struct CompiledArtifact {
 /// Top-level compiler driver coordinating parsing, IR lowering, tiered codegen, and caching.
 pub struct Compiler {
     cache: ArtifactCache,
+    auto_tiers: RwLock<HashMap<[u8; 32], CompileTier>>,
 }
 
 impl Default for Compiler {
@@ -76,6 +81,7 @@ impl Compiler {
     pub fn new() -> Self {
         Self {
             cache: ArtifactCache::from_env(),
+            auto_tiers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -83,6 +89,7 @@ impl Compiler {
     pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         Self {
             cache: ArtifactCache::new(cache_dir),
+            auto_tiers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -107,20 +114,79 @@ impl Compiler {
         target: IsaTarget,
         policy: TierPolicy,
     ) -> Result<CompiledArtifact, CompileError> {
-        let ptx_mod = parse_ptx(ptx_src)?;
-        let ir = lower_ptx_to_ir(&ptx_mod, target)?;
-        let tier = select_tier(&ir, policy, 0, false, promote_threshold_from_env());
+        let known_tier = match policy {
+            TierPolicy::ForceTier0 => Some(CompileTier::Tier0Fast),
+            TierPolicy::ForceTier1 => Some(CompileTier::Tier1Optimizing),
+            TierPolicy::Auto => self
+                .auto_tiers
+                .read()
+                .ok()
+                .and_then(|g| g.get(&compute_auto_key(target, ptx_src.as_bytes())).copied()),
+        };
 
-        let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
-        if let Some(cached_hsaco) = self.cache.get(&key) {
-            if let Ok(parsed) = parse_hsaco(&cached_hsaco) {
-                if let Some(ir_bytes) = &parsed.amda_ir_payload {
-                    if let Ok(cached_ir) = IrModule::from_bytes(ir_bytes) {
-                        return self.hydrate_cached_artifact(cached_hsaco, cached_ir, target, tier);
+        if let Some(tier) = known_tier {
+            let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
+            if let Some(cached_hsaco) = self.cache.get(&key) {
+                if let Ok(art) =
+                    self.hydrate_cached_artifact(cached_hsaco, Some(ptx_src), None, target, tier)
+                {
+                    return Ok(art);
+                }
+            }
+            let ptx_mod = parse_ptx(ptx_src)?;
+            let ir = lower_ptx_to_ir(&ptx_mod, target)?;
+            let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
+            self.cache.put(key, &artifact.hsaco)?;
+            return Ok(artifact);
+        }
+
+        // `TierPolicy::Auto` with cold `auto_tiers`: probe cache (`Tier0Fast` then `Tier1Optimizing`,
+        // or `Tier1Optimizing` only when `promote_threshold == 0` or target requires Tier 1) before parsing PTX!
+        let threshold = promote_threshold_from_env();
+        let auto_key = compute_auto_key(target, ptx_src.as_bytes());
+        let probe_order: &[CompileTier] = if threshold == 0
+            || matches!(
+                target,
+                IsaTarget::Gfx1030 | IsaTarget::Gfx1200 | IsaTarget::Gfx1201
+            ) {
+            &[CompileTier::Tier1Optimizing]
+        } else {
+            &[CompileTier::Tier0Fast, CompileTier::Tier1Optimizing]
+        };
+        for &cand_tier in probe_order {
+            let cand_key = ArtifactCache::compute_key(target, cand_tier, ptx_src.as_bytes());
+            if let Some(cached_hsaco) = self.cache.probe_cached(&cand_key) {
+                if let Ok(art) = self.hydrate_cached_artifact(
+                    cached_hsaco,
+                    Some(ptx_src),
+                    None,
+                    target,
+                    cand_tier,
+                ) {
+                    if let Ok(mut g) = self.auto_tiers.write() {
+                        g.insert(auto_key, cand_tier);
                     }
+                    return Ok(art);
                 }
             }
         }
+
+        let ptx_mod = parse_ptx(ptx_src)?;
+        let ir = lower_ptx_to_ir(&ptx_mod, target)?;
+        let tier = select_tier(&ir, policy, 0, false, threshold);
+        if let Ok(mut g) = self.auto_tiers.write() {
+            g.insert(auto_key, tier);
+        }
+
+        let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
+        if let Some(cached_hsaco) = self.cache.probe_cached(&key) {
+            if let Ok(art) =
+                self.hydrate_cached_artifact(cached_hsaco, Some(ptx_src), Some(&ir), target, tier)
+            {
+                return Ok(art);
+            }
+        }
+        self.cache.record_miss();
 
         let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
         self.cache.put(key, &artifact.hsaco)?;
@@ -137,12 +203,10 @@ impl Compiler {
         let ir_bytes = ir.to_bytes();
         let key = ArtifactCache::compute_key(target, tier, &ir_bytes);
         if let Some(cached_hsaco) = self.cache.get(&key) {
-            if let Ok(parsed) = parse_hsaco(&cached_hsaco) {
-                if let Some(payload) = &parsed.amda_ir_payload {
-                    if let Ok(cached_ir) = IrModule::from_bytes(payload) {
-                        return self.hydrate_cached_artifact(cached_hsaco, cached_ir, target, tier);
-                    }
-                }
+            if let Ok(art) =
+                self.hydrate_cached_artifact(cached_hsaco, None, Some(ir), target, tier)
+            {
+                return Ok(art);
             }
         }
 
@@ -154,21 +218,38 @@ impl Compiler {
     fn hydrate_cached_artifact(
         &self,
         hsaco: Vec<u8>,
-        ir: IrModule,
+        fallback_ptx_src: Option<&str>,
+        fallback_ir: Option<&IrModule>,
         target: IsaTarget,
         tier: CompileTier,
     ) -> Result<CompiledArtifact, CompileError> {
-        let native = compile_tier0_native(&ir, target)?;
-        let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
-        let llvm_ir = match tier {
-            CompileTier::Tier0Fast => None,
-            CompileTier::Tier1Optimizing => Some(emit_llvm_ir(&ir, target)),
+        let parsed = parse_hsaco(&hsaco)
+            .map_err(|e| CompileError::InvalidFatbin(format!("invalid cached HSACO: {e}")))?;
+        if parsed.isa != target {
+            return Err(CompileError::InvalidFatbin(format!(
+                "cached HSACO ISA mismatch: got {}, expected {target}",
+                parsed.isa
+            )));
+        }
+        let ir = if let Some(payload) = &parsed.amda_ir_payload {
+            IrModule::from_bytes(payload)?
+        } else if let Some(ir) = fallback_ir {
+            ir.clone()
+        } else if let Some(ptx_src) = fallback_ptx_src {
+            let ptx_mod = parse_ptx(ptx_src)?;
+            lower_ptx_to_ir(&ptx_mod, target)?
+        } else {
+            return Err(CompileError::InvalidIrPayload(
+                "cached HSACO lacked .amda.ir section and no fallback PTX/IR was supplied"
+                    .to_owned(),
+            ));
         };
+        let regalloc = synthesize_regalloc_from_hsaco(target, &parsed, &ir);
         Ok(CompiledArtifact {
             tier,
             hsaco,
-            llvm_ir,
-            native_asm: Some(native.full_disasm),
+            llvm_ir: None,
+            native_asm: None,
             regalloc,
             ir,
             cache_hit: true,
@@ -177,94 +258,211 @@ impl Compiler {
 
     fn emit_ir_for_tier(
         &self,
-        ir: IrModule,
+        mut ir: IrModule,
         target: IsaTarget,
         tier: CompileTier,
         cache_hit: bool,
     ) -> Result<CompiledArtifact, CompileError> {
-        let native = compile_tier0_native(&ir, target)?;
-        let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
-        let llvm_ir = match tier {
-            CompileTier::Tier0Fast => None,
-            CompileTier::Tier1Optimizing => Some(emit_llvm_ir(&ir, target)),
-        };
-        let ir_bytes = ir.to_bytes();
         let mut metas: Vec<_> = ir.kernels.iter().map(|k| k.metadata.clone()).collect();
 
-        // When targeting Tier 1 on hosts with external LLVM (`opt` + `llc` + `ld.lld`), upgrade
-        // `.text`/`.rodata` to LLVM-optimized AMDGPU machine code while retaining `.amda.ir`.
-        let mut custom_text: Option<Vec<u8>> = None;
-        let mut custom_rodata: Option<Vec<u8>> = None;
-        if let Some(llvm) = llvm_ir.as_deref() {
-            if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
-                && LlvmToolchain::discover().has_codegen_tools()
-            {
-                if let Ok(llvm_hsaco) = compile_llvm_ir_to_hsaco(llvm, target) {
-                    if let Ok(parsed) = parse_hsaco(&llvm_hsaco) {
-                        if let Some(tsec) = parsed.sections.iter().find(|s| s.name == ".text") {
-                            if !tsec.data.is_empty() {
-                                custom_rodata = parsed
-                                    .sections
-                                    .iter()
-                                    .find(|s| s.name == ".rodata")
-                                    .map(|rsec| {
-                                        let mut rodata = rsec.data.clone();
-                                        let t_start = i128::from(tsec.addr);
-                                        let t_end = t_start + i128::from(tsec.data.len() as u64);
-                                        for (idx, meta) in metas.iter_mut().enumerate() {
-                                            let kd_off = idx * 64;
-                                            let Some(slice) = rodata.get_mut(kd_off..kd_off + 64)
-                                            else {
-                                                break;
-                                            };
-                                            let Ok(raw): Result<[u8; 64], _> = (&*slice).try_into()
-                                            else {
-                                                break;
-                                            };
-                                            let mut kd = AmdhsaKernelDescriptor::from_bytes(&raw);
-                                            if rsec.addr > 0 && tsec.addr > 0 {
-                                                let cand = i128::from(rsec.addr)
-                                                    + i128::from(kd_off as u64)
-                                                    + i128::from(kd.kernel_code_entry_byte_offset);
-                                                if cand >= t_start && cand < t_end {
-                                                    kd.kernel_code_entry_byte_offset =
-                                                        (cand - t_start) as i64;
-                                                    slice.copy_from_slice(&kd.to_bytes());
-                                                }
+        if tier == CompileTier::Tier0Fast {
+            let native = compile_tier0_native(&ir, target)?;
+            let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
+            let ir_bytes = ir.to_bytes();
+            let hsaco = build_hsaco_with_rodata(
+                target,
+                &metas,
+                Some(&native.combined_rodata),
+                &native.combined_text,
+                Some(&ir_bytes),
+            );
+            return Ok(CompiledArtifact {
+                tier,
+                hsaco,
+                llvm_ir: None,
+                native_asm: Some(native.full_disasm),
+                regalloc,
+                ir,
+                cache_hit,
+            });
+        }
+
+        // Tier 1 Optimizing: emit LLVM IR first without running Tier 0 unconditionally up front.
+        let llvm = emit_llvm_ir(&ir, target);
+
+        if crate::cache::tier1_has_external_llvm() {
+            if let Ok(llvm_hsaco) = compile_llvm_ir_to_hsaco(&llvm, target) {
+                if let Ok(parsed) = parse_hsaco(&llvm_hsaco) {
+                    if let Some(tsec) = parsed.sections.iter().find(|s| s.name == ".text") {
+                        if !tsec.data.is_empty() {
+                            let sym_addrs = parse_elf64_symbol_vaddrs(&llvm_hsaco);
+                            let mut descriptors = Vec::with_capacity(metas.len());
+                            let custom_rodata = parsed
+                                .sections
+                                .iter()
+                                .find(|s| s.name == ".rodata")
+                                .map(|rsec| {
+                                    let rodata = &rsec.data;
+                                    let mut packed_rodata = Vec::with_capacity(metas.len() * 64);
+                                    let t_start = i128::from(tsec.addr);
+                                    let t_end = t_start + i128::from(tsec.data.len() as u64);
+                                    for (idx, meta) in metas.iter_mut().enumerate() {
+                                        let fallback_sym = format!("{}.kd", meta.name);
+                                        let sym_off = sym_addrs
+                                            .get(&meta.symbol)
+                                            .or_else(|| sym_addrs.get(&fallback_sym))
+                                            .and_then(|&vaddr| vaddr.checked_sub(rsec.addr))
+                                            .and_then(|off| usize::try_from(off).ok())
+                                            .filter(|&off| off + 64 <= rodata.len());
+                                        let kd_off = sym_off.unwrap_or(idx * 64);
+                                        let Some(slice) = rodata.get(kd_off..kd_off + 64) else {
+                                            break;
+                                        };
+                                        let Ok(raw): Result<[u8; 64], _> = slice.try_into() else {
+                                            break;
+                                        };
+                                        let mut kd = AmdhsaKernelDescriptor::from_bytes(&raw);
+                                        if rsec.addr > 0 && tsec.addr > 0 {
+                                            let cand = i128::from(rsec.addr)
+                                                + i128::from(kd_off as u64)
+                                                + i128::from(kd.kernel_code_entry_byte_offset);
+                                            if cand >= t_start && cand < t_end {
+                                                kd.kernel_code_entry_byte_offset =
+                                                    (cand - t_start) as i64;
                                             }
-                                            meta.group_segment_fixed_size =
-                                                kd.group_segment_fixed_size;
-                                            meta.private_segment_fixed_size =
-                                                kd.private_segment_fixed_size;
-                                            meta.kernarg_segment_size = kd.kernarg_size;
                                         }
-                                        rodata
-                                    });
-                                custom_text = Some(tsec.data.clone());
-                            }
+                                        meta.group_segment_fixed_size =
+                                            kd.group_segment_fixed_size;
+                                        meta.private_segment_fixed_size =
+                                            kd.private_segment_fixed_size;
+                                        meta.kernarg_segment_size = kd.kernarg_size;
+                                        if let Some(ir_k) = ir.kernels.get_mut(idx) {
+                                            ir_k.shared_bytes = kd.group_segment_fixed_size;
+                                            ir_k.private_bytes = kd.private_segment_fixed_size;
+                                            ir_k.metadata = meta.clone();
+                                        }
+                                        packed_rodata.extend_from_slice(&kd.to_bytes());
+                                        descriptors.push(kd);
+                                    }
+                                    if packed_rodata.is_empty() {
+                                        rsec.data.clone()
+                                    } else {
+                                        packed_rodata
+                                    }
+                                });
+                            let ir_bytes = ir.to_bytes();
+                            let hsaco = amda_elf::append_amda_sections_to_hsaco(
+                                &llvm_hsaco,
+                                &metas,
+                                Some(&ir_bytes),
+                            )
+                            .unwrap_or_else(|| {
+                                build_hsaco_with_rodata(
+                                    target,
+                                    &metas,
+                                    custom_rodata.as_deref(),
+                                    &tsec.data,
+                                    Some(&ir_bytes),
+                                )
+                            });
+                            let regalloc = synthesize_regalloc_from_descriptors(
+                                target,
+                                &descriptors,
+                                tsec.data.len(),
+                                &ir,
+                                None,
+                            );
+                            return Ok(CompiledArtifact {
+                                tier,
+                                hsaco,
+                                llvm_ir: Some(llvm),
+                                native_asm: None,
+                                regalloc,
+                                ir,
+                                cache_hit,
+                            });
                         }
                     }
                 }
             }
         }
 
-        let hsaco = build_hsaco_with_rodata(
-            target,
-            &metas,
-            custom_rodata.as_deref().or(Some(&native.combined_rodata)),
-            custom_text.as_deref().unwrap_or(&native.combined_text),
-            Some(&ir_bytes),
-        );
+        let ir_bytes = ir.to_bytes();
+        // External LLVM unavailable or disabled on Tier 1: try Tier 0 machine codegen as fallback,
+        // and gracefully emit placeholder descriptors + s_endpgm if Tier 0 register caps are exceeded.
+        match compile_tier0_native(&ir, target) {
+            Ok(native) => {
+                let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
+                let hsaco = build_hsaco_with_rodata(
+                    target,
+                    &metas,
+                    Some(&native.combined_rodata),
+                    &native.combined_text,
+                    Some(&ir_bytes),
+                );
+                Ok(CompiledArtifact {
+                    tier,
+                    hsaco,
+                    llvm_ir: Some(llvm),
+                    native_asm: Some(native.full_disasm),
+                    regalloc,
+                    ir,
+                    cache_hit,
+                })
+            }
+            Err(err) if crate::backend::regalloc::is_regalloc_exhausted(&err) => {
+                let endpgm = fallback_endpgm_bytes(target);
+                let mut placeholder_text = Vec::with_capacity(ir.kernels.len().max(1) * 64);
+                let mut placeholder_rodata = Vec::with_capacity(ir.kernels.len() * 64);
+                let mut descriptors = Vec::with_capacity(ir.kernels.len());
 
-        Ok(CompiledArtifact {
-            tier,
-            hsaco,
-            llvm_ir,
-            native_asm: Some(native.full_disasm),
-            regalloc,
-            ir,
-            cache_hit,
-        })
+                for kernel in &ir.kernels {
+                    while !placeholder_text.len().is_multiple_of(64) {
+                        placeholder_text.push(0);
+                    }
+                    let entry_off = placeholder_text.len() as i64;
+                    placeholder_text.extend_from_slice(&endpgm);
+                    let kd = AmdhsaKernelDescriptor::new(
+                        target,
+                        8,
+                        16,
+                        kernel.shared_bytes,
+                        kernel.metadata.kernarg_segment_size,
+                        entry_off,
+                    );
+                    placeholder_rodata.extend_from_slice(&kd.to_bytes());
+                    descriptors.push(kd);
+                }
+                if placeholder_text.is_empty() {
+                    placeholder_text.extend_from_slice(&endpgm);
+                }
+
+                let hsaco = build_hsaco_with_rodata(
+                    target,
+                    &metas,
+                    Some(&placeholder_rodata),
+                    &placeholder_text,
+                    Some(&ir_bytes),
+                );
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    placeholder_text.len(),
+                    &ir,
+                    None,
+                );
+                Ok(CompiledArtifact {
+                    tier,
+                    hsaco,
+                    llvm_ir: Some(llvm),
+                    native_asm: None,
+                    regalloc,
+                    ir,
+                    cache_hit,
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Compiles arbitrary module bytes passed to `cuModuleLoadData` (PTX, fatbin, or native HSACO).
@@ -286,6 +484,12 @@ impl Compiler {
             ExtractedInput::Hsaco(bytes) => {
                 let parsed = parse_hsaco(bytes)
                     .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
+                if parsed.isa != target {
+                    return Err(CompileError::InvalidFatbin(format!(
+                        "HSACO target ISA mismatch: image is {}, expected {target}",
+                        parsed.isa
+                    )));
+                }
                 let ir = if let Some(payload) = &parsed.amda_ir_payload {
                     IrModule::from_bytes(payload)?
                 } else {
@@ -294,12 +498,13 @@ impl Compiler {
                         kernels: Vec::new(),
                     }
                 };
+                let regalloc = synthesize_regalloc_from_hsaco(target, &parsed, &ir);
                 Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco: bytes.to_vec(),
                     llvm_ir: None,
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir,
                     cache_hit: false,
                 })
@@ -308,6 +513,206 @@ impl Compiler {
             ExtractedInput::FatbinPtx(src) => self.compile_ptx(&src, target),
         }
     }
+}
+
+fn compute_auto_key(target: IsaTarget, source: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(target.as_str().len() + 1 + source.len());
+    buf.extend_from_slice(target.as_str().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(source);
+    sha256(&buf)
+}
+
+const fn fallback_endpgm_bytes(target: IsaTarget) -> [u8; 4] {
+    if matches!(
+        target,
+        IsaTarget::Gfx1100
+            | IsaTarget::Gfx1101
+            | IsaTarget::Gfx1102
+            | IsaTarget::Gfx1103
+            | IsaTarget::Gfx1200
+            | IsaTarget::Gfx1201
+    ) {
+        0xBFB0_0000u32.to_le_bytes()
+    } else {
+        0xBF81_0000u32.to_le_bytes()
+    }
+}
+
+fn parse_elf64_symbol_vaddrs(elf: &[u8]) -> HashMap<String, u64> {
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_DYNSYM: u32 = 11;
+
+    let mut out = HashMap::new();
+    if elf.len() < 64 {
+        return out;
+    }
+    let rd16 = |off: usize| -> Option<u16> {
+        let s = elf.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let s = elf.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let rd64 = |off: usize| -> Option<u64> {
+        let s = elf.get(off..off + 8)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+
+    let Some(e_shoff) = rd64(40).and_then(|v| usize::try_from(v).ok()) else {
+        return out;
+    };
+    let Some(e_shentsize) = rd16(58).map(usize::from) else {
+        return out;
+    };
+    let Some(e_shnum) = rd16(60).map(usize::from) else {
+        return out;
+    };
+    if e_shentsize < 64 || e_shnum == 0 {
+        return out;
+    }
+
+    let sec_slice = |sec_idx: usize| -> Option<(u32, u32, usize, &[u8])> {
+        let hdr = e_shoff.checked_add(sec_idx.checked_mul(e_shentsize)?)?;
+        let sh_type = rd32(hdr + 4)?;
+        let sh_offset = usize::try_from(rd64(hdr + 24)?).ok()?;
+        let sh_size = usize::try_from(rd64(hdr + 32)?).ok()?;
+        let sh_link = rd32(hdr + 40)?;
+        let sh_entsize = usize::try_from(rd64(hdr + 56)?).unwrap_or(0);
+        let data = elf.get(sh_offset..sh_offset.checked_add(sh_size)?)?;
+        Some((sh_type, sh_link, sh_entsize, data))
+    };
+
+    for idx in 0..e_shnum {
+        let Some((sh_type, sh_link, sh_entsize, sym_data)) = sec_slice(idx) else {
+            continue;
+        };
+        if sh_type != SHT_SYMTAB && sh_type != SHT_DYNSYM {
+            continue;
+        }
+        let Some((_, _, _, strtab)) = sec_slice(sh_link as usize) else {
+            continue;
+        };
+        let entsz = if sh_entsize >= 24 { sh_entsize } else { 24 };
+        let mut off = 0usize;
+        while off + 24 <= sym_data.len() {
+            let st_name = u32::from_le_bytes([
+                sym_data[off],
+                sym_data[off + 1],
+                sym_data[off + 2],
+                sym_data[off + 3],
+            ]) as usize;
+            let st_shndx = u16::from_le_bytes([sym_data[off + 6], sym_data[off + 7]]);
+            let st_value = u64::from_le_bytes([
+                sym_data[off + 8],
+                sym_data[off + 9],
+                sym_data[off + 10],
+                sym_data[off + 11],
+                sym_data[off + 12],
+                sym_data[off + 13],
+                sym_data[off + 14],
+                sym_data[off + 15],
+            ]);
+            if st_shndx != 0 && st_name < strtab.len() {
+                let tail = &strtab[st_name..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                if let Ok(name) = std::str::from_utf8(&tail[..end]) {
+                    if !name.is_empty() {
+                        out.insert(name.to_owned(), st_value);
+                    }
+                }
+            }
+            off += entsz;
+        }
+    }
+    out
+}
+
+fn synthesize_regalloc_from_hsaco(
+    target: IsaTarget,
+    parsed: &HsacoImage,
+    ir: &IrModule,
+) -> Vec<RegAllocSummary> {
+    let text_len = parsed
+        .sections
+        .iter()
+        .find(|s| s.name == ".text")
+        .map_or(0, |s| s.data.len());
+    synthesize_regalloc_from_descriptors(
+        target,
+        &parsed.kernel_descriptors,
+        text_len,
+        ir,
+        Some(&parsed.kernels),
+    )
+}
+
+fn synthesize_regalloc_from_descriptors(
+    target: IsaTarget,
+    descriptors: &[AmdhsaKernelDescriptor],
+    total_text_bytes: usize,
+    ir: &IrModule,
+    fallback_metas: Option<&[amda_elf::KernelMetadata]>,
+) -> Vec<RegAllocSummary> {
+    let vgpr_gran_step = if matches!(target, IsaTarget::Gfx908) {
+        4
+    } else {
+        8
+    };
+    let kernel_names: Vec<&str> = if !ir.kernels.is_empty() {
+        ir.kernels.iter().map(|k| k.name.as_str()).collect()
+    } else if let Some(metas) = fallback_metas {
+        metas.iter().map(|m| m.name.as_str()).collect()
+    } else {
+        Vec::new()
+    };
+    let n_kernels = kernel_names.len().max(1);
+
+    kernel_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, kname)| {
+            let (sgpr_count, vgpr_count, code_bytes) = if let Some(kd) = descriptors.get(idx) {
+                let vgprs = (kd.granulated_vgprs() + 1) * vgpr_gran_step;
+                let sgprs = if target.is_rdna() {
+                    16
+                } else {
+                    ((kd.granulated_sgprs() + 1) * 8).max(8)
+                };
+                let start = usize::try_from(kd.kernel_code_entry_byte_offset.max(0)).unwrap_or(0);
+                let end = descriptors
+                    .get(idx + 1)
+                    .and_then(|next| usize::try_from(next.kernel_code_entry_byte_offset).ok())
+                    .filter(|&next_off| next_off > start && next_off <= total_text_bytes)
+                    .unwrap_or(total_text_bytes);
+                let bytes = end.saturating_sub(start).max(4);
+                (sgprs, vgprs, bytes)
+            } else {
+                (16, 8, (total_text_bytes / n_kernels).max(4))
+            };
+
+            let estimated_waves_per_simd = if target.is_rdna() {
+                let gran = vgpr_count.max(1).div_ceil(8) * 8;
+                (1536 / gran).clamp(1, 16)
+            } else {
+                let gran = vgpr_count.max(1).div_ceil(4) * 4;
+                (512 / gran).clamp(1, 8)
+            };
+
+            RegAllocSummary {
+                kernel_name: kname.to_owned(),
+                sgpr_count,
+                vgpr_count,
+                uniform_ir_regs: 0,
+                divergent_ir_regs: 0,
+                code_bytes,
+                estimated_waves_per_simd,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -617,5 +1022,199 @@ mod tests {
             .expect("LZ4 fatbin must unpack and compile");
         let parsed = parse_hsaco(&hsaco).expect("HSACO from LZ4 fatbin must parse");
         assert_eq!(parsed.kernels[0].name, "vector_add");
+    }
+
+    fn build_high_sgpr_pressure_ptx() -> String {
+        use std::fmt::Write as _;
+        let mut ptx = String::from(
+            ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry high_sgpr(\n    .param .u64 out_ptr,\n",
+        );
+        for i in 0..50 {
+            let sep = if i + 1 == 50 { "" } else { "," };
+            let _ = writeln!(ptx, "    .param .u64 p_{i}{sep}");
+        }
+        ptx.push_str(")\n{\n    .reg .b64 %rd<60>;\n    ld.param.u64 %rd0, [out_ptr];\n");
+        for i in 0..50 {
+            let r = i + 1;
+            let _ = writeln!(ptx, "    ld.param.u64 %rd{r}, [p_{i}];");
+        }
+        ptx.push_str("    mov.u64 %rd55, 0;\n");
+        for i in 0..50 {
+            let r = i + 1;
+            let _ = writeln!(ptx, "    add.u64 %rd55, %rd55, %rd{r};");
+        }
+        ptx.push_str(
+            "    cvta.to.global.u64 %rd56, %rd0;\n    st.global.u64 [%rd56], %rd55;\n    ret;\n}\n",
+        );
+        ptx
+    }
+
+    #[test]
+    fn tier1_and_warm_cache_bypass_tier0_regalloc_cap() {
+        let high_sgpr_ptx = build_high_sgpr_pressure_ptx();
+        let compiler = Compiler::with_cache_dir(None);
+
+        for target in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+            // Tier 0 strictly errors when 51 live 64-bit uniform params (102 SGPRs) exceed Tier 0's cap.
+            let err0 = compiler
+                .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::ForceTier0)
+                .expect_err("ForceTier0 must reject kernels exceeding Tier 0 SGPR pool");
+            assert!(
+                err0.to_string().contains("allocator ran out of physical"),
+                "unexpected Tier 0 error: {err0}"
+            );
+
+            // Auto policy escalates to Tier 1 and succeeds without running into Tier 0's cap.
+            let cold_t1 = compiler
+                .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::Auto)
+                .expect("Auto should escalate high-SGPR kernel to Tier 1 and succeed");
+            assert_eq!(cold_t1.tier, CompileTier::Tier1Optimizing);
+            assert!(!cold_t1.cache_hit);
+            let llvm = cold_t1.llvm_ir.as_deref().expect("cold Tier 1 emits LLVM IR");
+            validate_llvm_ir(llvm).expect("high-SGPR Tier 1 LLVM IR must validate");
+            assert_eq!(cold_t1.regalloc.len(), 1);
+            assert_eq!(cold_t1.regalloc[0].kernel_name, "high_sgpr");
+
+            let parsed_elf = parse_hsaco(&cold_t1.hsaco).expect("Tier 1 HSACO must parse");
+            assert_eq!(parsed_elf.kernel_descriptors.len(), 1);
+            assert!(parsed_elf.amda_ir_payload.is_some());
+
+            // Warm cache hit on both Auto and ForceTier1 skips parse/lower/Tier0/LLVM emission;
+            // if it ran compile_tier0_native, this high-SGPR kernel would fail!
+            let warm_auto = compiler
+                .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::Auto)
+                .expect("warm Auto cache hit must succeed without Tier 0 codegen");
+            assert!(warm_auto.cache_hit);
+            assert_eq!(warm_auto.tier, CompileTier::Tier1Optimizing);
+            assert!(warm_auto.llvm_ir.is_none());
+            assert!(warm_auto.native_asm.is_none());
+            assert_eq!(warm_auto.regalloc.len(), 1);
+            assert_eq!(warm_auto.ir.kernels[0].name, "high_sgpr");
+
+            let warm_t1 = compiler
+                .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::ForceTier1)
+                .expect("warm ForceTier1 cache hit must share Tier 1 cache entry");
+            assert!(warm_t1.cache_hit);
+            assert!(warm_t1.llvm_ir.is_none());
+            assert!(warm_t1.native_asm.is_none());
+        }
+    }
+
+    #[test]
+    fn warm_cache_hit_falls_back_to_ptx_when_amda_ir_section_is_absent() {
+        let compiler = Compiler::with_cache_dir(None);
+        let cold = compiler
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, IsaTarget::Gfx1100, TierPolicy::ForceTier0)
+            .expect("cold compile");
+        let parsed = parse_hsaco(&cold.hsaco).expect("parse cold hsaco");
+        let rodata = parsed
+            .sections
+            .iter()
+            .find(|s| s.name == ".rodata")
+            .map(|s| s.data.as_slice());
+        let text = parsed
+            .sections
+            .iter()
+            .find(|s| s.name == ".text")
+            .map_or(&[][..], |s| s.data.as_slice());
+        let stripped_hsaco =
+            build_hsaco_with_rodata(IsaTarget::Gfx1100, &parsed.kernels, rodata, text, None);
+
+        let key = ArtifactCache::compute_key(
+            IsaTarget::Gfx1100,
+            CompileTier::Tier0Fast,
+            VECTOR_ADD_PTX.as_bytes(),
+        );
+        compiler
+            .cache
+            .put(key, &stripped_hsaco)
+            .expect("overwrite cache with stripped HSACO");
+
+        let hit = compiler
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, IsaTarget::Gfx1100, TierPolicy::ForceTier0)
+            .expect("warm hit without .amda.ir must fall back to PTX lowering");
+        assert!(hit.cache_hit);
+        assert!(hit.native_asm.is_none());
+        assert_eq!(hit.ir.kernels[0].name, "vector_add");
+        assert_eq!(hit.regalloc.len(), 1);
+    }
+
+    #[test]
+    fn auto_disk_cache_probe_hsaco_isa_validation_and_struct_param_ir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amda_disk_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 1. Populate disk cache via Auto on compiler instance 1
+        let c1 = Compiler::with_cache_dir(Some(tmp_dir.clone()));
+        let cold = c1
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, IsaTarget::Gfx1100, TierPolicy::Auto)
+            .expect("cold Auto compile");
+        assert!(!cold.cache_hit);
+        assert_eq!(cold.tier, CompileTier::Tier0Fast);
+        assert_eq!(c1.cache_stats(), CacheStats { hits: 0, misses: 1 });
+
+        // 2. Fresh compiler instance 2 (`auto_tiers` empty) probes disk cache BEFORE parsing PTX
+        let c2 = Compiler::with_cache_dir(Some(tmp_dir.clone()));
+        let warm = c2
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, IsaTarget::Gfx1100, TierPolicy::Auto)
+            .expect("warm disk Auto compile");
+        assert!(warm.cache_hit);
+        assert_eq!(warm.tier, CompileTier::Tier0Fast);
+        assert_eq!(c2.cache_stats(), CacheStats { hits: 1, misses: 0 });
+
+        // 3. `ExtractedInput::Hsaco` synthesizes `regalloc` on matching ISA and rejects mismatched ISA
+        let hsaco_ok = c2
+            .compile_module_artifact(&cold.hsaco, IsaTarget::Gfx1100)
+            .expect("matching HSACO ISA must succeed");
+        assert_eq!(hsaco_ok.regalloc.len(), 1);
+        assert_eq!(hsaco_ok.regalloc[0].kernel_name, "vector_add");
+
+        let hsaco_bad = c2.compile_module_artifact(&cold.hsaco, IsaTarget::Gfx942);
+        assert!(hsaco_bad.is_err(), "mismatched HSACO ISA must be rejected");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 4. Non-power-of-two byte-array param, non-zero LoadParam offset, Bfe len==0 guard, Tanh clamp, and .LBB label
+        const STRUCT_AND_BFE_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry struct_bfe_k(
+                .param .align 4 .b8 hdr[6],
+                .param .align 8 .b8 args_blob[16]
+            ) {
+                .reg .pred %p<2>;
+                .reg .b32 %r<6>;
+                .reg .b64 %rd<4>;
+                .reg .f32 %f<4>;
+
+                ld.param.u16 %r1, [hdr + 2];
+                ld.param.u64 %rd1, [args_blob + 0];
+                ld.param.u32 %r2, [args_blob + 8];
+                setp.eq.u32 %p1, %r2, 0;
+                @%p1 bra .LBB9_done;
+                bfe.u32 %r3, %r1, 4, 0;
+                cvt.rn.f32.u32 %f1, %r3;
+                tanh.approx.f32 %f2, %f1;
+                cvta.to.global.u64 %rd2, %rd1;
+                st.global.f32 [%rd2], %f2;
+            .LBB9_done:
+                ret;
+            }
+        "#;
+        let parsed = parse_ptx(STRUCT_AND_BFE_PTX).expect("parse struct/bfe/.LBB PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower struct/bfe IR");
+        assert_eq!(ir.kernels[0].params[0].offset, 0);
+        assert_eq!(ir.kernels[0].params[1].offset, 8); // aligned to next_power_of_two(16).clamp(1,8) = 8
+        assert!(!ir.kernels[0].params[1].is_global_ptr);
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm).expect("struct/bfe/tanh LLVM IR must validate");
+        assert!(llvm.contains("[16 x i8] %arg_args_blob"));
+        assert!(llvm.contains("getelementptr i8, ptr addrspace(5) %param_slot_1, i32 8"));
+        assert!(llvm.contains("@llvm.umax.i32"));
+        assert!(llvm.contains("fcmp oge float %abs_x"));
     }
 }

@@ -10,10 +10,8 @@ name = "amda_cublas"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-amda-elf = { path = "../amda-elf" }
-amda-hal = { path = "../amda-hal" }
-amda-runtime = { path = "../amda-runtime" }
 
 [dev-dependencies]
 amda-compiler = { path = "../amda-compiler" }
 amda-cuda = { path = "../amda-cuda" }
+amda-elf = { path = "../amda-elf" }

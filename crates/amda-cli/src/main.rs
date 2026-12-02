@@ -1,4 +1,4 @@
-//! AMDA CLI tool (`amda info`, `amda compile`, `amda demo`).
+//! AMDA CLI tool (`amda info`, `amda compile`, `amda demo`, `amda diff`, `amda bench`).
 
 use amda_compiler::{CompileTier, Compiler, TierPolicy};
 use amda_cublas::{
@@ -361,21 +361,27 @@ fn cmd_demo() -> Result<(), String> {
     let cu_launch: LaunchFn = unsafe { core::mem::transmute(pfn) };
 
     // 1. Tiered JIT compilation + divergence-aware regalloc + first load vs cache hit timing
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
+    let active_isa = rt
+        .devices()
+        .first()
+        .map(|d| d.isa)
+        .unwrap_or(IsaTarget::Gfx1100);
     let compiler = Compiler::with_cache_dir(None);
     let clean_ptx = DEMO_VECTOR_ADD_PTX.trim_end_matches('\0');
     let t0 = Instant::now();
     let first = compiler
-        .compile_ptx_with_policy(clean_ptx, IsaTarget::Gfx1100, TierPolicy::Auto)
+        .compile_ptx_with_policy(clean_ptx, active_isa, TierPolicy::Auto)
         .map_err(|e| e.to_string())?;
     let t_cold = t0.elapsed();
     let t1 = Instant::now();
     let second = compiler
-        .compile_ptx_with_policy(clean_ptx, IsaTarget::Gfx1100, TierPolicy::Auto)
+        .compile_ptx_with_policy(clean_ptx, active_isa, TierPolicy::Auto)
         .map_err(|e| e.to_string())?;
     let t_warm = t1.elapsed();
     let ra = &first.regalloc[0];
     println!(
-        "Tiered JIT ({}): cold={:.3}ms (hit={}), warm={:.3}ms (hit={}), {} SGPRs, {} VGPRs, {}B native .text, est {} waves/SIMD",
+        "Tiered JIT ({}, target={active_isa}): cold={:.3}ms (hit={}), warm={:.3}ms (hit={}), {} SGPRs, {} VGPRs, {}B native .text, est {} waves/SIMD",
         first.tier.as_str(),
         t_cold.as_secs_f64() * 1000.0,
         first.cache_hit,
@@ -536,7 +542,6 @@ fn cmd_demo() -> Result<(), String> {
     check_cu(cuCtxDestroy_v2(ctx), "cuCtxDestroy_v2")?;
 
     // 4. Live Tier 0 -> Tier 1 hot-kernel promotion demo via amda-runtime
-    let rt = Runtime::new().map_err(|e| e.to_string())?;
     let rt_ctx = rt.create_context(0).map_err(|e| e.to_string())?;
     rt_ctx.set_promote_threshold(4);
     let rt_mod = rt_ctx
@@ -1086,7 +1091,7 @@ const BENCH_RELU_SCALE_PTX: &str = r#"
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut iters: usize = 20;
-    let mut target = IsaTarget::Gfx1100;
+    let mut target_override: Option<IsaTarget> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1102,16 +1107,46 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--target" => {
                 i += 1;
                 let s = args.get(i).ok_or("missing ISA after --target")?;
-                target = IsaTarget::from_str(s).map_err(|e| e.to_string())?;
+                target_override = Some(IsaTarget::from_str(s).map_err(|e| e.to_string())?);
             }
             other => return Err(format!("unknown bench option '{other}'")),
         }
         i += 1;
     }
 
+    let host_rt = Runtime::new().ok();
+    let (rt, target, backend_name, mock_stats) = match (host_rt, target_override) {
+        (Some(rt), req_opt)
+            if !rt.devices().is_empty()
+                && rt.devices()[0].backend_name != "mock-virtual-gpu"
+                && req_opt.is_none_or(|req| rt.devices()[0].isa == req) =>
+        {
+            let dev = &rt.devices()[0];
+            let isa = dev.isa;
+            let bname = dev.backend_name;
+            (rt, isa, bname, None)
+        }
+        (rt_opt, req_opt) => {
+            let default_isa = rt_opt
+                .as_ref()
+                .and_then(|r| r.devices().first())
+                .map(|d| d.isa)
+                .unwrap_or(IsaTarget::Gfx1100);
+            let isa = req_opt.unwrap_or(default_isa);
+            let mock = Arc::new(MockBackend::with_isa(isa));
+            let rt = Runtime::with_backend(mock.clone());
+            let bname = rt.devices()[0].backend_name;
+            (rt, isa, bname, Some(mock))
+        }
+    };
+
     println!("AMDA Reproducible Benchmark Suite");
     println!("=================================");
-    println!("Target ISA: {target} (wave {}), Iterations: {iters}", target.native_wave_size());
+    println!("Backend: {backend_name}");
+    println!(
+        "Target ISA: {target} (wave {}), Iterations: {iters}",
+        target.native_wave_size()
+    );
     println!();
 
     // 1. Tiered JIT Compile Latency
@@ -1157,9 +1192,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     println!();
 
-    // Setup Virtual AMDA Runtime on `target` for sections 2 & 3
-    let mock = Arc::new(MockBackend::with_isa(target));
-    let rt = Runtime::with_backend(mock.clone());
+    // Setup AMDA Runtime context on `target` (`KfdBackend` when matching host `/dev/kfd`, else `MockBackend`)
     let ctx = rt.create_context(0).map_err(|e| e.to_string())?;
 
     // 2. Dispatch Overhead: Eager vs Pre-Baked AQL Graph
@@ -1254,23 +1287,29 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let exec_f = ctx.instantiate_graph_with_fusion(&gf, true).map_err(|e| e.to_string())?;
 
-    let k0_u = mock.stats().kernels_dispatched;
+    let k0_u = mock_stats.as_ref().map(|m| m.stats().kernels_dispatched);
     let tu = Instant::now();
     for _ in 0..iters {
         ctx.launch_graph(&exec_u, None).map_err(|e| e.to_string())?;
     }
     ctx.synchronize().map_err(|e| e.to_string())?;
     let unfused_us = (tu.elapsed().as_secs_f64() * 1e6) / (iters as f64);
-    let dispatches_u = mock.stats().kernels_dispatched - k0_u;
+    let dispatches_u = match (&mock_stats, k0_u) {
+        (Some(m), Some(k0)) => m.stats().kernels_dispatched - k0,
+        _ => (exec_u.step_count() * iters) as u64,
+    };
 
-    let k0_f = mock.stats().kernels_dispatched;
+    let k0_f = mock_stats.as_ref().map(|m| m.stats().kernels_dispatched);
     let tf = Instant::now();
     for _ in 0..iters {
         ctx.launch_graph(&exec_f, None).map_err(|e| e.to_string())?;
     }
     ctx.synchronize().map_err(|e| e.to_string())?;
     let fused_us = (tf.elapsed().as_secs_f64() * 1e6) / (iters as f64);
-    let dispatches_f = mock.stats().kernels_dispatched - k0_f;
+    let dispatches_f = match (&mock_stats, k0_f) {
+        (Some(m), Some(k0)) => m.stats().kernels_dispatched - k0,
+        _ => (exec_f.step_count() * iters) as u64,
+    };
 
     let mut raw_u = vec![0u8; bytes];
     let mut raw_f = vec![0u8; bytes];
@@ -1321,7 +1360,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     ];
     let t_q4 = Instant::now();
     let _ = execute_ptx_f32_on_backend(
-        mock,
+        Arc::clone(rt.backend()),
         DIFF_Q4_0_PTX,
         "ggml_matvec_q4_0_q8_1",
         [q_rows as u32, 1, 1],

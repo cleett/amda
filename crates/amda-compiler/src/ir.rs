@@ -806,11 +806,13 @@ fn lower_kernel(
     for (idx, p) in ptx_k.params.iter().enumerate() {
         let ir_ty = IrType::from_ptx(p.ty);
         let size = p.ty.byte_size() * p.count.max(1);
-        let align = size.clamp(1, 8);
+        let align = size.min(8).next_power_of_two().clamp(1, 8);
         offset = align_up_u32(offset, align);
 
-        let is_global_ptr =
-            p.is_ptr || ptr_params.contains(&(idx as u32)) || matches!(p.ty, PtxType::U64 | PtxType::B64);
+        let is_global_ptr = size == 8
+            && (p.is_ptr
+                || ptr_params.contains(&(idx as u32))
+                || matches!(p.ty, PtxType::U64 | PtxType::B64));
 
         ir_params.push(IrParam {
             name: p.name.clone(),
@@ -2260,8 +2262,15 @@ fn infer_cvt_types(mods: &[String]) -> (IrType, IrType) {
 const fn align_up_u32(val: u32, align: u32) -> u32 {
     if align <= 1 {
         val
-    } else {
+    } else if align.is_power_of_two() {
         (val + align - 1) & !(align - 1)
+    } else {
+        let rem = val % align;
+        if rem == 0 {
+            val
+        } else {
+            val + (align - rem)
+        }
     }
 }
 
@@ -2610,7 +2619,14 @@ impl<'a> LlvmEmitter<'a> {
                 raw
             }
             IrOperand::Special(sp) => {
-                let val_i32 = self.emit_special(*sp);
+                let mut val_i32 = self.emit_special(*sp);
+                if *sp == SpecialReg::LaneId
+                    && self.kernel.wave_mode == WaveMode::EmulatedWave32OnWave64
+                {
+                    let masked = self.next_tmp();
+                    let _ = writeln!(self.out, "  {masked} = and i32 {val_i32}, 31");
+                    val_i32 = masked;
+                }
                 self.coerce_val(&val_i32, IrType::U32, expected_ty)
             }
             IrOperand::Param(idx) => {
@@ -2623,6 +2639,14 @@ impl<'a> LlvmEmitter<'a> {
                             p.name
                         );
                         self.coerce_val(&tmp, IrType::U64, expected_ty)
+                    } else if p.size > p.ty.byte_size() {
+                        let tmp = self.next_tmp();
+                        let lt = expected_ty.llvm_ty();
+                        let _ = writeln!(
+                            self.out,
+                            "  {tmp} = load {lt}, ptr addrspace(5) %param_slot_{idx}, align 1"
+                        );
+                        tmp
                     } else {
                         self.coerce_val(&format!("%arg_{}", p.name), p.ty, expected_ty)
                     }
@@ -2819,21 +2843,37 @@ impl<'a> LlvmEmitter<'a> {
                 dst,
                 ty,
                 param_idx,
-                ..
+                offset,
             } => {
                 if let Some(param) = self.kernel.params.get(*param_idx as usize) {
-                    if param.is_global_ptr {
-                        let tmp = self.next_tmp();
+                    if *offset == 0 && param.size <= param.ty.byte_size() {
+                        if param.is_global_ptr {
+                            let tmp = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {tmp} = ptrtoint ptr addrspace(1) %arg_{} to i64",
+                                param.name
+                            );
+                            let coerced = self.coerce_val(&tmp, IrType::U64, *ty);
+                            self.store_reg(*dst, &coerced, *ty);
+                        } else {
+                            let arg_name = format!("%arg_{}", param.name);
+                            let coerced = self.coerce_val(&arg_name, param.ty, *ty);
+                            self.store_reg(*dst, &coerced, *ty);
+                        }
+                    } else {
+                        let gep = self.next_tmp();
+                        let loaded = self.next_tmp();
+                        let lt = ty.llvm_ty();
                         let _ = writeln!(
                             self.out,
-                            "  {tmp} = ptrtoint ptr addrspace(1) %arg_{} to i64",
-                            param.name
+                            "  {gep} = getelementptr i8, ptr addrspace(5) %param_slot_{param_idx}, i32 {offset}"
                         );
-                        self.store_reg(*dst, &tmp, IrType::U64);
-                    } else {
-                        let arg_name = format!("%arg_{}", param.name);
-                        let coerced = self.coerce_val(&arg_name, param.ty, *ty);
-                        self.store_reg(*dst, &coerced, *ty);
+                        let _ = writeln!(
+                            self.out,
+                            "  {loaded} = load {lt}, ptr addrspace(5) {gep}, align 1"
+                        );
+                        self.store_reg(*dst, &loaded, *ty);
                     }
                 }
             }
@@ -3052,19 +3092,46 @@ impl<'a> LlvmEmitter<'a> {
                 len,
             } => {
                 let s = self.eval_operand(src, IrType::U32);
-                let p = self.eval_operand(pos, IrType::U32);
-                let l = self.eval_operand(len, IrType::U32);
+                let p_raw = self.eval_operand(pos, IrType::U32);
+                let l_raw = self.eval_operand(len, IrType::U32);
+                let p = self.next_tmp();
+                let l = self.next_tmp();
+                let _ = writeln!(self.out, "  {p} = and i32 {p_raw}, 255");
+                let _ = writeln!(self.out, "  {l} = and i32 {l_raw}, 255");
+                let p_clamped = self.next_tmp();
+                let rem_bits = self.next_tmp();
+                let eff_len_raw = self.next_tmp();
+                let eff_len = self.next_tmp();
+                let sum = self.next_tmp();
                 let shl_amt = self.next_tmp();
                 let pre = self.next_tmp();
                 let shr_amt = self.next_tmp();
-                let sum = self.next_tmp();
+                let shifted = self.next_tmp();
+                let pos_oob = self.next_tmp();
+                let oob_val = if *signed {
+                    let sgn = self.next_tmp();
+                    let _ = writeln!(self.out, "  {sgn} = ashr i32 {s}, 31");
+                    sgn
+                } else {
+                    "0".to_owned()
+                };
+                let after_pos = self.next_tmp();
+                let len_zero = self.next_tmp();
                 let res = self.next_tmp();
-                let _ = writeln!(self.out, "  {sum} = add i32 {p}, {l}");
+                let _ = writeln!(self.out, "  {p_clamped} = call i32 @llvm.umin.i32(i32 {p}, i32 31)");
+                let _ = writeln!(self.out, "  {rem_bits} = sub i32 32, {p_clamped}");
+                let _ = writeln!(self.out, "  {eff_len_raw} = call i32 @llvm.umin.i32(i32 {l}, i32 {rem_bits})");
+                let _ = writeln!(self.out, "  {eff_len} = call i32 @llvm.umax.i32(i32 {eff_len_raw}, i32 1)");
+                let _ = writeln!(self.out, "  {sum} = add i32 {p_clamped}, {eff_len}");
                 let _ = writeln!(self.out, "  {shl_amt} = sub i32 32, {sum}");
                 let _ = writeln!(self.out, "  {pre} = shl i32 {s}, {shl_amt}");
-                let _ = writeln!(self.out, "  {shr_amt} = sub i32 32, {l}");
+                let _ = writeln!(self.out, "  {shr_amt} = sub i32 32, {eff_len}");
                 let shr_op = if *signed { "ashr" } else { "lshr" };
-                let _ = writeln!(self.out, "  {res} = {shr_op} i32 {pre}, {shr_amt}");
+                let _ = writeln!(self.out, "  {shifted} = {shr_op} i32 {pre}, {shr_amt}");
+                let _ = writeln!(self.out, "  {pos_oob} = icmp uge i32 {p}, 32");
+                let _ = writeln!(self.out, "  {after_pos} = select i1 {pos_oob}, i32 {oob_val}, i32 {shifted}");
+                let _ = writeln!(self.out, "  {len_zero} = icmp eq i32 {l}, 0");
+                let _ = writeln!(self.out, "  {res} = select i1 {len_zero}, i32 0, i32 {after_pos}");
                 self.store_reg(*dst, &res, IrType::U32);
             }
             IrOp::Bfi {
@@ -3589,14 +3656,21 @@ fn emit_llvm_math_helpers(out: &mut String) {
 
     let log2_e = format_llvm_f32(std::f32::consts::LOG2_E);
     let two = format_llvm_f32(2.0);
+    let twenty = format_llvm_f32(20.0);
+    let neg_one = format_llvm_f32(-1.0);
     let _ = writeln!(out, "define internal float @__amda_tanh_f32(float %x) #1 {{");
     let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %abs_x = call float @llvm.fabs.f32(float %x)");
+    let _ = writeln!(out, "  %sat = fcmp oge float %abs_x, {twenty}");
+    let _ = writeln!(out, "  %is_neg = fcmp olt float %x, 0.0");
+    let _ = writeln!(out, "  %sat_val = select i1 %is_neg, float {neg_one}, float 1.0");
     let _ = writeln!(out, "  %two = fmul float %x, {two}");
     let _ = writeln!(out, "  %k = fmul float %two, {log2_e}");
     let _ = writeln!(out, "  %e = call float @llvm.exp2.f32(float %k)");
     let _ = writeln!(out, "  %num = fsub float %e, 1.0");
     let _ = writeln!(out, "  %den = fadd float %e, 1.0");
-    let _ = writeln!(out, "  %r = fdiv float %num, %den");
+    let _ = writeln!(out, "  %raw = fdiv float %num, %den");
+    let _ = writeln!(out, "  %r = select i1 %sat, float %sat_val, float %raw");
     let _ = writeln!(out, "  ret float %r");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -3697,6 +3771,8 @@ fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
         }
         if p.is_global_ptr {
             let _ = write!(out, "ptr addrspace(1) %arg_{}", p.name);
+        } else if p.size > p.ty.byte_size() {
+            let _ = write!(out, "[{} x i8] %arg_{}", p.size, p.name);
         } else {
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
         }
@@ -3715,6 +3791,71 @@ fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
             "  %__amda_local = alloca [{} x i8], align 16, addrspace(5)",
             kernel.private_bytes
         );
+    }
+
+    // Spill any parameter accessed at a non-zero byte offset or declared as a byte-array/struct
+    // into an entry-block `addrspace(5)` slot so `LoadParam { offset }` GEP loads exact bytes.
+    let mut needs_param_slot = vec![false; kernel.params.len()];
+    for (idx, p) in kernel.params.iter().enumerate() {
+        if p.size > p.ty.byte_size() {
+            needs_param_slot[idx] = true;
+        }
+    }
+    for inst in &kernel.insts {
+        if let IrOp::LoadParam {
+            param_idx, offset, ..
+        } = &inst.op
+        {
+            if *offset > 0 {
+                if let Some(flag) = needs_param_slot.get_mut(*param_idx as usize) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    for (idx, p) in kernel.params.iter().enumerate() {
+        if !needs_param_slot[idx] {
+            continue;
+        }
+        if p.is_global_ptr {
+            let _ = writeln!(
+                out,
+                "  %param_slot_{idx} = alloca i64, align 8, addrspace(5)"
+            );
+            let _ = writeln!(
+                out,
+                "  %param_i64_{idx} = ptrtoint ptr addrspace(1) %arg_{} to i64",
+                p.name
+            );
+            let _ = writeln!(
+                out,
+                "  store i64 %param_i64_{idx}, ptr addrspace(5) %param_slot_{idx}, align 8"
+            );
+        } else if p.size > p.ty.byte_size() {
+            let align = p.size.min(8).next_power_of_two().clamp(1, 8);
+            let _ = writeln!(
+                out,
+                "  %param_slot_{idx} = alloca [{} x i8], align {align}, addrspace(5)",
+                p.size
+            );
+            let _ = writeln!(
+                out,
+                "  store [{} x i8] %arg_{}, ptr addrspace(5) %param_slot_{idx}, align {align}",
+                p.size, p.name
+            );
+        } else {
+            let lt = p.ty.llvm_ty();
+            let align = p.ty.byte_size().max(1);
+            let _ = writeln!(
+                out,
+                "  %param_slot_{idx} = alloca {lt}, align {align}, addrspace(5)"
+            );
+            let _ = writeln!(
+                out,
+                "  store {lt} %arg_{}, ptr addrspace(5) %param_slot_{idx}, align {align}",
+                p.name
+            );
+        }
     }
 
     // Emit addrspace(5) allocas for all virtual IR registers (promoted to SSA by LLVM mem2reg)

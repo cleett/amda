@@ -15,6 +15,7 @@ use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 const VIRTUAL_VRAM_BASE: u64 = 0x0000_1000_0000_0000;
 const VIRTUAL_GUARD_GAP: u64 = 4096;
@@ -156,11 +157,17 @@ struct MockQueue {
     ring: AqlRingBuffer,
 }
 
+struct MockSignal {
+    value: AtomicI64,
+    timestamps_ns: Mutex<Option<(u64, u64)>>,
+}
+
 /// In-process Virtual AMD GPU backend executing real AQL packets and lowered AMDA IR kernels.
 pub struct MockBackend {
+    created_at: Instant,
     devices: Vec<DeviceInfo>,
     mmu: RwLock<VirtualMmu>,
-    signals: RwLock<HashMap<u64, Arc<AtomicI64>>>,
+    signals: RwLock<HashMap<u64, Arc<MockSignal>>>,
     queues: RwLock<HashMap<u64, Arc<MockQueue>>>,
     code_objects: RwLock<HashMap<u64, Vec<u64>>>,
     kernels: RwLock<HashMap<u64, LoadedKernel>>,
@@ -209,6 +216,7 @@ impl MockBackend {
         };
 
         Self {
+            created_at: Instant::now(),
             devices: vec![info],
             mmu: RwLock::new(VirtualMmu::new()),
             signals: RwLock::new(HashMap::new()),
@@ -223,6 +231,10 @@ impl MockBackend {
     /// Returns diagnostic counters for virtual GPU activity.
     pub fn stats(&self) -> MockStats {
         *self.stats.lock().expect("mock stats lock")
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     fn alloc_id(&self) -> u64 {
@@ -256,9 +268,11 @@ impl MockBackend {
             if let Ok(mut st) = self.stats.lock() {
                 st.kernels_dispatched += 1;
             }
+            let start_ns = self.now_ns();
             self.dispatch_kernel_packet(&pkt)?;
+            let end_ns = self.now_ns().max(start_ns);
             if pkt.completion_signal != 0 {
-                self.complete_signal(pkt.completion_signal)?;
+                self.complete_signal(pkt.completion_signal, (start_ns, end_ns))?;
             }
             Ok(())
         } else if pkt_type == AqlPacketType::BarrierAnd as u8 {
@@ -266,13 +280,15 @@ impl MockBackend {
             if let Ok(mut st) = self.stats.lock() {
                 st.barriers_processed += 1;
             }
+            let start_ns = self.now_ns();
             for dep in pkt.dep_signal {
                 if dep != 0 {
                     self.signal_wait(SignalId(dep), 0)?;
                 }
             }
+            let end_ns = self.now_ns().max(start_ns);
             if pkt.completion_signal != 0 {
-                self.complete_signal(pkt.completion_signal)?;
+                self.complete_signal(pkt.completion_signal, (start_ns, end_ns))?;
             }
             Ok(())
         } else {
@@ -282,13 +298,14 @@ impl MockBackend {
         }
     }
 
-    fn complete_signal(&self, sig_id: u64) -> Result<(), HalError> {
+    fn complete_signal(&self, sig_id: u64, timestamps_ns: (u64, u64)) -> Result<(), HalError> {
         let sig = {
             let guard = self.signals.read().expect("signals lock");
             guard.get(&sig_id).cloned()
         };
-        if let Some(atom) = sig {
-            atom.store(0, Ordering::Release);
+        if let Some(sig) = sig {
+            *sig.timestamps_ns.lock().expect("signal timestamps lock") = Some(timestamps_ns);
+            sig.value.store(0, Ordering::Release);
             Ok(())
         } else {
             Err(HalError::InvalidHandle("completion signal"))
@@ -1685,10 +1702,13 @@ impl DeviceBackend for MockBackend {
 
     fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
         let id = self.alloc_id();
-        self.signals
-            .write()
-            .expect("signals write lock")
-            .insert(id, Arc::new(AtomicI64::new(initial_value)));
+        self.signals.write().expect("signals write lock").insert(
+            id,
+            Arc::new(MockSignal {
+                value: AtomicI64::new(initial_value),
+                timestamps_ns: Mutex::new(None),
+            }),
+        );
         Ok(SignalId(id))
     }
 
@@ -1707,21 +1727,24 @@ impl DeviceBackend for MockBackend {
 
     fn signal_store(&self, signal: SignalId, value: i64) -> Result<(), HalError> {
         let guard = self.signals.read().expect("signals read lock");
-        let atom = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
-        atom.store(value, Ordering::Release);
+        let sig = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
+        if value > 0 {
+            *sig.timestamps_ns.lock().expect("signal timestamps lock") = None;
+        }
+        sig.value.store(value, Ordering::Release);
         Ok(())
     }
 
     fn signal_load(&self, signal: SignalId) -> Result<i64, HalError> {
         let guard = self.signals.read().expect("signals read lock");
-        let atom = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
-        Ok(atom.load(Ordering::Acquire))
+        let sig = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
+        Ok(sig.value.load(Ordering::Acquire))
     }
 
     fn signal_wait(&self, signal: SignalId, expected: i64) -> Result<(), HalError> {
         let guard = self.signals.read().expect("signals read lock");
-        let atom = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
-        let current = atom.load(Ordering::Acquire);
+        let sig = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
+        let current = sig.value.load(Ordering::Acquire);
         if current == expected {
             Ok(())
         } else {
@@ -1730,6 +1753,13 @@ impl DeviceBackend for MockBackend {
                 signal.0
             )))
         }
+    }
+
+    fn signal_timestamps_ns(&self, signal: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+        let guard = self.signals.read().expect("signals read lock");
+        let sig = guard.get(&signal.0).ok_or(HalError::InvalidHandle("signal"))?;
+        let ts = *sig.timestamps_ns.lock().expect("signal timestamps lock");
+        Ok(ts)
     }
 
     fn load_code_object(&self, device: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
