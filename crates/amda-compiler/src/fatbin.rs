@@ -1,6 +1,8 @@
-//! NVIDIA fatbin container parser and pure-Rust LZ4 block codec.
+//! NVIDIA fatbin container parser and pure-Rust LZ4 / Zlib / Gzip / Zstd payload unpacking.
 
+use crate::deflate;
 use crate::error::CompileError;
+use crate::zstd_dec;
 
 /// Magic number for an NVIDIA fatbin container (`0xBA55ED50`).
 pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
@@ -8,17 +10,20 @@ pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 pub const FATBIN_WRAPPER_MAGIC: u32 = 0x4662_43B1;
 
 const FATBIN_KIND_PTX: u16 = 1;
+/// Primary NVIDIA `fatbinary.h` compression flag (`0x1000`).
+pub const FATBIN_FLAG_COMPRESS: u64 = 0x1000;
 const FATBIN_FLAG_ZLIB: u64 = 0x1000;
 const FATBIN_FLAG_LZ4: u64 = 0x2000;
 const FATBIN_FLAG_ZSTD: u64 = 0x8000;
-const FATBIN_FLAG_COMPRESSED_MASK: u64 = FATBIN_FLAG_ZLIB | FATBIN_FLAG_LZ4 | FATBIN_FLAG_ZSTD | 0x4000;
+const FATBIN_FLAG_COMPRESSED_MASK: u64 =
+    FATBIN_FLAG_ZLIB | FATBIN_FLAG_LZ4 | FATBIN_FLAG_ZSTD | 0x4000;
 
 /// Extracted payload from an NVIDIA fatbin image or raw module buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractedInput<'a> {
     /// Raw UTF-8 PTX text directly passed to `cuModuleLoadData`.
     RawPtx(&'a str),
-    /// PTX source unpacked from an uncompressed or LZ4-compressed fatbin container.
+    /// PTX source unpacked from an uncompressed or compressed (LZ4/Zlib/Gzip/Zstd) fatbin container.
     FatbinPtx(String),
     /// Native AMDGPU HSACO ELF64 binary (`\x7FELF`).
     Hsaco(&'a [u8]),
@@ -241,7 +246,53 @@ fn emit_lz4_ext_len(mut rem: usize, out: &mut Vec<u8>) {
     out.push(rem as u8);
 }
 
-/// Extracts uncompressed or LZ4-compressed PTX entries from an NVIDIA fatbin (`0xBA55ED50`) buffer.
+/// Unpacks PTX text from either an inline NVIDIA fatbin (`0xBA55ED50`) or `__fatBinC_Wrapper_t`.
+pub fn unpack_fatbin(data: &[u8]) -> Result<String, CompileError> {
+    if data.len() >= 4 {
+        let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        if magic == FATBIN_WRAPPER_MAGIC {
+            let pos = find_fatbin_magic(data).ok_or_else(|| {
+                CompileError::InvalidFatbin(
+                    "fatbin wrapper does not contain an inline fatbin container".to_owned(),
+                )
+            })?;
+            return extract_ptx_from_fatbin(&data[pos..]);
+        }
+    }
+    extract_ptx_from_fatbin(data)
+}
+
+fn decompress_fatbin_payload(
+    compressed: &[u8],
+    uncompressed_size: usize,
+) -> Result<Vec<u8>, CompileError> {
+    if zstd_dec::starts_with_zstd_magic(compressed) {
+        return zstd_dec::decompress_zstd(compressed);
+    }
+    if compressed.len() >= 2 && compressed[0] == 0x1F && compressed[1] == 0x8B {
+        return deflate::decompress_gzip(compressed);
+    }
+    if compressed.len() >= 2 {
+        let b0 = compressed[0];
+        let b1 = compressed[1];
+        if (b0 & 0x0F) == 8
+            && (b0 >> 4) <= 7
+            && ((u16::from(b0) << 8) | u16::from(b1)).is_multiple_of(31)
+        {
+            if let Ok(decompressed) = deflate::decompress_zlib(compressed) {
+                return Ok(decompressed);
+            }
+        }
+    }
+    let expected = if uncompressed_size > 0 {
+        uncompressed_size
+    } else {
+        compressed.len().saturating_mul(16).max(4096)
+    };
+    lz4_decompress_block(compressed, expected)
+}
+
+/// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
 pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
     if data.len() < 16 {
         return Err(CompileError::InvalidFatbin("truncated fatbin header".to_owned()));
@@ -265,7 +316,6 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
     }
 
     let mut pos = header_size;
-    let mut found_unsupported_compressed = false;
     while pos + 48 <= end {
         let kind = read_u16_le(data, pos)?;
         let entry_hdr_size = read_u32_le(data, pos + 4)? as usize;
@@ -304,16 +354,9 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
             };
             let raw = &data[payload_start..payload_start + actual_len];
 
-            if (flags & FATBIN_FLAG_LZ4) != 0 {
-                let expected = if uncompressed_size > 0 {
-                    uncompressed_size
-                } else {
-                    actual_len.saturating_mul(16).max(4096)
-                };
-                let decompressed = lz4_decompress_block(raw, expected)?;
+            if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
                 return decode_utf8_ptx(&decompressed);
-            } else if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
-                found_unsupported_compressed = true;
             } else {
                 return decode_utf8_ptx(raw);
             }
@@ -322,11 +365,7 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
         pos = payload_end;
     }
 
-    if found_unsupported_compressed {
-        Err(CompileError::CompressedFatbinUnsupported)
-    } else {
-        Err(CompileError::MissingPtxInFatbin)
-    }
+    Err(CompileError::MissingPtxInFatbin)
 }
 
 fn decode_utf8_ptx(raw: &[u8]) -> Result<String, CompileError> {
@@ -354,6 +393,31 @@ pub fn build_lz4_ptx_fatbin(ptx: &str) -> Vec<u8> {
     raw.push(0);
     let compressed = lz4_compress_block(&raw);
     build_ptx_fatbin_entry(&compressed, FATBIN_FLAG_LZ4, raw.len())
+}
+
+/// Builds a Zlib-compressed single-PTX NVIDIA fatbin container (`flags = 0x1000`).
+pub fn build_zlib_ptx_fatbin(ptx: &str) -> Vec<u8> {
+    let mut raw = ptx.as_bytes().to_vec();
+    raw.push(0);
+    let compressed = deflate::compress_zlib(&raw);
+    build_ptx_fatbin_entry(&compressed, FATBIN_FLAG_ZLIB, raw.len())
+}
+
+/// Builds a Zstandard-compressed single-PTX NVIDIA fatbin container (`flags = 0x8000`).
+pub fn build_zstd_ptx_fatbin(ptx: &str) -> Vec<u8> {
+    let mut raw = ptx.as_bytes().to_vec();
+    raw.push(0);
+    let compressed = zstd_dec::compress_zstd(&raw);
+    build_ptx_fatbin_entry(&compressed, FATBIN_FLAG_ZSTD, raw.len())
+}
+
+/// Wraps an arbitrary pre-compressed payload into a single-PTX NVIDIA fatbin container.
+pub fn build_compressed_ptx_fatbin_from_payload(
+    compressed_payload: &[u8],
+    flags: u64,
+    uncompressed_size: usize,
+) -> Vec<u8> {
+    build_ptx_fatbin_entry(compressed_payload, flags, uncompressed_size)
 }
 
 fn build_ptx_fatbin_entry(payload_bytes: &[u8], flags: u64, uncompressed_size: usize) -> Vec<u8> {

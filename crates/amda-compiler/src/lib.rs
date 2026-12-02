@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod cache;
+pub mod deflate;
 pub mod error;
 pub mod fatbin;
 pub mod fusion;
@@ -11,6 +12,7 @@ pub mod ir;
 pub mod llvm_toolchain;
 pub mod ptx;
 pub mod tier;
+pub mod zstd_dec;
 
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -20,8 +22,9 @@ pub use backend::{
 pub use cache::{sha256, to_hex, ArtifactCache, CacheStats};
 pub use error::CompileError;
 pub use fatbin::{
-    build_lz4_ptx_fatbin, build_uncompressed_ptx_fatbin, inspect_module_bytes, lz4_compress_block,
-    lz4_decompress_block, ExtractedInput,
+    build_compressed_ptx_fatbin_from_payload, build_lz4_ptx_fatbin, build_uncompressed_ptx_fatbin,
+    build_zlib_ptx_fatbin, build_zstd_ptx_fatbin, inspect_module_bytes, lz4_compress_block,
+    lz4_decompress_block, unpack_fatbin, ExtractedInput,
 };
 pub use fusion::{
     find_fusible_buffer_params, fuse_elementwise_kernels, pack_fused_kernargs, FusedKernelPlan,

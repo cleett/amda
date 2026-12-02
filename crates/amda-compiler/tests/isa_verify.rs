@@ -434,3 +434,124 @@ fn verify_tier0_isa_and_tier1_llvm_ir_across_targets() {
         }
     }
 }
+
+#[test]
+fn verify_sm61_ggml_ptx_llvm_ir_and_hsaco_codegen() {
+    let ptx = r#"
+        .version 8.0
+        .target sm_61
+        .address_size 64
+        .file 1 "ggml-cuda/mmvq.cu"
+
+        .const .align 4 .u32 c_scales[4] = { 2, 4, 6, 8 };
+        .global .align 1 .b8 kvalues_iq4nl[16] = {
+            129, 146, 169, 189, 206, 222, 236, 248,
+            1, 13, 25, 38, 53, 69, 89, 113
+        };
+
+        .visible .entry ggml_sm61_probe(
+            .param .u64 out_ptr
+        )
+        .reqntid 32, 1, 1
+        .maxntid 64, 1, 1
+        {
+            .pragma "nounroll";
+            .reg .pred %p<6>;
+            .reg .b16 %h<4>;
+            .reg .b32 %r<32>;
+            .reg .b64 %rd<16>;
+            .reg .f32 %f<8>;
+
+            .loc 1 42 5
+            ld.param.u64 %rd1, [out_ptr];
+            cvta.to.global.u64 %rd2, %rd1;
+
+            // Tuple unpack / repack + carry arithmetic
+            mov.b64 {%r1, %r2}, %rd2;
+            add.cc.u32 %r1, %r1, 0;
+            addc.u32 %r2, %r2, 0;
+            mov.b64 %rd3, {%r1, %r2};
+
+            // Constant & initialized .global table lookups
+            mov.u32 %r3, %tid.x;
+            and.b32 %r4, %r3, 3;
+            mul.wide.u32 %rd4, %r4, 4;
+            mov.u64 %rd5, c_scales;
+            add.u64 %rd6, %rd5, %rd4;
+            ld.const.u32 %r5, [%rd6];
+
+            and.b32 %r6, %r3, 15;
+            cvt.u64.u32 %rd7, %r6;
+            mov.u64 %rd8, kvalues_iq4nl;
+            add.u64 %rd9, %rd8, %rd7;
+            ld.global.nc.s8 %r7, [%rd9];
+
+            // lop3, clz, popc, brev, mul.hi, sad, not, cnot
+            lop3.b32 %r8, %r5, %r6, 0x0f, 0xca;
+            clz.b32 %r9, %r8;
+            popc.b32 %r10, %r8;
+            brev.b32 %r11, %r8;
+            mul.hi.u32 %r12, %r5, 0x80000000;
+            sad.s32 %r13, %r7, 0, %r10;
+            not.b32 %r14, %r9;
+            cnot.b32 %r15, %r12;
+
+            // Packed f16x2 + cvt.rni + cvt.sat + cycle counter
+            cvt.rn.f32.u32 %f1, %r5;
+            mov.f32 %f2, 0f3f000000;
+            cvt.rn.f16x2.f32 %r16, %f1, %f2;
+            fma.rn.f16x2 %r17, %r16, %r16, %r16;
+            add.sat.f16x2 %r18, %r17, %r16;
+            cvt.rni.s32.f32 %r19, %f1;
+            cvt.sat.u8.s32 %r20, %r13;
+            mov.u64 %rd10, %clock64;
+
+            // Dual-pred setp + combiner + sub-warp shfl width=16 + lanemask
+            setp.lt.u32 %p1|%p2, %r3, 16;
+            setp.gt.and.s32 %p3, %r19, 0, %p1;
+            mov.u32 %r21, %lanemask_lt;
+            shfl.sync.bfly.b32 %r22, %r5, 1, 0x101f, 0xffffffff;
+            add.u32 %r23, %r22, %r20;
+            add.u32 %r23, %r23, %r11;
+            add.u32 %r23, %r23, %r14;
+            add.u32 %r23, %r23, %r15;
+            add.u32 %r23, %r23, %r18;
+            add.u32 %r23, %r23, %r21;
+
+            mul.wide.u32 %rd11, %r3, 4;
+            add.u64 %rd12, %rd3, %rd11;
+            st.volatile.global.u32 [%rd12], %r23;
+            ret;
+        }
+    "#;
+
+    let parsed = parse_ptx(ptx).expect("sm_61 PTX should parse");
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        let ir = lower_ptx_to_ir(&parsed, target).expect("sm_61 PTX should lower");
+        let bytes = ir.to_bytes();
+        let round = amda_compiler::IrModule::from_bytes(&bytes).expect("IR roundtrip");
+        assert_eq!(ir, round);
+
+        let llvm_ir = amda_compiler::emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm_ir).unwrap_or_else(|e| {
+            panic!("invalid LLVM IR for {target}: {e}\n{llvm_ir}");
+        });
+        assert!(llvm_ir.contains("@__amda_const_ggml_sm61_probe"));
+        assert!(llvm_ir.contains("@llvm.ctlz.i32"));
+        assert!(llvm_ir.contains("@llvm.ctpop.i32"));
+        assert!(llvm_ir.contains("@llvm.bitreverse.i32"));
+        assert!(llvm_ir.contains("@llvm.fma.v2f16"));
+        assert!(llvm_ir.contains("@llvm.rint.f32"));
+        assert!(llvm_ir.contains("@llvm.readcyclecounter"));
+        assert!(llvm_ir.contains("store volatile i32"));
+
+        let tc = LlvmToolchain::discover();
+        if tc.has_codegen_tools() {
+            let hsaco = compile_llvm_ir_to_hsaco(&llvm_ir, target)
+                .unwrap_or_else(|e| panic!("llc/lld rejected sm_61 IR on {target}: {e}\n{llvm_ir}"));
+            let parsed_elf = amda_elf::parse_hsaco(&hsaco).expect("HSACO must parse");
+            assert_eq!(parsed_elf.isa, target);
+            assert!(parsed_elf.sections.iter().any(|s| s.name == ".rodata" && !s.data.is_empty()));
+        }
+    }
+}

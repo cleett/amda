@@ -2800,26 +2800,39 @@ fn emit_ir_inst_body(
                 );
             }
 
+            let eff_width = if width.is_power_of_two() && *width > 0 && *width <= 32 {
+                *width
+            } else {
+                32
+            };
             let emulated_w32 = e.isa.native_wave_size() == 64
                 && kernel.wave_mode == WaveMode::EmulatedWave32OnWave64;
-            if emulated_w32 {
+            let partitioned = emulated_w32 || eff_width < 32;
+            if partitioned {
                 let and_op = if gfx11 { 0x1B } else { 0x13 };
-                e.emit_s_mov_b32(SCRATCH_S0, 0xFFFF_FFE0, true, "-32");
+                let seg_mask = !(eff_width - 1);
+                e.emit_s_mov_b32(
+                    SCRATCH_S0,
+                    seg_mask,
+                    true,
+                    &format!("{}", seg_mask as i32),
+                );
                 e.emit_vop2(
                     and_op,
                     "v_and_b32",
                     SCRATCH_V3,
                     u32::from(SCRATCH_S0),
                     SCRATCH_V1,
-                    &format!("s{SCRATCH_S0}, v{SCRATCH_V1} ; sub_base"),
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V1} ; seg_base"),
                 );
+                let in_mask = eff_width - 1;
                 e.emit_vop2(
                     and_op,
                     "v_and_b32",
                     SCRATCH_V1,
-                    128 + 31,
+                    128 + in_mask,
                     SCRATCH_V1,
-                    &format!("31, v{SCRATCH_V1} ; v_lane"),
+                    &format!("{in_mask}, v{SCRATCH_V1} ; in_seg"),
                 );
             }
 
@@ -2841,9 +2854,28 @@ fn emit_ir_inst_body(
                         SCRATCH_V1,
                         &format!("v{delta_v}, v{SCRATCH_V1}"),
                     );
+                    if eff_width < 32 {
+                        e.emit_s_mov_b32(SCRATCH_S1, eff_width, true, &format!("{eff_width}"));
+                        let gt_u32 = if gfx11 { 0x4C } else { 0xCC };
+                        e.emit_v_cmp(
+                            gt_u32,
+                            "v_cmp_gt_u32",
+                            u32::from(SCRATCH_S1),
+                            SCRATCH_V2,
+                            &format!("s{SCRATCH_S1}, v{SCRATCH_V2}"),
+                        );
+                        e.emit_vop2(
+                            cnd_op,
+                            "v_cndmask_b32",
+                            SCRATCH_V2,
+                            256 + u32::from(SCRATCH_V1),
+                            SCRATCH_V2,
+                            &format!("v{SCRATCH_V1}, v{SCRATCH_V2}, {vcc_name}"),
+                        );
+                    }
                 }
                 ShuffleMode::Idx => {
-                    let mask = width.saturating_sub(1);
+                    let mask = eff_width.saturating_sub(1);
                     let and_op = if gfx11 { 0x1B } else { 0x13 };
                     e.emit_s_mov_b32(SCRATCH_S1, mask, true, &format!("{mask}"));
                     e.emit_vop2(
@@ -2862,7 +2894,7 @@ fn emit_ir_inst_body(
                         delta_v,
                         &format!("v{SCRATCH_V1}, v{delta_v}"),
                     );
-                    e.emit_s_mov_b32(SCRATCH_S1, *width, true, &format!("{width}"));
+                    e.emit_s_mov_b32(SCRATCH_S1, eff_width, true, &format!("{eff_width}"));
                     let gt_u32 = if gfx11 { 0x4C } else { 0xCC };
                     e.emit_v_cmp(
                         gt_u32,
@@ -2914,7 +2946,7 @@ fn emit_ir_inst_body(
             }
 
             let lshl_op = if gfx11 { 0x18 } else { 0x12 };
-            if emulated_w32 {
+            if partitioned {
                 let or_op = if gfx11 { 0x1C } else { 0x14 };
                 e.emit_vop2(
                     or_op,

@@ -513,21 +513,42 @@ impl MockBackend {
                             let lane = idx % 32;
                             let d = delta as usize;
                             let w = width as usize;
+                            let (seg_base, seg_lane) = if w < 32 && w.is_power_of_two() {
+                                (lane & !(w - 1), lane & (w - 1))
+                            } else {
+                                (0, lane)
+                            };
                             let src_lane_opt = match mode {
                                 ShuffleMode::Down => {
-                                    let target = lane + d;
-                                    if target < w { Some(target) } else { None }
+                                    let target = seg_lane + d;
+                                    if target < w {
+                                        Some(seg_base + target)
+                                    } else {
+                                        None
+                                    }
                                 }
                                 ShuffleMode::Up => {
-                                    if lane >= d { Some(lane - d) } else { None }
+                                    if seg_lane >= d {
+                                        Some(seg_base + (seg_lane - d))
+                                    } else {
+                                        None
+                                    }
                                 }
                                 ShuffleMode::Bfly => {
-                                    let target = lane ^ d;
-                                    if target < w { Some(target) } else { None }
+                                    let target = seg_lane ^ d;
+                                    if target < w {
+                                        Some(seg_base | target)
+                                    } else {
+                                        None
+                                    }
                                 }
                                 ShuffleMode::Idx => {
-                                    let target = d & 0x1F;
-                                    if target < w { Some(target) } else { None }
+                                    if w < 32 && w.is_power_of_two() {
+                                        Some(seg_base | (d & (w - 1)))
+                                    } else {
+                                        let target = d & 0x1F;
+                                        if target < w { Some(target) } else { None }
+                                    }
                                 }
                             };
                             let picked = src_lane_opt
@@ -662,6 +683,16 @@ impl MockBackend {
                             addr,
                             size,
                             reason: "LDS shared load out of bounds".to_owned(),
+                        }
+                    })?;
+                    decode_le_bits(slice)
+                } else if *space == AddressSpace::Constant && !kernel.const_data.is_empty() {
+                    let start = addr as usize;
+                    let slice = kernel.const_data.get(start..start + size).ok_or_else(|| {
+                        HalError::MemoryAccessFault {
+                            addr,
+                            size,
+                            reason: "constant memory load out of bounds".to_owned(),
                         }
                     })?;
                     decode_le_bits(slice)

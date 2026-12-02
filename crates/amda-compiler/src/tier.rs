@@ -1,7 +1,10 @@
 //! Tiered JIT compilation policy and tier selection heuristics.
 
 use crate::backend::{allocate_registers, analyze_divergence, Divergence};
-use crate::ir::{AtomicOp, BinOp, IrKernel, IrModule, IrOp, IrOperand, IrType, SpecialReg, WaveMode};
+use crate::ir::{
+    AddressSpace, AtomicOp, BinOp, IrKernel, IrModule, IrOp, IrOperand, IrType, SpecialReg,
+    WaveMode,
+};
 use amda_elf::IsaTarget;
 use std::collections::HashMap;
 
@@ -187,6 +190,10 @@ pub fn select_tier(
 }
 
 fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
+    if !kernel.const_data.is_empty() || !kernel.llvm_spans.is_empty() {
+        return true;
+    }
+
     let is_gfx11 = matches!(
         target,
         IsaTarget::Gfx1100 | IsaTarget::Gfx1101 | IsaTarget::Gfx1102 | IsaTarget::Gfx1103
@@ -209,15 +216,23 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
                     .is_some_and(|p| ((p.offset + *offset) & 3) != 0);
                 *ty == IrType::F64 || is_sub32_ty(*ty) || unaligned
             }
-            IrOp::Mov { ty, .. } | IrOp::Selp { ty, .. } => *ty == IrType::F64,
-            IrOp::Load { ty, .. } | IrOp::Store { ty, .. } => {
-                matches!(ty, IrType::F64 | IrType::I8 | IrType::U8)
+            IrOp::Mov { ty, .. } | IrOp::Selp { ty, .. } => {
+                *ty == IrType::F64 || *ty == IrType::Pred || is_sub32_ty(*ty)
             }
+            IrOp::Load { ty, space, .. } => {
+                *space == AddressSpace::Constant
+                    || matches!(ty, IrType::F64 | IrType::I8 | IrType::U8)
+            }
+            IrOp::Store { ty, .. } => matches!(ty, IrType::F64 | IrType::I8 | IrType::U8),
             IrOp::Neg { ty, .. }
             | IrOp::Abs { ty, .. }
             | IrOp::Mad { ty, .. }
-            | IrOp::Setp { ty, .. }
             | IrOp::UnaryMath { ty, .. } => *ty == IrType::F64 || is_sub32_ty(*ty),
+            IrOp::Setp { ty, .. } => {
+                *ty == IrType::F64
+                    || is_sub32_ty(*ty)
+                    || matches!(ty, IrType::U64 | IrType::I64)
+            }
             IrOp::Cvt { dst_ty, src_ty, .. } => {
                 *dst_ty == IrType::F64
                     || *src_ty == IrType::F64
@@ -226,6 +241,7 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
             }
             IrOp::Bin { op, ty, .. } => {
                 *ty == IrType::F64
+                    || *ty == IrType::Pred
                     || is_sub32_ty(*ty)
                     || *op == BinOp::Rem
                     || (*op == BinOp::Div && *ty != IrType::F32)

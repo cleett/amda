@@ -269,6 +269,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                             message: format!("invalid hex integer: {e}"),
                         }
                     })?;
+                    while i < bytes.len() && matches!(bytes[i], b'U' | b'u' | b'L' | b'l') {
+                        i += 1;
+                        col += 1;
+                    }
                     tokens.push(Token {
                         kind: TokenKind::Int(val),
                         span,
@@ -361,13 +365,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                     span,
                 });
             } else {
-                // Strip optional trailing 'U' integer suffix if present
+                // Strip optional trailing U/L integer suffixes if present
                 let val: u64 = raw.parse().map_err(|e| CompileError::LexError {
                     line: span.line,
                     col: span.col,
                     message: format!("invalid integer literal '{raw}': {e}"),
                 })?;
-                if i < bytes.len() && (bytes[i] == b'U' || bytes[i] == b'u') {
+                while i < bytes.len() && matches!(bytes[i], b'U' | b'u' | b'L' | b'l') {
                     i += 1;
                     col += 1;
                 }

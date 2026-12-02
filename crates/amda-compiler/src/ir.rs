@@ -9,7 +9,7 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR02";
+const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR03";
 
 /// Strongly typed scalar values in AMDA IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -601,6 +601,137 @@ pub struct IrParam {
     pub is_global_ptr: bool,
 }
 
+/// Packed FP16x2 vector operation lowered to `<2 x half>` in LLVM IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum F16x2Op {
+    Add = 1,
+    Sub = 2,
+    Mul = 3,
+    Fma = 4,
+    Neg = 5,
+    Abs = 6,
+    Min = 7,
+    Max = 8,
+}
+
+impl F16x2Op {
+    fn from_tag(tag: u8) -> Result<Self, CompileError> {
+        match tag {
+            1 => Ok(Self::Add),
+            2 => Ok(Self::Sub),
+            3 => Ok(Self::Mul),
+            4 => Ok(Self::Fma),
+            5 => Ok(Self::Neg),
+            6 => Ok(Self::Abs),
+            7 => Ok(Self::Min),
+            8 => Ok(Self::Max),
+            _ => Err(CompileError::InvalidIrPayload(format!(
+                "unknown F16x2Op tag {tag}"
+            ))),
+        }
+    }
+}
+
+/// Float-to-integral-value rounding modifier on `cvt.{rni,rzi,rmi,rpi}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum FloatRoundIntMode {
+    Rni = 1,
+    Rzi = 2,
+    Rmi = 3,
+    Rpi = 4,
+}
+
+impl FloatRoundIntMode {
+    fn from_modifiers(mods: &[String]) -> Option<Self> {
+        for m in mods {
+            match m.as_str() {
+                "rni" => return Some(Self::Rni),
+                "rzi" => return Some(Self::Rzi),
+                "rmi" => return Some(Self::Rmi),
+                "rpi" => return Some(Self::Rpi),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, CompileError> {
+        match tag {
+            1 => Ok(Self::Rni),
+            2 => Ok(Self::Rzi),
+            3 => Ok(Self::Rmi),
+            4 => Ok(Self::Rpi),
+            _ => Err(CompileError::InvalidIrPayload(format!(
+                "unknown FloatRoundIntMode tag {tag}"
+            ))),
+        }
+    }
+}
+
+/// Direct LLVM intrinsic / vector-IR specialization attached to an instruction range `[start_pc..=end_pc]`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LlvmCustomOp {
+    Clz {
+        dst: u32,
+        src: IrOperand,
+        is_64: bool,
+    },
+    Popc {
+        dst: u32,
+        src: IrOperand,
+        is_64: bool,
+    },
+    Brev {
+        dst: u32,
+        src: IrOperand,
+        is_64: bool,
+    },
+    F16x2 {
+        op: F16x2Op,
+        sat: bool,
+        dst: u32,
+        a: IrOperand,
+        b: Option<IrOperand>,
+        c: Option<IrOperand>,
+    },
+    CvtRound {
+        dst: u32,
+        dst_ty: IrType,
+        src_ty: IrType,
+        src: IrOperand,
+        round_int: Option<FloatRoundIntMode>,
+        sat: bool,
+    },
+    ReadCycleCounter {
+        dst: u32,
+        is_64: bool,
+    },
+    VolatileLoad {
+        dst: u32,
+        ty: IrType,
+        space: AddressSpace,
+        base: IrOperand,
+        offset: i64,
+    },
+    VolatileStore {
+        ty: IrType,
+        space: AddressSpace,
+        base: IrOperand,
+        offset: i64,
+        src: IrOperand,
+    },
+}
+
+/// Span `[start_pc..=end_pc]` in `IrKernel::insts` replaced with native LLVM IR during Tier 1 emission.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LlvmSpan {
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub op: LlvmCustomOp,
+}
+
 /// Lowered AMDA IR kernel ready for LLVM IR emission or virtual GPU execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrKernel {
@@ -618,6 +749,10 @@ pub struct IrKernel {
     pub insts: Vec<IrInst>,
     /// Computed HSACO metadata.
     pub metadata: KernelMetadata,
+    /// Packed `.const` / constant `.global` data emitted into `addrspace(4)`.
+    pub const_data: Vec<u8>,
+    /// Direct LLVM intrinsic / `<2 x half>` spans for Tier 1 codegen.
+    pub(crate) llvm_spans: Vec<LlvmSpan>,
 }
 
 /// Lowered AMDA IR module containing one or more kernels.
@@ -730,7 +865,27 @@ fn lower_kernel(
         shared_offsets.insert(s.name.clone(), ext_off);
     }
 
-    // 2b. Per-thread `.local` private scratch allocations
+    // 2b. Module- and kernel-scope `.const` / initialized `.global` allocations (`addrspace(4)`)
+    let mut const_offsets: HashMap<String, u32> = HashMap::new();
+    let mut const_data: Vec<u8> = Vec::new();
+    for c in module
+        .const_decls
+        .iter()
+        .chain(ptx_k.const_decls.iter())
+        .chain(module.funcs.iter().flat_map(|f| f.const_decls.iter()))
+        .filter(|c| !c.is_extern)
+    {
+        if const_offsets.contains_key(&c.name) {
+            continue;
+        }
+        let align = c.align.max(c.ty.byte_size()).max(1);
+        let aligned_off = align_up_u32(const_data.len() as u32, align);
+        const_data.resize(aligned_off as usize, 0);
+        const_offsets.insert(c.name.clone(), aligned_off);
+        const_data.extend_from_slice(&c.init_bytes);
+    }
+
+    // 2c. Per-thread `.local` private scratch allocations
     let mut local_offsets: HashMap<String, u32> = HashMap::new();
     let mut private_bytes = 0u32;
     for l in &ptx_k.local_decls {
@@ -789,10 +944,8 @@ fn lower_kernel(
                 }
             }
             for op in &inst.operands {
-                if let PtxOperand::Reg(r) = op {
-                    if r == "%laneid" {
-                        uses_warp_ops = true;
-                    }
+                if operand_mentions_warp_reg(op) {
+                    uses_warp_ops = true;
                 }
             }
         }
@@ -837,6 +990,8 @@ fn lower_kernel(
 
     // 5. Lower instructions with address space inference and `.func` inlining
     let mut insts = Vec::with_capacity(ptx_k.statements.len());
+    let mut llvm_spans = Vec::new();
+    let mut carry_reg: Option<u32> = None;
     let mut inline_ctx = LowerCtx {
         func_map: &func_map,
         reg_map: &mut reg_map,
@@ -844,8 +999,11 @@ fn lower_kernel(
         reg_spaces: &mut reg_spaces,
         param_map: &param_name_to_idx,
         shared_offsets: &shared_offsets,
+        const_offsets: &const_offsets,
         local_offsets: &mut local_offsets,
         private_bytes: &mut private_bytes,
+        carry_reg: &mut carry_reg,
+        llvm_spans: &mut llvm_spans,
         inline_counter: 0,
     };
 
@@ -856,7 +1014,15 @@ fn lower_kernel(
                 op: IrOp::Label(lbl.clone()),
             }),
             PtxStatement::Instruction(inst) => {
-                lower_instruction(inst, &mut inline_ctx, &HashMap::new(), &HashMap::new(), None, &mut insts, 0)?;
+                lower_instruction(
+                    inst,
+                    &mut inline_ctx,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    None,
+                    &mut insts,
+                    0,
+                )?;
             }
         }
     }
@@ -869,6 +1035,12 @@ fn lower_kernel(
         WaveMode::NativeWave64
     };
 
+    let max_flat_workgroup_size = ptx_k
+        .maxntid
+        .or(ptx_k.reqntid)
+        .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z).clamp(1, 1024))
+        .unwrap_or(1024);
+
     let metadata = KernelMetadata {
         name: ptx_k.name.clone(),
         symbol: format!("{}.kd", ptx_k.name),
@@ -876,7 +1048,7 @@ fn lower_kernel(
         group_segment_fixed_size: shared_bytes,
         private_segment_fixed_size: private_bytes,
         wavefront_size: target.native_wave_size(),
-        max_flat_workgroup_size: 1024,
+        max_flat_workgroup_size,
         args: arg_metas,
     };
 
@@ -889,7 +1061,25 @@ fn lower_kernel(
         wave_mode,
         insts,
         metadata,
+        const_data,
+        llvm_spans,
     })
+}
+
+fn operand_mentions_warp_reg(op: &PtxOperand) -> bool {
+    match op {
+        PtxOperand::Reg(r) | PtxOperand::NegatedReg(r) => matches!(
+            r.as_str(),
+            "%laneid"
+                | "%lanemask_eq"
+                | "%lanemask_lt"
+                | "%lanemask_le"
+                | "%lanemask_gt"
+                | "%lanemask_ge"
+        ),
+        PtxOperand::Tuple(items) => items.iter().any(operand_mentions_warp_reg),
+        _ => false,
+    }
 }
 
 struct LowerCtx<'a> {
@@ -899,8 +1089,11 @@ struct LowerCtx<'a> {
     reg_spaces: &'a mut HashMap<u32, AddressSpace>,
     param_map: &'a HashMap<String, u32>,
     shared_offsets: &'a HashMap<String, u32>,
+    const_offsets: &'a HashMap<String, u32>,
     local_offsets: &'a mut HashMap<String, u32>,
     private_bytes: &'a mut u32,
+    carry_reg: &'a mut Option<u32>,
+    llvm_spans: &'a mut Vec<LlvmSpan>,
     inline_counter: u32,
 }
 
@@ -1000,9 +1193,15 @@ fn lower_instruction(
                 ctx.reg_types,
                 ctx.reg_spaces,
                 ctx.shared_offsets,
+                ctx.const_offsets,
                 ctx.local_offsets,
             )?;
-            let space = explicit_space.unwrap_or(inferred_space);
+            let space = if inferred_space == AddressSpace::Constant {
+                AddressSpace::Constant
+            } else {
+                explicit_space.unwrap_or(inferred_space)
+            };
+            let is_volatile = inst.modifiers.iter().any(|m| m == "volatile");
 
             if vec_len > 1 {
                 let dst_names = extract_reg_list(&inst.operands[0], vec_len, "ld vector dst")?;
@@ -1023,16 +1222,30 @@ fn lower_instruction(
             } else {
                 let dst_name = expect_reg_operand(&inst.operands, 0, "ld dst")?;
                 let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+                let pc = out.len() as u32;
                 out.push(IrInst {
                     pred,
                     op: IrOp::Load {
                         dst,
                         ty: inst_ty,
                         space,
-                        base: base_op,
+                        base: base_op.clone(),
                         offset,
                     },
                 });
+                if is_volatile && pred.is_none() {
+                    ctx.llvm_spans.push(LlvmSpan {
+                        start_pc: pc,
+                        end_pc: pc,
+                        op: LlvmCustomOp::VolatileLoad {
+                            dst,
+                            ty: inst_ty,
+                            space,
+                            base: base_op,
+                            offset,
+                        },
+                    });
+                }
             }
             return Ok(());
         }
@@ -1043,14 +1256,7 @@ fn lower_instruction(
                     let src_op = inst.operands.get(1).ok_or_else(|| {
                         CompileError::LoweringError("st.param missing src".to_owned())
                     })?;
-                    let src = lower_operand(
-                        src_op,
-                        ctx.reg_map,
-                        ctx.reg_types,
-                        ctx.shared_offsets,
-                        ctx.local_offsets,
-                        inst_ty,
-                    )?;
+                    let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
                     out.push(IrInst {
                         pred,
                         op: IrOp::Mov {
@@ -1069,9 +1275,15 @@ fn lower_instruction(
                 ctx.reg_types,
                 ctx.reg_spaces,
                 ctx.shared_offsets,
+                ctx.const_offsets,
                 ctx.local_offsets,
             )?;
-            let space = explicit_space.unwrap_or(inferred_space);
+            let space = if inferred_space == AddressSpace::Constant {
+                AddressSpace::Constant
+            } else {
+                explicit_space.unwrap_or(inferred_space)
+            };
+            let is_volatile = inst.modifiers.iter().any(|m| m == "volatile");
 
             if vec_len > 1 {
                 let src_op = inst.operands.get(1).ok_or_else(|| {
@@ -1087,14 +1299,7 @@ fn lower_instruction(
                 };
                 let stride = i64::from(inst_ty.byte_size());
                 for (i, item) in items.iter().take(vec_len).enumerate() {
-                    let src = lower_operand(
-                        item,
-                        ctx.reg_map,
-                        ctx.reg_types,
-                        ctx.shared_offsets,
-                        ctx.local_offsets,
-                        inst_ty,
-                    )?;
+                    let src = lower_op_ctx(item, pred, ctx, out, inst_ty)?;
                     out.push(IrInst {
                         pred,
                         op: IrOp::Store {
@@ -1110,25 +1315,163 @@ fn lower_instruction(
                 let src_op = inst.operands.get(1).ok_or_else(|| {
                     CompileError::LoweringError("st missing source operand".to_owned())
                 })?;
-                let src = lower_operand(
-                    src_op,
-                    ctx.reg_map,
-                    ctx.reg_types,
-                    ctx.shared_offsets,
-                    ctx.local_offsets,
-                    inst_ty,
-                )?;
+                let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+                let pc = out.len() as u32;
                 out.push(IrInst {
                     pred,
                     op: IrOp::Store {
                         ty: inst_ty,
                         space,
-                        base: base_op,
+                        base: base_op.clone(),
                         offset,
-                        src,
+                        src: src.clone(),
                     },
                 });
+                if is_volatile && pred.is_none() {
+                    ctx.llvm_spans.push(LlvmSpan {
+                        start_pc: pc,
+                        end_pc: pc,
+                        op: LlvmCustomOp::VolatileStore {
+                            ty: inst_ty,
+                            space,
+                            base: base_op,
+                            offset,
+                            src,
+                        },
+                    });
+                }
             }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Handle multi-instruction lowering cases (`mov` pack/unpack, `f16x2`, `mul.hi`, carry-chain,
+    // `lop3`, `clz`/`popc`/`brev`, `sad`, `not`/`cnot`, `cvt` round/sat/f16x2, `setp` combiner)
+    let is_f16x2 = inst.modifiers.iter().any(|m| m == "f16x2");
+    if is_f16x2
+        && matches!(
+            inst.opcode.as_str(),
+            "add" | "sub" | "mul" | "fma" | "mad" | "neg" | "abs" | "min" | "max"
+        )
+    {
+        return lower_f16x2_inst(inst, pred, ctx, out);
+    }
+
+    match inst.opcode.as_str() {
+        "mov" => {
+            if inst.operands.len() >= 2 {
+                match (&inst.operands[0], &inst.operands[1]) {
+                    (PtxOperand::Tuple(dsts), src_op) if dsts.len() == 2 => {
+                        return lower_tuple_unpack_mov(inst_ty, dsts, src_op, pred, ctx, out);
+                    }
+                    (PtxOperand::Reg(dst_name), PtxOperand::Tuple(srcs)) if srcs.len() == 2 => {
+                        return lower_tuple_pack_mov(inst_ty, dst_name, srcs, pred, ctx, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "cvt" => {
+            if is_f16x2 && inst.operands.len() >= 3 {
+                return lower_cvt_f16x2_from_f32x2(inst, pred, ctx, out);
+            }
+            let round_int = FloatRoundIntMode::from_modifiers(&inst.modifiers);
+            let sat = inst.modifiers.iter().any(|m| m == "sat");
+            if round_int.is_some() || sat {
+                return lower_cvt_round_or_sat(inst, pred, round_int, sat, ctx, out);
+            }
+        }
+        "not" => {
+            let dst_name = expect_reg_operand(&inst.operands, 0, "not dst")?;
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("not missing src".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+            let mask = if inst_ty == IrType::Pred {
+                IrOperand::ImmU64(1)
+            } else {
+                IrOperand::ImmI64(-1)
+            };
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Xor,
+                    dst,
+                    ty: inst_ty,
+                    lhs: src,
+                    rhs: mask,
+                },
+            });
+            return Ok(());
+        }
+        "cnot" => {
+            let dst_name = expect_reg_operand(&inst.operands, 0, "cnot dst")?;
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("cnot missing src".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+            let p_tmp = alloc_anon_reg(ctx, IrType::Pred);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Setp {
+                    cmp: CmpOp::Eq,
+                    dst: p_tmp,
+                    ty: inst_ty,
+                    lhs: src,
+                    rhs: IrOperand::ImmU64(0),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Selp {
+                    dst,
+                    ty: inst_ty,
+                    a: IrOperand::ImmU64(1),
+                    b: IrOperand::ImmU64(0),
+                    pred: p_tmp,
+                },
+            });
+            return Ok(());
+        }
+        "lop3" => {
+            return lower_lop3(inst, pred, ctx, out);
+        }
+        "clz" | "popc" | "brev" => {
+            return lower_bit_intrinsic(inst, pred, inst_ty, ctx, out);
+        }
+        "sad" => {
+            return lower_sad(inst, pred, inst_ty, ctx, out);
+        }
+        "addc" | "subc" | "madc" => {
+            return lower_carry_arith(inst, pred, inst_ty, ctx, out);
+        }
+        "add" | "sub" if inst.modifiers.iter().any(|m| m == "cc") => {
+            return lower_carry_arith(inst, pred, inst_ty, ctx, out);
+        }
+        "mul" if inst.modifiers.iter().any(|m| m == "hi") => {
+            return lower_mul_hi(inst, pred, inst_ty, ctx, out);
+        }
+        "mad"
+            if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "hi" || m == "cc") =>
+        {
+            if inst.modifiers.iter().any(|m| m == "cc") {
+                return lower_carry_arith(inst, pred, inst_ty, ctx, out);
+            }
+            return lower_mad_hi(inst, pred, inst_ty, ctx, out);
+        }
+        "setp" => {
+            return lower_setp_extended(inst, pred, inst_ty, ctx, out);
+        }
+        "prefetch" | "prefetchu" | "nanosleep" | "trap" | "brkpt" => {
+            // Hints / debug traps: safe no-op in lowered IR.
             return Ok(());
         }
         _ => {}
@@ -1141,20 +1484,26 @@ fn lower_instruction(
             let src_op = inst.operands.get(1).ok_or_else(|| {
                 CompileError::LoweringError("cvta missing source operand".to_owned())
             })?;
-            let src = lower_operand(
-                src_op,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U64,
-            )?;
+            let is_const_sym = operand_is_const_sym(src_op, ctx.const_offsets);
+            let src = lower_op_ctx(src_op, pred, ctx, out, IrType::U64)?;
+            let src_is_const_reg = matches!(
+                src,
+                IrOperand::Reg(sr) if ctx.reg_spaces.get(&sr) == Some(&AddressSpace::Constant)
+            );
 
             if inst.modifiers.iter().any(|m| m == "shared") {
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
                 IrOp::CvtaToShared { dst, src }
             } else if inst.modifiers.iter().any(|m| m == "local") {
                 ctx.reg_spaces.insert(dst, AddressSpace::Private);
+                IrOp::Mov {
+                    dst,
+                    ty: IrType::U64,
+                    src,
+                }
+            } else if inst.modifiers.iter().any(|m| m == "const") || is_const_sym || src_is_const_reg
+            {
+                ctx.reg_spaces.insert(dst, AddressSpace::Constant);
                 IrOp::Mov {
                     dst,
                     ty: IrType::U64,
@@ -1171,18 +1520,18 @@ fn lower_instruction(
             let src_op = inst.operands.get(1).ok_or_else(|| {
                 CompileError::LoweringError("mov missing source operand".to_owned())
             })?;
-            let src = lower_operand(
-                src_op,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let is_const_sym = operand_is_const_sym(src_op, ctx.const_offsets);
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
             if matches!(src, IrOperand::SharedOffset(_)) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
             } else if matches!(src, IrOperand::LocalOffset(_)) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Private);
+            } else if is_const_sym {
+                ctx.reg_spaces.insert(dst, AddressSpace::Constant);
+            } else if let IrOperand::Reg(sr) = src {
+                if let Some(&sp) = ctx.reg_spaces.get(&sr) {
+                    ctx.reg_spaces.insert(dst, sp);
+                }
             }
             IrOp::Mov {
                 dst,
@@ -1197,14 +1546,7 @@ fn lower_instruction(
             let src_op = inst.operands.get(1).ok_or_else(|| {
                 CompileError::LoweringError("cvt missing source operand".to_owned())
             })?;
-            let src = lower_operand(
-                src_op,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                src_ty,
-            )?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, src_ty)?;
             IrOp::Cvt {
                 dst,
                 dst_ty,
@@ -1215,16 +1557,11 @@ fn lower_instruction(
         "neg" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "neg dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let src = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("neg missing src".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("neg missing src".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
             IrOp::Neg {
                 dst,
                 ty: inst_ty,
@@ -1234,16 +1571,11 @@ fn lower_instruction(
         "abs" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "abs dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let src = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("abs missing src".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("abs missing src".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
             IrOp::Abs {
                 dst,
                 ty: inst_ty,
@@ -1253,16 +1585,10 @@ fn lower_instruction(
         "rcp" | "sqrt" | "rsqrt" | "ex2" | "lg2" | "sin" | "cos" | "tanh" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "unary math dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let src = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("unary math missing src".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let src_op = inst.operands.get(1).ok_or_else(|| {
+                CompileError::LoweringError("unary math missing src".to_owned())
+            })?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
             let op = match inst.opcode.as_str() {
                 "rcp" => UnaryMathOp::Rcp,
                 "sqrt" => UnaryMathOp::Sqrt,
@@ -1302,27 +1628,24 @@ fn lower_instruction(
                 CompileError::LoweringError(format!("{} missing rhs", inst.opcode))
             })?;
 
-            let lhs = lower_operand(
-                lhs_op,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let rhs = lower_operand(
-                rhs_op,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let rhs_hint = if matches!(inst.opcode.as_str(), "shl" | "shr") {
+                IrType::U32
+            } else {
+                inst_ty
+            };
+            let lhs = lower_op_ctx(lhs_op, pred, ctx, out, inst_ty)?;
+            let rhs = lower_op_ctx(rhs_op, pred, ctx, out, rhs_hint)?;
 
-            if inst.opcode == "add" {
+            if inst.opcode == "add" || inst.opcode == "sub" {
                 if let IrOperand::Reg(lhs_reg) = lhs {
                     if let Some(&sp) = ctx.reg_spaces.get(&lhs_reg) {
                         ctx.reg_spaces.insert(dst, sp);
+                    }
+                } else if inst.opcode == "add" {
+                    if let IrOperand::Reg(rhs_reg) = rhs {
+                        if let Some(&sp) = ctx.reg_spaces.get(&rhs_reg) {
+                            ctx.reg_spaces.insert(dst, sp);
+                        }
                     }
                 }
             }
@@ -1344,89 +1667,72 @@ fn lower_instruction(
                 _ => unreachable!(),
             };
 
-            IrOp::Bin {
+            let bin_op = IrOp::Bin {
                 op,
                 dst,
                 ty: inst_ty,
                 lhs,
                 rhs,
+            };
+            if inst.modifiers.iter().any(|m| m == "sat") && inst_ty == IrType::F32 {
+                out.push(IrInst { pred, op: bin_op });
+                emit_clamp_f32_unit(dst, pred, out);
+                return Ok(());
             }
+            bin_op
         }
         "mad" | "fma" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "mad/fma dst")?;
+            let is_wide = inst.opcode == "mad" && inst.modifiers.iter().any(|m| m == "wide");
+            if is_wide {
+                return lower_mad_wide(inst, pred, inst_ty, ctx, out);
+            }
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let a = lower_operand(
-                inst.operands.get(1).ok_or_else(|| {
-                    CompileError::LoweringError("mad/fma missing operand a".to_owned())
-                })?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let b = lower_operand(
-                inst.operands.get(2).ok_or_else(|| {
-                    CompileError::LoweringError("mad/fma missing operand b".to_owned())
-                })?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let c = lower_operand(
-                inst.operands.get(3).ok_or_else(|| {
-                    CompileError::LoweringError("mad/fma missing operand c".to_owned())
-                })?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            IrOp::Mad {
+            let a_op = inst.operands.get(1).ok_or_else(|| {
+                CompileError::LoweringError("mad/fma missing operand a".to_owned())
+            })?;
+            let b_op = inst.operands.get(2).ok_or_else(|| {
+                CompileError::LoweringError("mad/fma missing operand b".to_owned())
+            })?;
+            let c_op = inst.operands.get(3).ok_or_else(|| {
+                CompileError::LoweringError("mad/fma missing operand c".to_owned())
+            })?;
+            let a = lower_op_ctx(a_op, pred, ctx, out, inst_ty)?;
+            let b = lower_op_ctx(b_op, pred, ctx, out, inst_ty)?;
+            let c = lower_op_ctx(c_op, pred, ctx, out, inst_ty)?;
+            let mad_op = IrOp::Mad {
                 dst,
                 ty: inst_ty,
                 a,
                 b,
                 c,
+            };
+            if inst.modifiers.iter().any(|m| m == "sat") && inst_ty == IrType::F32 {
+                out.push(IrInst { pred, op: mad_op });
+                emit_clamp_f32_unit(dst, pred, out);
+                return Ok(());
             }
+            mad_op
         }
         "bfe" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "bfe dst")?;
-            let signed = inst_ty == IrType::I32;
+            let signed = inst_ty.is_signed_int_ty();
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let src = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("bfe missing src".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let pos = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("bfe missing pos".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let len = lower_operand(
-                inst.operands
-                    .get(3)
-                    .ok_or_else(|| CompileError::LoweringError("bfe missing len".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("bfe missing src".to_owned()))?;
+            let pos_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("bfe missing pos".to_owned()))?;
+            let len_op = inst
+                .operands
+                .get(3)
+                .ok_or_else(|| CompileError::LoweringError("bfe missing len".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+            let pos = lower_op_ctx(pos_op, pred, ctx, out, IrType::U32)?;
+            let len = lower_op_ctx(len_op, pred, ctx, out, IrType::U32)?;
             IrOp::Bfe {
                 dst,
                 signed,
@@ -1438,46 +1744,26 @@ fn lower_instruction(
         "bfi" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "bfi dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
-            let insert = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("bfi missing insert".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let base = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("bfi missing base".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let pos = lower_operand(
-                inst.operands
-                    .get(3)
-                    .ok_or_else(|| CompileError::LoweringError("bfi missing pos".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let len = lower_operand(
-                inst.operands
-                    .get(4)
-                    .ok_or_else(|| CompileError::LoweringError("bfi missing len".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
+            let ins_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("bfi missing insert".to_owned()))?;
+            let base_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("bfi missing base".to_owned()))?;
+            let pos_op = inst
+                .operands
+                .get(3)
+                .ok_or_else(|| CompileError::LoweringError("bfi missing pos".to_owned()))?;
+            let len_op = inst
+                .operands
+                .get(4)
+                .ok_or_else(|| CompileError::LoweringError("bfi missing len".to_owned()))?;
+            let insert = lower_op_ctx(ins_op, pred, ctx, out, IrType::U32)?;
+            let base = lower_op_ctx(base_op, pred, ctx, out, IrType::U32)?;
+            let pos = lower_op_ctx(pos_op, pred, ctx, out, IrType::U32)?;
+            let len = lower_op_ctx(len_op, pred, ctx, out, IrType::U32)?;
             IrOp::Bfi {
                 dst,
                 insert,
@@ -1489,36 +1775,21 @@ fn lower_instruction(
         "prmt" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "prmt dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
-            let a = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("prmt missing a".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let b = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("prmt missing b".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let sel = lower_operand(
-                inst.operands
-                    .get(3)
-                    .ok_or_else(|| CompileError::LoweringError("prmt missing sel".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
+            let a_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("prmt missing a".to_owned()))?;
+            let b_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("prmt missing b".to_owned()))?;
+            let sel_op = inst
+                .operands
+                .get(3)
+                .ok_or_else(|| CompileError::LoweringError("prmt missing sel".to_owned()))?;
+            let a = lower_op_ctx(a_op, pred, ctx, out, IrType::U32)?;
+            let b = lower_op_ctx(b_op, pred, ctx, out, IrType::U32)?;
+            let sel = lower_op_ctx(sel_op, pred, ctx, out, IrType::U32)?;
             IrOp::Prmt { dst, a, b, sel }
         }
         "dp4a" => {
@@ -1529,40 +1800,34 @@ fn lower_instruction(
                 }
             }
             let a_signed = ptys.first().map(|p| p.is_signed()).unwrap_or(true);
-            let b_signed = ptys.get(1).copied().or(ptys.first().copied()).map(|p| p.is_signed()).unwrap_or(true);
+            let b_signed = ptys
+                .get(1)
+                .copied()
+                .or(ptys.first().copied())
+                .map(|p| p.is_signed())
+                .unwrap_or(true);
             let dst_name = expect_reg_operand(&inst.operands, 0, "dp4a dst")?;
-            let dst_ty = if a_signed || b_signed { IrType::I32 } else { IrType::U32 };
+            let dst_ty = if a_signed || b_signed {
+                IrType::I32
+            } else {
+                IrType::U32
+            };
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
-            let a = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("dp4a missing a".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let b = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("dp4a missing b".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
-            let c = lower_operand(
-                inst.operands
-                    .get(3)
-                    .ok_or_else(|| CompileError::LoweringError("dp4a missing c".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                dst_ty,
-            )?;
+            let a_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("dp4a missing a".to_owned()))?;
+            let b_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("dp4a missing b".to_owned()))?;
+            let c_op = inst
+                .operands
+                .get(3)
+                .ok_or_else(|| CompileError::LoweringError("dp4a missing c".to_owned()))?;
+            let a = lower_op_ctx(a_op, pred, ctx, out, IrType::U32)?;
+            let b = lower_op_ctx(b_op, pred, ctx, out, IrType::U32)?;
+            let c = lower_op_ctx(c_op, pred, ctx, out, dst_ty)?;
             IrOp::Dp4a {
                 dst,
                 a_signed,
@@ -1597,6 +1862,7 @@ fn lower_instruction(
             let (dst, mem_idx) = match inst.operands.first() {
                 Some(PtxOperand::Mem { .. }) => (None, 0usize),
                 Some(PtxOperand::Ident(s)) if s == "_" => (None, 1usize),
+                Some(PtxOperand::Reg(d)) if d == "_" => (None, 1usize),
                 Some(PtxOperand::Reg(d)) => {
                     (Some(resolve_reg(ctx.reg_map, ctx.reg_types, d, inst_ty)), 1usize)
                 }
@@ -1614,6 +1880,7 @@ fn lower_instruction(
                 ctx.reg_types,
                 ctx.reg_spaces,
                 ctx.shared_offsets,
+                ctx.const_offsets,
                 ctx.local_offsets,
             )?;
             let space = explicit_space.unwrap_or(inferred_space);
@@ -1626,38 +1893,14 @@ fn lower_instruction(
                     CompileError::LoweringError("atom.cas missing new value".to_owned())
                 })?;
                 (
-                    lower_operand(
-                        val_raw,
-                        ctx.reg_map,
-                        ctx.reg_types,
-                        ctx.shared_offsets,
-                        ctx.local_offsets,
-                        inst_ty,
-                    )?,
-                    Some(lower_operand(
-                        cmp_raw,
-                        ctx.reg_map,
-                        ctx.reg_types,
-                        ctx.shared_offsets,
-                        ctx.local_offsets,
-                        inst_ty,
-                    )?),
+                    lower_op_ctx(val_raw, pred, ctx, out, inst_ty)?,
+                    Some(lower_op_ctx(cmp_raw, pred, ctx, out, inst_ty)?),
                 )
             } else {
                 let val_raw = inst.operands.get(mem_idx + 1).ok_or_else(|| {
                     CompileError::LoweringError("atom/red missing value operand".to_owned())
                 })?;
-                (
-                    lower_operand(
-                        val_raw,
-                        ctx.reg_map,
-                        ctx.reg_types,
-                        ctx.shared_offsets,
-                        ctx.local_offsets,
-                        inst_ty,
-                    )?,
-                    None,
-                )
+                (lower_op_ctx(val_raw, pred, ctx, out, inst_ty)?, None)
             };
 
             IrOp::Atomic {
@@ -1671,71 +1914,43 @@ fn lower_instruction(
                 cmp: cmp_op,
             }
         }
-        "setp" => {
-            let cmp = CmpOp::from_modifiers(&inst.modifiers).ok_or_else(|| {
-                CompileError::LoweringError(format!(
-                    "unsupported setp comparison modifiers: {:?}",
-                    inst.modifiers
-                ))
-            })?;
-            let dst_name = expect_reg_operand(&inst.operands, 0, "setp dst")?;
-            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::Pred);
-            let lhs = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("setp missing lhs".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let rhs = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("setp missing rhs".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            IrOp::Setp {
-                cmp,
-                dst,
-                ty: inst_ty,
-                lhs,
-                rhs,
-            }
-        }
         "selp" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "selp dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let a = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("selp missing a".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let b = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("selp missing b".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
+            let a_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("selp missing a".to_owned()))?;
+            let b_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("selp missing b".to_owned()))?;
+            let a = lower_op_ctx(a_op, pred, ctx, out, inst_ty)?;
+            let b = lower_op_ctx(b_op, pred, ctx, out, inst_ty)?;
             let pred_reg = match inst.operands.get(3) {
                 Some(PtxOperand::Reg(name)) => {
                     resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred)
                 }
-                _ => return Err(CompileError::LoweringError("expected register operand for selp predicate".to_owned())),
+                Some(PtxOperand::NegatedReg(name)) => {
+                    let base_p = resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred);
+                    let inv_p = alloc_anon_reg(ctx, IrType::Pred);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Xor,
+                            dst: inv_p,
+                            ty: IrType::Pred,
+                            lhs: IrOperand::Reg(base_p),
+                            rhs: IrOperand::ImmU64(1),
+                        },
+                    });
+                    inv_p
+                }
+                _ => {
+                    return Err(CompileError::LoweringError(
+                        "expected register operand for selp predicate".to_owned(),
+                    ))
+                }
             };
             IrOp::Selp {
                 dst,
@@ -1771,10 +1986,13 @@ fn lower_instruction(
                 })
                 .unwrap_or(ShuffleMode::Down);
 
-            let dst_name = match inst.operands.first() {
-                Some(PtxOperand::Reg(r)) => r.as_str(),
-                Some(PtxOperand::Tuple(items)) => match items.first() {
-                    Some(PtxOperand::Reg(r)) => r.as_str(),
+            let (dst_name, opt_pred_dst) = match inst.operands.first() {
+                Some(PtxOperand::Reg(r)) => (r.as_str(), None),
+                Some(PtxOperand::Tuple(items)) => match items.as_slice() {
+                    [PtxOperand::Reg(r), PtxOperand::Reg(p), ..] if p != "_" => {
+                        (r.as_str(), Some(p.as_str()))
+                    }
+                    [PtxOperand::Reg(r), ..] => (r.as_str(), None),
                     _ => {
                         return Err(CompileError::LoweringError(
                             "shfl destination tuple missing register".to_owned(),
@@ -1788,32 +2006,55 @@ fn lower_instruction(
                 }
             };
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-            let src = lower_operand(
-                inst.operands
-                    .get(1)
-                    .ok_or_else(|| CompileError::LoweringError("shfl missing src".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                inst_ty,
-            )?;
-            let lane_delta = lower_operand(
-                inst.operands
-                    .get(2)
-                    .ok_or_else(|| CompileError::LoweringError("shfl missing delta".to_owned()))?,
-                ctx.reg_map,
-                ctx.reg_types,
-                ctx.shared_offsets,
-                ctx.local_offsets,
-                IrType::U32,
-            )?;
+            let src_op = inst
+                .operands
+                .get(1)
+                .ok_or_else(|| CompileError::LoweringError("shfl missing src".to_owned()))?;
+            let delta_op = inst
+                .operands
+                .get(2)
+                .ok_or_else(|| CompileError::LoweringError("shfl missing delta".to_owned()))?;
+            let src = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+            let lane_delta = lower_op_ctx(delta_op, pred, ctx, out, IrType::U32)?;
+            let width = match inst.operands.get(3) {
+                Some(PtxOperand::ImmInt(c)) => {
+                    let cu = *c as u32;
+                    let seg_mask = (cu >> 8) & 0x1F;
+                    if seg_mask == 0 && mode != ShuffleMode::Up {
+                        let clamp_w = (cu & 0x1F) + 1;
+                        if clamp_w.is_power_of_two() && clamp_w <= 32 {
+                            clamp_w
+                        } else {
+                            32
+                        }
+                    } else {
+                        let seg_w = 32u32.saturating_sub(seg_mask);
+                        if seg_w.is_power_of_two() && seg_w > 0 && seg_w <= 32 {
+                            seg_w
+                        } else {
+                            32
+                        }
+                    }
+                }
+                _ => 32,
+            };
+            if let Some(pname) = opt_pred_dst {
+                let p_dst = resolve_reg(ctx.reg_map, ctx.reg_types, pname, IrType::Pred);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Mov {
+                        dst: p_dst,
+                        ty: IrType::Pred,
+                        src: IrOperand::ImmU64(1),
+                    },
+                });
+            }
             IrOp::WarpShuffle {
                 dst,
                 mode,
                 src,
                 lane_delta,
-                width: 32,
+                width,
             }
         }
         "vote" => {
@@ -1835,11 +2076,16 @@ fn lower_instruction(
             let dst_name = expect_reg_operand(&inst.operands, 0, "vote dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
             let (pred_reg, negated) = match inst.operands.get(1) {
-                Some(PtxOperand::Reg(r)) => (resolve_reg(ctx.reg_map, ctx.reg_types, r, IrType::Pred), false),
-                Some(PtxOperand::NegatedReg(r)) => (resolve_reg(ctx.reg_map, ctx.reg_types, r, IrType::Pred), true),
+                Some(PtxOperand::Reg(r)) => (
+                    resolve_reg(ctx.reg_map, ctx.reg_types, r, IrType::Pred),
+                    false,
+                ),
+                Some(PtxOperand::NegatedReg(r)) => (
+                    resolve_reg(ctx.reg_map, ctx.reg_types, r, IrType::Pred),
+                    true,
+                ),
                 Some(PtxOperand::ImmInt(v)) => {
-                    let tmp = ctx.reg_types.len() as u32;
-                    ctx.reg_types.push(IrType::Pred);
+                    let tmp = alloc_anon_reg(ctx, IrType::Pred);
                     out.push(IrInst {
                         pred,
                         op: IrOp::Mov {
@@ -1993,14 +2239,7 @@ fn inline_ptx_call(
     // Bind input parameters into callee virtual registers
     for (p, caller_arg) in func.in_params.iter().zip(arg_ops.iter()) {
         let pty = IrType::from_ptx(p.ty);
-        let arg_val = lower_operand(
-            caller_arg,
-            ctx.reg_map,
-            ctx.reg_types,
-            ctx.shared_offsets,
-            ctx.local_offsets,
-            pty,
-        )?;
+        let arg_val = lower_op_ctx(caller_arg, None, ctx, out, pty)?;
         let pvreg = ctx.reg_types.len() as u32;
         ctx.reg_types.push(pty);
         out.push(IrInst {
@@ -2042,6 +2281,7 @@ fn inline_ptx_call(
 
     let mut callee_spaces: HashMap<u32, AddressSpace> = HashMap::new();
     let empty_pmap: HashMap<String, u32> = HashMap::new();
+    let mut callee_carry: Option<u32> = None;
     let mut sub_ctx = LowerCtx {
         func_map: ctx.func_map,
         reg_map: &mut callee_reg_map,
@@ -2049,8 +2289,11 @@ fn inline_ptx_call(
         reg_spaces: &mut callee_spaces,
         param_map: &empty_pmap,
         shared_offsets: ctx.shared_offsets,
+        const_offsets: ctx.const_offsets,
         local_offsets: &mut callee_locals,
         private_bytes: ctx.private_bytes,
+        carry_reg: &mut callee_carry,
+        llvm_spans: ctx.llvm_spans,
         inline_counter: ctx.inline_counter,
     };
 
@@ -2127,16 +2370,35 @@ fn resolve_reg(
     id
 }
 
+fn alloc_anon_reg(ctx: &mut LowerCtx<'_>, ty: IrType) -> u32 {
+    let id = ctx.reg_types.len() as u32;
+    ctx.reg_types.push(ty);
+    id
+}
+
+fn operand_is_const_sym(op: &PtxOperand, const_offsets: &HashMap<String, u32>) -> bool {
+    match op {
+        PtxOperand::Ident(sym) | PtxOperand::SymbolOffset { sym, .. } => {
+            const_offsets.contains_key(sym)
+        }
+        _ => false,
+    }
+}
+
 fn resolve_addr_base(
     base_name: &str,
     reg_map: &mut HashMap<String, u32>,
     reg_types: &mut Vec<IrType>,
     reg_spaces: &HashMap<u32, AddressSpace>,
     shared_offsets: &HashMap<String, u32>,
+    const_offsets: &HashMap<String, u32>,
     local_offsets: &HashMap<String, u32>,
 ) -> Result<(IrOperand, AddressSpace), CompileError> {
     if let Some(&off) = shared_offsets.get(base_name) {
         return Ok((IrOperand::SharedOffset(off), AddressSpace::Shared));
+    }
+    if let Some(&off) = const_offsets.get(base_name) {
+        return Ok((IrOperand::ImmU64(u64::from(off)), AddressSpace::Constant));
     }
     if let Some(&off) = local_offsets.get(base_name) {
         return Ok((IrOperand::LocalOffset(off), AddressSpace::Private));
@@ -2154,26 +2416,212 @@ fn resolve_addr_base(
     )))
 }
 
-fn lower_operand(
+fn lower_op_ctx(
     op: &PtxOperand,
-    reg_map: &mut HashMap<String, u32>,
-    reg_types: &mut Vec<IrType>,
-    shared_offsets: &HashMap<String, u32>,
-    local_offsets: &HashMap<String, u32>,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
     hint_ty: IrType,
 ) -> Result<IrOperand, CompileError> {
     match op {
         PtxOperand::Reg(name) => {
             if let Some(sp) = SpecialReg::from_name(name) {
-                Ok(IrOperand::Special(sp))
-            } else {
-                Ok(IrOperand::Reg(resolve_reg(
-                    reg_map, reg_types, name, hint_ty,
-                )))
+                return Ok(IrOperand::Special(sp));
+            }
+            match name.as_str() {
+                "%warpid" => {
+                    let y_mul = alloc_anon_reg(ctx, IrType::U32);
+                    let xy = alloc_anon_reg(ctx, IrType::U32);
+                    let z_xy = alloc_anon_reg(ctx, IrType::U32);
+                    let z_mul = alloc_anon_reg(ctx, IrType::U32);
+                    let flat = alloc_anon_reg(ctx, IrType::U32);
+                    let warp = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Mul,
+                            dst: y_mul,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Special(SpecialReg::TidY),
+                            rhs: IrOperand::Special(SpecialReg::NtidX),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Add,
+                            dst: xy,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Special(SpecialReg::TidX),
+                            rhs: IrOperand::Reg(y_mul),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Mul,
+                            dst: z_xy,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Special(SpecialReg::NtidX),
+                            rhs: IrOperand::Special(SpecialReg::NtidY),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Mul,
+                            dst: z_mul,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Special(SpecialReg::TidZ),
+                            rhs: IrOperand::Reg(z_xy),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Add,
+                            dst: flat,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(xy),
+                            rhs: IrOperand::Reg(z_mul),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Shr,
+                            dst: warp,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(flat),
+                            rhs: IrOperand::ImmU64(5),
+                        },
+                    });
+                    Ok(IrOperand::Reg(warp))
+                }
+                "%lanemask_eq" | "%lanemask_lt" | "%lanemask_le" | "%lanemask_gt"
+                | "%lanemask_ge" => {
+                    let eq = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Shl,
+                            dst: eq,
+                            ty: IrType::U32,
+                            lhs: IrOperand::ImmU64(1),
+                            rhs: IrOperand::Special(SpecialReg::LaneId),
+                        },
+                    });
+                    if name == "%lanemask_eq" {
+                        return Ok(IrOperand::Reg(eq));
+                    }
+                    let lt = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Sub,
+                            dst: lt,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(eq),
+                            rhs: IrOperand::ImmU64(1),
+                        },
+                    });
+                    if name == "%lanemask_lt" {
+                        return Ok(IrOperand::Reg(lt));
+                    }
+                    if name == "%lanemask_ge" {
+                        let ge = alloc_anon_reg(ctx, IrType::U32);
+                        out.push(IrInst {
+                            pred,
+                            op: IrOp::Bin {
+                                op: BinOp::Xor,
+                                dst: ge,
+                                ty: IrType::U32,
+                                lhs: IrOperand::Reg(lt),
+                                rhs: IrOperand::ImmI64(-1),
+                            },
+                        });
+                        return Ok(IrOperand::Reg(ge));
+                    }
+                    let le = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Or,
+                            dst: le,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(lt),
+                            rhs: IrOperand::Reg(eq),
+                        },
+                    });
+                    if name == "%lanemask_le" {
+                        return Ok(IrOperand::Reg(le));
+                    }
+                    let gt = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Xor,
+                            dst: gt,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(le),
+                            rhs: IrOperand::ImmI64(-1),
+                        },
+                    });
+                    Ok(IrOperand::Reg(gt))
+                }
+                "%clock" | "%clock64" | "%globaltimer" | "%globaltimer_lo" | "%globaltimer_hi" => {
+                    let is_64 = matches!(name.as_str(), "%clock64" | "%globaltimer");
+                    let ty = if is_64 { IrType::U64 } else { IrType::U32 };
+                    let dst = alloc_anon_reg(ctx, ty);
+                    let pc = out.len() as u32;
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Mov {
+                            dst,
+                            ty,
+                            src: IrOperand::ImmU64(0),
+                        },
+                    });
+                    if pred.is_none() {
+                        ctx.llvm_spans.push(LlvmSpan {
+                            start_pc: pc,
+                            end_pc: pc,
+                            op: LlvmCustomOp::ReadCycleCounter { dst, is_64 },
+                        });
+                    }
+                    Ok(IrOperand::Reg(dst))
+                }
+                "%nsmid" | "%nwarpid" => Ok(IrOperand::ImmU64(32)),
+                "%smid" | "%gridid" => Ok(IrOperand::ImmU64(0)),
+                _ => Ok(IrOperand::Reg(resolve_reg(
+                    ctx.reg_map,
+                    ctx.reg_types,
+                    name,
+                    hint_ty,
+                ))),
             }
         }
+        PtxOperand::NegatedReg(name) => {
+            let base_p = resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred);
+            let inv_p = alloc_anon_reg(ctx, IrType::Pred);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Xor,
+                    dst: inv_p,
+                    ty: IrType::Pred,
+                    lhs: IrOperand::Reg(base_p),
+                    rhs: IrOperand::ImmU64(1),
+                },
+            });
+            Ok(IrOperand::Reg(inv_p))
+        }
         PtxOperand::ImmInt(v) => {
-            if matches!(hint_ty, IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64) || *v < 0 {
+            if matches!(
+                hint_ty,
+                IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64
+            ) || *v < 0
+            {
                 Ok(IrOperand::ImmI64(*v as i64))
             } else {
                 Ok(IrOperand::ImmU64(*v as u64))
@@ -2181,20 +2629,2810 @@ fn lower_operand(
         }
         PtxOperand::ImmFloat(v) => Ok(IrOperand::ImmF64(*v)),
         PtxOperand::Ident(sym) => {
-            if let Some(&off) = shared_offsets.get(sym) {
+            if let Some(&off) = ctx.shared_offsets.get(sym) {
                 Ok(IrOperand::SharedOffset(off))
-            } else if let Some(&off) = local_offsets.get(sym) {
+            } else if let Some(&off) = ctx.const_offsets.get(sym) {
+                Ok(IrOperand::ImmU64(u64::from(off)))
+            } else if let Some(&off) = ctx.local_offsets.get(sym) {
                 Ok(IrOperand::LocalOffset(off))
+            } else if let Some(&pidx) = ctx.param_map.get(sym) {
+                Ok(IrOperand::Param(pidx))
             } else {
                 Err(CompileError::LoweringError(format!(
                     "unresolved symbol operand '{sym}'"
                 )))
             }
         }
-        PtxOperand::NegatedReg(_) | PtxOperand::Mem { .. } | PtxOperand::Tuple(_) => Err(
-            CompileError::LoweringError("unexpected negated/memory/tuple operand".to_owned()),
-        ),
+        PtxOperand::SymbolOffset { sym, offset } => {
+            if let Some(&off) = ctx.shared_offsets.get(sym) {
+                let eff = (i64::from(off) + *offset).max(0) as u32;
+                Ok(IrOperand::SharedOffset(eff))
+            } else if let Some(&off) = ctx.const_offsets.get(sym) {
+                let eff = (i64::from(off) + *offset).max(0) as u64;
+                Ok(IrOperand::ImmU64(eff))
+            } else if let Some(&off) = ctx.local_offsets.get(sym) {
+                let eff = (i64::from(off) + *offset).max(0) as u32;
+                Ok(IrOperand::LocalOffset(eff))
+            } else {
+                Err(CompileError::LoweringError(format!(
+                    "unresolved symbol+offset operand '{sym} + {offset}'"
+                )))
+            }
+        }
+        PtxOperand::Mem { .. } | PtxOperand::Tuple(_) => Err(CompileError::LoweringError(
+            "unexpected memory/tuple operand".to_owned(),
+        )),
     }
+}
+
+fn emit_clamp_f32_unit(dst: u32, pred: Option<IrPredGuard>, out: &mut Vec<IrInst>) {
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Max,
+            dst,
+            ty: IrType::F32,
+            lhs: IrOperand::Reg(dst),
+            rhs: IrOperand::ImmF64(0.0),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Min,
+            dst,
+            ty: IrType::F32,
+            lhs: IrOperand::Reg(dst),
+            rhs: IrOperand::ImmF64(1.0),
+        },
+    });
+}
+
+fn lower_tuple_unpack_mov(
+    inst_ty: IrType,
+    dsts: &[PtxOperand],
+    src_op: &PtxOperand,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let (int_ty, half_ty, half_bits) = match inst_ty.byte_size() {
+        8 => (IrType::U64, IrType::U32, 32u64),
+        4 => (IrType::U32, IrType::U16, 16u64),
+        _ => (IrType::U16, IrType::U8, 8u64),
+    };
+    let src_val = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+    let full_reg = alloc_anon_reg(ctx, int_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: full_reg,
+            ty: int_ty,
+            src: src_val,
+        },
+    });
+
+    if let Some(PtxOperand::Reg(lo_name)) = dsts.first() {
+        if lo_name != "_" {
+            let d_lo = resolve_reg(ctx.reg_map, ctx.reg_types, lo_name, half_ty);
+            let d_lo_ty = ctx.reg_types[d_lo as usize];
+            let lo_bits = alloc_anon_reg(ctx, half_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: lo_bits,
+                    dst_ty: half_ty,
+                    src_ty: int_ty,
+                    src: IrOperand::Reg(full_reg),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: d_lo,
+                    ty: d_lo_ty,
+                    src: IrOperand::Reg(lo_bits),
+                },
+            });
+        }
+    }
+
+    if let Some(PtxOperand::Reg(hi_name)) = dsts.get(1) {
+        if hi_name != "_" {
+            let d_hi = resolve_reg(ctx.reg_map, ctx.reg_types, hi_name, half_ty);
+            let d_hi_ty = ctx.reg_types[d_hi as usize];
+            let shifted = alloc_anon_reg(ctx, int_ty);
+            let hi_bits = alloc_anon_reg(ctx, half_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: shifted,
+                    ty: int_ty,
+                    lhs: IrOperand::Reg(full_reg),
+                    rhs: IrOperand::ImmU64(half_bits),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: hi_bits,
+                    dst_ty: half_ty,
+                    src_ty: int_ty,
+                    src: IrOperand::Reg(shifted),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: d_hi,
+                    ty: d_hi_ty,
+                    src: IrOperand::Reg(hi_bits),
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_tuple_pack_mov(
+    inst_ty: IrType,
+    dst_name: &str,
+    srcs: &[PtxOperand],
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let (int_ty, half_ty, half_bits) = match inst_ty.byte_size() {
+        8 => (IrType::U64, IrType::U32, 32u64),
+        4 => (IrType::U32, IrType::U16, 16u64),
+        _ => (IrType::U16, IrType::U8, 8u64),
+    };
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+    let dst_ty = ctx.reg_types[dst as usize];
+
+    let s0 = lower_op_ctx(&srcs[0], pred, ctx, out, half_ty)?;
+    let s1 = lower_op_ctx(&srcs[1], pred, ctx, out, half_ty)?;
+    let r0 = alloc_anon_reg(ctx, half_ty);
+    let r1 = alloc_anon_reg(ctx, half_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: r0,
+            ty: half_ty,
+            src: s0,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: r1,
+            ty: half_ty,
+            src: s1,
+        },
+    });
+    let lo_w = alloc_anon_reg(ctx, int_ty);
+    let hi_w0 = alloc_anon_reg(ctx, int_ty);
+    let hi_w = alloc_anon_reg(ctx, int_ty);
+    let packed = alloc_anon_reg(ctx, int_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_w,
+            dst_ty: int_ty,
+            src_ty: half_ty,
+            src: IrOperand::Reg(r0),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_w0,
+            dst_ty: int_ty,
+            src_ty: half_ty,
+            src: IrOperand::Reg(r1),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shl,
+            dst: hi_w,
+            ty: int_ty,
+            lhs: IrOperand::Reg(hi_w0),
+            rhs: IrOperand::ImmU64(half_bits),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst: packed,
+            ty: int_ty,
+            lhs: IrOperand::Reg(lo_w),
+            rhs: IrOperand::Reg(hi_w),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst,
+            ty: dst_ty,
+            src: IrOperand::Reg(packed),
+        },
+    });
+    Ok(())
+}
+
+fn lower_cvt_f16x2_from_f32x2(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    // PTX ISA: `cvt.rn.f16x2.f32 d, a, b` places `a` (`operands[1]`) in `d[31:16]` and `b` (`operands[2]`) in `d[15:0]`.
+    let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.f16x2 dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+    let a_f32 = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::F32)?;
+    let b_f32 = lower_op_ctx(&inst.operands[2], pred, ctx, out, IrType::F32)?;
+    let sat = inst.modifiers.iter().any(|m| m == "sat" || m == "relu");
+
+    let hi_f = alloc_anon_reg(ctx, IrType::F32);
+    let lo_f = alloc_anon_reg(ctx, IrType::F32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: hi_f,
+            ty: IrType::F32,
+            src: a_f32,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: lo_f,
+            ty: IrType::F32,
+            src: b_f32,
+        },
+    });
+    if inst.modifiers.iter().any(|m| m == "sat") {
+        emit_clamp_f32_unit(hi_f, pred, out);
+        emit_clamp_f32_unit(lo_f, pred, out);
+    } else if sat {
+        for r in [hi_f, lo_f] {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Max,
+                    dst: r,
+                    ty: IrType::F32,
+                    lhs: IrOperand::Reg(r),
+                    rhs: IrOperand::ImmF64(0.0),
+                },
+            });
+        }
+    }
+
+    let hi_h = alloc_anon_reg(ctx, IrType::F16);
+    let lo_h = alloc_anon_reg(ctx, IrType::F16);
+    let hi_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let lo_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let hi_u32 = alloc_anon_reg(ctx, IrType::U32);
+    let lo_u32 = alloc_anon_reg(ctx, IrType::U32);
+    let hi_sh = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_h,
+            dst_ty: IrType::F16,
+            src_ty: IrType::F32,
+            src: IrOperand::Reg(hi_f),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_h,
+            dst_ty: IrType::F16,
+            src_ty: IrType::F32,
+            src: IrOperand::Reg(lo_f),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: hi_u16,
+            ty: IrType::U16,
+            src: IrOperand::Reg(hi_h),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: lo_u16,
+            ty: IrType::U16,
+            src: IrOperand::Reg(lo_h),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_u32,
+            dst_ty: IrType::U32,
+            src_ty: IrType::U16,
+            src: IrOperand::Reg(hi_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_u32,
+            dst_ty: IrType::U32,
+            src_ty: IrType::U16,
+            src: IrOperand::Reg(lo_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shl,
+            dst: hi_sh,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(hi_u32),
+            rhs: IrOperand::ImmU64(16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(lo_u32),
+            rhs: IrOperand::Reg(hi_sh),
+        },
+    });
+    Ok(())
+}
+
+fn lower_cvt_round_or_sat(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    round_int: Option<FloatRoundIntMode>,
+    sat: bool,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let dst_name = expect_reg_operand(&inst.operands, 0, "cvt dst")?;
+    let (dst_ty, src_ty) = infer_cvt_types(&inst.modifiers);
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
+    let src_op = inst
+        .operands
+        .get(1)
+        .ok_or_else(|| CompileError::LoweringError("cvt missing source operand".to_owned()))?;
+    let src = lower_op_ctx(src_op, pred, ctx, out, src_ty)?;
+
+    let start_pc = out.len() as u32;
+    let mut cur_src = src.clone();
+    let mut cur_ty = src_ty;
+
+    if sat && dst_ty.is_float_ty() {
+        let f_tmp = alloc_anon_reg(ctx, IrType::F32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Cvt {
+                dst: f_tmp,
+                dst_ty: IrType::F32,
+                src_ty: cur_ty,
+                src: cur_src,
+            },
+        });
+        emit_clamp_f32_unit(f_tmp, pred, out);
+        cur_src = IrOperand::Reg(f_tmp);
+        cur_ty = IrType::F32;
+    } else if sat && !dst_ty.is_float_ty() && !cur_ty.is_float_ty() {
+        let (lo_lim, hi_lim): (Option<i64>, Option<u64>) = match dst_ty {
+            IrType::I8 => (Some(-128), Some(127)),
+            IrType::U8 => (Some(0), Some(255)),
+            IrType::I16 => (Some(-32768), Some(32767)),
+            IrType::U16 => (Some(0), Some(65535)),
+            IrType::I32 => (Some(i64::from(i32::MIN)), Some(i32::MAX as u64)),
+            IrType::U32 => (Some(0), Some(u64::from(u32::MAX))),
+            _ => (None, None),
+        };
+        if let (Some(lo_v), Some(hi_v)) = (lo_lim, hi_lim) {
+            let wide_ty = if cur_ty.is_signed_int_ty() {
+                IrType::I64
+            } else {
+                IrType::U64
+            };
+            let w_reg = alloc_anon_reg(ctx, wide_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: w_reg,
+                    dst_ty: wide_ty,
+                    src_ty: cur_ty,
+                    src: cur_src,
+                },
+            });
+            if wide_ty == IrType::I64 {
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Max,
+                        dst: w_reg,
+                        ty: IrType::I64,
+                        lhs: IrOperand::Reg(w_reg),
+                        rhs: IrOperand::ImmI64(lo_v),
+                    },
+                });
+                if hi_v <= i64::MAX as u64 {
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Min,
+                            dst: w_reg,
+                            ty: IrType::I64,
+                            lhs: IrOperand::Reg(w_reg),
+                            rhs: IrOperand::ImmI64(hi_v as i64),
+                        },
+                    });
+                }
+            } else {
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Min,
+                        dst: w_reg,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(w_reg),
+                        rhs: IrOperand::ImmU64(hi_v),
+                    },
+                });
+            }
+            cur_src = IrOperand::Reg(w_reg);
+            cur_ty = wide_ty;
+        }
+    }
+
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst,
+            dst_ty,
+            src_ty: cur_ty,
+            src: cur_src,
+        },
+    });
+    let end_pc = (out.len() - 1) as u32;
+
+    if pred.is_none() {
+        ctx.llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op: LlvmCustomOp::CvtRound {
+                dst,
+                dst_ty,
+                src_ty,
+                src,
+                round_int,
+                sat,
+            },
+        });
+    }
+    Ok(())
+}
+
+fn unpack_f16x2_lanes_f32(
+    src: &IrOperand,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> (u32, u32) {
+    let raw32 = alloc_anon_reg(ctx, IrType::U32);
+    let lo_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let hi_sh = alloc_anon_reg(ctx, IrType::U32);
+    let hi_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let lo_h = alloc_anon_reg(ctx, IrType::F16);
+    let hi_h = alloc_anon_reg(ctx, IrType::F16);
+    let lo_f = alloc_anon_reg(ctx, IrType::F32);
+    let hi_f = alloc_anon_reg(ctx, IrType::F32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: raw32,
+            ty: IrType::U32,
+            src: src.clone(),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_u16,
+            dst_ty: IrType::U16,
+            src_ty: IrType::U32,
+            src: IrOperand::Reg(raw32),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: hi_sh,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(raw32),
+            rhs: IrOperand::ImmU64(16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_u16,
+            dst_ty: IrType::U16,
+            src_ty: IrType::U32,
+            src: IrOperand::Reg(hi_sh),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: lo_h,
+            ty: IrType::F16,
+            src: IrOperand::Reg(lo_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: hi_h,
+            ty: IrType::F16,
+            src: IrOperand::Reg(hi_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_f,
+            dst_ty: IrType::F32,
+            src_ty: IrType::F16,
+            src: IrOperand::Reg(lo_h),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_f,
+            dst_ty: IrType::F32,
+            src_ty: IrType::F16,
+            src: IrOperand::Reg(hi_h),
+        },
+    });
+    (lo_f, hi_f)
+}
+
+fn lower_f16x2_inst(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let fop = match inst.opcode.as_str() {
+        "add" => F16x2Op::Add,
+        "sub" => F16x2Op::Sub,
+        "mul" => F16x2Op::Mul,
+        "fma" | "mad" => F16x2Op::Fma,
+        "neg" => F16x2Op::Neg,
+        "abs" => F16x2Op::Abs,
+        "min" => F16x2Op::Min,
+        "max" => F16x2Op::Max,
+        _ => unreachable!(),
+    };
+    let sat = inst.modifiers.iter().any(|m| m == "sat");
+    let dst_name = expect_reg_operand(&inst.operands, 0, "f16x2 dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U32)?;
+    let b = match fop {
+        F16x2Op::Neg | F16x2Op::Abs => None,
+        _ => Some(lower_op_ctx(
+            inst.operands.get(2).ok_or_else(|| {
+                CompileError::LoweringError("f16x2 op missing operand b".to_owned())
+            })?,
+            pred,
+            ctx,
+            out,
+            IrType::U32,
+        )?),
+    };
+    let c = if fop == F16x2Op::Fma {
+        Some(lower_op_ctx(
+            inst.operands.get(3).ok_or_else(|| {
+                CompileError::LoweringError("fma.f16x2 missing operand c".to_owned())
+            })?,
+            pred,
+            ctx,
+            out,
+            IrType::U32,
+        )?)
+    } else {
+        None
+    };
+
+    let start_pc = out.len() as u32;
+    let (alo, ahi) = unpack_f16x2_lanes_f32(&a, pred, ctx, out);
+    let b_lanes = b
+        .as_ref()
+        .map(|bv| unpack_f16x2_lanes_f32(bv, pred, ctx, out));
+    let c_lanes = c
+        .as_ref()
+        .map(|cv| unpack_f16x2_lanes_f32(cv, pred, ctx, out));
+
+    let rlo = alloc_anon_reg(ctx, IrType::F32);
+    let rhi = alloc_anon_reg(ctx, IrType::F32);
+    for (r_lane, a_lane, b_lane, c_lane) in [
+        (
+            rlo,
+            alo,
+            b_lanes.map(|p| p.0),
+            c_lanes.map(|p| p.0),
+        ),
+        (
+            rhi,
+            ahi,
+            b_lanes.map(|p| p.1),
+            c_lanes.map(|p| p.1),
+        ),
+    ] {
+        let op = match fop {
+            F16x2Op::Neg => IrOp::Neg {
+                dst: r_lane,
+                ty: IrType::F32,
+                src: IrOperand::Reg(a_lane),
+            },
+            F16x2Op::Abs => IrOp::Abs {
+                dst: r_lane,
+                ty: IrType::F32,
+                src: IrOperand::Reg(a_lane),
+            },
+            F16x2Op::Add | F16x2Op::Sub | F16x2Op::Mul | F16x2Op::Min | F16x2Op::Max => {
+                let bop = match fop {
+                    F16x2Op::Add => BinOp::Add,
+                    F16x2Op::Sub => BinOp::Sub,
+                    F16x2Op::Mul => BinOp::Mul,
+                    F16x2Op::Min => BinOp::Min,
+                    F16x2Op::Max => BinOp::Max,
+                    _ => unreachable!(),
+                };
+                IrOp::Bin {
+                    op: bop,
+                    dst: r_lane,
+                    ty: IrType::F32,
+                    lhs: IrOperand::Reg(a_lane),
+                    rhs: IrOperand::Reg(b_lane.unwrap()),
+                }
+            }
+            F16x2Op::Fma => IrOp::Mad {
+                dst: r_lane,
+                ty: IrType::F32,
+                a: IrOperand::Reg(a_lane),
+                b: IrOperand::Reg(b_lane.unwrap()),
+                c: IrOperand::Reg(c_lane.unwrap()),
+            },
+        };
+        out.push(IrInst { pred, op });
+        if sat {
+            emit_clamp_f32_unit(r_lane, pred, out);
+        }
+    }
+
+    let olo_h = alloc_anon_reg(ctx, IrType::F16);
+    let ohi_h = alloc_anon_reg(ctx, IrType::F16);
+    let olo_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let ohi_u16 = alloc_anon_reg(ctx, IrType::U16);
+    let olo_u32 = alloc_anon_reg(ctx, IrType::U32);
+    let ohi_u32 = alloc_anon_reg(ctx, IrType::U32);
+    let ohi_sh = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: olo_h,
+            dst_ty: IrType::F16,
+            src_ty: IrType::F32,
+            src: IrOperand::Reg(rlo),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: ohi_h,
+            dst_ty: IrType::F16,
+            src_ty: IrType::F32,
+            src: IrOperand::Reg(rhi),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: olo_u16,
+            ty: IrType::U16,
+            src: IrOperand::Reg(olo_h),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: ohi_u16,
+            ty: IrType::U16,
+            src: IrOperand::Reg(ohi_h),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: olo_u32,
+            dst_ty: IrType::U32,
+            src_ty: IrType::U16,
+            src: IrOperand::Reg(olo_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: ohi_u32,
+            dst_ty: IrType::U32,
+            src_ty: IrType::U16,
+            src: IrOperand::Reg(ohi_u16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shl,
+            dst: ohi_sh,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(ohi_u32),
+            rhs: IrOperand::ImmU64(16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(olo_u32),
+            rhs: IrOperand::Reg(ohi_sh),
+        },
+    });
+    let end_pc = (out.len() - 1) as u32;
+
+    if pred.is_none() {
+        ctx.llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op: LlvmCustomOp::F16x2 {
+                op: fop,
+                sat,
+                dst,
+                a,
+                b,
+                c,
+            },
+        });
+    }
+    Ok(())
+}
+
+fn lower_lop3(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let dst_name = match inst.operands.first() {
+        Some(PtxOperand::Reg(r)) => r.as_str(),
+        Some(PtxOperand::Tuple(items)) => match items.first() {
+            Some(PtxOperand::Reg(r)) => r.as_str(),
+            _ => {
+                return Err(CompileError::LoweringError(
+                    "lop3 tuple dst missing register".to_owned(),
+                ))
+            }
+        },
+        _ => {
+            return Err(CompileError::LoweringError(
+                "lop3 missing dst register".to_owned(),
+            ))
+        }
+    };
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+    let a = lower_op_ctx(
+        inst.operands
+            .get(1)
+            .ok_or_else(|| CompileError::LoweringError("lop3 missing a".to_owned()))?,
+        pred,
+        ctx,
+        out,
+        IrType::U32,
+    )?;
+    let b = lower_op_ctx(
+        inst.operands
+            .get(2)
+            .ok_or_else(|| CompileError::LoweringError("lop3 missing b".to_owned()))?,
+        pred,
+        ctx,
+        out,
+        IrType::U32,
+    )?;
+    let c = lower_op_ctx(
+        inst.operands
+            .get(3)
+            .ok_or_else(|| CompileError::LoweringError("lop3 missing c".to_owned()))?,
+        pred,
+        ctx,
+        out,
+        IrType::U32,
+    )?;
+    let imm = match inst.operands.get(4) {
+        Some(PtxOperand::ImmInt(v)) => *v as u8,
+        _ => {
+            return Err(CompileError::LoweringError(
+                "lop3 requires immediate 8-bit truth table".to_owned(),
+            ))
+        }
+    };
+
+    match imm {
+        0x00 => {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: IrOperand::ImmU64(0),
+                },
+            });
+            return Ok(());
+        }
+        0xFF => {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: IrOperand::ImmI64(-1),
+                },
+            });
+            return Ok(());
+        }
+        0xF0 => {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: a,
+                },
+            });
+            return Ok(());
+        }
+        0xCC => {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: b,
+                },
+            });
+            return Ok(());
+        }
+        0xAA => {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: c,
+                },
+            });
+            return Ok(());
+        }
+        0x80 | 0xFE | 0x96 => {
+            let bop = match imm {
+                0x80 => BinOp::And,
+                0xFE => BinOp::Or,
+                _ => BinOp::Xor,
+            };
+            let t = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: bop,
+                    dst: t,
+                    ty: IrType::U32,
+                    lhs: a,
+                    rhs: b,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: bop,
+                    dst,
+                    ty: IrType::U32,
+                    lhs: IrOperand::Reg(t),
+                    rhs: c,
+                },
+            });
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let ra = alloc_anon_reg(ctx, IrType::U32);
+    let rb = alloc_anon_reg(ctx, IrType::U32);
+    let rc = alloc_anon_reg(ctx, IrType::U32);
+    let na = alloc_anon_reg(ctx, IrType::U32);
+    let nb = alloc_anon_reg(ctx, IrType::U32);
+    let nc = alloc_anon_reg(ctx, IrType::U32);
+    for (r, s) in [(ra, a), (rb, b), (rc, c)] {
+        out.push(IrInst {
+            pred,
+            op: IrOp::Mov {
+                dst: r,
+                ty: IrType::U32,
+                src: s,
+            },
+        });
+    }
+    for (nr, r) in [(na, ra), (nb, rb), (nc, rc)] {
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Xor,
+                dst: nr,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(r),
+                rhs: IrOperand::ImmI64(-1),
+            },
+        });
+    }
+
+    let mut acc: Option<u32> = None;
+    for k in 0..8u8 {
+        if ((imm >> k) & 1) == 0 {
+            continue;
+        }
+        let ka = if (k & 4) != 0 { ra } else { na };
+        let kb = if (k & 2) != 0 { rb } else { nb };
+        let kc = if (k & 1) != 0 { rc } else { nc };
+        let ab = alloc_anon_reg(ctx, IrType::U32);
+        let term = alloc_anon_reg(ctx, IrType::U32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::And,
+                dst: ab,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(ka),
+                rhs: IrOperand::Reg(kb),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::And,
+                dst: term,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(ab),
+                rhs: IrOperand::Reg(kc),
+            },
+        });
+        acc = Some(match acc {
+            None => term,
+            Some(prev) => {
+                let comb = alloc_anon_reg(ctx, IrType::U32);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Or,
+                        dst: comb,
+                        ty: IrType::U32,
+                        lhs: IrOperand::Reg(prev),
+                        rhs: IrOperand::Reg(term),
+                    },
+                });
+                comb
+            }
+        });
+    }
+
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst,
+            ty: IrType::U32,
+            src: acc.map_or(IrOperand::ImmU64(0), IrOperand::Reg),
+        },
+    });
+    Ok(())
+}
+
+fn emit_swar_popc32(
+    src_reg: u32,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> u32 {
+    let sh1 = alloc_anon_reg(ctx, IrType::U32);
+    let m1 = alloc_anon_reg(ctx, IrType::U32);
+    let v1 = alloc_anon_reg(ctx, IrType::U32);
+    let a2 = alloc_anon_reg(ctx, IrType::U32);
+    let sh2 = alloc_anon_reg(ctx, IrType::U32);
+    let b2 = alloc_anon_reg(ctx, IrType::U32);
+    let v2 = alloc_anon_reg(ctx, IrType::U32);
+    let sh4 = alloc_anon_reg(ctx, IrType::U32);
+    let s4 = alloc_anon_reg(ctx, IrType::U32);
+    let m4 = alloc_anon_reg(ctx, IrType::U32);
+    let prod = alloc_anon_reg(ctx, IrType::U32);
+    let cnt = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: sh1,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(src_reg),
+            rhs: IrOperand::ImmU64(1),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: m1,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(sh1),
+            rhs: IrOperand::ImmU64(0x5555_5555),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Sub,
+            dst: v1,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(src_reg),
+            rhs: IrOperand::Reg(m1),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: a2,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(v1),
+            rhs: IrOperand::ImmU64(0x3333_3333),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: sh2,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(v1),
+            rhs: IrOperand::ImmU64(2),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: b2,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(sh2),
+            rhs: IrOperand::ImmU64(0x3333_3333),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst: v2,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(a2),
+            rhs: IrOperand::Reg(b2),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: sh4,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(v2),
+            rhs: IrOperand::ImmU64(4),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst: s4,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(v2),
+            rhs: IrOperand::Reg(sh4),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: m4,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(s4),
+            rhs: IrOperand::ImmU64(0x0F0F_0F0F),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Mul,
+            dst: prod,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(m4),
+            rhs: IrOperand::ImmU64(0x0101_0101),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: cnt,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(prod),
+            rhs: IrOperand::ImmU64(24),
+        },
+    });
+    cnt
+}
+
+fn emit_swar_brev32(
+    src_reg: u32,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> u32 {
+    let mut cur = src_reg;
+    for (shift, mask) in [
+        (1u64, 0x5555_5555u64),
+        (2, 0x3333_3333),
+        (4, 0x0F0F_0F0F),
+        (8, 0x00FF_00FF),
+    ] {
+        let shr = alloc_anon_reg(ctx, IrType::U32);
+        let lo = alloc_anon_reg(ctx, IrType::U32);
+        let ml = alloc_anon_reg(ctx, IrType::U32);
+        let shl = alloc_anon_reg(ctx, IrType::U32);
+        let nxt = alloc_anon_reg(ctx, IrType::U32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Shr,
+                dst: shr,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(cur),
+                rhs: IrOperand::ImmU64(shift),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::And,
+                dst: lo,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(shr),
+                rhs: IrOperand::ImmU64(mask),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::And,
+                dst: ml,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(cur),
+                rhs: IrOperand::ImmU64(mask),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Shl,
+                dst: shl,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(ml),
+                rhs: IrOperand::ImmU64(shift),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Or,
+                dst: nxt,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(lo),
+                rhs: IrOperand::Reg(shl),
+            },
+        });
+        cur = nxt;
+    }
+    let shr16 = alloc_anon_reg(ctx, IrType::U32);
+    let shl16 = alloc_anon_reg(ctx, IrType::U32);
+    let res = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shr,
+            dst: shr16,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(cur),
+            rhs: IrOperand::ImmU64(16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Shl,
+            dst: shl16,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(cur),
+            rhs: IrOperand::ImmU64(16),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst: res,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(shr16),
+            rhs: IrOperand::Reg(shl16),
+        },
+    });
+    res
+}
+
+fn lower_bit_intrinsic(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let is_64 = inst_ty.byte_size() == 8;
+    // PTX ISA: `clz.b64` and `popc.b64` write a `.u32` destination, while `brev.b64` writes `.b64`.
+    let dst_default_ty = if inst.opcode == "brev" && is_64 {
+        IrType::U64
+    } else {
+        IrType::U32
+    };
+    let src_ty = if is_64 { IrType::U64 } else { IrType::U32 };
+    let dst_name = expect_reg_operand(&inst.operands, 0, "bit intrinsic dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_default_ty);
+    let src_op = inst.operands.get(1).ok_or_else(|| {
+        CompileError::LoweringError(format!("{} missing src", inst.opcode))
+    })?;
+    let src = lower_op_ctx(src_op, pred, ctx, out, src_ty)?;
+
+    let start_pc = out.len() as u32;
+    let in_reg = alloc_anon_reg(ctx, src_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst: in_reg,
+            ty: src_ty,
+            src: src.clone(),
+        },
+    });
+
+    match (inst.opcode.as_str(), is_64) {
+        ("popc", false) => {
+            let cnt = emit_swar_popc32(in_reg, pred, ctx, out);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: IrOperand::Reg(cnt),
+                },
+            });
+        }
+        ("popc", true) => {
+            let lo = alloc_anon_reg(ctx, IrType::U32);
+            let hi64 = alloc_anon_reg(ctx, IrType::U64);
+            let hi = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: lo,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(in_reg),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: hi64,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(in_reg),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: hi,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(hi64),
+                },
+            });
+            let c_lo = emit_swar_popc32(lo, pred, ctx, out);
+            let c_hi = emit_swar_popc32(hi, pred, ctx, out);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst,
+                    ty: IrType::U32,
+                    lhs: IrOperand::Reg(c_lo),
+                    rhs: IrOperand::Reg(c_hi),
+                },
+            });
+        }
+        ("clz", false) => {
+            let mut smeared = in_reg;
+            for sh in [1u64, 2, 4, 8, 16] {
+                let s = alloc_anon_reg(ctx, IrType::U32);
+                let o = alloc_anon_reg(ctx, IrType::U32);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Shr,
+                        dst: s,
+                        ty: IrType::U32,
+                        lhs: IrOperand::Reg(smeared),
+                        rhs: IrOperand::ImmU64(sh),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Or,
+                        dst: o,
+                        ty: IrType::U32,
+                        lhs: IrOperand::Reg(smeared),
+                        rhs: IrOperand::Reg(s),
+                    },
+                });
+                smeared = o;
+            }
+            let ones = emit_swar_popc32(smeared, pred, ctx, out);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Sub,
+                    dst,
+                    ty: IrType::U32,
+                    lhs: IrOperand::ImmU64(32),
+                    rhs: IrOperand::Reg(ones),
+                },
+            });
+        }
+        ("clz", true) => {
+            let mut smeared = in_reg;
+            for sh in [1u64, 2, 4, 8, 16, 32] {
+                let s = alloc_anon_reg(ctx, IrType::U64);
+                let o = alloc_anon_reg(ctx, IrType::U64);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Shr,
+                        dst: s,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(smeared),
+                        rhs: IrOperand::ImmU64(sh),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Or,
+                        dst: o,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(smeared),
+                        rhs: IrOperand::Reg(s),
+                    },
+                });
+                smeared = o;
+            }
+            let lo = alloc_anon_reg(ctx, IrType::U32);
+            let hi64 = alloc_anon_reg(ctx, IrType::U64);
+            let hi = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: lo,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(smeared),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: hi64,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(smeared),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: hi,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(hi64),
+                },
+            });
+            let c_lo = emit_swar_popc32(lo, pred, ctx, out);
+            let c_hi = emit_swar_popc32(hi, pred, ctx, out);
+            let ones = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: ones,
+                    ty: IrType::U32,
+                    lhs: IrOperand::Reg(c_lo),
+                    rhs: IrOperand::Reg(c_hi),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Sub,
+                    dst,
+                    ty: IrType::U32,
+                    lhs: IrOperand::ImmU64(64),
+                    rhs: IrOperand::Reg(ones),
+                },
+            });
+        }
+        ("brev", false) => {
+            let rev = emit_swar_brev32(in_reg, pred, ctx, out);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: IrType::U32,
+                    src: IrOperand::Reg(rev),
+                },
+            });
+        }
+        ("brev", true) => {
+            let lo = alloc_anon_reg(ctx, IrType::U32);
+            let hi64 = alloc_anon_reg(ctx, IrType::U64);
+            let hi = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: lo,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(in_reg),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: hi64,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(in_reg),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: hi,
+                    dst_ty: IrType::U32,
+                    src_ty: IrType::U64,
+                    src: IrOperand::Reg(hi64),
+                },
+            });
+            let r_lo = emit_swar_brev32(lo, pred, ctx, out);
+            let r_hi = emit_swar_brev32(hi, pred, ctx, out);
+            let r_lo64 = alloc_anon_reg(ctx, IrType::U64);
+            let r_hi64 = alloc_anon_reg(ctx, IrType::U64);
+            let r_lo_sh = alloc_anon_reg(ctx, IrType::U64);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: r_lo64,
+                    dst_ty: IrType::U64,
+                    src_ty: IrType::U32,
+                    src: IrOperand::Reg(r_lo),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: r_hi64,
+                    dst_ty: IrType::U64,
+                    src_ty: IrType::U32,
+                    src: IrOperand::Reg(r_hi),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shl,
+                    dst: r_lo_sh,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(r_lo64),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Or,
+                    dst,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(r_hi64),
+                    rhs: IrOperand::Reg(r_lo_sh),
+                },
+            });
+        }
+        _ => unreachable!(),
+    }
+    let end_pc = (out.len() - 1) as u32;
+
+    if pred.is_none() {
+        let custom = match inst.opcode.as_str() {
+            "clz" => LlvmCustomOp::Clz { dst, src, is_64 },
+            "popc" => LlvmCustomOp::Popc { dst, src, is_64 },
+            _ => LlvmCustomOp::Brev { dst, src, is_64 },
+        };
+        ctx.llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op: custom,
+        });
+    }
+    Ok(())
+}
+
+fn lower_sad(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let acc_ty = if inst_ty.byte_size() == 8 {
+        IrType::U64
+    } else {
+        IrType::U32
+    };
+    let dst_name = expect_reg_operand(&inst.operands, 0, "sad dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, acc_ty);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, inst_ty)?;
+    let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, inst_ty)?;
+    let c = lower_op_ctx(&inst.operands[3], pred, ctx, out, acc_ty)?;
+
+    let p_ge = alloc_anon_reg(ctx, IrType::Pred);
+    let hi = alloc_anon_reg(ctx, inst_ty);
+    let lo = alloc_anon_reg(ctx, inst_ty);
+    let hi_u = alloc_anon_reg(ctx, acc_ty);
+    let lo_u = alloc_anon_reg(ctx, acc_ty);
+    let diff = alloc_anon_reg(ctx, acc_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Setp {
+            cmp: CmpOp::Ge,
+            dst: p_ge,
+            ty: inst_ty,
+            lhs: a.clone(),
+            rhs: b.clone(),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst: hi,
+            ty: inst_ty,
+            a: a.clone(),
+            b: b.clone(),
+            pred: p_ge,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst: lo,
+            ty: inst_ty,
+            a: b,
+            b: a,
+            pred: p_ge,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: hi_u,
+            dst_ty: acc_ty,
+            src_ty: inst_ty,
+            src: IrOperand::Reg(hi),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: lo_u,
+            dst_ty: acc_ty,
+            src_ty: inst_ty,
+            src: IrOperand::Reg(lo),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Sub,
+            dst: diff,
+            ty: acc_ty,
+            lhs: IrOperand::Reg(hi_u),
+            rhs: IrOperand::Reg(lo_u),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst,
+            ty: acc_ty,
+            lhs: IrOperand::Reg(diff),
+            rhs: c,
+        },
+    });
+    Ok(())
+}
+
+fn emit_mul_hi_into(
+    dst: u32,
+    inst_ty: IrType,
+    a: IrOperand,
+    b: IrOperand,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) {
+    match inst_ty {
+        IrType::U16 | IrType::I16 => {
+            let wide_ty = if inst_ty == IrType::I16 {
+                IrType::I32
+            } else {
+                IrType::U32
+            };
+            let aw = alloc_anon_reg(ctx, wide_ty);
+            let bw = alloc_anon_reg(ctx, wide_ty);
+            let prod = alloc_anon_reg(ctx, wide_ty);
+            let sh = alloc_anon_reg(ctx, wide_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: aw,
+                    dst_ty: wide_ty,
+                    src_ty: inst_ty,
+                    src: a,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst: bw,
+                    dst_ty: wide_ty,
+                    src_ty: inst_ty,
+                    src: b,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Mul,
+                    dst: prod,
+                    ty: wide_ty,
+                    lhs: IrOperand::Reg(aw),
+                    rhs: IrOperand::Reg(bw),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: sh,
+                    ty: wide_ty,
+                    lhs: IrOperand::Reg(prod),
+                    rhs: IrOperand::ImmU64(16),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst,
+                    dst_ty: inst_ty,
+                    src_ty: wide_ty,
+                    src: IrOperand::Reg(sh),
+                },
+            });
+        }
+        IrType::U32 | IrType::I32 => {
+            let wide_ty = if inst_ty == IrType::I32 {
+                IrType::I64
+            } else {
+                IrType::U64
+            };
+            let prod = alloc_anon_reg(ctx, wide_ty);
+            let sh = alloc_anon_reg(ctx, wide_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::MulWide,
+                    dst: prod,
+                    ty: inst_ty,
+                    lhs: a,
+                    rhs: b,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: sh,
+                    ty: wide_ty,
+                    lhs: IrOperand::Reg(prod),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Cvt {
+                    dst,
+                    dst_ty: inst_ty,
+                    src_ty: wide_ty,
+                    src: IrOperand::Reg(sh),
+                },
+            });
+        }
+        _ => {
+            // 64x64 -> high 64 schoolbook product (`mulhi_u64`, with signed adjustment when `I64`).
+            let signed = inst_ty == IrType::I64;
+            let au = alloc_anon_reg(ctx, IrType::U64);
+            let bu = alloc_anon_reg(ctx, IrType::U64);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: au,
+                    ty: IrType::U64,
+                    src: a,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: bu,
+                    ty: IrType::U64,
+                    src: b,
+                },
+            });
+            let alo = alloc_anon_reg(ctx, IrType::U64);
+            let ahi = alloc_anon_reg(ctx, IrType::U64);
+            let blo = alloc_anon_reg(ctx, IrType::U64);
+            let bhi = alloc_anon_reg(ctx, IrType::U64);
+            for (lo_r, hi_r, s_r) in [(alo, ahi, au), (blo, bhi, bu)] {
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::And,
+                        dst: lo_r,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(s_r),
+                        rhs: IrOperand::ImmU64(0xFFFF_FFFF),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Shr,
+                        dst: hi_r,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(s_r),
+                        rhs: IrOperand::ImmU64(32),
+                    },
+                });
+            }
+            let p0 = alloc_anon_reg(ctx, IrType::U64);
+            let p1 = alloc_anon_reg(ctx, IrType::U64);
+            let p2 = alloc_anon_reg(ctx, IrType::U64);
+            let p3 = alloc_anon_reg(ctx, IrType::U64);
+            for (pr, l, r) in [(p0, alo, blo), (p1, alo, bhi), (p2, ahi, blo), (p3, ahi, bhi)] {
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Mul,
+                        dst: pr,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(l),
+                        rhs: IrOperand::Reg(r),
+                    },
+                });
+            }
+            let p0_hi = alloc_anon_reg(ctx, IrType::U64);
+            let p1_lo = alloc_anon_reg(ctx, IrType::U64);
+            let p2_lo = alloc_anon_reg(ctx, IrType::U64);
+            let mid0 = alloc_anon_reg(ctx, IrType::U64);
+            let mid = alloc_anon_reg(ctx, IrType::U64);
+            let mid_hi = alloc_anon_reg(ctx, IrType::U64);
+            let p1_hi = alloc_anon_reg(ctx, IrType::U64);
+            let p2_hi = alloc_anon_reg(ctx, IrType::U64);
+            let t0 = alloc_anon_reg(ctx, IrType::U64);
+            let t1 = alloc_anon_reg(ctx, IrType::U64);
+            let mut uhi = alloc_anon_reg(ctx, IrType::U64);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: p0_hi,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p0),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::And,
+                    dst: p1_lo,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p1),
+                    rhs: IrOperand::ImmU64(0xFFFF_FFFF),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::And,
+                    dst: p2_lo,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p2),
+                    rhs: IrOperand::ImmU64(0xFFFF_FFFF),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: mid0,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p0_hi),
+                    rhs: IrOperand::Reg(p1_lo),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: mid,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(mid0),
+                    rhs: IrOperand::Reg(p2_lo),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: mid_hi,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(mid),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: p1_hi,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p1),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Shr,
+                    dst: p2_hi,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p2),
+                    rhs: IrOperand::ImmU64(32),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: t0,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(p3),
+                    rhs: IrOperand::Reg(p1_hi),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: t1,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(t0),
+                    rhs: IrOperand::Reg(p2_hi),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: uhi,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(t1),
+                    rhs: IrOperand::Reg(mid_hi),
+                },
+            });
+
+            if signed {
+                for (chk, sub_val) in [(au, bu), (bu, au)] {
+                    let s_chk = alloc_anon_reg(ctx, IrType::I64);
+                    let p_neg = alloc_anon_reg(ctx, IrType::Pred);
+                    let adj = alloc_anon_reg(ctx, IrType::U64);
+                    let nxt = alloc_anon_reg(ctx, IrType::U64);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Mov {
+                            dst: s_chk,
+                            ty: IrType::I64,
+                            src: IrOperand::Reg(chk),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Setp {
+                            cmp: CmpOp::Lt,
+                            dst: p_neg,
+                            ty: IrType::I64,
+                            lhs: IrOperand::Reg(s_chk),
+                            rhs: IrOperand::ImmI64(0),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Selp {
+                            dst: adj,
+                            ty: IrType::U64,
+                            a: IrOperand::Reg(sub_val),
+                            b: IrOperand::ImmU64(0),
+                            pred: p_neg,
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Sub,
+                            dst: nxt,
+                            ty: IrType::U64,
+                            lhs: IrOperand::Reg(uhi),
+                            rhs: IrOperand::Reg(adj),
+                        },
+                    });
+                    uhi = nxt;
+                }
+            }
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: inst_ty,
+                    src: IrOperand::Reg(uhi),
+                },
+            });
+        }
+    }
+}
+
+fn lower_mul_hi(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let dst_name = expect_reg_operand(&inst.operands, 0, "mul.hi dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, inst_ty)?;
+    let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, inst_ty)?;
+    emit_mul_hi_into(dst, inst_ty, a, b, pred, ctx, out);
+    Ok(())
+}
+
+fn lower_mad_hi(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let dst_name = expect_reg_operand(&inst.operands, 0, "mad.hi dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, inst_ty)?;
+    let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, inst_ty)?;
+    let c = lower_op_ctx(&inst.operands[3], pred, ctx, out, inst_ty)?;
+    let hi = alloc_anon_reg(ctx, inst_ty);
+    emit_mul_hi_into(hi, inst_ty, a, b, pred, ctx, out);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst,
+            ty: inst_ty,
+            lhs: IrOperand::Reg(hi),
+            rhs: c,
+        },
+    });
+    Ok(())
+}
+
+fn lower_mad_wide(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let wide_ty = match inst_ty {
+        IrType::I8 | IrType::I16 => IrType::I32,
+        IrType::U8 | IrType::U16 => IrType::U32,
+        IrType::I32 => IrType::I64,
+        _ => IrType::U64,
+    };
+    let dst_name = expect_reg_operand(&inst.operands, 0, "mad.wide dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, wide_ty);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, inst_ty)?;
+    let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, inst_ty)?;
+    let c = lower_op_ctx(&inst.operands[3], pred, ctx, out, wide_ty)?;
+
+    let prod = alloc_anon_reg(ctx, wide_ty);
+    if matches!(inst_ty, IrType::U32 | IrType::I32) {
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::MulWide,
+                dst: prod,
+                ty: inst_ty,
+                lhs: a,
+                rhs: b,
+            },
+        });
+    } else {
+        let aw = alloc_anon_reg(ctx, wide_ty);
+        let bw = alloc_anon_reg(ctx, wide_ty);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Cvt {
+                dst: aw,
+                dst_ty: wide_ty,
+                src_ty: inst_ty,
+                src: a,
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Cvt {
+                dst: bw,
+                dst_ty: wide_ty,
+                src_ty: inst_ty,
+                src: b,
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Mul,
+                dst: prod,
+                ty: wide_ty,
+                lhs: IrOperand::Reg(aw),
+                rhs: IrOperand::Reg(bw),
+            },
+        });
+    }
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst,
+            ty: wide_ty,
+            lhs: IrOperand::Reg(prod),
+            rhs: c,
+        },
+    });
+    Ok(())
+}
+
+fn lower_carry_arith(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let uses_cin = matches!(inst.opcode.as_str(), "addc" | "subc" | "madc");
+    let sets_cc = inst.modifiers.iter().any(|m| m == "cc");
+    let dst_name = expect_reg_operand(&inst.operands, 0, "carry arith dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+
+    let cin_op = if uses_cin {
+        if let Some(cr) = *ctx.carry_reg {
+            IrOperand::Reg(cr)
+        } else {
+            // Default PTX CC.CF if unread: 1 for `subc` (no borrow), 0 for `addc`/`madc`.
+            IrOperand::ImmU64(u64::from(inst.opcode == "subc"))
+        }
+    } else if inst.opcode == "sub" {
+        IrOperand::ImmU64(1)
+    } else {
+        IrOperand::ImmU64(0)
+    };
+
+    if inst_ty.byte_size() == 8 {
+        // 64-bit `.u64`/`.s64` carry-chain (`add.cc.u64`, `addc.u64`, `sub.cc.u64`, `subc.u64`)
+        let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U64)?;
+        let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, IrType::U64)?;
+        let cin64 = alloc_anon_reg(ctx, IrType::U64);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Cvt {
+                dst: cin64,
+                dst_ty: IrType::U64,
+                src_ty: IrType::U32,
+                src: cin_op,
+            },
+        });
+        if matches!(inst.opcode.as_str(), "sub" | "subc") {
+            // Borrow = 1 - CF; `res = a - b - brw`.
+            let brw = alloc_anon_reg(ctx, IrType::U64);
+            let s1 = alloc_anon_reg(ctx, IrType::U64);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Sub,
+                    dst: brw,
+                    ty: IrType::U64,
+                    lhs: IrOperand::ImmU64(1),
+                    rhs: IrOperand::Reg(cin64),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Sub,
+                    dst: s1,
+                    ty: IrType::U64,
+                    lhs: a.clone(),
+                    rhs: b.clone(),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Sub,
+                    dst,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(s1),
+                    rhs: IrOperand::Reg(brw),
+                },
+            });
+            if sets_cc {
+                let p1 = alloc_anon_reg(ctx, IrType::Pred);
+                let p2 = alloc_anon_reg(ctx, IrType::Pred);
+                let pb = alloc_anon_reg(ctx, IrType::Pred);
+                let p_cf = alloc_anon_reg(ctx, IrType::Pred);
+                let cf_r = alloc_anon_reg(ctx, IrType::U32);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Setp {
+                        cmp: CmpOp::Lt,
+                        dst: p1,
+                        ty: IrType::U64,
+                        lhs: a,
+                        rhs: b,
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Setp {
+                        cmp: CmpOp::Lt,
+                        dst: p2,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(s1),
+                        rhs: IrOperand::Reg(brw),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Or,
+                        dst: pb,
+                        ty: IrType::Pred,
+                        lhs: IrOperand::Reg(p1),
+                        rhs: IrOperand::Reg(p2),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Xor,
+                        dst: p_cf,
+                        ty: IrType::Pred,
+                        lhs: IrOperand::Reg(pb),
+                        rhs: IrOperand::ImmU64(1),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Cvt {
+                        dst: cf_r,
+                        dst_ty: IrType::U32,
+                        src_ty: IrType::Pred,
+                        src: IrOperand::Reg(p_cf),
+                    },
+                });
+                *ctx.carry_reg = Some(cf_r);
+            }
+        } else {
+            let s1 = alloc_anon_reg(ctx, IrType::U64);
+            let s2 = alloc_anon_reg(ctx, IrType::U64);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: s1,
+                    ty: IrType::U64,
+                    lhs: a.clone(),
+                    rhs: b,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: s2,
+                    ty: IrType::U64,
+                    lhs: IrOperand::Reg(s1),
+                    rhs: IrOperand::Reg(cin64),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst,
+                    ty: inst_ty,
+                    src: IrOperand::Reg(s2),
+                },
+            });
+            if sets_cc {
+                let c1 = alloc_anon_reg(ctx, IrType::Pred);
+                let c2 = alloc_anon_reg(ctx, IrType::Pred);
+                let cout_p = alloc_anon_reg(ctx, IrType::Pred);
+                let cout_r = alloc_anon_reg(ctx, IrType::U32);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Setp {
+                        cmp: CmpOp::Lt,
+                        dst: c1,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(s1),
+                        rhs: a,
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Setp {
+                        cmp: CmpOp::Lt,
+                        dst: c2,
+                        ty: IrType::U64,
+                        lhs: IrOperand::Reg(s2),
+                        rhs: IrOperand::Reg(s1),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Or,
+                        dst: cout_p,
+                        ty: IrType::Pred,
+                        lhs: IrOperand::Reg(c1),
+                        rhs: IrOperand::Reg(c2),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Cvt {
+                        dst: cout_r,
+                        dst_ty: IrType::U32,
+                        src_ty: IrType::Pred,
+                        src: IrOperand::Reg(cout_p),
+                    },
+                });
+                *ctx.carry_reg = Some(cout_r);
+            }
+        }
+        return Ok(());
+    }
+
+    // 32-bit `.u32` / `.s32` extended-precision carry arithmetic via exact 64-bit accumulator:
+    let (lhs32_reg, rhs32_reg) = if matches!(inst.opcode.as_str(), "mad" | "madc") {
+        let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, inst_ty)?;
+        let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, inst_ty)?;
+        let c = lower_op_ctx(&inst.operands[3], pred, ctx, out, IrType::U32)?;
+        let is_hi = inst.modifiers.iter().any(|m| m == "hi");
+        let prod_r = alloc_anon_reg(ctx, IrType::U32);
+        if is_hi {
+            let hi_r = alloc_anon_reg(ctx, inst_ty);
+            emit_mul_hi_into(hi_r, inst_ty, a, b, pred, ctx, out);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: prod_r,
+                    ty: IrType::U32,
+                    src: IrOperand::Reg(hi_r),
+                },
+            });
+        } else {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Mul,
+                    dst: prod_r,
+                    ty: IrType::U32,
+                    lhs: a,
+                    rhs: b,
+                },
+            });
+        }
+        let cr = alloc_anon_reg(ctx, IrType::U32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Mov {
+                dst: cr,
+                ty: IrType::U32,
+                src: c,
+            },
+        });
+        (prod_r, cr)
+    } else {
+        let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U32)?;
+        let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, IrType::U32)?;
+        let ar = alloc_anon_reg(ctx, IrType::U32);
+        let br = alloc_anon_reg(ctx, IrType::U32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Mov {
+                dst: ar,
+                ty: IrType::U32,
+                src: a,
+            },
+        });
+        if matches!(inst.opcode.as_str(), "sub" | "subc") {
+            let tmp_b = alloc_anon_reg(ctx, IrType::U32);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: tmp_b,
+                    ty: IrType::U32,
+                    src: b,
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Xor,
+                    dst: br,
+                    ty: IrType::U32,
+                    lhs: IrOperand::Reg(tmp_b),
+                    rhs: IrOperand::ImmI64(-1),
+                },
+            });
+        } else {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: br,
+                    ty: IrType::U32,
+                    src: b,
+                },
+            });
+        }
+        (ar, br)
+    };
+
+    let l64 = alloc_anon_reg(ctx, IrType::U64);
+    let r64 = alloc_anon_reg(ctx, IrType::U64);
+    let c64 = alloc_anon_reg(ctx, IrType::U64);
+    let s1 = alloc_anon_reg(ctx, IrType::U64);
+    let sum64 = alloc_anon_reg(ctx, IrType::U64);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: l64,
+            dst_ty: IrType::U64,
+            src_ty: IrType::U32,
+            src: IrOperand::Reg(lhs32_reg),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: r64,
+            dst_ty: IrType::U64,
+            src_ty: IrType::U32,
+            src: IrOperand::Reg(rhs32_reg),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst: c64,
+            dst_ty: IrType::U64,
+            src_ty: IrType::U32,
+            src: cin_op,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst: s1,
+            ty: IrType::U64,
+            lhs: IrOperand::Reg(l64),
+            rhs: IrOperand::Reg(r64),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst: sum64,
+            ty: IrType::U64,
+            lhs: IrOperand::Reg(s1),
+            rhs: IrOperand::Reg(c64),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Cvt {
+            dst,
+            dst_ty: inst_ty,
+            src_ty: IrType::U64,
+            src: IrOperand::Reg(sum64),
+        },
+    });
+    if sets_cc {
+        let sh64 = alloc_anon_reg(ctx, IrType::U64);
+        let cout = alloc_anon_reg(ctx, IrType::U32);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Shr,
+                dst: sh64,
+                ty: IrType::U64,
+                lhs: IrOperand::Reg(sum64),
+                rhs: IrOperand::ImmU64(32),
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Cvt {
+                dst: cout,
+                dst_ty: IrType::U32,
+                src_ty: IrType::U64,
+                src: IrOperand::Reg(sh64),
+            },
+        });
+        *ctx.carry_reg = Some(cout);
+    }
+    Ok(())
+}
+
+fn lower_setp_extended(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let (dst1_name, dst2_name): (Option<&str>, Option<&str>) = match inst.operands.first() {
+        Some(PtxOperand::Reg(r)) => (if r == "_" { None } else { Some(r.as_str()) }, None),
+        Some(PtxOperand::Ident(s)) if s == "_" => (None, None),
+        Some(PtxOperand::Tuple(items)) => {
+            let p1 = match items.first() {
+                Some(PtxOperand::Reg(r)) if r != "_" => Some(r.as_str()),
+                _ => None,
+            };
+            let p2 = match items.get(1) {
+                Some(PtxOperand::Reg(r)) if r != "_" => Some(r.as_str()),
+                _ => None,
+            };
+            (p1, p2)
+        }
+        _ => {
+            return Err(CompileError::LoweringError(
+                "setp missing destination predicate".to_owned(),
+            ))
+        }
+    };
+
+    let lhs_op = inst
+        .operands
+        .get(1)
+        .ok_or_else(|| CompileError::LoweringError("setp missing lhs".to_owned()))?;
+    let rhs_op = inst
+        .operands
+        .get(2)
+        .ok_or_else(|| CompileError::LoweringError("setp missing rhs".to_owned()))?;
+    let lhs = lower_op_ctx(lhs_op, pred, ctx, out, inst_ty)?;
+    let rhs = lower_op_ctx(rhs_op, pred, ctx, out, inst_ty)?;
+
+    let is_num = inst.modifiers.iter().any(|m| m == "num");
+    let is_nan = inst.modifiers.iter().any(|m| m == "nan");
+    let unordered_float = inst_ty.is_float_ty()
+        && inst
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), "equ" | "neu" | "ltu" | "leu" | "gtu" | "geu"));
+
+    let bool_comb = inst.modifiers.iter().find_map(|m| match m.as_str() {
+        "and" => Some(BinOp::And),
+        "or" => Some(BinOp::Or),
+        "xor" => Some(BinOp::Xor),
+        _ => None,
+    });
+
+    // Fast single-instruction path for ordinary 3-operand ordered `setp`
+    if dst2_name.is_none()
+        && bool_comb.is_none()
+        && inst.operands.len() <= 3
+        && !is_num
+        && !is_nan
+        && !unordered_float
+    {
+        let cmp = CmpOp::from_modifiers(&inst.modifiers).ok_or_else(|| {
+            CompileError::LoweringError(format!(
+                "missing comparison modifier in setp: {:?}",
+                inst.modifiers
+            ))
+        })?;
+        if let Some(d1_str) = dst1_name {
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, d1_str, IrType::Pred);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Setp {
+                    cmp,
+                    dst,
+                    ty: inst_ty,
+                    lhs,
+                    rhs,
+                },
+            });
+        }
+        return Ok(());
+    }
+
+    let raw_p = alloc_anon_reg(ctx, IrType::Pred);
+    if is_num || is_nan {
+        let pa = alloc_anon_reg(ctx, IrType::Pred);
+        let pb = alloc_anon_reg(ctx, IrType::Pred);
+        let both = alloc_anon_reg(ctx, IrType::Pred);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Setp {
+                cmp: CmpOp::Eq,
+                dst: pa,
+                ty: inst_ty,
+                lhs: lhs.clone(),
+                rhs: lhs,
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Setp {
+                cmp: CmpOp::Eq,
+                dst: pb,
+                ty: inst_ty,
+                lhs: rhs.clone(),
+                rhs,
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::And,
+                dst: both,
+                ty: IrType::Pred,
+                lhs: IrOperand::Reg(pa),
+                rhs: IrOperand::Reg(pb),
+            },
+        });
+        if is_nan {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Xor,
+                    dst: raw_p,
+                    ty: IrType::Pred,
+                    lhs: IrOperand::Reg(both),
+                    rhs: IrOperand::ImmU64(1),
+                },
+            });
+        } else {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: raw_p,
+                    ty: IrType::Pred,
+                    src: IrOperand::Reg(both),
+                },
+            });
+        }
+    } else if unordered_float {
+        let inv_ordered = inst
+            .modifiers
+            .iter()
+            .find_map(|m| match m.as_str() {
+                "equ" => Some(CmpOp::Ne),
+                "neu" => Some(CmpOp::Eq),
+                "ltu" => Some(CmpOp::Ge),
+                "leu" => Some(CmpOp::Gt),
+                "gtu" => Some(CmpOp::Le),
+                "geu" => Some(CmpOp::Lt),
+                _ => None,
+            })
+            .unwrap();
+        let ord_p = alloc_anon_reg(ctx, IrType::Pred);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Setp {
+                cmp: inv_ordered,
+                dst: ord_p,
+                ty: inst_ty,
+                lhs,
+                rhs,
+            },
+        });
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Xor,
+                dst: raw_p,
+                ty: IrType::Pred,
+                lhs: IrOperand::Reg(ord_p),
+                rhs: IrOperand::ImmU64(1),
+            },
+        });
+    } else {
+        let cmp = CmpOp::from_modifiers(&inst.modifiers).ok_or_else(|| {
+            CompileError::LoweringError(format!(
+                "missing comparison modifier in setp: {:?}",
+                inst.modifiers
+            ))
+        })?;
+        out.push(IrInst {
+            pred,
+            op: IrOp::Setp {
+                cmp,
+                dst: raw_p,
+                ty: inst_ty,
+                lhs,
+                rhs,
+            },
+        });
+    }
+
+    let c_pred = if let (Some(_), Some(c_op)) = (bool_comb, inst.operands.get(3)) {
+        Some(lower_op_ctx(c_op, pred, ctx, out, IrType::Pred)?)
+    } else {
+        None
+    };
+
+    if let Some(d1_str) = dst1_name {
+        let d1 = resolve_reg(ctx.reg_map, ctx.reg_types, d1_str, IrType::Pred);
+        if let (Some(bop), Some(ref cp)) = (bool_comb, &c_pred) {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: bop,
+                    dst: d1,
+                    ty: IrType::Pred,
+                    lhs: IrOperand::Reg(raw_p),
+                    rhs: cp.clone(),
+                },
+            });
+        } else {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: d1,
+                    ty: IrType::Pred,
+                    src: IrOperand::Reg(raw_p),
+                },
+            });
+        }
+    }
+
+    if let Some(d2_str) = dst2_name {
+        let d2 = resolve_reg(ctx.reg_map, ctx.reg_types, d2_str, IrType::Pred);
+        let neg_raw = alloc_anon_reg(ctx, IrType::Pred);
+        out.push(IrInst {
+            pred,
+            op: IrOp::Bin {
+                op: BinOp::Xor,
+                dst: neg_raw,
+                ty: IrType::Pred,
+                lhs: IrOperand::Reg(raw_p),
+                rhs: IrOperand::ImmU64(1),
+            },
+        });
+        if let (Some(bop), Some(cp)) = (bool_comb, c_pred) {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: bop,
+                    dst: d2,
+                    ty: IrType::Pred,
+                    lhs: IrOperand::Reg(neg_raw),
+                    rhs: cp,
+                },
+            });
+        } else {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: d2,
+                    ty: IrType::Pred,
+                    src: IrOperand::Reg(neg_raw),
+                },
+            });
+        }
+    }
+
+    Ok(())
 }
 
 fn expect_reg_operand<'a>(
@@ -2317,6 +5555,34 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
     let _ = writeln!(out, "declare i32 @llvm.smax.i32(i32, i32) #1");
     let _ = writeln!(out, "declare i32 @llvm.umin.i32(i32, i32) #1");
     let _ = writeln!(out, "declare i32 @llvm.umax.i32(i32, i32) #1");
+    let _ = writeln!(out, "declare i32 @llvm.ctlz.i32(i32, i1 immarg) #1");
+    let _ = writeln!(out, "declare i64 @llvm.ctlz.i64(i64, i1 immarg) #1");
+    let _ = writeln!(out, "declare i32 @llvm.ctpop.i32(i32) #1");
+    let _ = writeln!(out, "declare i64 @llvm.ctpop.i64(i64) #1");
+    let _ = writeln!(out, "declare i32 @llvm.bitreverse.i32(i32) #1");
+    let _ = writeln!(out, "declare i64 @llvm.bitreverse.i64(i64) #1");
+    let _ = writeln!(out, "declare float @llvm.rint.f32(float) #1");
+    let _ = writeln!(out, "declare double @llvm.rint.f64(double) #1");
+    let _ = writeln!(out, "declare float @llvm.trunc.f32(float) #1");
+    let _ = writeln!(out, "declare double @llvm.trunc.f64(double) #1");
+    let _ = writeln!(out, "declare float @llvm.floor.f32(float) #1");
+    let _ = writeln!(out, "declare double @llvm.floor.f64(double) #1");
+    let _ = writeln!(out, "declare float @llvm.ceil.f32(float) #1");
+    let _ = writeln!(out, "declare double @llvm.ceil.f64(double) #1");
+    let _ = writeln!(
+        out,
+        "declare <2 x half> @llvm.fma.v2f16(<2 x half>, <2 x half>, <2 x half>) #1"
+    );
+    let _ = writeln!(out, "declare <2 x half> @llvm.fabs.v2f16(<2 x half>) #1");
+    let _ = writeln!(
+        out,
+        "declare <2 x half> @llvm.minnum.v2f16(<2 x half>, <2 x half>) #1"
+    );
+    let _ = writeln!(
+        out,
+        "declare <2 x half> @llvm.maxnum.v2f16(<2 x half>, <2 x half>) #1"
+    );
+    let _ = writeln!(out, "declare i64 @llvm.readcyclecounter() #3");
     let _ = writeln!(out);
 
     // Self-contained AMDA math & quantization bitcode helpers
@@ -2340,6 +5606,7 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
     );
     let _ = writeln!(out, "attributes #1 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}");
     let _ = writeln!(out, "attributes #2 = {{ convergent nocallback nofree nounwind willreturn }}");
+    let _ = writeln!(out, "attributes #3 = {{ nocallback nofree nosync nounwind willreturn }}");
 
     out
 }
@@ -3374,32 +6641,67 @@ impl<'a> LlvmEmitter<'a> {
                 let val = self.eval_operand(src, IrType::U32);
                 let delta = self.eval_operand(lane_delta, IrType::U32);
                 let hw_lane = self.emit_special(SpecialReg::LaneId);
+                let eff_w = (*width).clamp(1, 32);
                 let emit_target_lane = |em: &mut Self, base_lane: &str| -> String {
-                    match mode {
+                    let (seg_base, seg_lane) = if eff_w < 32 && eff_w.is_power_of_two() {
+                        let sb = em.next_tmp();
+                        let sl = em.next_tmp();
+                        let seg_mask = -(eff_w as i32);
+                        let lane_mask = (eff_w - 1) as i32;
+                        let _ = writeln!(em.out, "  {sb} = and i32 {base_lane}, {seg_mask}");
+                        let _ = writeln!(em.out, "  {sl} = and i32 {base_lane}, {lane_mask}");
+                        (Some(sb), sl)
+                    } else {
+                        (None, base_lane.to_owned())
+                    };
+                    let seg_chosen = match mode {
                         ShuffleMode::Down => {
                             let t = em.next_tmp();
                             let ok = em.next_tmp();
                             let c = em.next_tmp();
-                            let _ = writeln!(em.out, "  {t} = add i32 {base_lane}, {delta}");
-                            let _ = writeln!(em.out, "  {ok} = icmp ult i32 {t}, {width}");
-                            let _ = writeln!(em.out, "  {c} = select i1 {ok}, i32 {t}, i32 {base_lane}");
+                            let _ = writeln!(em.out, "  {t} = add i32 {seg_lane}, {delta}");
+                            let _ = writeln!(em.out, "  {ok} = icmp ult i32 {t}, {eff_w}");
+                            let _ = writeln!(em.out, "  {c} = select i1 {ok}, i32 {t}, i32 {seg_lane}");
                             c
                         }
                         ShuffleMode::Up => {
                             let t = em.next_tmp();
                             let ok = em.next_tmp();
                             let c = em.next_tmp();
-                            let _ = writeln!(em.out, "  {t} = sub i32 {base_lane}, {delta}");
-                            let _ = writeln!(em.out, "  {ok} = icmp uge i32 {base_lane}, {delta}");
-                            let _ = writeln!(em.out, "  {c} = select i1 {ok}, i32 {t}, i32 {base_lane}");
+                            let _ = writeln!(em.out, "  {t} = sub i32 {seg_lane}, {delta}");
+                            let _ = writeln!(em.out, "  {ok} = icmp uge i32 {seg_lane}, {delta}");
+                            let _ = writeln!(em.out, "  {c} = select i1 {ok}, i32 {t}, i32 {seg_lane}");
                             c
                         }
                         ShuffleMode::Bfly => {
                             let t = em.next_tmp();
-                            let _ = writeln!(em.out, "  {t} = xor i32 {base_lane}, {delta}");
-                            t
+                            let _ = writeln!(em.out, "  {t} = xor i32 {seg_lane}, {delta}");
+                            if eff_w < 32 {
+                                let ok = em.next_tmp();
+                                let c = em.next_tmp();
+                                let _ = writeln!(em.out, "  {ok} = icmp ult i32 {t}, {eff_w}");
+                                let _ = writeln!(em.out, "  {c} = select i1 {ok}, i32 {t}, i32 {seg_lane}");
+                                c
+                            } else {
+                                t
+                            }
                         }
-                        ShuffleMode::Idx => delta.clone(),
+                        ShuffleMode::Idx => {
+                            if eff_w < 32 && eff_w.is_power_of_two() {
+                                let m = em.next_tmp();
+                                let _ = writeln!(em.out, "  {m} = and i32 {delta}, {}", eff_w - 1);
+                                m
+                            } else {
+                                delta.clone()
+                            }
+                        }
+                    };
+                    if let Some(sb) = seg_base {
+                        let full = em.next_tmp();
+                        let _ = writeln!(em.out, "  {full} = or i32 {sb}, {seg_chosen}");
+                        full
+                    } else {
+                        seg_chosen
                     }
                 };
                 let lane_addr = if self.kernel.wave_mode == WaveMode::EmulatedWave32OnWave64 {
@@ -3539,6 +6841,22 @@ impl<'a> LlvmEmitter<'a> {
                 self.kernel.name
             );
             (ptr, "ptr addrspace(3)")
+        } else if space == AddressSpace::Constant && !self.kernel.const_data.is_empty() {
+            let base64 = self.eval_operand(base, IrType::U64);
+            let off64 = if offset != 0 {
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = add i64 {base64}, {offset}");
+                t
+            } else {
+                base64
+            };
+            let ptr = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {ptr} = getelementptr i8, ptr addrspace(4) @__amda_const_{}, i64 {off64}",
+                self.kernel.name
+            );
+            (ptr, "ptr addrspace(4)")
         } else if space == AddressSpace::Private && self.kernel.private_bytes > 0 {
             let base32 = self.eval_operand(base, IrType::U32);
             let off32 = if offset != 0 {
@@ -3619,6 +6937,268 @@ impl<'a> LlvmEmitter<'a> {
             return res;
         }
         self.coerce_val(val, src_ty, dst_ty)
+    }
+
+    fn emit_custom_op(&mut self, custom: &LlvmCustomOp) {
+        match custom {
+            LlvmCustomOp::Clz { dst, src, is_64 } => {
+                let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
+                let lt = ty.llvm_ty();
+                let s = self.eval_operand(src, ty);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call {lt} @llvm.ctlz.{lt}({lt} {s}, i1 false)"
+                );
+                self.store_reg(*dst, &res, ty);
+            }
+            LlvmCustomOp::Popc { dst, src, is_64 } => {
+                let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
+                let lt = ty.llvm_ty();
+                let s = self.eval_operand(src, ty);
+                let res = self.next_tmp();
+                let _ = writeln!(self.out, "  {res} = call {lt} @llvm.ctpop.{lt}({lt} {s})");
+                self.store_reg(*dst, &res, ty);
+            }
+            LlvmCustomOp::Brev { dst, src, is_64 } => {
+                let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
+                let lt = ty.llvm_ty();
+                let s = self.eval_operand(src, ty);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call {lt} @llvm.bitreverse.{lt}({lt} {s})"
+                );
+                self.store_reg(*dst, &res, ty);
+            }
+            LlvmCustomOp::F16x2 {
+                op,
+                sat,
+                dst,
+                a,
+                b,
+                c,
+            } => {
+                let ai = self.eval_operand(a, IrType::U32);
+                let av = self.next_tmp();
+                let _ = writeln!(self.out, "  {av} = bitcast i32 {ai} to <2 x half>");
+                let bv = b.as_ref().map(|bop| {
+                    let bi = self.eval_operand(bop, IrType::U32);
+                    let t = self.next_tmp();
+                    let _ = writeln!(self.out, "  {t} = bitcast i32 {bi} to <2 x half>");
+                    t
+                });
+                let cv = c.as_ref().map(|cop| {
+                    let ci = self.eval_operand(cop, IrType::U32);
+                    let t = self.next_tmp();
+                    let _ = writeln!(self.out, "  {t} = bitcast i32 {ci} to <2 x half>");
+                    t
+                });
+                let mut rv = self.next_tmp();
+                match op {
+                    F16x2Op::Neg => {
+                        let _ = writeln!(self.out, "  {rv} = fneg <2 x half> {av}");
+                    }
+                    F16x2Op::Abs => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {rv} = call <2 x half> @llvm.fabs.v2f16(<2 x half> {av})"
+                        );
+                    }
+                    F16x2Op::Add => {
+                        let b_str = bv.as_deref().unwrap();
+                        let _ = writeln!(self.out, "  {rv} = fadd <2 x half> {av}, {b_str}");
+                    }
+                    F16x2Op::Sub => {
+                        let b_str = bv.as_deref().unwrap();
+                        let _ = writeln!(self.out, "  {rv} = fsub <2 x half> {av}, {b_str}");
+                    }
+                    F16x2Op::Mul => {
+                        let b_str = bv.as_deref().unwrap();
+                        let _ = writeln!(self.out, "  {rv} = fmul <2 x half> {av}, {b_str}");
+                    }
+                    F16x2Op::Min => {
+                        let b_str = bv.as_deref().unwrap();
+                        let _ = writeln!(
+                            self.out,
+                            "  {rv} = call <2 x half> @llvm.minnum.v2f16(<2 x half> {av}, <2 x half> {b_str})"
+                        );
+                    }
+                    F16x2Op::Max => {
+                        let b_str = bv.as_deref().unwrap();
+                        let _ = writeln!(
+                            self.out,
+                            "  {rv} = call <2 x half> @llvm.maxnum.v2f16(<2 x half> {av}, <2 x half> {b_str})"
+                        );
+                    }
+                    F16x2Op::Fma => {
+                        let b_str = bv.as_deref().unwrap();
+                        let c_str = cv.as_deref().unwrap();
+                        let _ = writeln!(
+                            self.out,
+                            "  {rv} = call <2 x half> @llvm.fma.v2f16(<2 x half> {av}, <2 x half> {b_str}, <2 x half> {c_str})"
+                        );
+                    }
+                }
+                if *sat {
+                    let lo = self.next_tmp();
+                    let hi = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {lo} = call <2 x half> @llvm.maxnum.v2f16(<2 x half> {rv}, <2 x half> <half 0.0, half 0.0>)"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {hi} = call <2 x half> @llvm.minnum.v2f16(<2 x half> {lo}, <2 x half> <half 1.0, half 1.0>)"
+                    );
+                    rv = hi;
+                }
+                let out_i32 = self.next_tmp();
+                let _ = writeln!(self.out, "  {out_i32} = bitcast <2 x half> {rv} to i32");
+                self.store_reg(*dst, &out_i32, IrType::U32);
+            }
+            LlvmCustomOp::CvtRound {
+                dst,
+                dst_ty,
+                src_ty,
+                src,
+                round_int,
+                sat,
+            } => {
+                let mut cur_val = self.eval_operand(src, *src_ty);
+                let mut cur_ty = *src_ty;
+                if cur_ty.is_float_ty() {
+                    if let Some(rm) = round_int {
+                        let work_ty = if cur_ty == IrType::F64 {
+                            IrType::F64
+                        } else {
+                            IrType::F32
+                        };
+                        let w_val = self.emit_cvt(work_ty, cur_ty, &cur_val);
+                        let wt = work_ty.llvm_ty();
+                        let intr = match (rm, work_ty == IrType::F64) {
+                            (FloatRoundIntMode::Rni, false) => "@llvm.rint.f32",
+                            (FloatRoundIntMode::Rni, true) => "@llvm.rint.f64",
+                            (FloatRoundIntMode::Rzi, false) => "@llvm.trunc.f32",
+                            (FloatRoundIntMode::Rzi, true) => "@llvm.trunc.f64",
+                            (FloatRoundIntMode::Rmi, false) => "@llvm.floor.f32",
+                            (FloatRoundIntMode::Rmi, true) => "@llvm.floor.f64",
+                            (FloatRoundIntMode::Rpi, false) => "@llvm.ceil.f32",
+                            (FloatRoundIntMode::Rpi, true) => "@llvm.ceil.f64",
+                        };
+                        let rnd = self.next_tmp();
+                        let _ = writeln!(self.out, "  {rnd} = call {wt} {intr}({wt} {w_val})");
+                        cur_val = rnd;
+                        cur_ty = work_ty;
+                    }
+                }
+                if *sat && dst_ty.is_float_ty() {
+                    let f32_v = self.emit_cvt(IrType::F32, cur_ty, &cur_val);
+                    let c0 = self.next_tmp();
+                    let c1 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {c0} = call float @llvm.maxnum.f32(float {f32_v}, float 0.0)"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {c1} = call float @llvm.minnum.f32(float {c0}, float 1.0)"
+                    );
+                    cur_val = c1;
+                    cur_ty = IrType::F32;
+                } else if *sat && !dst_ty.is_float_ty() && !cur_ty.is_float_ty() {
+                    let (lo_lim, hi_lim): (Option<i64>, Option<u64>) = match dst_ty {
+                        IrType::I8 => (Some(-128), Some(127)),
+                        IrType::U8 => (Some(0), Some(255)),
+                        IrType::I16 => (Some(-32768), Some(32767)),
+                        IrType::U16 => (Some(0), Some(65535)),
+                        IrType::I32 => (Some(i64::from(i32::MIN)), Some(i32::MAX as u64)),
+                        IrType::U32 => (Some(0), Some(u64::from(u32::MAX))),
+                        _ => (None, None),
+                    };
+                    if let (Some(lo_v), Some(hi_v)) = (lo_lim, hi_lim) {
+                        let wide_ty = if cur_ty.is_signed_int_ty() {
+                            IrType::I64
+                        } else {
+                            IrType::U64
+                        };
+                        let wv = self.emit_cvt(wide_ty, cur_ty, &cur_val);
+                        if wide_ty == IrType::I64 {
+                            let c0 = self.next_tmp();
+                            let p0 = self.next_tmp();
+                            let _ = writeln!(self.out, "  {p0} = icmp sgt i64 {wv}, {lo_v}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {c0} = select i1 {p0}, i64 {wv}, i64 {lo_v}"
+                            );
+                            cur_val = if hi_v <= i64::MAX as u64 {
+                                let p1 = self.next_tmp();
+                                let c1 = self.next_tmp();
+                                let hv = hi_v as i64;
+                                let _ = writeln!(self.out, "  {p1} = icmp slt i64 {c0}, {hv}");
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {c1} = select i1 {p1}, i64 {c0}, i64 {hv}"
+                                );
+                                c1
+                            } else {
+                                c0
+                            };
+                        } else {
+                            let p1 = self.next_tmp();
+                            let c1 = self.next_tmp();
+                            let _ = writeln!(self.out, "  {p1} = icmp ult i64 {wv}, {hi_v}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {c1} = select i1 {p1}, i64 {wv}, i64 {hi_v}"
+                            );
+                            cur_val = c1;
+                        }
+                        cur_ty = wide_ty;
+                    }
+                }
+                let conv = self.emit_cvt(*dst_ty, cur_ty, &cur_val);
+                self.store_reg(*dst, &conv, *dst_ty);
+            }
+            LlvmCustomOp::ReadCycleCounter { dst, .. } => {
+                let c64 = self.next_tmp();
+                let _ = writeln!(self.out, "  {c64} = call i64 @llvm.readcyclecounter()");
+                self.store_reg(*dst, &c64, IrType::U64);
+            }
+            LlvmCustomOp::VolatileLoad {
+                dst,
+                ty,
+                space,
+                base,
+                offset,
+            } => {
+                let (ptr_val, ptr_ty_str) = self.emit_addr_ptr(*space, base, *offset);
+                let lt = ty.llvm_ty();
+                let align = ty.byte_size().max(1);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = load volatile {lt}, {ptr_ty_str} {ptr_val}, align {align}"
+                );
+                self.store_reg(*dst, &res, *ty);
+            }
+            LlvmCustomOp::VolatileStore {
+                ty,
+                space,
+                base,
+                offset,
+                src,
+            } => {
+                let (ptr_val, ptr_ty_str) = self.emit_addr_ptr(*space, base, *offset);
+                let val = self.eval_operand(src, *ty);
+                let lt = ty.llvm_ty();
+                let align = ty.byte_size().max(1);
+                let _ = writeln!(
+                    self.out,
+                    "  store volatile {lt} {val}, {ptr_ty_str} {ptr_val}, align {align}"
+                );
+            }
+        }
     }
 }
 
@@ -3764,6 +7344,22 @@ fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
         );
     }
 
+    if !kernel.const_data.is_empty() {
+        let _ = write!(
+            out,
+            "@__amda_const_{} = internal addrspace(4) constant [{} x i8] [",
+            kernel.name,
+            kernel.const_data.len()
+        );
+        for (idx, b) in kernel.const_data.iter().enumerate() {
+            if idx > 0 {
+                let _ = write!(out, ", ");
+            }
+            let _ = write!(out, "i8 {b}");
+        }
+        let _ = writeln!(out, "], align 16");
+    }
+
     let _ = write!(out, "define amdgpu_kernel void @{}(", kernel.name);
     for (idx, p) in kernel.params.iter().enumerate() {
         if idx > 0 {
@@ -3868,9 +7464,19 @@ fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
         let _ = writeln!(out, "  store {lt} {z}, ptr addrspace(5) {slot}, align {align}");
     }
 
+    let span_by_start: HashMap<u32, &LlvmSpan> =
+        kernel.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
     let mut emitter = LlvmEmitter::new(out, kernel, target);
-    for inst in &kernel.insts {
-        emitter.emit_inst(inst);
+    let mut pc = 0usize;
+    while pc < kernel.insts.len() {
+        if let Some(span) = span_by_start.get(&(pc as u32)) {
+            emitter.ensure_open_block();
+            emitter.emit_custom_op(&span.op);
+            pc = (span.end_pc as usize) + 1;
+        } else {
+            emitter.emit_inst(&kernel.insts[pc]);
+            pc += 1;
+        }
     }
     if !emitter.block_terminated {
         let _ = writeln!(emitter.out, "  ret void");
@@ -4074,6 +7680,7 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
     w.u32(k.shared_bytes);
     w.u32(k.private_bytes);
     w.u8(k.wave_mode as u8);
+    w.u32(k.metadata.max_flat_workgroup_size);
 
     w.u32(k.params.len() as u32);
     for p in &k.params {
@@ -4101,6 +7708,16 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
         }
         write_op(w, &inst.op);
     }
+
+    w.u32(k.const_data.len() as u32);
+    w.bytes(&k.const_data);
+
+    w.u32(k.llvm_spans.len() as u32);
+    for sp in &k.llvm_spans {
+        w.u32(sp.start_pc);
+        w.u32(sp.end_pc);
+        write_custom_op(w, &sp.op);
+    }
 }
 
 fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, CompileError> {
@@ -4108,6 +7725,7 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
     let shared_bytes = r.u32()?;
     let private_bytes = r.u32()?;
     let wave_mode = WaveMode::from_tag(r.u8()?)?;
+    let max_flat_workgroup_size = r.u32()?;
 
     let p_count = r.u32()? as usize;
     let mut params = Vec::with_capacity(p_count.min(256));
@@ -4160,6 +7778,22 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         insts.push(IrInst { pred, op });
     }
 
+    let const_len = r.u32()? as usize;
+    let const_data = r.exact(const_len)?.to_vec();
+
+    let span_count = r.u32()? as usize;
+    let mut llvm_spans = Vec::with_capacity(span_count.min(16384));
+    for _ in 0..span_count {
+        let start_pc = r.u32()?;
+        let end_pc = r.u32()?;
+        let op = read_custom_op(r)?;
+        llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op,
+        });
+    }
+
     let metadata = KernelMetadata {
         name: name.clone(),
         symbol: format!("{name}.kd"),
@@ -4167,7 +7801,7 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         group_segment_fixed_size: shared_bytes,
         private_segment_fixed_size: private_bytes,
         wavefront_size: target.native_wave_size(),
-        max_flat_workgroup_size: 1024,
+        max_flat_workgroup_size,
         args: arg_metas,
     };
 
@@ -4180,7 +7814,195 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         wave_mode,
         insts,
         metadata,
+        const_data,
+        llvm_spans,
     })
+}
+
+fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
+    match op {
+        LlvmCustomOp::Clz { dst, src, is_64 } => {
+            w.u8(1);
+            w.u32(*dst);
+            write_operand(w, src);
+            w.u8(u8::from(*is_64));
+        }
+        LlvmCustomOp::Popc { dst, src, is_64 } => {
+            w.u8(2);
+            w.u32(*dst);
+            write_operand(w, src);
+            w.u8(u8::from(*is_64));
+        }
+        LlvmCustomOp::Brev { dst, src, is_64 } => {
+            w.u8(3);
+            w.u32(*dst);
+            write_operand(w, src);
+            w.u8(u8::from(*is_64));
+        }
+        LlvmCustomOp::F16x2 {
+            op,
+            sat,
+            dst,
+            a,
+            b,
+            c,
+        } => {
+            w.u8(4);
+            w.u8(*op as u8);
+            w.u8(u8::from(*sat));
+            w.u32(*dst);
+            write_operand(w, a);
+            match b {
+                Some(v) => {
+                    w.u8(1);
+                    write_operand(w, v);
+                }
+                None => w.u8(0),
+            }
+            match c {
+                Some(v) => {
+                    w.u8(1);
+                    write_operand(w, v);
+                }
+                None => w.u8(0),
+            }
+        }
+        LlvmCustomOp::CvtRound {
+            dst,
+            dst_ty,
+            src_ty,
+            src,
+            round_int,
+            sat,
+        } => {
+            w.u8(5);
+            w.u32(*dst);
+            w.u8(*dst_ty as u8);
+            w.u8(*src_ty as u8);
+            write_operand(w, src);
+            w.u8(round_int.map_or(0, |m| m as u8));
+            w.u8(u8::from(*sat));
+        }
+        LlvmCustomOp::ReadCycleCounter { dst, is_64 } => {
+            w.u8(6);
+            w.u32(*dst);
+            w.u8(u8::from(*is_64));
+        }
+        LlvmCustomOp::VolatileLoad {
+            dst,
+            ty,
+            space,
+            base,
+            offset,
+        } => {
+            w.u8(7);
+            w.u32(*dst);
+            w.u8(*ty as u8);
+            w.u8(*space as u8);
+            write_operand(w, base);
+            w.i64(*offset);
+        }
+        LlvmCustomOp::VolatileStore {
+            ty,
+            space,
+            base,
+            offset,
+            src,
+        } => {
+            w.u8(8);
+            w.u8(*ty as u8);
+            w.u8(*space as u8);
+            write_operand(w, base);
+            w.i64(*offset);
+            write_operand(w, src);
+        }
+    }
+}
+
+fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
+    match r.u8()? {
+        1 => Ok(LlvmCustomOp::Clz {
+            dst: r.u32()?,
+            src: read_operand(r)?,
+            is_64: r.u8()? != 0,
+        }),
+        2 => Ok(LlvmCustomOp::Popc {
+            dst: r.u32()?,
+            src: read_operand(r)?,
+            is_64: r.u8()? != 0,
+        }),
+        3 => Ok(LlvmCustomOp::Brev {
+            dst: r.u32()?,
+            src: read_operand(r)?,
+            is_64: r.u8()? != 0,
+        }),
+        4 => {
+            let op = F16x2Op::from_tag(r.u8()?)?;
+            let sat = r.u8()? != 0;
+            let dst = r.u32()?;
+            let a = read_operand(r)?;
+            let b = if r.u8()? != 0 {
+                Some(read_operand(r)?)
+            } else {
+                None
+            };
+            let c = if r.u8()? != 0 {
+                Some(read_operand(r)?)
+            } else {
+                None
+            };
+            Ok(LlvmCustomOp::F16x2 {
+                op,
+                sat,
+                dst,
+                a,
+                b,
+                c,
+            })
+        }
+        5 => {
+            let dst = r.u32()?;
+            let dst_ty = IrType::from_tag(r.u8()?)?;
+            let src_ty = IrType::from_tag(r.u8()?)?;
+            let src = read_operand(r)?;
+            let rm_tag = r.u8()?;
+            let round_int = if rm_tag == 0 {
+                None
+            } else {
+                Some(FloatRoundIntMode::from_tag(rm_tag)?)
+            };
+            let sat = r.u8()? != 0;
+            Ok(LlvmCustomOp::CvtRound {
+                dst,
+                dst_ty,
+                src_ty,
+                src,
+                round_int,
+                sat,
+            })
+        }
+        6 => Ok(LlvmCustomOp::ReadCycleCounter {
+            dst: r.u32()?,
+            is_64: r.u8()? != 0,
+        }),
+        7 => Ok(LlvmCustomOp::VolatileLoad {
+            dst: r.u32()?,
+            ty: IrType::from_tag(r.u8()?)?,
+            space: AddressSpace::from_tag(r.u8()?)?,
+            base: read_operand(r)?,
+            offset: r.i64()?,
+        }),
+        8 => Ok(LlvmCustomOp::VolatileStore {
+            ty: IrType::from_tag(r.u8()?)?,
+            space: AddressSpace::from_tag(r.u8()?)?,
+            base: read_operand(r)?,
+            offset: r.i64()?,
+            src: read_operand(r)?,
+        }),
+        t => Err(CompileError::InvalidIrPayload(format!(
+            "unknown LlvmCustomOp tag {t}"
+        ))),
+    }
 }
 
 fn write_op(w: &mut BinWriter, op: &IrOp) {

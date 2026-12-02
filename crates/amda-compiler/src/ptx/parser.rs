@@ -2,8 +2,8 @@
 
 use crate::error::CompileError;
 use crate::ptx::ast::{
-    PtxFunc, PtxInstruction, PtxKernel, PtxLocalDecl, PtxModule, PtxOperand, PtxParam, PtxPredicate,
-    PtxRegDecl, PtxSharedDecl, PtxStatement, PtxType,
+    PtxConstDecl, PtxFunc, PtxInstruction, PtxKernel, PtxLocalDecl, PtxModule, PtxOperand,
+    PtxParam, PtxPredicate, PtxRegDecl, PtxSharedDecl, PtxStatement, PtxType,
 };
 use crate::ptx::lexer::{tokenize, Span, Token, TokenKind};
 
@@ -88,6 +88,7 @@ impl Parser {
         let mut target = "sm_80".to_owned();
         let mut address_size = 64u32;
         let mut shared_decls = Vec::new();
+        let mut const_decls = Vec::new();
         let mut funcs = Vec::new();
         let mut kernels = Vec::new();
 
@@ -118,10 +119,38 @@ impl Parser {
                         self.advance();
                         address_size = self.expect_u32()?;
                     }
-                    ".visible" | ".weak" | ".extern" => {
-                        let is_extern = d == ".extern";
-                        let is_visible = d == ".visible";
+                    ".file" => {
                         self.advance();
+                        self.skip_file_directive()?;
+                    }
+                    ".loc" => {
+                        self.advance();
+                        self.skip_loc_directive()?;
+                    }
+                    ".section" => {
+                        self.advance();
+                        self.skip_section_directive();
+                    }
+                    ".visible" | ".weak" | ".extern" | ".common" => {
+                        let mut is_extern = d == ".extern";
+                        let mut is_visible = d == ".visible";
+                        self.advance();
+                        while let TokenKind::Directive(qual) = &self.peek().kind {
+                            match qual.as_str() {
+                                ".visible" => {
+                                    is_visible = true;
+                                    self.advance();
+                                }
+                                ".extern" => {
+                                    is_extern = true;
+                                    self.advance();
+                                }
+                                ".weak" | ".common" => {
+                                    self.advance();
+                                }
+                                _ => break,
+                            }
+                        }
                         if matches!(&self.peek().kind, TokenKind::Directive(next) if next == ".entry")
                         {
                             self.advance();
@@ -136,6 +165,15 @@ impl Parser {
                         {
                             self.advance();
                             shared_decls.push(self.parse_shared_decl(is_extern)?);
+                        } else if matches!(
+                            &self.peek().kind,
+                            TokenKind::Directive(next) if next == ".const" || next == ".global"
+                        ) {
+                            let is_global = matches!(
+                                &self.advance().kind,
+                                TokenKind::Directive(next) if next == ".global"
+                            );
+                            const_decls.push(self.parse_const_decl(is_extern, is_global)?);
                         } else {
                             self.skip_until_semicolon();
                         }
@@ -148,6 +186,14 @@ impl Parser {
                         self.advance();
                         shared_decls.push(self.parse_shared_decl(false)?);
                     }
+                    ".const" => {
+                        self.advance();
+                        const_decls.push(self.parse_const_decl(false, false)?);
+                    }
+                    ".global" => {
+                        self.advance();
+                        const_decls.push(self.parse_const_decl(false, true)?);
+                    }
                     ".func" => {
                         self.advance();
                         if let Some(f) = self.parse_func(false)? {
@@ -159,6 +205,9 @@ impl Parser {
                         self.skip_until_semicolon();
                     }
                 },
+                TokenKind::Semicolon => {
+                    self.advance();
+                }
                 _ => {
                     return self.err(
                         tok.span,
@@ -173,6 +222,7 @@ impl Parser {
             target,
             address_size,
             shared_decls,
+            const_decls,
             funcs,
             kernels,
         })
@@ -184,6 +234,92 @@ impl Parser {
                 break;
             }
         }
+    }
+
+    fn skip_file_directive(&mut self) -> Result<(), CompileError> {
+        let _file_idx = self.expect_u32()?;
+        let _filename = self.expect_kind(|k| matches!(k, TokenKind::StringLit(_)), "filename")?;
+        while matches!(self.peek().kind, TokenKind::Comma) {
+            self.advance();
+            let _ = self.advance();
+        }
+        if matches!(self.peek().kind, TokenKind::Semicolon) {
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn skip_loc_directive(&mut self) -> Result<(), CompileError> {
+        let _file_idx = self.expect_u32()?;
+        let _line = self.expect_u32()?;
+        let _col = self.expect_u32()?;
+        while matches!(self.peek().kind, TokenKind::Comma) {
+            self.advance();
+            let attr = self.expect_ident()?;
+            match attr.as_str() {
+                "function_name" => {
+                    let _ = self.advance();
+                    if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                        self.advance();
+                        let _ = self.advance();
+                    }
+                }
+                "inlined_at" => {
+                    let _ = self.expect_u32()?;
+                    let _ = self.expect_u32()?;
+                    let _ = self.expect_u32()?;
+                }
+                "is_stmt" | "discriminator" => {
+                    let _ = self.expect_u32()?;
+                }
+                _ => {}
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::Semicolon) {
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn skip_section_directive(&mut self) {
+        while !self.at_eof()
+            && !matches!(self.peek().kind, TokenKind::LBrace | TokenKind::Semicolon)
+        {
+            self.advance();
+        }
+        if matches!(self.peek().kind, TokenKind::Semicolon) {
+            self.advance();
+            return;
+        }
+        if matches!(self.peek().kind, TokenKind::LBrace) {
+            self.advance();
+            let mut depth = 1usize;
+            while !self.at_eof() && depth > 0 {
+                match self.advance().kind {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn parse_ntid_triple(&mut self) -> Result<[u32; 3], CompileError> {
+        let x = self.expect_u32()?;
+        let mut y = 1u32;
+        let mut z = 1u32;
+        if matches!(self.peek().kind, TokenKind::Comma) {
+            self.advance();
+            y = self.expect_u32()?;
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.advance();
+                z = self.expect_u32()?;
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::Semicolon) {
+            self.advance();
+        }
+        Ok([x, y, z])
     }
 
     fn parse_func_param_list(&mut self) -> Result<Vec<PtxParam>, CompileError> {
@@ -232,9 +368,16 @@ impl Parser {
         self.expect_kind(|k| matches!(k, TokenKind::LBrace), "'{'")?;
         let mut regs = Vec::new();
         let mut shared_decls = Vec::new();
+        let mut const_decls = Vec::new();
         let mut local_decls = Vec::new();
         let mut statements = Vec::new();
-        self.parse_block_body(&mut regs, &mut shared_decls, &mut local_decls, &mut statements)?;
+        self.parse_block_body(
+            &mut regs,
+            &mut shared_decls,
+            &mut const_decls,
+            &mut local_decls,
+            &mut statements,
+        )?;
 
         Ok(Some(PtxFunc {
             name,
@@ -243,6 +386,7 @@ impl Parser {
             in_params,
             regs,
             shared_decls,
+            const_decls,
             local_decls,
             statements,
         }))
@@ -266,11 +410,33 @@ impl Parser {
         }
         self.expect_kind(|k| matches!(k, TokenKind::RParen), "')'")?;
 
+        let mut reqntid = None;
+        let mut maxntid = None;
         while !matches!(
             self.peek().kind,
             TokenKind::LBrace | TokenKind::Semicolon | TokenKind::Eof
         ) {
-            self.advance();
+            match &self.peek().kind {
+                TokenKind::Directive(d) if d == ".reqntid" => {
+                    self.advance();
+                    reqntid = Some(self.parse_ntid_triple()?);
+                }
+                TokenKind::Directive(d) if d == ".maxntid" => {
+                    self.advance();
+                    maxntid = Some(self.parse_ntid_triple()?);
+                }
+                TokenKind::Directive(d) if d == ".pragma" => {
+                    self.advance();
+                    self.skip_until_semicolon();
+                }
+                TokenKind::Directive(d) if d == ".loc" => {
+                    self.advance();
+                    self.skip_loc_directive()?;
+                }
+                _ => {
+                    self.advance();
+                }
+            }
         }
         if matches!(self.peek().kind, TokenKind::Semicolon) {
             self.advance();
@@ -278,8 +444,11 @@ impl Parser {
                 name,
                 visible,
                 params,
+                reqntid,
+                maxntid,
                 regs: Vec::new(),
                 shared_decls: Vec::new(),
+                const_decls: Vec::new(),
                 local_decls: Vec::new(),
                 statements: Vec::new(),
             });
@@ -289,17 +458,27 @@ impl Parser {
 
         let mut regs = Vec::new();
         let mut shared_decls = Vec::new();
+        let mut const_decls = Vec::new();
         let mut local_decls = Vec::new();
         let mut statements = Vec::new();
 
-        self.parse_block_body(&mut regs, &mut shared_decls, &mut local_decls, &mut statements)?;
+        self.parse_block_body(
+            &mut regs,
+            &mut shared_decls,
+            &mut const_decls,
+            &mut local_decls,
+            &mut statements,
+        )?;
 
         Ok(PtxKernel {
             name,
             visible,
             params,
+            reqntid,
+            maxntid,
             regs,
             shared_decls,
+            const_decls,
             local_decls,
             statements,
         })
@@ -309,6 +488,7 @@ impl Parser {
         &mut self,
         regs: &mut Vec<PtxRegDecl>,
         shared_decls: &mut Vec<PtxSharedDecl>,
+        const_decls: &mut Vec<PtxConstDecl>,
         local_decls: &mut Vec<PtxLocalDecl>,
         statements: &mut Vec<PtxStatement>,
     ) -> Result<(), CompileError> {
@@ -320,7 +500,7 @@ impl Parser {
             match &self.peek().kind {
                 TokenKind::LBrace => {
                     self.advance();
-                    self.parse_block_body(regs, shared_decls, local_decls, statements)?;
+                    self.parse_block_body(regs, shared_decls, const_decls, local_decls, statements)?;
                 }
                 TokenKind::Directive(d) => match d.as_str() {
                     ".reg" => {
@@ -332,6 +512,10 @@ impl Parser {
                         if matches!(&self.peek().kind, TokenKind::Directive(n) if n == ".shared") {
                             self.advance();
                             shared_decls.push(self.parse_shared_decl(true)?);
+                        } else if matches!(&self.peek().kind, TokenKind::Directive(n) if n == ".const")
+                        {
+                            self.advance();
+                            const_decls.push(self.parse_const_decl(true, false)?);
                         } else {
                             self.skip_until_semicolon();
                         }
@@ -340,9 +524,55 @@ impl Parser {
                         self.advance();
                         shared_decls.push(self.parse_shared_decl(false)?);
                     }
+                    ".const" => {
+                        self.advance();
+                        const_decls.push(self.parse_const_decl(false, false)?);
+                    }
                     ".local" => {
                         self.advance();
                         local_decls.push(self.parse_local_decl()?);
+                    }
+                    ".param" => {
+                        let tok = self.advance();
+                        let p = self.parse_param_inner(tok.span)?;
+                        if matches!(self.peek().kind, TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                        let total_bytes = p.ty.byte_size() * p.count.max(1);
+                        let reg_ty = if p.count > 1 && p.ty.byte_size() == 1 {
+                            match total_bytes {
+                                8 => PtxType::B64,
+                                4 => PtxType::B32,
+                                2 => PtxType::B16,
+                                _ => p.ty,
+                            }
+                        } else {
+                            p.ty
+                        };
+                        regs.push(PtxRegDecl {
+                            ty: reg_ty,
+                            prefix: p.name,
+                            count: None,
+                        });
+                    }
+                    ".loc" => {
+                        self.advance();
+                        self.skip_loc_directive()?;
+                    }
+                    ".file" => {
+                        self.advance();
+                        self.skip_file_directive()?;
+                    }
+                    ".reqntid" | ".maxntid" => {
+                        self.advance();
+                        let _ = self.parse_ntid_triple()?;
+                    }
+                    ".minnctapersm" | ".maxnreg" | ".maxnctapersm" => {
+                        self.advance();
+                        let _ = self.expect_u32()?;
+                        if matches!(self.peek().kind, TokenKind::Semicolon) {
+                            self.advance();
+                        }
                     }
                     _ => {
                         self.advance();
@@ -400,7 +630,7 @@ impl Parser {
 
         while !matches!(
             self.peek().kind,
-            TokenKind::Comma | TokenKind::RParen | TokenKind::Eof
+            TokenKind::Comma | TokenKind::RParen | TokenKind::Semicolon | TokenKind::Eof
         ) {
             let tok = self.advance();
             match tok.kind {
@@ -544,6 +774,208 @@ impl Parser {
         })
     }
 
+    fn parse_const_decl(
+        &mut self,
+        is_extern: bool,
+        is_global: bool,
+    ) -> Result<PtxConstDecl, CompileError> {
+        let mut ty: Option<PtxType> = None;
+        let mut align: Option<u32> = None;
+
+        while let TokenKind::Directive(d) = &self.peek().kind {
+            let key = d.trim_start_matches('.').to_owned();
+            self.advance();
+            if key == "align" {
+                align = Some(self.expect_u32()?);
+            } else if let Some(t) = PtxType::from_modifier(&key) {
+                ty = Some(t);
+            }
+        }
+
+        let elem_ty = ty.unwrap_or(PtxType::B8);
+        let align = align.unwrap_or_else(|| elem_ty.byte_size().max(4));
+        let name = self.expect_ident()?;
+        let mut extern_arr = is_extern;
+        let mut explicit_count: Option<u32> = None;
+
+        if matches!(self.peek().kind, TokenKind::LBracket) {
+            self.advance();
+            if matches!(self.peek().kind, TokenKind::RBracket) {
+                self.advance();
+                explicit_count = Some(0);
+            } else {
+                let n = self.expect_u32()?;
+                self.expect_kind(|k| matches!(k, TokenKind::RBracket), "']'")?;
+                explicit_count = Some(n);
+            }
+        }
+
+        let mut init_bytes = Vec::new();
+        let mut parsed_elems = 0u32;
+        if matches!(self.peek().kind, TokenKind::Equals) {
+            self.advance();
+            if matches!(self.peek().kind, TokenKind::LBrace) {
+                self.advance();
+                while !matches!(self.peek().kind, TokenKind::RBrace) {
+                    if self.at_eof() {
+                        return self.err(self.peek().span, "unterminated '.const' initializer");
+                    }
+                    self.parse_const_init_elem(elem_ty, &mut init_bytes)?;
+                    parsed_elems += 1;
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(|k| matches!(k, TokenKind::RBrace), "'}'")?;
+            } else {
+                self.parse_const_init_elem(elem_ty, &mut init_bytes)?;
+                parsed_elems = 1;
+            }
+        } else if explicit_count == Some(0) {
+            extern_arr = true;
+        }
+
+        self.expect_kind(|k| matches!(k, TokenKind::Semicolon), "';'")?;
+
+        let count = match explicit_count {
+            Some(0) => parsed_elems,
+            Some(n) => n,
+            None => 1,
+        };
+        if !extern_arr {
+            let total_bytes = (count.max(parsed_elems).max(1) * elem_ty.byte_size()) as usize;
+            if init_bytes.len() < total_bytes {
+                init_bytes.resize(total_bytes, 0);
+            } else if init_bytes.len() > total_bytes {
+                init_bytes.truncate(total_bytes);
+            }
+        }
+
+        Ok(PtxConstDecl {
+            name,
+            ty: elem_ty,
+            align,
+            count: count.max(parsed_elems),
+            init_bytes,
+            is_extern: extern_arr,
+            is_global,
+        })
+    }
+
+    fn parse_const_init_elem(
+        &mut self,
+        elem_ty: PtxType,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CompileError> {
+        let sign = if matches!(self.peek().kind, TokenKind::Minus) {
+            self.advance();
+            -1i128
+        } else if matches!(self.peek().kind, TokenKind::Plus) {
+            self.advance();
+            1i128
+        } else {
+            1i128
+        };
+
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Int(u) => {
+                let v = if sign < 0 {
+                    -(u as i128)
+                } else {
+                    i128::from(u)
+                };
+                match elem_ty {
+                    PtxType::Pred | PtxType::B8 | PtxType::U8 | PtxType::S8 => {
+                        out.push(v as i8 as u8);
+                    }
+                    PtxType::B16 | PtxType::U16 | PtxType::S16 => {
+                        out.extend_from_slice(&(v as i16 as u16).to_le_bytes());
+                    }
+                    PtxType::F16 => {
+                        let bits = if sign < 0 {
+                            encode_f16_bits(v as f32)
+                        } else if u <= 0xFFFF {
+                            u as u16
+                        } else {
+                            encode_f16_bits(v as f32)
+                        };
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    PtxType::Bf16 => {
+                        let bits = if sign < 0 {
+                            encode_bf16_bits(v as f32)
+                        } else if u <= 0xFFFF {
+                            u as u16
+                        } else {
+                            encode_bf16_bits(v as f32)
+                        };
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    PtxType::B32 | PtxType::U32 | PtxType::S32 | PtxType::F16x2 => {
+                        out.extend_from_slice(&(v as i32 as u32).to_le_bytes());
+                    }
+                    PtxType::F32 => {
+                        out.extend_from_slice(&(v as f32).to_bits().to_le_bytes());
+                    }
+                    PtxType::B64 | PtxType::U64 | PtxType::S64 => {
+                        out.extend_from_slice(&(v as i64 as u64).to_le_bytes());
+                    }
+                    PtxType::F64 => {
+                        out.extend_from_slice(&(v as f64).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            TokenKind::Float(mut f, raw) => {
+                if sign < 0 {
+                    f = -f;
+                }
+                let exact_f32_bits = if sign > 0 && (raw.starts_with("0f") || raw.starts_with("0F"))
+                {
+                    u32::from_str_radix(&raw[2..], 16).ok()
+                } else {
+                    None
+                };
+                let exact_f64_bits = if sign > 0 && (raw.starts_with("0d") || raw.starts_with("0D"))
+                {
+                    u64::from_str_radix(&raw[2..], 16).ok()
+                } else {
+                    None
+                };
+                match elem_ty {
+                    PtxType::F16 => {
+                        out.extend_from_slice(&encode_f16_bits(f as f32).to_le_bytes());
+                    }
+                    PtxType::Bf16 => {
+                        out.extend_from_slice(&encode_bf16_bits(f as f32).to_le_bytes());
+                    }
+                    PtxType::F32 | PtxType::B32 | PtxType::U32 | PtxType::S32 | PtxType::F16x2 => {
+                        let bits = exact_f32_bits.unwrap_or_else(|| (f as f32).to_bits());
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    PtxType::F64 | PtxType::B64 | PtxType::U64 | PtxType::S64 => {
+                        let bits = exact_f64_bits.unwrap_or_else(|| f.to_bits());
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    PtxType::Pred | PtxType::B8 | PtxType::U8 | PtxType::S8 => {
+                        out.push(f as i8 as u8);
+                    }
+                    PtxType::B16 | PtxType::U16 | PtxType::S16 => {
+                        out.extend_from_slice(&(f as i16 as u16).to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            other => self.err(
+                tok.span,
+                format!("unexpected constant initializer token {other:?}"),
+            ),
+        }
+    }
+
     fn parse_local_decl(&mut self) -> Result<PtxLocalDecl, CompileError> {
         let mut ty: Option<PtxType> = None;
         let mut align = 4u32;
@@ -664,7 +1096,32 @@ impl Parser {
                     _ => self.err(next_tok.span, "expected register after '!'"),
                 }
             }
-            TokenKind::Ident(s) | TokenKind::Directive(s) => Ok(PtxOperand::Ident(s)),
+            TokenKind::Ident(s) | TokenKind::Directive(s) => {
+                if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                    let sign = if matches!(self.advance().kind, TokenKind::Minus) {
+                        -1i64
+                    } else {
+                        1i64
+                    };
+                    let off_tok = self.advance();
+                    match off_tok.kind {
+                        TokenKind::Int(v) => {
+                            let iv = i64::try_from(v).map_err(|_| CompileError::ParseError {
+                                line: off_tok.span.line,
+                                col: off_tok.span.col,
+                                message: "symbol offset overflow".to_owned(),
+                            })?;
+                            Ok(PtxOperand::SymbolOffset {
+                                sym: s,
+                                offset: sign * iv,
+                            })
+                        }
+                        _ => self.err(off_tok.span, "expected integer offset after symbol +/-"),
+                    }
+                } else {
+                    Ok(PtxOperand::Ident(s))
+                }
+            }
             TokenKind::Int(v) => Ok(PtxOperand::ImmInt(i128::from(v))),
             TokenKind::Float(v, _) => Ok(PtxOperand::ImmFloat(v)),
             TokenKind::Minus => {
@@ -744,4 +1201,40 @@ impl Parser {
             other => self.err(tok.span, format!("unexpected operand token {other:?}")),
         }
     }
+}
+
+fn encode_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        return sign | ((m >> shift) as u16);
+    }
+    let round_bit = (mant >> 12) & 1;
+    let base_m = (mant >> 13) as u16;
+    let combined = ((new_exp as u16) << 10) | base_m;
+    sign | combined.wrapping_add(round_bit as u16)
+}
+
+fn encode_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    let bias = 0x7FFF + lsb;
+    (bits.wrapping_add(bias) >> 16) as u16
 }

@@ -179,7 +179,10 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
     let mut seen_labels: HashSet<String> = HashSet::new();
     let mut stores_by_param: HashMap<u32, Vec<(usize, IrType, Option<AddrExpr>)>> = HashMap::new();
     let mut loads_by_param: HashMap<u32, Vec<(usize, IrType, Option<AddrExpr>)>> = HashMap::new();
-    let mut disallowed_ops = kernel.shared_bytes > 0 || kernel.private_bytes > 0;
+    let mut disallowed_ops = kernel.shared_bytes > 0
+        || kernel.private_bytes > 0
+        || !kernel.const_data.is_empty()
+        || !kernel.llvm_spans.is_empty();
 
     for (idx, inst) in kernel.insts.iter().enumerate() {
         match &inst.op {
@@ -1082,6 +1085,8 @@ pub fn fuse_elementwise_kernels(
             wave_mode,
             insts: fused_insts,
             metadata,
+            const_data: Vec::new(),
+            llvm_spans: Vec::new(),
         },
         param_sources,
         eliminated_global_stores: 1,

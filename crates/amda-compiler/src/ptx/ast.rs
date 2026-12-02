@@ -11,6 +11,8 @@ pub struct PtxModule {
     pub address_size: u32,
     /// Global/module-scope `.shared` declarations.
     pub shared_decls: Vec<PtxSharedDecl>,
+    /// Global/module-scope `.const` and initialized `.global` declarations.
+    pub const_decls: Vec<PtxConstDecl>,
     /// Parsed `.func` helper device functions eligible for inlining.
     pub funcs: Vec<PtxFunc>,
     /// Parsed `.entry` kernels.
@@ -119,6 +121,18 @@ pub struct PtxSharedDecl {
     pub is_extern: bool,
 }
 
+/// Module- or kernel-scope `.const` or constant `.global` array/scalar declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtxConstDecl {
+    pub name: String,
+    pub ty: PtxType,
+    pub align: u32,
+    pub count: u32,
+    pub init_bytes: Vec<u8>,
+    pub is_extern: bool,
+    pub is_global: bool,
+}
+
 /// Private per-thread `.local` stack array declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtxLocalDecl {
@@ -137,6 +151,7 @@ pub struct PtxFunc {
     pub in_params: Vec<PtxParam>,
     pub regs: Vec<PtxRegDecl>,
     pub shared_decls: Vec<PtxSharedDecl>,
+    pub const_decls: Vec<PtxConstDecl>,
     pub local_decls: Vec<PtxLocalDecl>,
     pub statements: Vec<PtxStatement>,
 }
@@ -147,8 +162,11 @@ pub struct PtxKernel {
     pub name: String,
     pub visible: bool,
     pub params: Vec<PtxParam>,
+    pub reqntid: Option<[u32; 3]>,
+    pub maxntid: Option<[u32; 3]>,
     pub regs: Vec<PtxRegDecl>,
     pub shared_decls: Vec<PtxSharedDecl>,
+    pub const_decls: Vec<PtxConstDecl>,
     pub local_decls: Vec<PtxLocalDecl>,
     pub statements: Vec<PtxStatement>,
 }
@@ -189,6 +207,8 @@ pub enum PtxOperand {
     ImmFloat(f64),
     /// Symbol / label identifier (e.g. `$L_BB0` or parameter name).
     Ident(String),
+    /// Symbol plus constant byte offset (e.g. `table + 4` in `mov.u64 %rd1, table + 4;`).
+    SymbolOffset { sym: String, offset: i64 },
     /// Memory reference `[base + offset]`.
     Mem { base: String, offset: i64 },
     /// Braced `{ %r0, %r1 }`, parenthesized `(a, b)`, or piped `%r0|%p0` tuple operand.
