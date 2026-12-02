@@ -17,8 +17,10 @@ pub use diff::{
 pub use error::RuntimeError;
 pub use graph::{ExecutableGraph, ExecutionGraph, GraphNode, GraphNodeKind};
 pub use memory::{
-    MemoryPool, MemoryStats, VmmAccessProt, VmmMapping, VmmPhysicalHandle, VmmRegistry,
-    VmmReservation, VMM_GRANULARITY,
+    align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats,
+    AliasedBufferPlacement, LivenessInterval, MemoryPool, MemoryStats, TransientAlloc,
+    VmmAccessProt, VmmMapping, VmmPhysicalHandle, VmmRegistry, VmmReservation, ALIAS_ALIGNMENT,
+    VMM_GRANULARITY,
 };
 pub use module::{pack_kernargs, KernelFunction, LoadedModule};
 pub use stream::{
@@ -1030,5 +1032,279 @@ mod tests {
         ctx.free(d_tmp).unwrap();
         ctx.free(d_out).unwrap();
         ctx.unload_module(mod_relu).unwrap();
+    }
+
+    #[test]
+    fn static_activation_aliasing_packs_three_kernel_stages_into_shared_vram_bit_exact() {
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100)));
+        let ctx = rt.create_context(0).unwrap();
+
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+        let mod_relu = ctx.load_module(RELU_SCALE_PTX.as_bytes()).unwrap();
+        let fn_relu = mod_relu.get_function("relu_scale").unwrap();
+
+        let n = 256u32;
+        let bytes = (n as usize) * 4; // 1024 bytes (256-byte aligned)
+
+        let d_in0 = ctx.alloc(bytes).unwrap();
+        let d_in1 = ctx.alloc(bytes).unwrap();
+        let d_mid = ctx.alloc(bytes).unwrap();
+        let d_out_aliased = ctx.alloc(bytes).unwrap();
+        let d_out_ref = ctx.alloc(bytes).unwrap();
+
+        let h_in0: Vec<f32> = (0..n).map(|i| (i as f32) * 1.25 - 60.0).collect();
+        let h_in1: Vec<f32> = (0..n).map(|i| ((i % 19) as f32) * 2.5 - 15.0).collect();
+        ctx.copy_htod(
+            d_in0,
+            &h_in0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ctx.copy_htod(
+            d_in1,
+            &h_in1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        // Reference execution with two distinct physical intermediate buffers
+        let ref_buf_a = ctx.alloc(bytes).unwrap();
+        let ref_buf_b = ctx.alloc(bytes).unwrap();
+        let scale0 = 1.5f32;
+        let scale1 = 0.75f32;
+        let arg_n = n.to_le_bytes();
+        let arg_s0 = scale0.to_le_bytes();
+        let arg_s1 = scale1.to_le_bytes();
+
+        // Reference pipeline:
+        // Step 0 (Kernel stage 1): buf_a = d_in0 + d_in1
+        // Step 1 (Kernel stage 2): d_mid = relu(buf_a) * scale0  [buf_a dies at step 1]
+        // Step 2 (MemcpyDtoD):     buf_b = d_mid                 [buf_b born at step 2]
+        // Step 3 (Kernel stage 3): d_out = (buf_b + d_in1)       [buf_b dies at step 3]
+        ctx.launch_kernel(
+            &fn_vadd,
+            [2, 1, 1],
+            [128, 1, 1],
+            0,
+            None,
+            &[
+                &d_in0.to_le_bytes(),
+                &d_in1.to_le_bytes(),
+                &ref_buf_a.to_le_bytes(),
+                &arg_n,
+            ],
+        )
+        .unwrap();
+        ctx.launch_kernel(
+            &fn_relu,
+            [4, 1, 1],
+            [64, 1, 1],
+            0,
+            None,
+            &[
+                &ref_buf_a.to_le_bytes(),
+                &d_mid.to_le_bytes(),
+                &arg_s0,
+                &arg_n,
+            ],
+        )
+        .unwrap();
+        ctx.copy_dtod(ref_buf_b, d_mid, bytes).unwrap();
+        ctx.launch_kernel(
+            &fn_vadd,
+            [2, 1, 1],
+            [128, 1, 1],
+            0,
+            None,
+            &[
+                &ref_buf_b.to_le_bytes(),
+                &d_in1.to_le_bytes(),
+                &d_out_ref.to_le_bytes(),
+                &arg_n,
+            ],
+        )
+        .unwrap();
+        ctx.free(ref_buf_a).unwrap();
+        ctx.free(ref_buf_b).unwrap();
+        ctx.memset_d8(d_mid, 0, bytes).unwrap();
+
+        // Build ExecutionGraph with 2 non-overlapping transient buffers:
+        // `buf_a` live in steps 0..=1, `buf_b` live in steps 2..=3!
+        let mut graph = ExecutionGraph::new();
+        let logical_buf_a: u64 = 0x0000_7B00_0001_0000;
+        let logical_buf_b: u64 = 0x0000_7B00_0002_0000;
+        graph.add_transient_alloc(logical_buf_a, bytes).unwrap();
+        graph.add_transient_alloc(logical_buf_b, bytes).unwrap();
+
+        let ka_s0 = pack_kernargs(
+            &fn_vadd.metadata,
+            &[
+                &d_in0.to_le_bytes(),
+                &d_in1.to_le_bytes(),
+                &logical_buf_a.to_le_bytes(),
+                &arg_n,
+            ],
+        )
+        .unwrap();
+        let ka_s1 = pack_kernargs(
+            &fn_relu.metadata,
+            &[
+                &logical_buf_a.to_le_bytes(),
+                &d_mid.to_le_bytes(),
+                &arg_s0,
+                &arg_n,
+            ],
+        )
+        .unwrap();
+        let ka_s3 = pack_kernargs(
+            &fn_vadd.metadata,
+            &[
+                &logical_buf_b.to_le_bytes(),
+                &d_in1.to_le_bytes(),
+                &d_out_aliased.to_le_bytes(),
+                &arg_n,
+            ],
+        )
+        .unwrap();
+
+        let s0 = graph
+            .add_kernel_node(&fn_vadd, [2, 1, 1], [128, 1, 1], 0, ka_s0, &[])
+            .unwrap();
+        let s1 = graph
+            .add_kernel_node(&fn_relu, [4, 1, 1], [64, 1, 1], 0, ka_s1, &[s0])
+            .unwrap();
+        let s2 = graph
+            .add_memcpy_dtod_node(logical_buf_b, d_mid, bytes, &[s1])
+            .unwrap();
+        let _s3 = graph
+            .add_kernel_node(&fn_vadd, [2, 1, 1], [128, 1, 1], 0, ka_s3, &[s2])
+            .unwrap();
+
+        // Also test scalar unused warning prevention: use scale1 in planner unit verification below
+        let _ = arg_s1;
+
+        let exec = ctx.instantiate_graph_with_fusion(&graph, false).unwrap();
+        assert_eq!(exec.step_count(), 4);
+        let stats = exec.alias_stats();
+        assert_eq!(stats.transient_buffers, 2);
+        assert_eq!(stats.aliased_buffers, 1);
+        assert_eq!(stats.logical_bytes, 2 * bytes);
+        assert_eq!(stats.physical_bytes, bytes);
+        assert!(
+            stats.saved_bytes >= bytes,
+            "saved_bytes={} must be >= buf_b_size={}",
+            stats.saved_bytes,
+            bytes
+        );
+        assert!(exec.transient_pool_ptr().is_some());
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let mut out_aliased = vec![0u8; bytes];
+        let mut out_ref = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut out_aliased, d_out_aliased).unwrap();
+        ctx.copy_dtoh(&mut out_ref, d_out_ref).unwrap();
+        assert_eq!(out_aliased, out_ref, "aliased graph output must be bit-exact");
+
+        drop(exec);
+        ctx.free(d_in0).unwrap();
+        ctx.free(d_in1).unwrap();
+        ctx.free(d_mid).unwrap();
+        ctx.free(d_out_aliased).unwrap();
+        ctx.free(d_out_ref).unwrap();
+        ctx.unload_module(mod_vadd).unwrap();
+        ctx.unload_module(mod_relu).unwrap();
+    }
+
+    #[test]
+    fn planner_handles_heterogeneous_overlapping_intervals_interior_ptrs_and_disable_mode() {
+        // buf_0: 2048B live [0, 1]
+        // buf_1: 2048B live [0, 1] (co-live with buf_0 -> cannot alias with buf_0!)
+        // buf_2: 4096B live [2, 3] (reuses BOTH buf_0 and buf_1 in a single 4096B physical block!)
+        let intervals = [
+            LivenessInterval {
+                logical_ptr: 0x10000,
+                size: 2048,
+                span: Some((0, 1)),
+            },
+            LivenessInterval {
+                logical_ptr: 0x20000,
+                size: 2048,
+                span: Some((0, 1)),
+            },
+            LivenessInterval {
+                logical_ptr: 0x30000,
+                size: 4096,
+                span: Some((2, 3)),
+            },
+        ];
+
+        let plan_on = plan_activation_aliasing(&intervals, true);
+        assert_eq!(plan_on.stats.transient_buffers, 3);
+        assert_eq!(plan_on.stats.aliased_buffers, 2);
+        assert_eq!(plan_on.stats.logical_bytes, 8192);
+        assert_eq!(plan_on.stats.physical_bytes, 4096);
+        assert_eq!(plan_on.stats.saved_bytes, 4096);
+        let off0 = plan_on.placements[0].physical_offset.unwrap();
+        let off1 = plan_on.placements[1].physical_offset.unwrap();
+        let off2 = plan_on.placements[2].physical_offset.unwrap();
+        assert_eq!(off0 % ALIAS_ALIGNMENT, 0);
+        assert_eq!(off1 % ALIAS_ALIGNMENT, 0);
+        assert_eq!(off2, 0);
+        // Co-live buf_0 and buf_1 must be disjoint!
+        assert!(off0 + 2048 <= off1 || off1 + 2048 <= off0);
+
+        let plan_off = plan_activation_aliasing(&intervals, false);
+        assert_eq!(plan_off.stats.aliased_buffers, 0);
+        assert_eq!(plan_off.stats.saved_bytes, 0);
+        assert_eq!(plan_off.stats.physical_bytes, 8192);
+
+        // End-to-end graph execution with interior transient offset (`buf + 128`) and Memset/Memcpy
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100)));
+        let ctx = rt.create_context(0).unwrap();
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+
+        let n = 32u32;
+        let half_bytes = (n as usize) * 4; // 128 bytes
+        let full_bytes = half_bytes * 2; // 256 bytes
+        let mut graph = ExecutionGraph::new();
+        let t_buf = graph.alloc_transient(full_bytes).unwrap();
+        let mut h_out = vec![0u8; half_bytes];
+
+        let s0 = graph.add_memset_d8_node(t_buf, 0, full_bytes, &[]).unwrap();
+        let ones: Vec<u8> = (0..n).flat_map(|i| ((i as f32) + 1.0).to_le_bytes()).collect();
+        let twos: Vec<u8> = (0..n).flat_map(|i| ((i as f32) * 2.0).to_le_bytes()).collect();
+        let s1 = graph.add_memcpy_htod_node(t_buf, ones, &[s0]).unwrap();
+        let s2 = graph
+            .add_memcpy_htod_node(t_buf + (half_bytes as u64), twos, &[s1])
+            .unwrap();
+        let d_res = graph.alloc_transient(half_bytes).unwrap();
+        let ka = pack_kernargs(
+            &fn_vadd.metadata,
+            &[
+                &t_buf.to_le_bytes(),
+                &(t_buf + half_bytes as u64).to_le_bytes(),
+                &d_res.to_le_bytes(),
+                &n.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let s3 = graph
+            .add_kernel_node(&fn_vadd, [1, 1, 1], [32, 1, 1], 0, ka, &[s2])
+            .unwrap();
+        graph
+            .add_memcpy_dtoh_node(h_out.as_mut_ptr() as usize, d_res, half_bytes, &[s3])
+            .unwrap();
+
+        let exec = ctx.instantiate_graph(&graph).unwrap();
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        for (i, chunk) in h_out.chunks_exact(4).enumerate() {
+            let got = f32::from_le_bytes(chunk.try_into().unwrap());
+            let exp = ((i as f32) + 1.0) + ((i as f32) * 2.0);
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+        ctx.unload_module(mod_vadd).unwrap();
     }
 }

@@ -3,26 +3,60 @@
 #![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::types::{
-    CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode,
-    CUmemAccessDesc, CUmemAccess_flags, CUmemAllocationGranularity_flags, CUmemAllocationProp,
-    CUmemAllocationType, CUmemGenericAllocationHandle, CUmemLocationType, CUmodule, CUresult,
-    CUstream, CudaKernelNodeParams, CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT,
-    CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS,
-    CU_DEVICE_ATTRIBUTE_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
-    CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
-    CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X,
+    CUcontext, CUdevice, CUdeviceptr, CUdevprop, CUevent, CUfunction, CUgraph, CUgraphExec,
+    CUgraphNode, CUmemAccessDesc, CUmemAccess_flags, CUmemAllocationGranularity_flags,
+    CUmemAllocationProp, CUmemAllocationType, CUmemGenericAllocationHandle, CUmemLocationType,
+    CUmodule, CUoccupancyB2DSize, CUresult, CUstream, CUuuid, CudaKernelNodeParams,
+    CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+    CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+    CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, CU_DEVICE_ATTRIBUTE_COMPUTE_PREEMPTION_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS, CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
+    CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH,
+    CU_DEVICE_ATTRIBUTE_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST, CU_DEVICE_ATTRIBUTE_ECC_ENABLED,
+    CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_GLOBAL_L1_CACHE_SUPPORTED, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
+    CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, CU_DEVICE_ATTRIBUTE_GPU_OVERLAP,
+    CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_HANDLE_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_KMT_HANDLE_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_HOST_NATIVE_ATOMIC_SUPPORTED, CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT,
+    CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, CU_DEVICE_ATTRIBUTE_LOCAL_L1_CACHE_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+    CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X,
     CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z,
     CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
-    CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+    CU_DEVICE_ATTRIBUTE_MAX_PITCH, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
-    CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-    CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,
+    CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD,
+    CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD_GROUP_ID, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+    CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+    CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
+    CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO,
+    CU_DEVICE_ATTRIBUTE_SPARSE_CUDA_ARRAY_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED, CU_DEVICE_ATTRIBUTE_TCC_DRIVER,
+    CU_DEVICE_ATTRIBUTE_TEXTURE_ALIGNMENT,
+    CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY, CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,
     CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
-    CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST, CU_POINTER_ATTRIBUTE_CONTEXT,
+    CU_FUNC_ATTRIBUTE_BINARY_VERSION, CU_FUNC_ATTRIBUTE_CACHE_MODE_CA,
+    CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+    CU_FUNC_ATTRIBUTE_NUM_REGS, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+    CU_FUNC_ATTRIBUTE_PTX_VERSION, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CU_MEMORYTYPE_DEVICE,
+    CU_MEMORYTYPE_HOST, CU_OCCUPANCY_DISABLE_CACHING_OVERRIDE, CU_POINTER_ATTRIBUTE_CONTEXT,
     CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
     CU_POINTER_ATTRIBUTE_HOST_POINTER, CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
 };
@@ -30,8 +64,8 @@ use amda_compiler::fatbin::FATBIN_MAGIC;
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{DeviceInfo, HalError};
 use amda_runtime::{
-    pack_kernargs, trace_log, Context, Event, ExecutableGraph, ExecutionGraph, KernelFunction,
-    LoadedModule, Runtime, RuntimeError, Stream, VmmAccessProt, VMM_GRANULARITY,
+    pack_kernargs, trace_log, AliasStats, Context, Event, ExecutableGraph, ExecutionGraph,
+    KernelFunction, LoadedModule, Runtime, RuntimeError, Stream, VmmAccessProt, VMM_GRANULARITY,
 };
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::cell::RefCell;
@@ -40,6 +74,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const CUDA_DRIVER_VERSION: c_int = 12040;
+const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 
 struct StoredFunction {
     ctx_id: usize,
@@ -57,7 +92,7 @@ struct ActiveStreamCapture {
     last_node: Option<usize>,
     mode: c_uint,
     invalidated: bool,
-    captured_allocs: Vec<u64>,
+    captured_allocs: Vec<(u64, usize)>,
     deferred_frees: HashSet<u64>,
 }
 
@@ -97,6 +132,8 @@ struct GlobalState {
     default_stream_captures: HashMap<usize, ActiveStreamCapture>,
     primary_contexts: HashMap<usize, usize>,
     primary_ctx_refcounts: HashMap<usize, usize>,
+    device_limits: HashMap<(usize, c_int), usize>,
+    device_cache_configs: HashMap<usize, c_int>,
 }
 
 impl GlobalState {
@@ -114,6 +151,8 @@ impl GlobalState {
             default_stream_captures: HashMap::new(),
             primary_contexts: HashMap::new(),
             primary_ctx_refcounts: HashMap::new(),
+            device_limits: HashMap::new(),
+            device_cache_configs: HashMap::new(),
         }
     }
 
@@ -267,11 +306,101 @@ pub(crate) fn is_device_ptr(ptr: u64) -> Option<(usize, usize)> {
     }
     let g = GLOBAL.get()?.lock().ok()?;
     for (&ctx_id, ctx) in &g.contexts {
-        if ctx.contains_device_ptr(ptr).is_some() {
+        if ctx.contains_device_ptr(ptr).is_some() || ctx.vmm().contains_va(ptr) {
             return Some((ctx_id, ctx.device_index()));
         }
     }
     None
+}
+
+pub(crate) fn default_limit_value(limit: c_int) -> Result<usize, CUresult> {
+    match limit {
+        0 => Ok(1024),            // StackSize
+        1 => Ok(1_048_576),       // PrintfFifoSize
+        2 => Ok(8_388_608),       // MallocHeapSize
+        3 => Ok(2),               // DevRuntimeSyncDepth
+        4 => Ok(2048),            // DevRuntimePendingLaunchCount
+        5 => Ok(128),             // MaxL2FetchGranularity
+        6 => Ok(0),               // PersistingL2CacheSize
+        _ => Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+    }
+}
+
+pub(crate) fn set_device_limit_for(dev: usize, limit: c_int, value: usize) -> Result<(), CUresult> {
+    let _ = default_limit_value(limit)?;
+    let mut g = global().lock().expect("global lock");
+    g.device_limits.insert((dev, limit), value);
+    Ok(())
+}
+
+pub(crate) fn get_device_limit_for(dev: usize, limit: c_int) -> Result<usize, CUresult> {
+    let def = default_limit_value(limit)?;
+    let g = global().lock().expect("global lock");
+    Ok(g.device_limits.get(&(dev, limit)).copied().unwrap_or(def))
+}
+
+pub(crate) fn set_device_cache_config_for(dev: usize, config: c_int) -> Result<(), CUresult> {
+    if !(0..=3).contains(&config) {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let mut g = global().lock().expect("global lock");
+    g.device_cache_configs.insert(dev, config);
+    Ok(())
+}
+
+pub(crate) fn get_device_cache_config_for(dev: usize) -> c_int {
+    let g = global().lock().expect("global lock");
+    g.device_cache_configs.get(&dev).copied().unwrap_or(0)
+}
+
+pub(crate) fn format_pci_bus_id(dev: usize) -> String {
+    format!("0000:00:{dev:02x}.0")
+}
+
+pub(crate) fn parse_pci_bus_id_ordinal(pci_str: &str, device_count: usize) -> Option<usize> {
+    let trimmed = pci_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (addr_part, func_part) = match trimmed.split_once('.') {
+        Some((a, f)) => (a, Some(f)),
+        None => (trimmed, None),
+    };
+    if let Some(f) = func_part {
+        if u32::from_str_radix(f, 16).ok()? != 0 {
+            return None;
+        }
+    }
+    let cols: Vec<&str> = addr_part.split(':').collect();
+    let (domain, bus, slot) = match cols.as_slice() {
+        [dom, b, s] => (
+            u32::from_str_radix(dom, 16).ok()?,
+            u32::from_str_radix(b, 16).ok()?,
+            usize::from_str_radix(s, 16).ok()?,
+        ),
+        [b, s] => (
+            0u32,
+            u32::from_str_radix(b, 16).ok()?,
+            usize::from_str_radix(s, 16).ok()?,
+        ),
+        _ => return None,
+    };
+    if domain == 0 && bus == 0 && slot < device_count {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+/// Returns [`AliasStats`] for an instantiated [`CUgraphExec`] handle, if valid.
+pub fn graph_exec_alias_stats(hGraphExec: CUgraphExec) -> Option<AliasStats> {
+    if hGraphExec.is_null() {
+        return None;
+    }
+    let g = GLOBAL.get()?.lock().ok()?;
+    g.graph_execs
+        .get(&(hGraphExec as usize))
+        .map(|sge| sge.exec.alias_stats())
 }
 
 pub(crate) fn reset_device_contexts(dev: usize) -> Result<(), CUresult> {
@@ -588,6 +717,8 @@ pub extern "C" fn cuDeviceGetAttribute(
             .get(dev as usize)
             .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
         let (core_khz, mem_khz, bus_bits, l2_bytes) = isa_hw_metrics(info.isa);
+        let lds = info.features.lds_bytes_per_cu as c_int;
+        let unified = c_int::from(info.features.unified_memory);
         let val = match attrib {
             CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK => 1024,
             CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X => 1024,
@@ -596,31 +727,71 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X => 2_147_483_647,
             CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y => 65_535,
             CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z => 65_535,
-            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK => {
-                info.features.lds_bytes_per_cu as c_int
-            }
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK => lds,
+            CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY => 65_536,
             CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.isa.native_wave_size() as c_int,
+            CU_DEVICE_ATTRIBUTE_MAX_PITCH => 2_147_483_647,
             CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK => 65_536,
             CU_DEVICE_ATTRIBUTE_CLOCK_RATE => core_khz,
+            CU_DEVICE_ATTRIBUTE_TEXTURE_ALIGNMENT => 512,
+            CU_DEVICE_ATTRIBUTE_GPU_OVERLAP => 1,
             CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => info.features.compute_units as c_int,
-            CU_DEVICE_ATTRIBUTE_INTEGRATED => c_int::from(info.features.unified_memory),
+            CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT => 0,
+            CU_DEVICE_ATTRIBUTE_INTEGRATED => unified,
             CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY => 1,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_MODE => 0,
             CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS => 1,
+            CU_DEVICE_ATTRIBUTE_ECC_ENABLED => 0,
+            CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => 0,
+            CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => dev,
+            CU_DEVICE_ATTRIBUTE_TCC_DRIVER => 0,
             CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE => mem_khz,
             CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH => bus_bits,
             CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE => l2_bytes,
             CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR => 2048,
             CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT => 2,
             CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 1,
+            CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => 0,
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => 0,
-            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR => {
-                info.features.lds_bytes_per_cu as c_int
-            }
+            CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_GLOBAL_L1_CACHE_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_LOCAL_L1_CACHE_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR => lds,
+            CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR => 65_536,
             CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY => 1,
+            CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD => 0,
+            CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD_GROUP_ID => 0,
+            CU_DEVICE_ATTRIBUTE_HOST_NATIVE_ATOMIC_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO => 2,
+            CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS => unified,
+            CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS => 1,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_PREEMPTION_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM => 1,
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 1,
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH => 0,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => lds,
+            CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES => 0,
+            CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES => unified,
+            CU_DEVICE_ATTRIBUTE_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST => unified,
             CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED => {
                 c_int::from(std::env::var("AMDA_DISABLE_VMM").as_deref() != Ok("1"))
             }
+            CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_HANDLE_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_KMT_HANDLE_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR => 32,
+            CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE => 0,
+            CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE => 0,
+            CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK => 0,
+            CU_DEVICE_ATTRIBUTE_SPARSE_CUDA_ARRAY_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => 1,
+            CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => 0,
             _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
         };
         unsafe {
@@ -628,6 +799,170 @@ pub extern "C" fn cuDeviceGetAttribute(
         }
         Ok(())
     })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGetErrorName(error: CUresult, pStr: *mut *const c_char) -> CUresult {
+    ffi_try(|| {
+        if pStr.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let name: &'static [u8] = match error {
+            CUresult::CUDA_SUCCESS => b"CUDA_SUCCESS\0",
+            CUresult::CUDA_ERROR_INVALID_VALUE => b"CUDA_ERROR_INVALID_VALUE\0",
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY => b"CUDA_ERROR_OUT_OF_MEMORY\0",
+            CUresult::CUDA_ERROR_NOT_INITIALIZED => b"CUDA_ERROR_NOT_INITIALIZED\0",
+            CUresult::CUDA_ERROR_INVALID_IMAGE => b"CUDA_ERROR_INVALID_IMAGE\0",
+            CUresult::CUDA_ERROR_INVALID_CONTEXT => b"CUDA_ERROR_INVALID_CONTEXT\0",
+            CUresult::CUDA_ERROR_INVALID_HANDLE => b"CUDA_ERROR_INVALID_HANDLE\0",
+            CUresult::CUDA_ERROR_NOT_FOUND => b"CUDA_ERROR_NOT_FOUND\0",
+            CUresult::CUDA_ERROR_NOT_READY => b"CUDA_ERROR_NOT_READY\0",
+            CUresult::CUDA_ERROR_LAUNCH_FAILED => b"CUDA_ERROR_LAUNCH_FAILED\0",
+            CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED => {
+                b"CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED\0"
+            }
+            CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED => {
+                b"CUDA_ERROR_STREAM_CAPTURE_INVALIDATED\0"
+            }
+            CUresult::CUDA_ERROR_UNKNOWN => b"CUDA_ERROR_UNKNOWN\0",
+        };
+        unsafe {
+            *pStr = name.as_ptr() as *const c_char;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGetErrorString(error: CUresult, pStr: *mut *const c_char) -> CUresult {
+    ffi_try(|| {
+        if pStr.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let desc: &'static [u8] = match error {
+            CUresult::CUDA_SUCCESS => b"no error\0",
+            CUresult::CUDA_ERROR_INVALID_VALUE => b"invalid argument\0",
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY => b"out of memory\0",
+            CUresult::CUDA_ERROR_NOT_INITIALIZED => b"initialization error\0",
+            CUresult::CUDA_ERROR_INVALID_IMAGE => b"device kernel image is invalid\0",
+            CUresult::CUDA_ERROR_INVALID_CONTEXT => b"invalid device context\0",
+            CUresult::CUDA_ERROR_INVALID_HANDLE => b"invalid resource handle\0",
+            CUresult::CUDA_ERROR_NOT_FOUND => b"named symbol not found\0",
+            CUresult::CUDA_ERROR_NOT_READY => b"device not ready\0",
+            CUresult::CUDA_ERROR_LAUNCH_FAILED => b"unspecified launch failure\0",
+            CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED => {
+                b"operation not permitted when stream is capturing\0"
+            }
+            CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED => {
+                b"operation failed due to a previous error during capture\0"
+            }
+            CUresult::CUDA_ERROR_UNKNOWN => b"unknown error\0",
+        };
+        unsafe {
+            *pStr = desc.as_ptr() as *const c_char;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetProperties(prop: *mut CUdevprop, dev: CUdevice) -> CUresult {
+    ffi_try(|| {
+        if prop.is_null() || dev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let info = get_device_info(dev as usize)?;
+        let (core_khz, _, _, _) = isa_hw_metrics(info.isa);
+        let out = CUdevprop {
+            maxThreadsPerBlock: 1024,
+            maxThreadsDim: [1024, 1024, 64],
+            maxGridSize: [2_147_483_647, 65_535, 65_535],
+            sharedMemPerBlock: info.features.lds_bytes_per_cu as c_int,
+            totalConstantMemory: 65_536,
+            SIMDWidth: info.isa.native_wave_size() as c_int,
+            memPitch: 2_147_483_647,
+            regsPerBlock: 65_536,
+            clockRate: core_khz,
+            textureAlign: 512,
+        };
+        unsafe {
+            *prop = out;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetPCIBusId(
+    pciBusId: *mut c_char,
+    len: c_int,
+    dev: CUdevice,
+) -> CUresult {
+    ffi_try(|| {
+        if pciBusId.is_null() || len <= 0 || dev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rt = get_runtime()?;
+        if (dev as usize) >= rt.devices().len() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let formatted = format_pci_bus_id(dev as usize);
+        let bytes = formatted.as_bytes();
+        if (len as usize) <= bytes.len() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), pciBusId as *mut u8, bytes.len());
+            *pciBusId.add(bytes.len()) = 0;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetByPCIBusId(dev: *mut CUdevice, pciBusId: *const c_char) -> CUresult {
+    ffi_try(|| {
+        if dev.is_null() || pciBusId.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rt = get_runtime()?;
+        let s = unsafe {
+            CStr::from_ptr(pciBusId)
+                .to_str()
+                .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?
+        };
+        let ord = parse_pci_bus_id_ordinal(s, rt.devices().len())
+            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        unsafe {
+            *dev = ord as CUdevice;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetUuid(uuid: *mut CUuuid, dev: CUdevice) -> CUresult {
+    ffi_try(|| {
+        if uuid.is_null() || dev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let info = get_device_info(dev as usize)?;
+        let mut out = CUuuid::default();
+        let isa_str = info.isa.to_string();
+        for (i, &b) in isa_str.as_bytes().iter().take(12).enumerate() {
+            out.bytes[i] = b as c_char;
+        }
+        out.bytes[15] = (dev as u8) as c_char;
+        unsafe {
+            *uuid = out;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetUuid_v2(uuid: *mut CUuuid, dev: CUdevice) -> CUresult {
+    cuDeviceGetUuid(uuid, dev)
 }
 
 #[no_mangle]
@@ -739,6 +1074,108 @@ pub extern "C" fn cuCtxGetCurrent(pctx: *mut CUcontext) -> CUresult {
         }
         unsafe {
             *pctx = current_ctx_id().unwrap_or(0) as CUcontext;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetDevice(device: *mut CUdevice) -> CUresult {
+    ffi_try(|| {
+        if device.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        unsafe {
+            *device = ctx.device_index() as CUdevice;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetApiVersion(ctx: CUcontext, version: *mut c_uint) -> CUresult {
+    ffi_try(|| {
+        if version.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if ctx.is_null() {
+            let _ = current_context()?;
+        } else {
+            let g = global().lock().expect("global lock");
+            if !g.contexts.contains_key(&(ctx as usize)) {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
+        }
+        unsafe {
+            *version = CUDA_CONTEXT_API_VERSION;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetStreamPriorityRange(
+    leastPriority: *mut c_int,
+    greatestPriority: *mut c_int,
+) -> CUresult {
+    ffi_try(|| {
+        let _ = current_context()?;
+        if !leastPriority.is_null() {
+            unsafe {
+                *leastPriority = 0;
+            }
+        }
+        if !greatestPriority.is_null() {
+            unsafe {
+                *greatestPriority = -1;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxSetLimit(limit: c_int, value: usize) -> CUresult {
+    ffi_try(|| {
+        let (_, ctx) = current_context()?;
+        set_device_limit_for(ctx.device_index(), limit, value)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetLimit(pvalue: *mut usize, limit: c_int) -> CUresult {
+    ffi_try(|| {
+        if pvalue.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        let val = get_device_limit_for(ctx.device_index(), limit)?;
+        unsafe {
+            *pvalue = val;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxSetCacheConfig(config: c_int) -> CUresult {
+    ffi_try(|| {
+        let (_, ctx) = current_context()?;
+        set_device_cache_config_for(ctx.device_index(), config)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetCacheConfig(pconfig: *mut c_int) -> CUresult {
+    ffi_try(|| {
+        if pconfig.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        let cfg = get_device_cache_config_for(ctx.device_index());
+        unsafe {
+            *pconfig = cfg;
         }
         Ok(())
     })
@@ -971,7 +1408,7 @@ pub extern "C" fn cuMemAllocAsync(
             };
             match cap_opt {
                 Some(cap) if !cap.invalidated => {
-                    cap.captured_allocs.push(ptr);
+                    cap.captured_allocs.push((ptr, bytesize));
                 }
                 Some(_) => {
                     drop(g);
@@ -2058,10 +2495,10 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
             let ctx = g.contexts.get(&ctx_id).cloned();
             (ctx_id, ctx, cap)
         };
-        let _ = (cap.mode, &cap.deferred_frees);
+        let _ = cap.mode;
         if cap.invalidated {
             if let Some(c) = ctx {
-                for ptr in cap.captured_allocs.drain(..) {
+                for (ptr, _) in cap.captured_allocs.drain(..) {
                     let _ = c.free(ptr);
                 }
             }
@@ -2071,8 +2508,29 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
             return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
         }
         if !cap.captured_allocs.is_empty() {
-            if let Some(c) = &ctx {
-                c.attach_captured_allocs(&mut cap.graph, std::mem::take(&mut cap.captured_allocs));
+            let mut persistent_ptrs = Vec::new();
+            for (ptr, size) in cap.captured_allocs.drain(..) {
+                if cap.deferred_frees.contains(&ptr) {
+                    if let Err(e) = cap.graph.add_transient_alloc(ptr, size) {
+                        if let Some(c) = &ctx {
+                            let _ = c.free(ptr);
+                            for p in persistent_ptrs {
+                                let _ = c.free(p);
+                            }
+                        }
+                        return Err(map_runtime_err(e));
+                    }
+                    if let Some(c) = &ctx {
+                        let _ = c.free(ptr);
+                    }
+                } else {
+                    persistent_ptrs.push(ptr);
+                }
+            }
+            if !persistent_ptrs.is_empty() {
+                if let Some(c) = &ctx {
+                    c.attach_captured_allocs(&mut cap.graph, persistent_ptrs);
+                }
             }
         }
         let mut g = global().lock().expect("global lock");
@@ -2149,7 +2607,7 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
         };
         if let Some(c) = ctx {
             if let Some(mut cap) = stored.capture.take() {
-                for ptr in cap.captured_allocs.drain(..) {
+                for (ptr, _) in cap.captured_allocs.drain(..) {
                     let _ = c.free(ptr);
                 }
             }
@@ -2766,15 +3224,281 @@ pub extern "C" fn cuGraphExecUpdate_v2(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn cuStreamQuery(hStream: CUstream) -> CUresult {
+    ffi_try(|| {
+        if hStream.is_null() {
+            let (ctx_id, _) = current_context()?;
+            let mut g = global().lock().expect("global lock");
+            if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
+                cap.invalidated = true;
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            }
+            return Ok(());
+        }
+        let mut g = global().lock().expect("global lock");
+        let st = g
+            .streams
+            .get_mut(&(hStream as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        if let Some(cap) = st.capture.as_mut() {
+            cap.invalidated = true;
+            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuFuncGetAttribute(
+    pi: *mut c_int,
+    attrib: c_int,
+    hfunc: CUfunction,
+) -> CUresult {
+    ffi_try(|| {
+        if pi.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if hfunc.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let (meta, lds_limit) = {
+            let g = global().lock().expect("global lock");
+            let sf = g
+                .functions
+                .get(&(hfunc as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let lds = g
+                .contexts
+                .get(&sf.ctx_id)
+                .map_or(65_536, |c| c.device_info().features.lds_bytes_per_cu as c_int);
+            (sf.func.metadata.clone(), lds)
+        };
+        let val = match attrib {
+            CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => meta.max_flat_workgroup_size as c_int,
+            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => meta.group_segment_fixed_size as c_int,
+            CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
+            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => meta.private_segment_fixed_size as c_int,
+            CU_FUNC_ATTRIBUTE_NUM_REGS => 32,
+            CU_FUNC_ATTRIBUTE_PTX_VERSION => 80,
+            CU_FUNC_ATTRIBUTE_BINARY_VERSION => 80,
+            CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
+                lds_limit.saturating_sub(meta.group_segment_fixed_size as c_int)
+            }
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => -1,
+            _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+        };
+        unsafe {
+            *pi = val;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuFuncSetAttribute(
+    hfunc: CUfunction,
+    attrib: c_int,
+    value: c_int,
+) -> CUresult {
+    ffi_try(|| {
+        if hfunc.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let lds_limit = {
+            let g = global().lock().expect("global lock");
+            let sf = g
+                .functions
+                .get(&(hfunc as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            g.contexts
+                .get(&sf.ctx_id)
+                .map_or(65_536usize, |c| c.device_info().features.lds_bytes_per_cu as usize)
+        };
+        match attrib {
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
+                if value < 0 || (value as usize) > lds_limit {
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+            }
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => {
+                if !(-1..=100).contains(&value) {
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+            }
+            10..=15 => {
+                if value < 0 {
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+            }
+            _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+        }
+        Ok(())
+    })
+}
+
+fn driver_occupancy_context_and_static_smem(
+    func: CUfunction,
+) -> Result<(Arc<Context>, usize), CUresult> {
+    if !func.is_null() {
+        let g = global().lock().expect("global lock");
+        if let Some(sf) = g.functions.get(&(func as usize)) {
+            let ctx = g
+                .contexts
+                .get(&sf.ctx_id)
+                .cloned()
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            return Ok((ctx, sf.func.metadata.group_segment_fixed_size as usize));
+        }
+        return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+    }
+    let (_, ctx) = current_context()?;
+    Ok((ctx, 0))
+}
+
+#[no_mangle]
+pub extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    numBlocks: *mut c_int,
+    func: CUfunction,
+    blockSize: c_int,
+    dynamicSMemSize: usize,
+    flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if numBlocks.is_null()
+            || blockSize <= 0
+            || blockSize > 1024
+            || (flags & !CU_OCCUPANCY_DISABLE_CACHING_OVERRIDE) != 0
+        {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (ctx, static_smem) = driver_occupancy_context_and_static_smem(func)?;
+        let lds_per_cu = ctx.device_info().features.lds_bytes_per_cu as usize;
+        let total_smem = static_smem.saturating_add(dynamicSMemSize);
+        if total_smem > lds_per_cu {
+            unsafe {
+                *numBlocks = 0;
+            }
+            return Ok(());
+        }
+        let by_threads = (2048usize / (blockSize as usize)).max(1);
+        let by_lds = if total_smem > 0 {
+            lds_per_cu / total_smem
+        } else {
+            32
+        };
+        let active = by_threads.min(by_lds).min(32) as c_int;
+        unsafe {
+            *numBlocks = active;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
+    numBlocks: *mut c_int,
+    func: CUfunction,
+    blockSize: c_int,
+    dynamicSMemSize: usize,
+) -> CUresult {
+    cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        numBlocks,
+        func,
+        blockSize,
+        dynamicSMemSize,
+        0,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn cuOccupancyMaxPotentialBlockSizeWithFlags(
+    minGridSize: *mut c_int,
+    blockSize: *mut c_int,
+    func: CUfunction,
+    blockSizeToDynamicSMemSize: CUoccupancyB2DSize,
+    dynamicSMemSize: usize,
+    blockSizeLimit: c_int,
+    flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if minGridSize.is_null()
+            || blockSize.is_null()
+            || (flags & !CU_OCCUPANCY_DISABLE_CACHING_OVERRIDE) != 0
+        {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (ctx, static_smem) = driver_occupancy_context_and_static_smem(func)?;
+        let info = ctx.device_info();
+        let wave = info.isa.native_wave_size() as c_int;
+        let cap = if blockSizeLimit > 0 {
+            blockSizeLimit.min(1024)
+        } else {
+            1024
+        };
+        let chosen_block = if cap >= 256 {
+            256
+        } else {
+            (cap / wave).max(1) * wave
+        };
+        let cb_smem = blockSizeToDynamicSMemSize.map_or(0usize, |cb| cb(chosen_block));
+        let total_smem = static_smem
+            .saturating_add(dynamicSMemSize)
+            .saturating_add(cb_smem);
+        let lds_per_cu = info.features.lds_bytes_per_cu as usize;
+        let by_threads = (2048usize / (chosen_block as usize)).max(1);
+        let by_lds = if total_smem > 0 {
+            lds_per_cu / total_smem
+        } else {
+            32
+        };
+        let blocks_per_cu = by_threads.min(by_lds).clamp(1, 32);
+        let grid = (info.features.compute_units as usize).saturating_mul(blocks_per_cu) as c_int;
+        unsafe {
+            *blockSize = chosen_block;
+            *minGridSize = grid;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuOccupancyMaxPotentialBlockSize(
+    minGridSize: *mut c_int,
+    blockSize: *mut c_int,
+    func: CUfunction,
+    blockSizeToDynamicSMemSize: CUoccupancyB2DSize,
+    dynamicSMemSize: usize,
+    blockSizeLimit: c_int,
+) -> CUresult {
+    cuOccupancyMaxPotentialBlockSizeWithFlags(
+        minGridSize,
+        blockSize,
+        func,
+        blockSizeToDynamicSMemSize,
+        dynamicSMemSize,
+        blockSizeLimit,
+        0,
+    )
+}
+
 fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
     let ptr: *const c_void = match symbol {
         "cuInit" => cuInit as *const c_void,
         "cuDriverGetVersion" => cuDriverGetVersion as *const c_void,
+        "cuGetErrorName" => cuGetErrorName as *const c_void,
+        "cuGetErrorString" => cuGetErrorString as *const c_void,
         "cuDeviceGetCount" => cuDeviceGetCount as *const c_void,
         "cuDeviceGet" => cuDeviceGet as *const c_void,
         "cuDeviceGetName" => cuDeviceGetName as *const c_void,
         "cuDeviceTotalMem" | "cuDeviceTotalMem_v2" => cuDeviceTotalMem_v2 as *const c_void,
         "cuDeviceGetAttribute" => cuDeviceGetAttribute as *const c_void,
+        "cuDeviceGetProperties" => cuDeviceGetProperties as *const c_void,
+        "cuDeviceGetPCIBusId" => cuDeviceGetPCIBusId as *const c_void,
+        "cuDeviceGetByPCIBusId" => cuDeviceGetByPCIBusId as *const c_void,
+        "cuDeviceGetUuid" => cuDeviceGetUuid as *const c_void,
+        "cuDeviceGetUuid_v2" => cuDeviceGetUuid_v2 as *const c_void,
         "cuDevicePrimaryCtxRetain" => cuDevicePrimaryCtxRetain as *const c_void,
         "cuDevicePrimaryCtxRelease" | "cuDevicePrimaryCtxRelease_v2" => {
             cuDevicePrimaryCtxRelease_v2 as *const c_void
@@ -2785,6 +3509,13 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuCtxPopCurrent" | "cuCtxPopCurrent_v2" => cuCtxPopCurrent_v2 as *const c_void,
         "cuCtxSetCurrent" => cuCtxSetCurrent as *const c_void,
         "cuCtxGetCurrent" => cuCtxGetCurrent as *const c_void,
+        "cuCtxGetDevice" => cuCtxGetDevice as *const c_void,
+        "cuCtxGetApiVersion" => cuCtxGetApiVersion as *const c_void,
+        "cuCtxGetStreamPriorityRange" => cuCtxGetStreamPriorityRange as *const c_void,
+        "cuCtxSetLimit" => cuCtxSetLimit as *const c_void,
+        "cuCtxGetLimit" => cuCtxGetLimit as *const c_void,
+        "cuCtxSetCacheConfig" => cuCtxSetCacheConfig as *const c_void,
+        "cuCtxGetCacheConfig" => cuCtxGetCacheConfig as *const c_void,
         "cuCtxSynchronize" => cuCtxSynchronize as *const c_void,
         "cuMemGetInfo" | "cuMemGetInfo_v2" => cuMemGetInfo_v2 as *const c_void,
         "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const c_void,
@@ -2816,10 +3547,23 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuModuleLoadDataEx" => cuModuleLoadDataEx as *const c_void,
         "cuModuleUnload" => cuModuleUnload as *const c_void,
         "cuModuleGetFunction" => cuModuleGetFunction as *const c_void,
+        "cuFuncGetAttribute" => cuFuncGetAttribute as *const c_void,
+        "cuFuncSetAttribute" => cuFuncSetAttribute as *const c_void,
+        "cuOccupancyMaxActiveBlocksPerMultiprocessor" => {
+            cuOccupancyMaxActiveBlocksPerMultiprocessor as *const c_void
+        }
+        "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags" => {
+            cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags as *const c_void
+        }
+        "cuOccupancyMaxPotentialBlockSize" => cuOccupancyMaxPotentialBlockSize as *const c_void,
+        "cuOccupancyMaxPotentialBlockSizeWithFlags" => {
+            cuOccupancyMaxPotentialBlockSizeWithFlags as *const c_void
+        }
         "cuLaunchKernel" => cuLaunchKernel as *const c_void,
         "cuStreamCreate" => cuStreamCreate as *const c_void,
         "cuStreamCreateWithPriority" => cuStreamCreateWithPriority as *const c_void,
         "cuStreamDestroy" | "cuStreamDestroy_v2" => cuStreamDestroy_v2 as *const c_void,
+        "cuStreamQuery" => cuStreamQuery as *const c_void,
         "cuStreamSynchronize" => cuStreamSynchronize as *const c_void,
         "cuStreamWaitEvent" => cuStreamWaitEvent as *const c_void,
         "cuStreamBeginCapture" => cuStreamBeginCapture as *const c_void,
