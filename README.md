@@ -3,8 +3,8 @@
 A CUDA-compatible, AMD-native GPU computing stack built from scratch in pure Rust (`std`-only, zero external crate dependencies).
 
 AMDA bridges existing CUDA applications, `nvcc` fatbins, and cuBLAS/NVML workloads onto AMD RDNA (`gfx10xx`/`11xx`/`12xx`) and CDNA (`gfx9xx`) GPUs via a direct Linux `/dev/kfd` + HSA AQL runtime, an in-process Virtual AMD GPU (`MockBackend`), and a **tiered JIT + cross-kernel fusion compiler pipeline**:
-- **Tier 0 (Zero-LLVM Native Fast Path)**: Fixed-point divergence analysis (`Uniform` -> SGPR, `Divergent` -> VGPR), linear-scan register allocation, and direct AMDGPU binary ISA emission (`GFX9/10/11/12` + 64-byte `amdhsa_kernel_descriptor_t`) in sub-millisecond time.
-- **Tier 1 (Optimizing Promotion & Cross-Kernel Fusion Path)**: Automatic promotion of hot/fusible kernels and cross-kernel producer-consumer pipelines into SSA AMDGPU LLVM IR (`amdgcn-amd-amdhsa`) with optional external `llc`/`ld.lld` upgrade and tier-isolated SHA-256 caching.
+- **Tier 0 (Zero-LLVM Native Fast Path)**: Fixed-point divergence analysis (`Uniform` -> SGPR, `Divergent` -> VGPR), linear-scan register allocation, and direct AMDGPU binary ISA emission (`GFX9/10/11/12` + 64-byte `amdhsa_kernel_descriptor_t`) in `~54–134 µs` cold (`251x–468x` faster than LLVM `opt+llc+ld.lld` on CDNA3).
+- **Tier 1 (Optimizing Promotion & Cross-Kernel Fusion Path)**: Automatic promotion of hot/fusible kernels and cross-kernel producer-consumer pipelines into SSA AMDGPU LLVM IR (`amdgcn-amd-amdhsa`) with optional external `opt`/`llc`/`ld.lld` upgrade, `4.77 µs` pre-baked AQL graph dispatch, and `1.97x` fused elementwise speedup verified on live **AMD Instinct MI325X (`gfx942`, 256 GiB HBM3E)** silicon via `/dev/kfd` (zero `/opt/rocm` userspace libraries).
 
 ## Documentation
 

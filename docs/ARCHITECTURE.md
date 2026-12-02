@@ -71,9 +71,9 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 amda-cublas (standalone C ABI; resolves host CUDA via dlsym / CudaDispatchTable)
      ▲
      │
-amda-cli ──► amda-cuda ──┐
-                         ▼
-amda-nvml ─────────► amda-runtime ──► amda-hal ──► amda-compiler ──► amda-elf
+amda-cli ──► amda-cuda ──► amda-runtime ──► amda-hal ──► amda-compiler ──► amda-elf
+                                                ▲                            ▲
+                                                └────── amda-nvml ───────────┘
 ```
 
 - **`amda-elf`**: ELF64 `EM_AMDGPU` HSACO reader/writer, 64-byte `AmdhsaKernelDescriptor` (`.rodata`), MsgPack `.note` codec.
@@ -82,7 +82,7 @@ amda-nvml ─────────► amda-runtime ──► amda-hal ──�
 - **`amda-runtime`**: Caching slab allocator, VMM reservation & mapping registry, async memory pools, streams, stream capture & graph exec updates, symbol globals, live Tier 0 -> Tier 1 code-object hot-swap, auto-fusing `ExecutionGraph`, differential oracle, `AMDA_TRACE=1`.
 - **`amda-cuda`**: `libamda_cuda` Driver + Runtime + `nvcc` fatbin/variable registration C ABI (CUDA 12 `1032`-byte LP64 `cudaDeviceProp`, stream capture, VMM `cuMemAddressReserve`/`cuMemMap`, `cudaMallocAsync`/`cudaFreeAsync`, `cudaMemcpy2D`, symbol globals).
 - **`amda-cublas`**: `libamda_cublas` / `libcublasLt` BLAS C ABI (`cublasSgemm`, `cublasHgemm`, `cublasGemmEx`, strided & pointer-array batched GEMMs, and `cublasLtMatmul` descriptors/layouts/heuristics) with zero internal Rust crate dependencies — binding to host CUDA solely via `dlsym` or `register_cuda_dispatch`.
-- **`amda-nvml`**: `libamda_nvml` NVML telemetry C ABI matching KFD `drm_render_minor` topology (with numeric AMD `0x1002` DRM `card<N>` fallback) and real sysfs `PCI_SLOT_NAME` BDF resolution.
+- **`amda-nvml`**: `libamda_nvml` NVML telemetry C ABI using pure sysfs KFD `drm_render_minor` topology (`discover_kfd_topology_devices`, never acquiring a `/dev/kfd` DRM VM) and real `PCI_SLOT_NAME` BDF resolution.
 - **`amda-cli`**: CLI tool (`info`, `compile`, `demo`, `diff`, `bench`).
 
 ---
@@ -90,6 +90,6 @@ amda-nvml ─────────► amda-runtime ──► amda-hal ──�
 ## 4. Milestone Status & Roadmap
 
 - **M0 — Foundation & Stage 0 Toolchain Validation (Complete)**: Pure-Rust 8-crate stack, HSACO ELF64/MsgPack codec, LZ4 fatbin codec, Tier 0 native AMDGPU ISA + verifier, Tier 1 SSA LLVM IR + Stage 0 `opt`/`llc`/`ld.lld` verification, cross-kernel IR fusion (`fusion.rs`) + auto-fusing `ExecutionGraph`, `amda diff` & `amda bench`, and C99 Mini-LLM MVP (`examples/c_llama_mvp.c`).
-- **M1 Pre-Flight Hardening (Complete; Ready for Live MI300X Silicon Run)**: Multi-XCC queue/CWSR sizing, `mem_banks` VRAM discovery, multi-GPU coherent signal mapping, interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` (48B `KfdEventData` + 32 KiB event page), hardware `HsaSignalStruct` timestamps, and KFD-aligned NVML `drm_render_minor` + real PCI BDF telemetry.
+- **M1 — Stage 1 Physical Silicon Bringup (Complete on Live MI325X `gfx942`)**: Exact multi-XCC CWSR/debugger/control-stack sizing (`compute_kfd_queue_sizes_from_props`), `nodes/<N>/gpu_id` + `mem_banks` 256 GiB HBM3E discovery, `KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE` AQL rings for CDNA3 `CPF`/`UTCL2` packet fetch, process-singleton `SharedKfdBackend`, interrupt-driven `AMDKFD_IOC_WAIT_EVENTS`, sysfs-decoupled NVML, and full Stage 1 + 26/26 live `/dev/kfd` integration verification (`4.77 µs` pre-baked AQL graph launch, `1.97x` fused elementwise GPU speedup, zero `amdgpu` page faults).
 - **M2 Sprint A — CUDA 12 C ABI & `cublasLt` Surface (Complete)**: Exact `1032`-byte LP64 `cudaDeviceProp`, stream capture (`cudaStreamBeginCapture`/`EndCapture`, `cudaGraphExecUpdate`), async memory pools (`cudaMallocAsync`/`cudaFreeAsync`), `cudaMemcpy2D`, module symbol globals (`__cudaRegisterVar`, `cudaMemcpyToSymbol`/`FromSymbol`), Driver VMM (`cuMemAddressReserve`/`cuMemMap`), pointer-array batched GEMMs, and `cublasLt` (`cublasLtMatmul` + heuristics).
-- **Next (M1 Silicon Gate, M2 Sprint B, & M3–M5)**: Live MI300X (`gfx942`) Stage 1 bringup (`mi300x_stage1.sh`), hardware SDMA queues (`KFD_IOC_QUEUE_TYPE_SDMA`) + static activation aliasing + Zlib/Zstd fatbin decompression for unmodified `llama.cpp`, MFMA/WMMA/FP8 Tile IR lowering, multi-SKU RDNA/Strix Halo packaging, and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling. See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.
+- **Next (M2 Sprint B & M3–M5)**: Hardware SDMA queues (`KFD_IOC_QUEUE_TYPE_SDMA`) + static graph activation aliasing + Zlib/Zstd fatbin decompression + `sm_61` PTX completeness for unmodified `llama.cpp` GGUF inference on AMD Cloud, followed by MFMA/WMMA/FP8 Tile IR lowering, multi-SKU RDNA/Strix Halo packaging, and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling. See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.

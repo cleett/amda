@@ -2,7 +2,7 @@
 
 Because AMDA supports two distinct AMD GPU families in [elf64.rs](../crates/amda-elf/src/elf64.rs)—**RDNA3/4 (Wave32 + WMMA)** and **CDNA (Wave64 + MFMA)**—and consumer RX 7900 cloud listings fluctuate, our standardized physical bringup path is:
 
-> **Use a single-GPU AMD Instinct MI300X (`gfx942`, 192 GB HBM3) Droplet on AMD Developer Cloud (`~$1.99–$2.59 / GPU-hr`) for all Stage 1 physical hardware verification, keeping macOS + LLVM 22 (`Stage 0`) and `MockBackend` free for fast daily iteration.**
+> **Use a single-GPU AMD Instinct MI300X (192 GB HBM3) or MI325X (256 GB HBM3E) Droplet (`gfx942`) on AMD Developer Cloud (`~$1.99–$3.80 / GPU-hr`) for all Stage 1+ physical hardware verification, keeping macOS + LLVM (`Stage 0`) and `MockBackend` free for fast daily iteration.**
 
 *(Note: macOS hosts lack `/dev/kfd` and use AMDA's in-process `MockBackend` plus Stage 0 real-LLVM `llc`/`ld.lld`/`llvm-objdump` HSACO verification. Stage 1 physical execution runs on Linux with `/dev/kfd` + `/dev/dri/renderD*`.)*
 
@@ -21,9 +21,9 @@ Because AMDA supports two distinct AMD GPU families in [elf64.rs](../crates/amda
 
 ---
 
-## 2. Primary Physical Test Target: MI300X Droplet (`gfx942`) on AMD Developer Cloud
+## 2. Primary Physical Test Target: MI300X / MI325X Droplet (`gfx942`) on AMD Developer Cloud
 
-For all physical hardware tests, provision a **single-GPU MI300X Droplet** (192 GB HBM3, `gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs) on **AMD Developer Cloud** (`~$1.99–$2.59 / GPU-hr`). Once SSHed into the Droplet:
+For all physical hardware tests, provision a **single-GPU MI300X (`gpu-mi300x1-192gb`, 192 GB HBM3) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet** (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs) on **AMD Developer Cloud**. Stage 1 bringup + all 26 live `/dev/kfd` integration tests are verified on `gpu-mi325x1-256gb` (`Linux 6.8 + amdgpu-dkms 7.1.3`, see [BENCHMARKS.md](BENCHMARKS.md)). Once SSHed into the Droplet:
 
 ```bash
 # Ensure your user can access /dev/kfd and /dev/dri/renderD* (re-login if updated)
