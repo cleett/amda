@@ -385,7 +385,8 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
                  store float %wf{t}, ptr addrspace(1) %pf{t}, align 4\n  br label %nx{t}\n\
                  sh{t}:\n  %ph{t} = getelementptr inbounds {st}, ptr addrspace(1) %C, i64 %ci{t}\n  \
                  %oh{t} = load {st}, ptr addrspace(1) %ph{t}, align 2\n",
-                roff = tm,
+                // D[i = 4 * (lane / 16) + e][j = lane % 16]: element `e` selects the row.
+                roff = tm + e,
             );
             match prec {
                 TilePrec::F16 => {
