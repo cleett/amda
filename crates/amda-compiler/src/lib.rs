@@ -602,7 +602,7 @@ impl Compiler {
         let key = ArtifactCache::compute_key(
             target,
             CompileTier::Tier1Optimizing,
-            b"; AMDA_TILE_GEMM_MODULE v2",
+            b"; AMDA_TILE_GEMM_MODULE v3",
         );
         let empty_ir = || IrModule {
             target,

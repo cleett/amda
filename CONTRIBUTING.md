@@ -25,3 +25,20 @@ RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-linux-gnu
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## Hardware Test Reports
+
+If your PR touches the compiler, HAL, runtime, or any crate that affects GPU execution, please attach a hardware report generated on real AMD silicon (or `MockBackend` if physical hardware isn't available):
+
+```bash
+./scripts/hardware_report.sh [--iters 50] [--target gfxXXXX]
+```
+
+The script auto-detects your GPU from `/dev/kfd`, runs `cargo test --workspace` and `amda bench`, then writes a Markdown report to `docs/hardware_reports/<gpu>-<date>-<sha>.md`. Add it to your PR commit:
+
+```bash
+git add docs/hardware_reports/gfx1100-20260101-abc1234.md
+git commit -m "hardware: add gfx1100 test report"
+```
+
+Reports from GPUs not yet covered in `docs/hardware_reports/` are especially welcome. See [docs/hardware_reports/README.md](docs/hardware_reports/README.md) for the priority GPU list and [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) for hardware recommendations and cloud rental options (~$2/hr AMD Instinct MI300X on AMD Developer Cloud).

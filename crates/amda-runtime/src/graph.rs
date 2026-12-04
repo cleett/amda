@@ -593,10 +593,14 @@ impl ExecutionGraph {
         )
     }
 
-    fn pointer_used_outside_pair(
+    /// Returns `true` if `ptr` (written by node `idx_a`, read by `idx_b`) is referenced by any node
+    /// outside the contiguous fusion chain `chain_first..=idx_b`. Nodes inside the chain are
+    /// covered by the fused kernel's own aliasing checks.
+    fn pointer_used_outside_chain(
         &self,
         memory: &MemoryPool,
         ptr: u64,
+        chain_first: usize,
         idx_a: usize,
         idx_b: usize,
     ) -> bool {
@@ -626,7 +630,7 @@ impl ExecutionGraph {
         };
 
         for (idx, node) in self.nodes.iter().enumerate() {
-            if idx == idx_a || idx == idx_b {
+            if (chain_first..=idx_b).contains(&idx) {
                 continue;
             }
             match node {
@@ -703,18 +707,20 @@ impl ExecutionGraph {
         false
     }
 
+    /// Plans fusing the running chain kernel (`cur_ir` / `cur_ka`, whose last original node is
+    /// `idx_a`, starting at `chain_first`) with consumer node `idx_b`, without compiling.
     #[allow(clippy::too_many_arguments)]
-    fn try_fuse_pair_staged(
+    fn plan_chain_link(
         &self,
+        memory: &MemoryPool,
+        chain_first: usize,
         idx_a: usize,
         idx_b: usize,
-        backend: &dyn DeviceBackend,
-        memory: &MemoryPool,
-        compiler: &Compiler,
-        isa: IsaTarget,
-        device: usize,
-        fused_code_objects: &mut Vec<CodeObjectId>,
-    ) -> Result<Option<StagedStep>, RuntimeError> {
+        cur_ir: &IrKernel,
+        cur_ka: &[u8],
+        cur_grid: [u32; 3],
+        cur_block: [u32; 3],
+    ) -> Option<(IrKernel, Vec<u8>)> {
         if !self.edges.is_empty()
             && (!self.edges.contains(&(idx_a, idx_b))
                 || self
@@ -726,53 +732,85 @@ impl ExecutionGraph {
                     .iter()
                     .any(|&(src, dst)| src == idx_a && dst != idx_b))
         {
-            return Ok(None);
+            return None;
         }
+        let GraphNode::KernelLaunch {
+            ir_kernel: Some(cons_ir),
+            grid_dim: c_grid,
+            block_dim: c_block,
+            shared_mem: c_smem,
+            kernarg_bytes: cons_ka,
+            ..
+        } = &self.nodes[idx_b]
+        else {
+            return None;
+        };
+        if cur_grid != *c_grid || cur_block != *c_block || *c_smem != 0 {
+            return None;
+        }
+        let (prod_out, cons_in, shared_ptr) =
+            find_fusible_buffer_params(cur_ir, cons_ir, cur_ka, cons_ka)?;
+        if self.pointer_used_outside_chain(memory, shared_ptr, chain_first, idx_a, idx_b) {
+            return None;
+        }
+        let plan = fuse_elementwise_kernels(cur_ir, cons_ir, prod_out, cons_in).ok()?;
+        let fused_ka = pack_fused_kernargs(&plan, cur_ir, cons_ir, cur_ka, cons_ka).ok()?;
+        Some((plan.kernel, fused_ka))
+    }
 
-        let (
-            GraphNode::KernelLaunch {
-                ir_kernel: Some(prod_ir),
-                grid_dim: p_grid,
-                block_dim: p_block,
-                shared_mem: p_smem,
-                kernarg_bytes: prod_ka,
-                ..
-            },
-            GraphNode::KernelLaunch {
-                ir_kernel: Some(cons_ir),
-                grid_dim: c_grid,
-                block_dim: c_block,
-                shared_mem: c_smem,
-                kernarg_bytes: cons_ka,
-                ..
-            },
-        ) = (&self.nodes[idx_a], &self.nodes[idx_b])
+    /// Greedily fuses the longest chain of consecutive elementwise kernels starting at
+    /// `topo[pos]` (`A -> B -> C -> ...`, each link eliminating one intermediate HBM buffer) and
+    /// compiles the result once. Returns the staged step and the number of nodes consumed.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fuse_chain_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        backend: &dyn DeviceBackend,
+        memory: &MemoryPool,
+        compiler: &Compiler,
+        isa: IsaTarget,
+        device: usize,
+        fused_code_objects: &mut Vec<CodeObjectId>,
+    ) -> Result<Option<(StagedStep, usize)>, RuntimeError> {
+        const MAX_CHAIN: usize = 8;
+        let first = topo[pos];
+        let GraphNode::KernelLaunch {
+            ir_kernel: Some(first_ir),
+            grid_dim,
+            block_dim,
+            shared_mem,
+            kernarg_bytes,
+            ..
+        } = &self.nodes[first]
         else {
             return Ok(None);
         };
-
-        if p_grid != c_grid || p_block != c_block || *p_smem != 0 || *c_smem != 0 {
+        if *shared_mem != 0 {
             return Ok(None);
         }
-        let Some((prod_out, cons_in, shared_ptr)) =
-            find_fusible_buffer_params(prod_ir, cons_ir, prod_ka, cons_ka)
-        else {
-            return Ok(None);
-        };
-        if self.pointer_used_outside_pair(memory, shared_ptr, idx_a, idx_b) {
+        let mut cur_ir: IrKernel = (**first_ir).clone();
+        let mut cur_ka: Vec<u8> = kernarg_bytes.clone();
+        let mut len = 1usize;
+        while len < MAX_CHAIN && pos + len < topo.len() && topo[pos + len] == first + len {
+            let idx_a = first + len - 1;
+            let idx_b = first + len;
+            let Some((ir, ka)) = self.plan_chain_link(
+                memory, first, idx_a, idx_b, &cur_ir, &cur_ka, *grid_dim, *block_dim,
+            ) else {
+                break;
+            };
+            cur_ir = ir;
+            cur_ka = ka;
+            len += 1;
+        }
+        if len < 2 {
             return Ok(None);
         }
-
-        let Ok(plan) = fuse_elementwise_kernels(prod_ir, cons_ir, prod_out, cons_in) else {
-            return Ok(None);
-        };
-        let Ok(fused_ka) = pack_fused_kernargs(&plan, prod_ir, cons_ir, prod_ka, cons_ka) else {
-            return Ok(None);
-        };
 
         let fused_mod = IrModule {
             target: isa,
-            kernels: vec![plan.kernel],
+            kernels: vec![cur_ir],
         };
         let art = compiler.compile_ir_at_tier(&fused_mod, isa, CompileTier::Tier1Optimizing)?;
         let code_obj = backend.load_code_object(device, &art.hsaco)?;
@@ -786,14 +824,17 @@ impl ExecutionGraph {
         };
         fused_code_objects.push(code_obj);
 
-        Ok(Some(StagedStep::Kernel {
-            kernel_handle: fused_handle,
-            metadata: fused_meta,
-            grid_dim: *p_grid,
-            block_dim: *p_block,
-            shared_mem: 0,
-            kernarg_bytes: fused_ka,
-        }))
+        Ok(Some((
+            StagedStep::Kernel {
+                kernel_handle: fused_handle,
+                metadata: fused_meta,
+                grid_dim: *grid_dim,
+                block_dim: *block_dim,
+                shared_mem: 0,
+                kernarg_bytes: cur_ka,
+            },
+            len,
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -824,9 +865,9 @@ impl ExecutionGraph {
                 let idx = topo[pos];
                 if enable_fusion && pos + 1 < topo.len() && topo[pos + 1] == idx + 1 {
                     if let Some(comp) = compiler {
-                        if let Some(fused_staged) = self.try_fuse_pair_staged(
-                            idx,
-                            idx + 1,
+                        if let Some((fused_staged, consumed)) = self.try_fuse_chain_staged(
+                            &topo,
+                            pos,
                             &*backend,
                             &memory,
                             comp,
@@ -835,8 +876,8 @@ impl ExecutionGraph {
                             &mut fused_code_objects,
                         )? {
                             staged_steps.push(fused_staged);
-                            fused_pairs += 1;
-                            pos += 2;
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
                             continue;
                         }
                     }

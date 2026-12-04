@@ -798,6 +798,14 @@ pub fn analyze_kernel_fusion(kernels: &[&IrKernel]) -> Vec<FusionCandidate> {
 
 /// Lowers a parsed [`PtxModule`] into an AMDA [`IrModule`] legalized for `target`.
 pub fn lower_ptx_to_ir(module: &PtxModule, target: IsaTarget) -> Result<IrModule, CompileError> {
+    if crate::ptx::legalize_sm80::module_needs_sm80_legalization(module) {
+        let legal = crate::ptx::legalize_sm80::legalize_sm80(module)?;
+        return lower_ptx_to_ir_legal(&legal, target);
+    }
+    lower_ptx_to_ir_legal(module, target)
+}
+
+fn lower_ptx_to_ir_legal(module: &PtxModule, target: IsaTarget) -> Result<IrModule, CompileError> {
     let mut kernels = Vec::with_capacity(module.kernels.len());
     for ptx_k in &module.kernels {
         kernels.push(lower_kernel(module, ptx_k, target)?);
@@ -6066,6 +6074,12 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
         "declare <2 x half> @llvm.maxnum.v2f16(<2 x half>, <2 x half>) #1"
     );
     let _ = writeln!(out, "declare i64 @llvm.readcyclecounter() #3");
+    let _ = writeln!(out, "declare i32 @llvm.amdgcn.sdot4(i32, i32, i32, i1 immarg) #1");
+    let _ = writeln!(out, "declare i32 @llvm.amdgcn.udot4(i32, i32, i32, i1 immarg) #1");
+    let _ = writeln!(
+        out,
+        "declare i32 @llvm.amdgcn.sudot4(i1 immarg, i32, i1 immarg, i32, i32, i1 immarg) #1"
+    );
     let _ = writeln!(out);
 
     // Self-contained AMDA math & quantization bitcode helpers
@@ -7086,10 +7100,34 @@ impl<'a> LlvmEmitter<'a> {
                 let vb = self.eval_operand(b, IrType::U32);
                 let vc = self.eval_operand(c, IrType::I32);
                 let res = self.next_tmp();
-                let _ = writeln!(
-                    self.out,
-                    "  {res} = call i32 @__amda_dp4a(i32 {va}, i32 {vb}, i32 {vc}, i1 {a_signed}, i1 {b_signed})"
-                );
+                // Map `dp4a` onto the hardware 4x8-bit dot-product instructions (non-saturating,
+                // matching CUDA's modulo-2^32 accumulate); fall back to the scalar helper otherwise.
+                match dot4_lowering(self.target, *a_signed, *b_signed) {
+                    Dot4Lowering::Sdot4 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {res} = call i32 @llvm.amdgcn.sdot4(i32 {va}, i32 {vb}, i32 {vc}, i1 false)"
+                        );
+                    }
+                    Dot4Lowering::Udot4 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {res} = call i32 @llvm.amdgcn.udot4(i32 {va}, i32 {vb}, i32 {vc}, i1 false)"
+                        );
+                    }
+                    Dot4Lowering::Sudot4 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {res} = call i32 @llvm.amdgcn.sudot4(i1 {a_signed}, i32 {va}, i1 {b_signed}, i32 {vb}, i32 {vc}, i1 false)"
+                        );
+                    }
+                    Dot4Lowering::Emulate => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {res} = call i32 @__amda_dp4a(i32 {va}, i32 {vb}, i32 {vc}, i1 {a_signed}, i1 {b_signed})"
+                        );
+                    }
+                }
                 self.store_reg(*dst, &res, IrType::I32);
             }
             IrOp::Mad { dst, ty, a, b, c } => {
@@ -7949,6 +7987,40 @@ fn emit_llvm_math_helpers(out: &mut String) {
     let _ = writeln!(out, "  ret i32 {acc}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+}
+
+/// How `dp4a` is lowered for a given target and operand signedness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dot4Lowering {
+    /// `v_dot4(c)_i32_i8` via `llvm.amdgcn.sdot4` (both operands signed).
+    Sdot4,
+    /// `v_dot4_u32_u8` via `llvm.amdgcn.udot4` (both operands unsigned).
+    Udot4,
+    /// `v_dot4_i32_iu8` via `llvm.amdgcn.sudot4` (RDNA3/4, any signedness mix).
+    Sudot4,
+    /// Scalar shift/extend/multiply helper.
+    Emulate,
+}
+
+fn dot4_lowering(target: IsaTarget, a_signed: bool, b_signed: bool) -> Dot4Lowering {
+    if std::env::var("AMDA_DISABLE_HW_DOT4").as_deref() == Ok("1") {
+        return Dot4Lowering::Emulate;
+    }
+    match target {
+        IsaTarget::Gfx1100
+        | IsaTarget::Gfx1101
+        | IsaTarget::Gfx1102
+        | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1200
+        | IsaTarget::Gfx1201 => Dot4Lowering::Sudot4,
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx1030 => {
+            match (a_signed, b_signed) {
+                (true, true) => Dot4Lowering::Sdot4,
+                (false, false) => Dot4Lowering::Udot4,
+                _ => Dot4Lowering::Emulate,
+            }
+        }
+    }
 }
 
 fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {

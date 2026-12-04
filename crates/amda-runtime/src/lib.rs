@@ -214,6 +214,223 @@ mod tests {
         ctx.unload_module(module).unwrap();
     }
 
+    /// One-warp 16x8x16 Tensor-Core tile: `cp.async` staging, `ldmatrix` fragments (B either
+    /// column-major with plain `ldmatrix` or row-major with `.trans`), and `mma.sync`.
+    fn sm80_mma_tile_ptx(b_row_major: bool, bf16: bool) -> String {
+        let ty = if bf16 { "bf16" } else { "f16" };
+        let (b_addr, ldm_b) = if b_row_major {
+            // Row-major B (16 k x 8 n): matrix j covers k rows 8j..8j+7; lane supplies row (k) addr.
+            (
+                "shl.b32 %r30, %r10, 3;\n            add.u32 %r30, %r30, %r8;\n            shl.b32 %r30, %r30, 4;\n            add.u32 %r31, %r5, %r30;",
+                "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r24, %r25}, [%r31];",
+            )
+        } else {
+            // Column-major B: matrix j covers k 8j..8j+7 of column n = lane & 7.
+            (
+                "shl.b32 %r30, %r8, 5;\n            shl.b32 %r32, %r10, 4;\n            add.u32 %r30, %r30, %r32;\n            add.u32 %r31, %r5, %r30;",
+                "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r24, %r25}, [%r31];",
+            )
+        };
+        format!(
+            r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+        .visible .entry mma_tile(.param .u64 pa, .param .u64 pb, .param .u64 pd)
+        {{
+            .shared .align 16 .b8 sa[512];
+            .shared .align 16 .b8 sb[256];
+            .reg .pred %p<2>;
+            .reg .f32 %f<8>;
+            .reg .b32 %r<40>;
+            .reg .b64 %rd<12>;
+            ld.param.u64 %rd1, [pa];
+            ld.param.u64 %rd2, [pb];
+            ld.param.u64 %rd3, [pd];
+            cvta.to.global.u64 %rd1, %rd1;
+            cvta.to.global.u64 %rd2, %rd2;
+            cvta.to.global.u64 %rd3, %rd3;
+            mov.u32 %r1, %tid.x;
+            mul.wide.u32 %rd4, %r1, 16;
+            add.u64 %rd5, %rd1, %rd4;
+            mov.u32 %r2, sa;
+            shl.b32 %r3, %r1, 4;
+            add.u32 %r4, %r2, %r3;
+            cp.async.cg.shared.global [%r4], [%rd5], 16;
+            mul.wide.u32 %rd6, %r1, 8;
+            add.u64 %rd7, %rd2, %rd6;
+            mov.u32 %r5, sb;
+            shl.b32 %r6, %r1, 3;
+            add.u32 %r7, %r5, %r6;
+            cp.async.ca.shared.global [%r7], [%rd7], 8;
+            cp.async.commit_group;
+            cp.async.wait_all;
+            bar.sync 0;
+            and.b32 %r8, %r1, 7;
+            shr.u32 %r9, %r1, 3;
+            and.b32 %r10, %r9, 1;
+            shr.u32 %r11, %r9, 1;
+            and.b32 %r11, %r11, 1;
+            shl.b32 %r12, %r10, 3;
+            add.u32 %r12, %r12, %r8;
+            shl.b32 %r12, %r12, 5;
+            shl.b32 %r13, %r11, 4;
+            add.u32 %r12, %r12, %r13;
+            add.u32 %r14, %r2, %r12;
+            ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r20, %r21, %r22, %r23}}, [%r14];
+            {b_addr}
+            {ldm_b}
+            mov.f32 %f0, 0f3F800000;
+            mov.f32 %f1, 0f00000000;
+            mov.f32 %f2, 0f00000000;
+            mov.f32 %f3, 0fBF800000;
+            mma.sync.aligned.m16n8k16.row.col.f32.{ty}.{ty}.f32 {{%f4, %f5, %f6, %f7}}, {{%r20, %r21, %r22, %r23}}, {{%r24, %r25}}, {{%f0, %f1, %f2, %f3}};
+            shr.u32 %r15, %r1, 2;
+            and.b32 %r16, %r1, 3;
+            shl.b32 %r17, %r15, 3;
+            shl.b32 %r18, %r16, 1;
+            add.u32 %r17, %r17, %r18;
+            mul.wide.u32 %rd8, %r17, 4;
+            add.u64 %rd9, %rd3, %rd8;
+            st.global.f32 [%rd9], %f4;
+            st.global.f32 [%rd9+4], %f5;
+            st.global.f32 [%rd9+256], %f6;
+            st.global.f32 [%rd9+260], %f7;
+            ret;
+        }}
+        "#
+        )
+    }
+
+    #[test]
+    fn sm80_cp_async_ldmatrix_and_mma_sync_match_cpu_on_wave32_and_wave64() {
+        fn f16_bits(v: f32) -> u16 {
+            // Exact for the small multiples of 0.25 used below.
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            if v == 0.0 {
+                return sign;
+            }
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            sign | ((exp as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
+        }
+        let a: Vec<f32> = (0..256).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.25).collect(); // 16x16 row-major
+        let b: Vec<f32> = (0..128).map(|i| ((i * 5 % 9) as f32 - 4.0) * 0.5).collect(); // b[k][n] logical
+        for bf16 in [false, true] {
+            let enc = |v: f32| -> [u8; 2] {
+                if bf16 {
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                } else {
+                    f16_bits(v).to_le_bytes()
+                }
+            };
+            let a_bytes: Vec<u8> = a.iter().flat_map(|&v| enc(v)).collect();
+            for b_row_major in [false, true] {
+                let b_bytes: Vec<u8> = if b_row_major {
+                    (0..16).flat_map(|k| (0..8).map(move |n| (k, n))).flat_map(|(k, n)| enc(b[k * 8 + n])).collect()
+                } else {
+                    (0..8).flat_map(|n| (0..16).map(move |k| (k, n))).flat_map(|(k, n)| enc(b[k * 8 + n])).collect()
+                };
+                let mut want = vec![0.0f32; 128];
+                for r in 0..16 {
+                    for n in 0..8 {
+                        let mut acc = match (r, n % 2) {
+                            (0..=7, 0) => 1.0,
+                            (8..=15, 1) => -1.0,
+                            _ => 0.0,
+                        };
+                        for k in 0..16 {
+                            acc += a[r * 16 + k] * b[k * 8 + n];
+                        }
+                        want[r * 8 + n] = acc;
+                    }
+                }
+                let ptx = sm80_mma_tile_ptx(b_row_major, bf16);
+                // The legalized kernel must also pass Tier 1 LLVM emission (and real llc if present).
+                let compiler = amda_compiler::Compiler::with_cache_dir(None);
+                let art = compiler
+                    .compile_ptx_with_policy(&ptx, IsaTarget::Gfx942, amda_compiler::TierPolicy::ForceTier1)
+                    .expect("sm80 Tier 1 compile");
+                if let Some(llvm) = art.llvm_ir.as_deref() {
+                    amda_compiler::validate_llvm_ir(llvm).expect("sm80 LLVM IR validates");
+                }
+                for isa in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+                    let got = execute_ptx_f32_on_backend(
+                        Arc::new(MockBackend::with_isa(isa)),
+                        &ptx,
+                        "mma_tile",
+                        [1, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &[
+                            DiffKernelArg::InputBytes(&a_bytes),
+                            DiffKernelArg::InputBytes(&b_bytes),
+                            DiffKernelArg::OutputF32(128),
+                        ],
+                    )
+                    .expect("mma tile executes");
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            (g - w).abs() < 1e-3,
+                            "isa={isa} bf16={bf16} b_row_major={b_row_major} idx={i}: got {g} want {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sm80_cp_async_zero_fills_bytes_past_src_size() {
+        let ptx = r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+        .visible .entry zfill(.param .u64 pin, .param .u64 pout, .param .u32 sz)
+        {
+            .shared .align 16 .b8 s[16];
+            .reg .b32 %r<8>;
+            .reg .b64 %rd<8>;
+            ld.param.u64 %rd1, [pin];
+            ld.param.u64 %rd2, [pout];
+            ld.param.u32 %r1, [sz];
+            cvta.to.global.u64 %rd1, %rd1;
+            cvta.to.global.u64 %rd2, %rd2;
+            mov.u32 %r2, s;
+            cp.async.ca.shared.global [%r2], [%rd1], 16, %r1;
+            cp.async.wait_all;
+            bar.sync 0;
+            ld.shared.b32 %r3, [%r2];
+            ld.shared.b32 %r4, [%r2+4];
+            ld.shared.b32 %r5, [%r2+8];
+            ld.shared.b32 %r6, [%r2+12];
+            st.global.b32 [%rd2], %r3;
+            st.global.b32 [%rd2+4], %r4;
+            st.global.b32 [%rd2+8], %r5;
+            st.global.b32 [%rd2+12], %r6;
+            ret;
+        }
+        "#;
+        let input: Vec<u8> = (1..=16u8).collect();
+        let got = execute_ptx_f32_on_backend(
+            Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)),
+            ptx,
+            "zfill",
+            [1, 1, 1],
+            [1, 1, 1],
+            0,
+            &[
+                DiffKernelArg::InputBytes(&input),
+                DiffKernelArg::OutputF32(4),
+                DiffKernelArg::ScalarU32(6),
+            ],
+        )
+        .expect("zero-fill kernel executes");
+        let bytes: Vec<u8> = got.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        assert_eq!(&bytes[..6], &input[..6]);
+        assert!(bytes[6..].iter().all(|&b| b == 0), "bytes past src_size must be zero: {bytes:?}");
+    }
+
     #[test]
     fn hot_kernel_promotes_from_tier0_to_tier1() {
         let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx1100)));
@@ -449,6 +666,82 @@ mod tests {
             ret;
         }
     "#;
+
+    #[test]
+    fn graph_fuses_three_stage_elementwise_chain_into_one_dispatch_bit_exact() {
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+        let mod_relu = ctx.load_module(RELU_SCALE_PTX.as_bytes()).unwrap();
+        let fn_relu = mod_relu.get_function("relu_scale").unwrap();
+
+        let n = 300u32;
+        let bytes = (n as usize) * 4;
+        let bufs: Vec<u64> = (0..6).map(|_| ctx.alloc(bytes).unwrap()).collect();
+        let (d_a, d_b, d_t1, d_t2, d_out_u, d_out_f) =
+            (bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]);
+        let ha: Vec<u8> = (0..n).flat_map(|i| ((i as f32) - 150.0).to_le_bytes()).collect();
+        let hb: Vec<u8> = (0..n).flat_map(|i| (((i % 13) as f32) * 0.75 - 3.0).to_le_bytes()).collect();
+        ctx.copy_htod(d_a, &ha).unwrap();
+        ctx.copy_htod(d_b, &hb).unwrap();
+
+        let (s1, s2) = (1.5f32.to_le_bytes(), 0.25f32.to_le_bytes());
+        let n_b = n.to_le_bytes();
+        let build = |out: u64| {
+            let mut g = ExecutionGraph::new();
+            let ka0 = pack_kernargs(
+                &fn_vadd.metadata,
+                &[&d_a.to_le_bytes(), &d_b.to_le_bytes(), &d_t1.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            let ka1 = pack_kernargs(
+                &fn_relu.metadata,
+                &[&d_t1.to_le_bytes(), &d_t2.to_le_bytes(), &s1, &n_b],
+            )
+            .unwrap();
+            let ka2 = pack_kernargs(
+                &fn_relu.metadata,
+                &[&d_t2.to_le_bytes(), &out.to_le_bytes(), &s2, &n_b],
+            )
+            .unwrap();
+            let k0 = g.add_kernel_node(&fn_vadd, [3, 1, 1], [128, 1, 1], 0, ka0, &[]).unwrap();
+            let k1 = g.add_kernel_node(&fn_relu, [3, 1, 1], [128, 1, 1], 0, ka1, &[k0]).unwrap();
+            g.add_kernel_node(&fn_relu, [3, 1, 1], [128, 1, 1], 0, ka2, &[k1]).unwrap();
+            g
+        };
+
+        let exec_u = ctx.instantiate_graph_with_fusion(&build(d_out_u), false).unwrap();
+        assert_eq!(exec_u.step_count(), 3);
+        ctx.launch_graph(&exec_u, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let exec_f = ctx.instantiate_graph_with_fusion(&build(d_out_f), true).unwrap();
+        assert_eq!(exec_f.step_count(), 1, "A -> B -> C must collapse into one fused kernel");
+        assert_eq!(exec_f.fused_pairs(), 2);
+        let k_before = mock.stats().kernels_dispatched;
+        ctx.launch_graph(&exec_f, None).unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(mock.stats().kernels_dispatched - k_before, 1);
+
+        let mut raw_u = vec![0u8; bytes];
+        let mut raw_f = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut raw_u, d_out_u).unwrap();
+        ctx.copy_dtoh(&mut raw_f, d_out_f).unwrap();
+        assert_eq!(raw_u, raw_f);
+        // Spot-check the math: relu(relu(a + b) * 1.5) * 0.25.
+        for i in [0usize, 151, 299] {
+            let a = i as f32 - 150.0;
+            let b = ((i % 13) as f32) * 0.75 - 3.0;
+            let want = ((a + b).max(0.0) * 1.5).max(0.0) * 0.25;
+            let got = f32::from_le_bytes(raw_f[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(got, want);
+        }
+        for b in bufs {
+            ctx.free(b).unwrap();
+        }
+    }
 
     #[test]
     fn graph_auto_fusion_merges_pipeline_bit_exact() {

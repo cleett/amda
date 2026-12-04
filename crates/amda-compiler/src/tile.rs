@@ -17,9 +17,10 @@
 //! * B operand: lane `l` holds `B[k = 4 * (l / 16) + e][j = l % 16]`
 //! * C/D accumulator: lane `l` holds `D[i = 4 * (l / 16) + e][j = l % 16]`
 //!
-//! Each of the four waves owns a 32x32 quadrant (2x2 MFMA sub-tiles). Both operand tiles are
-//! staged in LDS with K contiguous (`[64][20]` 16-bit elements, padded rows) so every fragment is a
-//! single 8-byte `ds_read_b64`.
+//! Each of the four waves owns a 32x32 quadrant (2x2 MFMA sub-tiles). Operand slabs of K = 32 are
+//! staged in double-buffered LDS with K contiguous (`[2][64][36]` 16-bit elements, padded rows) so
+//! every fragment is a single 8-byte `ds_read_b64`; the next slab's global loads are issued before
+//! the current slab's eight MFMAs and only one workgroup barrier is needed per slab.
 
 use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
@@ -124,8 +125,14 @@ pub fn tile_gemm_kernel_args() -> Vec<KernelArgMetadata> {
 
 /// Bytes of the kernarg segment for the tile kernels (92 bytes rounded to 8).
 pub const TILE_GEMM_KERNARG_BYTES: u32 = 96;
-/// LDS bytes per workgroup (two `[64][20]` 16-bit tiles).
-pub const TILE_GEMM_LDS_BYTES: u32 = 2 * 64 * 20 * 2;
+/// K depth staged per LDS buffer (two MFMA K-steps).
+const TILE_BK: u32 = 32;
+/// Padded LDS row length in 16-bit elements (K = 32 plus 4 elements of bank-spreading padding).
+const TILE_LDS_ROW: u32 = 36;
+/// Elements per LDS buffer per operand (64 rows).
+const TILE_LDS_BUF_ELEMS: u32 = 64 * TILE_LDS_ROW;
+/// LDS bytes per workgroup: two operands x two (double-buffered) `[64][36]` 16-bit tiles.
+pub const TILE_GEMM_LDS_BYTES: u32 = 2 * 2 * TILE_LDS_BUF_ELEMS * 2;
 
 /// Baseline metadata for a tile kernel (descriptor-derived fields are patched after linking).
 pub fn tile_gemm_kernel_metadata(name: &str) -> KernelMetadata {
@@ -198,10 +205,12 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
     let name = prec.name();
     let st = prec.storage();
     let zero = prec.zero();
+    // Two LDS buffers per operand: [2][64 rows][36] 16-bit elements (K contiguous, padded rows).
     let _ = writeln!(
         out,
-        "@{name}.lds_a = internal addrspace(3) global [1280 x {st}] undef, align 16\n\
-         @{name}.lds_b = internal addrspace(3) global [1280 x {st}] undef, align 16\n"
+        "@{name}.lds_a = internal addrspace(3) global [{lds} x {st}] undef, align 16\n\
+         @{name}.lds_b = internal addrspace(3) global [{lds} x {st}] undef, align 16\n",
+        lds = 2 * TILE_LDS_BUF_ELEMS
     );
     let _ = writeln!(
         out,
@@ -209,7 +218,8 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
          i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
          i32 %ta, i32 %tb, float %alpha, float %beta, i32 %out_f32) #0 {{"
     );
-    out.push_str(
+    let _ = write!(
+        out,
         "entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
@@ -228,10 +238,10 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
          \x20 %ldc64 = zext i32 %ldc to i64\n\
          \x20 %tid_d4 = lshr i32 %tid, 2\n\
          \x20 %tid_m4 = and i32 %tid, 3\n\
-         \x20 %kq_c = shl i32 %tid_m4, 2\n\
+         \x20 %kq_c = shl i32 %tid_m4, 3\n\
          \x20 %tid_m64 = and i32 %tid, 63\n\
          \x20 %tid_d64 = lshr i32 %tid, 6\n\
-         \x20 %kq_s = shl i32 %tid_d64, 2\n\
+         \x20 %kq_s = shl i32 %tid_d64, 3\n\
          \x20 %a_row = select i1 %ta_nz, i32 %tid_d4, i32 %tid_m64\n\
          \x20 %a_kq = select i1 %ta_nz, i32 %kq_c, i32 %kq_s\n\
          \x20 %b_col = select i1 %tb_nz, i32 %tid_m64, i32 %tid_d4\n\
@@ -244,9 +254,9 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
          \x20 %b_col_ok = icmp ult i32 %b_col_g, %n\n\
          \x20 %b_col_g64 = zext i32 %b_col_g to i64\n\
          \x20 %b_col_ld = mul i64 %b_col_g64, %ldb64\n\
-         \x20 %a_st_row = mul i32 %a_row, 20\n\
+         \x20 %a_st_row = mul i32 %a_row, {rs}\n\
          \x20 %a_st_idx = add i32 %a_st_row, %a_kq\n\
-         \x20 %b_st_row = mul i32 %b_col, 20\n\
+         \x20 %b_st_row = mul i32 %b_col, {rs}\n\
          \x20 %b_st_idx = add i32 %b_st_row, %b_kq\n\
          \x20 %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
@@ -257,15 +267,86 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
          \x20 %wm = shl i32 %w_and1, 5\n\
          \x20 %w_shr1 = lshr i32 %wave, 1\n\
          \x20 %wn = shl i32 %w_shr1, 5\n",
+        rs = TILE_LDS_ROW
     );
     for (tag, base, off) in [("a0", "%wm", 0), ("a1", "%wm", 16), ("b0", "%wn", 0), ("b1", "%wn", 16)] {
         let _ = write!(
             out,
             "  %{tag}_r0 = add i32 {base}, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
-             %{tag}_rs = mul i32 %{tag}_r, 20\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n"
+             %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
+            rs = TILE_LDS_ROW
         );
     }
+
+    // Global -> register staging of one 64x32 (A) and 32x64 (B) K-slab: 8 K values per thread,
+    // zero-filled out of bounds (indices clamped so no load ever leaves the operand).
+    let emit_stage = |out: &mut String, pfx: &str, kbase: &str| {
+        for (op, base, off, kq, line_ok, line_ld, gidx, tr) in [
+            ("a", "%A", "%a_off", "%a_kq", "%a_row_ok", "%a_row_ld", "%a_row_g64", "%ta_nz"),
+            ("b", "%B", "%b_off", "%b_kq", "%b_col_ok", "%b_col_ld", "%b_col_g64", "%tb_nz"),
+        ] {
+            let ld = if op == "a" { "%lda64" } else { "%ldb64" };
+            for e in 0..8 {
+                let v = format!("{pfx}{op}{e}");
+                let _ = write!(
+                    out,
+                    "  %{v}_kl = add i32 {kq}, {e}\n  %{v}_k = add i32 {kbase}, %{v}_kl\n  \
+                     %{v}_kok = icmp ult i32 %{v}_k, %k\n  %{v}_ok = and i1 {line_ok}, %{v}_kok\n  \
+                     %{v}_k64 = zext i32 %{v}_k to i64\n  %{v}_ic = add i64 {line_ld}, %{v}_k64\n  \
+                     %{v}_ks = mul i64 %{v}_k64, {ld}\n  %{v}_is = add i64 %{v}_ks, {gidx}\n"
+                );
+                // Contiguous-K indexing when (A && trans_a) or (B && !trans_b).
+                if op == "a" {
+                    let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_ic, i64 %{v}_is");
+                } else {
+                    let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_is, i64 %{v}_ic");
+                }
+                let _ = write!(
+                    out,
+                    "  %{v}_i1 = add i64 %{v}_i0, {off}\n  %{v}_i = select i1 %{v}_ok, i64 %{v}_i1, i64 {off}\n  \
+                     %{v}_p = getelementptr inbounds {st}, ptr addrspace(1) {base}, i64 %{v}_i\n  \
+                     %{v}_ld = load {st}, ptr addrspace(1) %{v}_p, align 2\n  \
+                     %{v}_val = select i1 %{v}_ok, {st} %{v}_ld, {st} {zero}\n"
+                );
+            }
+            for half in 0..2 {
+                let h = format!("{pfx}{op}h{half}");
+                let _ = writeln!(out, "  %{h}_v0 = insertelement <4 x {st}> poison, {st} %{pfx}{op}{}_val, i32 0", 4 * half);
+                for lane in 1..4 {
+                    let _ = writeln!(
+                        out,
+                        "  %{h}_v{lane} = insertelement <4 x {st}> %{h}_v{}, {st} %{pfx}{op}{}_val, i32 {lane}",
+                        lane - 1,
+                        4 * half + lane
+                    );
+                }
+            }
+        }
+    };
+    // Register -> LDS store of a staged slab into the buffer starting at element `buf_off`.
+    let emit_lds_store = |out: &mut String, pfx: &str, buf_off: &str| {
+        for op in ["a", "b"] {
+            for half in 0..2 {
+                let h = format!("{pfx}{op}h{half}");
+                let _ = write!(
+                    out,
+                    "  %{h}_si0 = add i32 %{op}_st_idx, {buf_off}\n  %{h}_si = add i32 %{h}_si0, {}\n  \
+                     %{h}_sp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{h}_si\n  \
+                     store <4 x {st}> %{h}_v3, ptr addrspace(3) %{h}_sp, align 8\n",
+                    4 * half
+                );
+            }
+        }
+    };
+    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+                   fence syncscope(\"workgroup\") acquire\n";
+
+    // Prologue: stage K-slab 0 into buffer 0.
+    emit_stage(out, "p", "0");
+    emit_lds_store(out, "p", "0");
+    out.push_str(barrier);
     out.push_str("  br label %kloop\n\nkloop:\n  %k0 = phi i32 [ 0, %entry ], [ %k0n, %kbody ]\n");
+    out.push_str("  %buf = phi i32 [ 0, %entry ], [ %bufn, %kbody ]\n");
     for acc in ["00", "01", "10", "11"] {
         let _ = writeln!(
             out,
@@ -273,57 +354,11 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
         );
     }
     out.push_str("  %kdone = icmp uge i32 %k0, %k\n  br i1 %kdone, label %epi, label %kbody\n\nkbody:\n");
+    // Issue the next slab's global loads first so their latency overlaps the MFMA work below.
+    let _ = writeln!(out, "  %k0n = add i32 %k0, {TILE_BK}");
+    emit_stage(out, "n", "%k0n");
+    let _ = writeln!(out, "  %buf_off = mul i32 %buf, {TILE_LDS_BUF_ELEMS}");
 
-    // Global -> LDS staging for A and B (4 contiguous K values per thread, zero-filled OOB).
-    for (op, base, off, kq, line_ok, line_ld, gidx, tr) in [
-        ("a", "%A", "%a_off", "%a_kq", "%a_row_ok", "%a_row_ld", "%a_row_g64", "%ta_nz"),
-        ("b", "%B", "%b_off", "%b_kq", "%b_col_ok", "%b_col_ld", "%b_col_g64", "%tb_nz"),
-    ] {
-        let ld = if op == "a" { "%lda64" } else { "%ldb64" };
-        for e in 0..4 {
-            let v = format!("{op}{e}");
-            let _ = write!(
-                out,
-                "  %{v}_kl = add i32 {kq}, {e}\n  %{v}_k = add i32 %k0, %{v}_kl\n  \
-                 %{v}_kok = icmp ult i32 %{v}_k, %k\n  %{v}_ok = and i1 {line_ok}, %{v}_kok\n  \
-                 %{v}_k64 = zext i32 %{v}_k to i64\n  %{v}_ic = add i64 {line_ld}, %{v}_k64\n  \
-                 %{v}_ks = mul i64 %{v}_k64, {ld}\n  %{v}_is = add i64 %{v}_ks, {gidx}\n"
-            );
-            // Pick contiguous-K indexing when (A && trans_a) or (B && !trans_b).
-            if op == "a" {
-                let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_ic, i64 %{v}_is");
-            } else {
-                let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_is, i64 %{v}_ic");
-            }
-            let _ = write!(
-                out,
-                "  %{v}_i1 = add i64 %{v}_i0, {off}\n  %{v}_i = select i1 %{v}_ok, i64 %{v}_i1, i64 {off}\n  \
-                 %{v}_p = getelementptr inbounds {st}, ptr addrspace(1) {base}, i64 %{v}_i\n  \
-                 %{v}_ld = load {st}, ptr addrspace(1) %{v}_p, align 2\n  \
-                 %{v}_val = select i1 %{v}_ok, {st} %{v}_ld, {st} {zero}\n"
-            );
-        }
-        let _ = write!(
-            out,
-            "  %{op}_v0 = insertelement <4 x {st}> poison, {st} %{op}0_val, i32 0\n  \
-             %{op}_v1 = insertelement <4 x {st}> %{op}_v0, {st} %{op}1_val, i32 1\n  \
-             %{op}_v2 = insertelement <4 x {st}> %{op}_v1, {st} %{op}2_val, i32 2\n  \
-             %{op}_v3 = insertelement <4 x {st}> %{op}_v2, {st} %{op}3_val, i32 3\n  \
-             %{op}_sp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{op}_st_idx\n  \
-             store <4 x {st}> %{op}_v3, ptr addrspace(3) %{op}_sp, align 8\n"
-        );
-    }
-    out.push_str(
-        "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
-         fence syncscope(\"workgroup\") acquire\n",
-    );
-    for (tag, lds) in [("a0", "a"), ("a1", "a"), ("b0", "b"), ("b1", "b")] {
-        let _ = write!(
-            out,
-            "  %{tag}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{lds}, i32 %{tag}_idx\n  \
-             %{tag}_f = load <4 x {st}>, ptr addrspace(3) %{tag}_fp, align 8\n"
-        );
-    }
     let (intr, opty) = match prec {
         TilePrec::F16 => ("llvm.amdgcn.mfma.f32.16x16x16f16", "<4 x half>"),
         TilePrec::Bf16(Bf16OperandAbi::I16) => ("llvm.amdgcn.mfma.f32.16x16x16bf16.1k", "<4 x i16>"),
@@ -331,29 +366,51 @@ fn emit_tile_kernel(out: &mut String, prec: TilePrec) {
             ("llvm.amdgcn.mfma.f32.16x16x16bf16.1k", "<4 x bfloat>")
         }
     };
-    let frag = |tag: &str| -> String {
-        if matches!(prec, TilePrec::Bf16(Bf16OperandAbi::Bfloat)) {
-            format!("%{tag}_fb")
-        } else {
-            format!("%{tag}_f")
+    let bfloat = matches!(prec, TilePrec::Bf16(Bf16OperandAbi::Bfloat));
+    let mut cur = ["%acc00", "%acc01", "%acc10", "%acc11"].map(str::to_owned);
+    for ks in [0u32, 16] {
+        for (tag, lds) in [("a0", "a"), ("a1", "a"), ("b0", "b"), ("b1", "b")] {
+            let f = format!("{tag}k{ks}");
+            let _ = write!(
+                out,
+                "  %{f}_i0 = add i32 %{tag}_idx, %buf_off\n  %{f}_i = add i32 %{f}_i0, {ks}\n  \
+                 %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{lds}, i32 %{f}_i\n  \
+                 %{f}_f = load <4 x {st}>, ptr addrspace(3) %{f}_fp, align 8\n"
+            );
+            if bfloat {
+                let _ = writeln!(out, "  %{f}_fb = bitcast <4 x i16> %{f}_f to <4 x bfloat>");
+            }
         }
-    };
-    if matches!(prec, TilePrec::Bf16(Bf16OperandAbi::Bfloat)) {
-        for tag in ["a0", "a1", "b0", "b1"] {
-            let _ = writeln!(out, "  %{tag}_fb = bitcast <4 x i16> %{tag}_f to <4 x bfloat>");
+        let frag = |tag: &str| {
+            if bfloat {
+                format!("%{tag}k{ks}_fb")
+            } else {
+                format!("%{tag}k{ks}_f")
+            }
+        };
+        for (slot, (acc, a, b)) in [("00", "a0", "b0"), ("01", "a0", "b1"), ("10", "a1", "b0"), ("11", "a1", "b1")]
+            .into_iter()
+            .enumerate()
+        {
+            let dst = if ks == 16 { format!("%n{acc}") } else { format!("%m{acc}") };
+            let _ = writeln!(
+                out,
+                "  {dst} = call <4 x float> @{intr}({opty} {}, {opty} {}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                frag(a),
+                frag(b),
+                cur[slot]
+            );
+            cur[slot] = dst;
         }
     }
-    for (acc, a, b) in [("00", "a0", "b0"), ("01", "a0", "b1"), ("10", "a1", "b0"), ("11", "a1", "b1")] {
-        let _ = writeln!(
-            out,
-            "  %n{acc} = call <4 x float> @{intr}({opty} {}, {opty} {}, <4 x float> %acc{acc}, i32 0, i32 0, i32 0)",
-            frag(a),
-            frag(b)
-        );
-    }
+    // Store the prefetched slab into the other buffer; one barrier per K-slab suffices because
+    // every wave finished reading the buffer being overwritten before the previous barrier.
+    out.push_str("  %bufn = xor i32 %buf, 1\n");
+    let _ = writeln!(out, "  %nbuf_off = mul i32 %bufn, {TILE_LDS_BUF_ELEMS}");
+    emit_lds_store(out, "n", "%nbuf_off");
+    out.push_str(barrier);
     out.push_str(
-        "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
-         fence syncscope(\"workgroup\") acquire\n  %k0n = add i32 %k0, 16\n  br label %kloop\n\nepi:\n  \
+        "  br label %kloop\n\nepi:\n  \
          %beta_nz = fcmp une float %beta, 0.0\n  %of32 = icmp ne i32 %out_f32, 0\n  \
          %row_w = add i32 %row_base, %wm\n  %col_w = add i32 %col_base, %wn\n  %lg4 = shl i32 %lg, 2\n",
     );
@@ -466,7 +523,7 @@ mod tests {
         );
         let meta = tile_gemm_kernel_metadata(TILE_GEMM_F16);
         assert_eq!(meta.kernarg_segment_size, 96);
-        assert_eq!(meta.group_segment_fixed_size, 5120);
+        assert_eq!(meta.group_segment_fixed_size, 18432);
         assert_eq!(meta.symbol, "amda_tile_gemm_f16.kd");
     }
 }
