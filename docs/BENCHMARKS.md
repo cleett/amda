@@ -146,7 +146,37 @@ ggml_cuda_init: found 1 CUDA devices (Total VRAM: 261824 MiB):
 - **Hardware SDMA Copy Engine (`KFD_IOC_QUEUE_TYPE_SDMA`, 256 MiB transfers on MI325X)**:
   - `cudaMemcpyHostToDevice` (`4 MiB` pinned GTT staging -> SDMA linear copy): **`21.95 GB/s`**
   - `cudaMemcpyDeviceToHost` (SDMA linear copy -> `4 MiB` pinned GTT staging): **`15.55 GB/s`**
-  - `cudaMemcpyDeviceToDevice` (zero-CPU-bounce single SDMA queue): **`57.60 GB/s`** *(multi-engine SDMA striping / vector-shader D2D scales toward full HBM3E bandwidth in M3a).*
+  - `cudaMemcpyDeviceToDevice` (zero-CPU-bounce single SDMA queue): **`57.60 GB/s`** *(superseded in M3a by the 1.79 TB/s compute copy, section 5).*
+
+### 5. M3a Sprint A on Live MI325X (`gfx942`): MFMA GEMM, Async Dispatch, Compute DtoD
+
+Measured with [`examples/c_m3a_bench.c`](../examples/c_m3a_bench.c) and upstream `llama.cpp` (`59b7165`, same `61-virtual` + `GGML_CUDA_FORCE_CUBLAS=ON` build) on a fresh `gpu-mi325x1-256gb` droplet. The baseline column is the same binary with `AMDA_CUBLAS_NAIVE=1 AMDA_SYNC_LAUNCH=1 AMDA_DISABLE_COMPUTE_DTOD=1` (the M2 code paths). All GEMM outputs were checked against a CPU dot product (`max_rel_err = 0`).
+
+| Metric | M2 baseline | M3a SIMT tiles | M3a MFMA | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Eager launch, end-to-end (2,000 launches) | 33.5 µs | — | **15.98 µs** | 2.1× |
+| `cudaMemcpy` DtoD 256 MiB | 57.8 GB/s | — | **1,790 GB/s** (3.58 TB/s r+w) | 31× |
+| GEMM f16→f32 `T,N` 3584×1×3584 (GEMV) | 0.06 TFLOP/s | **0.60** | — | 10× |
+| GEMM f16→f32 `T,N` 3584×5×3584 (GEMV) | 0.26 TFLOP/s | **1.62** | — | 6.2× |
+| GEMM f16→f32 `T,N` 3584×128×3584 | 0.91 TFLOP/s | 2.69 | **7.65** | 8.4× |
+| GEMM f16→f32 `T,N` 18944×128×3584 | 1.14 TFLOP/s | 3.02 | **19.26** | 16.9× |
+| GEMM f16→f32 `T,N` 2048³ | — | 3.40 | **25.57** | 7.5× vs SIMT |
+| GEMM f16→f32 `T,N` 4096³ | — | 3.30 | **34.87** | 10.6× vs SIMT |
+
+```text
+| model                          |       size |     params | backend    | ngl |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
+| qwen2 1B Q4_0 (Qwen2.5-0.5B)   | 403.20 MiB |   630.17 M | CUDA       |  99 |           pp128 |     3306.76 ± 603.89 |
+| qwen2 1B Q4_0 (Qwen2.5-0.5B)   | 403.20 MiB |   630.17 M | CUDA       |  99 |            tg64 |        222.47 ± 0.94 |
+| qwen2 7B Q4_0 (Qwen2.5-7B)     |   4.13 GiB |     7.62 B | CUDA       |  99 |           pp128 |       847.38 ± 43.02 |
+| qwen2 7B Q4_0 (Qwen2.5-7B)     |   4.13 GiB |     7.62 B | CUDA       |  99 |           pp512 |      1743.45 ± 11.75 |
+| qwen2 7B Q4_0 (Qwen2.5-7B)     |   4.13 GiB |     7.62 B | CUDA       |  99 |            tg64 |       110.75 ± 23.79 |
+```
+
+- **Prefill**: `Qwen2.5-7B` `pp128` **88.5 → 847.4 tok/s (9.6×)**; `Qwen2.5-0.5B` `pp128` **1,187 → 3,307 tok/s (2.8×)**.
+- **Decode** is unchanged (`tg64` ≈ 110.8 tok/s on 7B): it already ran from replayed CUDA graphs of `mul_mat_vec_q` kernels, which M3a Sprint A does not touch. Faster quantized GEMV is the next decode lever.
+- **Correctness**: greedy 7B completion of `"The capital of France is"` is byte-identical between AMDA (`-ngl 99`) and CPU (`-ngl 0`); all `AMDA_BACKEND=kfd cargo test --release --workspace` suites pass with no `amdgpu` faults in `dmesg`.
+- **Caveat**: these numbers are not yet compared against stock ROCm `llama.cpp-hip` / `hipBLASLt` on the same droplet; that baseline is required before claiming the M3a exit gates.
 
 ---
 

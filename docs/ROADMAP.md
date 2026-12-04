@@ -26,7 +26,7 @@ Broadly beating the full NVIDIA CUDA ecosystem across every closed library (`cuD
 ## 2. Milestone Progression Overview
 
 ```text
-M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B GGUF + SDMA) ──► M3a (Decode TCO Win)
+M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B GGUF + SDMA) ──► M3a (Sprint A Done: MFMA + Async)
                                                                                              │
                              M5 (Clang .cu/Tile + 8x MI300X + Pro) ◄── M4 (All-SKU Package) ◄┴── M3b (Dense Prefill + FA)
 ```
@@ -73,8 +73,16 @@ M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B
 
 ---
 
-### M3a — Decode-First TCO Win (Quantized/FP8 GEMV, Baseline MFMA/WMMA, & Fusion)
+### M3a — Decode-First TCO Win (Quantized/FP8 GEMV, Baseline MFMA/WMMA, & Fusion) *(In Progress — Sprint A Complete)*
 **Goal**: Ship the core memory-bandwidth and dispatch-latency wins first—beating H100 on >80 GB `$/token` and beating stock ROCm on launch- and intermediate-HBM-bound decode without blocking on year-long dense prefill scheduling.
+
+- **Completed in M3a Sprint A (Verified Live on AMD Instinct MI325X `gfx942`, see [BENCHMARKS.md](BENCHMARKS.md))**:
+  - **CDNA Matrix-Core Tile GEMM ([tile.rs](../crates/amda-compiler/src/tile.rs))**: Pure-Rust emitter for 64x64x16 workgroup tiles driving `v_mfma_f32_16x16x16f16` / `v_mfma_f32_16x16x16bf16_1k` (`gfx908`/`90a`/`942`) through padded K-contiguous LDS tiles, requested by cuBLAS via the `; AMDA_TILE_GEMM_MODULE` sentinel. FP16 GEMM reaches **34.9 TFLOP/s** at `4096³` (10.6× the SIMT tile path; 16.9× the M2 kernel on the 18944×128×3584 prefill shape) with exact CPU agreement.
+  - **LDS-Tiled SIMT GEMM + Warp-Per-Row GEMV ([fast_kernels.rs](../crates/amda-cublas/src/fast_kernels.rs))**: Generated `64x64x16` 4x4-register-blocked GEMM (all transpose modes, f32/f16/bf16, portable to RDNA) and coalesced `OP_T x OP_N` GEMV for `n <= 8` replace the scalar 16x16 loop (**6–10×** faster on decode-shaped calls).
+  - **Asynchronous Eager Dispatch ([launch.rs](../crates/amda-runtime/src/launch.rs), [context.rs](../crates/amda-runtime/src/context.rs))**: `Context::launch_kernel` now submits with `completion_signal = 0` from a fenced 4 MiB VRAM kernarg ring (8 barrier-fenced segments) and tracks queues in `dirty_queues`; host-visible operations synchronize lazily and cross-queue ordering is preserved (**15.98 µs** per eager launch end-to-end vs **33.5 µs** blocking).
+  - **Vectorized Compute DtoD Copy**: `>= 1 MiB` aligned device copies run a grid-stride `ld/st.global.v4.u32` kernel across all CUs/XCDs (**1.79 TB/s** copy, 3.58 TB/s read+write — **31×** the single SDMA queue); `cuMemcpyDtoDAsync` is ordered on its stream.
+  - **Live result**: unmodified upstream `llama.cpp` `Qwen2.5-7B-Instruct Q4_0` prefill rose from **88.5 → 847.4 tok/s** (`pp128`, **9.6×**) and **1,743 tok/s** (`pp512`) with exact greedy CPU parity; `Qwen2.5-0.5B` `pp128` rose **1,187 → 3,307 tok/s**.
+- **Remaining for M3a**: FP8 (`e4m3`/`e5m2`) GEMM + scale pointers, fused `cublasLt` epilogues, LDS double-buffering / AGPR scheduling, in-register Q4/Q8 GEMV, `sm_80` `mma.sync`/`cp.async`/`ldmatrix` legalization, 3+ stage elementwise chain fusion, AOT HSACO bundles, and a same-hardware baseline against stock ROCm `llama.cpp-hip` / `hipBLASLt` for the exit gates below.
 
 - **Key Work**:
   - **High-Level Rust Tensor-Contraction / Tile IR (`amda-compiler`)**: Model `(M, N, K)` tiles, `64 KB` LDS double-buffering, AGPR fragments, in-register quantized (`Q4`/`Q8`) & block-scaled FP8 (`e4m3`/`e5m2`) dequantization, and epilogue fusion natively in Rust *before* lowering to `@llvm.amdgcn.mfma.*` (`gfx908`/`90a`/`942`), `WMMA` (`gfx11xx`/`12xx`), and `sm_80` `mma.sync`/`mmq` legalization (`50–65%` of `hipBLASLt` baseline GEMM).
