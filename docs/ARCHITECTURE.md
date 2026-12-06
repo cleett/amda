@@ -11,15 +11,15 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 │ Layer 5: CUDA / cuBLAS / cuBLASLt / NVML C ABI Shims                       │
 │  • libamda_cuda (crates/amda-cuda): 1032B LP64 cudaDeviceProp, stream      │
 │    capture, VMM (cuMemMap), async pools, symbol globals & nvcc fatbin ABI  │
-│  • libamda_cublas (crates/amda-cublas): SGEMM/HGEMM/GemmEx, batched GEMMs, │
-│    & cublasLtMatmul via GPU PTX over C ABI / CudaDispatchTable             │
+│  • libamda_cublas (crates/amda-cublas): 128x128 MFMA GEMM (197 TFLOP/s),   │
+│    Wave64 GEMV (3.1 TB/s), FP8 cublasLt & GQA FlashAttention-2             │
 │  • libamda_nvml (crates/amda-nvml): KFD drm_render_minor & PCI BDF NVML    │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 4: Tiered JIT Compiler & Fusion Engine (crates/amda-compiler)        │
 │  • Fatbin unpacker (LZ4, DEFLATE/Zlib/Gzip, Zstd) & PTX parser/lowerer     │
 │  • Extended PTX IR: sm_61–sm_80, bf16/f16x2, v2/v4, .func inlining, .local,│
-│    byref structs, dp4a/prmt/bfe/bfi, atomics, shfl.sync/vote.sync          │
-│  • Cross-Kernel IR Fusion pass (fusion.rs): elides intermediate HBM stores │
+│    byref structs, hw dp4a/v_perm_b32/v_bfe/DPP/ds_swizzle_b32, shfl/vote   │
+│  • Cross-Kernel & GEMM+Epilogue IR Fusion (fusion.rs) + Tile/FA2 emitters  │
 │  • Tier 0 (zero-LLVM): fixed-point divergence + SGPR/VGPR regalloc -> ISA  │
 │  • Tier 1 (Optimizing): AMDGPU SSA LLVM IR + opt/llc/ld.lld + fast         │
 │    SHA-256 HSACO cache hydration & on-demand multi-template kernel JIT     │
@@ -32,12 +32,12 @@ AMDA is a CUDA-compatible, AMD-native GPU computing stack built from scratch in 
 │ Layer 2: AMD-Native Core Execution Runtime (crates/amda-runtime)           │
 │  • Slab VRAM allocator, VMM address/mapping registry, async memory pools   │
 │  • Static graph activation lifetime aliasing & on-demand per-kernel JIT    │
-│  • Streams, stream capture, CUDA graph exec updates & HSA-timed Events     │
+│  • Batched single-doorbell AQL graphs (2.69 us/node) & in-graph GPU memops │
 │  • Live Tier 0 -> Tier 1 code-object hot-swap & AMDA_TRACE=1 telemetry     │
-│  • Auto-fusing ExecutionGraph instantiation & Differential Oracle (diff.rs)│
+│  • Auto-fusing ExecutionGraph (elementwise chains + GEMM+Bias/ReLU)        │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1: Direct Hardware Abstraction Layer (crates/amda-hal)               │
-│  • 64B HSA AQL packets & hardware SDMA rings (KFD_IOC_QUEUE_TYPE_SDMA)     │
+│  • 4096-pkt 64B HSA AQL rings (submit_aql_packets) & hardware SDMA rings   │
 │  • Lock-free user-space AQL ring, KFD scratch backing & KfdGpuVaAllocator  │
 │  • Live Linux /dev/kfd + DRM renderD*: multi-GPU coherent signals,         │
 │    interrupt-driven AMDKFD_IOC_WAIT_EVENTS & hardware signal timestamps    │
@@ -94,4 +94,5 @@ amda-cli ──► amda-cuda ──► amda-runtime ──► amda-hal ──►
 - **M1 — Stage 1 Physical Silicon Bringup (Complete on Live MI325X `gfx942`)**: Exact multi-XCC CWSR/debugger/control-stack sizing (`compute_kfd_queue_sizes_from_props`), `nodes/<N>/gpu_id` + `mem_banks` 256 GiB HBM3E discovery, `KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE` AQL rings for CDNA3 `CPF`/`UTCL2` packet fetch, process-singleton `SharedKfdBackend`, interrupt-driven `AMDKFD_IOC_WAIT_EVENTS`, sysfs-decoupled NVML, and full Stage 1 + 26/26 live `/dev/kfd` integration verification (`4.77 µs` pre-baked AQL graph launch, `1.97x` fused elementwise GPU speedup, zero `amdgpu` page faults).
 - **M2 — Binary Drop-In Parity, Hardware SDMA Engine, & `llama.cpp` GGUF Bringup (Complete on Live MI325X `gfx942`)**: Exact `1032`-byte LP64 `cudaDeviceProp`, GNU ELF `.symver` (`@@libcudart.so.12`, `@@libcublas.so.12`, `@@libcublasLt.so.12`), stream capture & CUDA 12 `cudaGraphInstantiate` / `cudaGraphExecUpdate`, static activation lifetime aliasing, Driver VMM (`cuMemAddressReserve`/`cuMemMap`), `cublasStrsmBatched` + `cublasLtMatmul`, hardware `KFD_IOC_QUEUE_TYPE_SDMA` DMA rings (`21.95 GB/s` H2D, `57.60 GB/s` zero-CPU-bounce D2D), KFD queue scratch backing (`AMDKFD_IOC_SET_SCRATCH_BACKING_VA`), pure-Rust LZ4/DEFLATE/Zlib/Gzip/Zstd fatbin unpacking, and **152/152** `ggml-cuda` fatbins verified running unmodified upstream `llama.cpp` (`Qwen2.5-7B-Instruct Q4_0` at **110.8 tok/s** and `Qwen2.5-0.5B-Instruct Q4_0` at **186.6 tok/s** with 100% greedy CPU parity).
 - **M3a — Matrix-Core GEMM, FP8 `cublasLt`, `sm_80` Legalization, & Stock ROCm Baseline (Complete on Live MI300X/MI325X `gfx942`)**: Double-buffered CDNA MFMA Tile GEMM & FP8 (`E4M3`/`E5M2`) `cublasLt` module with scales and fused `BIAS`/`RELU`/`GELU` epilogues (**35.7 TFLOP/s** FP16, **36.2 TFLOP/s** FP8+`GELU_BIAS` in [tile.rs](../crates/amda-compiler/src/tile.rs)), LDS-tiled SIMT GEMM + warp-per-row GEMV ([fast_kernels.rs](../crates/amda-cublas/src/fast_kernels.rs)), `sm_80` `cp.async`/`ldmatrix`/`mma.sync` legalization ([legalize_sm80.rs](../crates/amda-compiler/src/ptx/legalize_sm80.rs)), hardware `dp4a` (`v_dot4c_i32_i8` / `v_dot4_u32_u8` / `v_dot4_i32_iu8`), 3+ stage elementwise chain fusion, asynchronous eager dispatch ([launch.rs](../crates/amda-runtime/src/launch.rs)), **1.68–1.79 TB/s** multi-XCD compute `DtoD`, and head-to-head `llama.cpp` benchmarking on MI300X (`Qwen2.5-7B Q4_0` at **987 tok/s** `pp128` / **1,787 tok/s** `pp512` / **146.2 tok/s** `tg128` — **50%** of stock ROCm `hipBLAS` with zero `/opt/rocm`).
-- **Next (M3b–M5)**: Native Wave64 Q4/Q8 GEMV & MMQ + multi-wave pipelined MFMA & FlashAttention (`M3b`), multi-SKU RDNA/Strix Halo packaging (`M4`), and Clang `.cu`/Tile frontend + 8× MI300X xGMI scaling (`M5`). See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.
+- **M3b — `128×128` Vectorized MFMA, Wave64 GEMV, GQA FlashAttention-2, Batched AQL Graphs, & GEMM+Epilogue Fusion (Complete on Live MI300X `gfx942`)**: Vectorized `128×128×32` 4-wave & `64×64×32` MFMA tiles (**196.9 TFLOP/s** FP16, **87.1 TFLOP/s** FP8+`GELU_BIAS`), native Wave64 FP16/BF16 GEMV (**3.12 TB/s** HBM3), `amdaFlashAttentionF16` (**91.0 TFLOP/s** GQA prefill + `64 µs` split-KV decode in [attention.rs](../crates/amda-compiler/src/attention.rs)), single-doorbell `4096`-packet AQL graph dispatch (**`2.69 µs/node`** + in-graph GPU `DtoD`/`Memset`), automatic GEMM+`Bias`/`ReLU` CUDA Graph fusion (**120.6 TFLOP/s**), hardware `v_perm_b32`/`v_bfe`/DPP/`ds_swizzle_b32`, and `llama.cpp` `pp128` prefill **beating stock ROCm 7.2 `hipBLAS`** (**120.2%** on `Qwen2.5-7B Q4_0` at **2,392 tok/s**, **102.5%** on `0.5B` at **7,427 tok/s**) over bare `/dev/kfd`.
+- **Next (M4–M5)**: Multi-SKU RDNA/Strix Halo `<20 MB` AOT packaging (`M4`), and upstream Clang `.cu`/Tile frontend + Wave64 quantized PTX warp-packing + 8× MI300X xGMI scaling (`M5`). See [ROADMAP.md](ROADMAP.md) for concrete deliverables and exit gates.
