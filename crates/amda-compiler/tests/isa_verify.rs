@@ -339,7 +339,8 @@ fn verify_tier0_isa_and_tier1_llvm_ir_across_targets() {
                 "row_softmax" => {
                     assert!(llvm.contains("call float @llvm.exp2.f32("));
                     assert!(llvm.contains("fdiv float 1.0,"));
-                    assert!(llvm.contains("call i32 @llvm.amdgcn.ds.bpermute("));
+                    assert!(llvm.contains("call i32 @llvm.amdgcn.update.dpp.i32("));
+                    assert!(llvm.contains("call i32 @llvm.amdgcn.ds.swizzle("));
                     if target.native_wave_size() == 32 {
                         assert!(llvm.contains("call i32 @llvm.amdgcn.ballot.i32("));
                     } else {
@@ -626,8 +627,47 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     let compiler = amda_compiler::Compiler::with_cache_dir(None);
     // Non-CDNA targets must refuse so cuBLAS falls back to portable PTX kernels.
     assert!(compiler.compile_tile_gemm_module(IsaTarget::Gfx1100).is_err());
+    let tc = amda_compiler::LlvmToolchain::discover();
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") {
+        if let Some(llc) = &tc.llc {
+            let ir = amda_compiler::emit_tile_gemm_module_llvm_ir(
+                IsaTarget::Gfx942,
+                Some(amda_compiler::Bf16OperandAbi::I16),
+            )
+            .expect("gfx942 tile llvm ir");
+            let tmp_ll = std::env::temp_dir().join(format!("amda_tile_verify_{}.ll", std::process::id()));
+            std::fs::write(&tmp_ll, &ir).expect("write temp ll");
+            let out = std::process::Command::new(llc)
+                .args(["-mtriple=amdgcn-amd-amdhsa", "-mcpu=gfx942", "-O3", "-o", "-"])
+                .arg(&tmp_ll)
+                .output()
+                .expect("spawn llc");
+            let _ = std::fs::remove_file(&tmp_ll);
+            assert!(
+                out.status.success(),
+                "llc rejected tile module:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(asm.contains("v_mfma_f32_16x16x16"), "missing MFMA in asm");
+            assert!(asm.contains("global_load_dwordx4"), "missing global_load_dwordx4 in asm");
+            assert!(asm.contains("ds_swizzle_b32"), "missing ds_swizzle_b32 in asm");
+            assert!(
+                !asm.contains(".amdhsa_private_segment_fixed_size 4")
+                    && asm
+                        .lines()
+                        .filter(|l| l.trim_start().starts_with(".amdhsa_private_segment_fixed_size"))
+                        .all(|l| l.trim() == ".amdhsa_private_segment_fixed_size 0"),
+                "tile module spilled to scratch:\n{}",
+                asm.lines()
+                    .filter(|l| l.contains("private_segment_fixed_size") || l.contains("accum_offset") || l.contains("next_free_vgpr"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
     let has_llvm = std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
-        && amda_compiler::LlvmToolchain::discover().has_codegen_tools();
+        && tc.has_codegen_tools();
     let res = compiler.compile_module_artifact(b"; AMDA_TILE_GEMM_MODULE v1\0", IsaTarget::Gfx942);
     if !has_llvm {
         assert!(res.is_err());
@@ -638,12 +678,30 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert_eq!(image.isa, IsaTarget::Gfx942);
     let names: Vec<&str> = image.kernels.iter().map(|k| k.name.as_str()).collect();
     assert!(names.contains(&amda_compiler::TILE_GEMM_F16), "kernels: {names:?}");
+    assert!(names.contains(&amda_compiler::TILE128_GEMM_F16), "kernels: {names:?}");
+    assert!(names.contains(&amda_compiler::TILE_GEMV_TN_F16), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
+    assert!(names.contains(&"amda_tile128_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     for meta in &image.kernels {
-        assert_eq!(meta.group_segment_fixed_size, 18432);
-        assert_eq!(meta.private_segment_fixed_size, 0);
+        let expected_lds = if meta.name.starts_with("amda_tile128_") {
+            amda_compiler::TILE128_GEMM_LDS_BYTES
+        } else if meta.name.starts_with("amda_tile_gemv_") {
+            amda_compiler::TILE_GEMV_LDS_BYTES
+        } else {
+            amda_compiler::TILE_GEMM_LDS_BYTES
+        };
+        assert_eq!(
+            meta.group_segment_fixed_size, expected_lds,
+            "unexpected LDS bytes for {}",
+            meta.name
+        );
+        assert_eq!(
+            meta.private_segment_fixed_size, 0,
+            "unexpected scratch spilling in {}",
+            meta.name
+        );
         let offsets: Vec<u32> = meta.args.iter().map(|a| a.offset).collect();
-        if meta.name.starts_with("amda_tile_gemm_lt_") {
+        if meta.name.contains("_gemm_lt_") {
             assert!(meta.kernarg_segment_size >= 124);
             assert_eq!(
                 offsets,
@@ -664,5 +722,138 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
         amda_compiler::disassemble_hsaco_with_objdump(&art.hsaco, IsaTarget::Gfx942).expect("objdump")
     {
         assert!(asm.contains("v_mfma_f32_16x16x16"), "MFMA instructions must be present");
+        assert!(
+            asm.contains("global_load_dwordx4"),
+            "vectorized 16B global_load_dwordx4 must be present:\n{asm}"
+        );
+        assert!(
+            asm.contains("ds_swizzle_b32"),
+            "Wave64 GEMV ds_swizzle_b32 reduction must be present:\n{asm}"
+        );
+    }
+}
+
+#[test]
+fn m3b_perm_bfe_dpp_swizzle_and_maxntid_codegen() {
+    let ptx = r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+
+        .visible .entry quant_decode_ops(
+            .param .u64 out_ptr,
+            .param .u32 a_in,
+            .param .u32 b_in
+        )
+        .maxntid 128, 1, 1
+        {
+            .reg .b32 %r<16>;
+            .reg .b64 %rd<3>;
+
+            ld.param.u64 %rd0, [out_ptr];
+            ld.param.u32 %r0, [a_in];
+            ld.param.u32 %r1, [b_in];
+
+            prmt.b32 %r2, %r0, %r1, 0x5410;
+            prmt.b32 %r3, %r2, %r1, 0x9B40;
+            prmt.b32 %r4, %r2, %r1, 0x8A40;
+            bfe.s32 %r5, %r3, 8, 8;
+            bfi.b32 %r6, %r5, %r4, 8, 8;
+
+            shfl.sync.bfly.b32 %r7, %r6, 16, 31, 0xffffffff;
+            add.u32 %r6, %r6, %r7;
+            shfl.sync.bfly.b32 %r7, %r6, 8, 31, 0xffffffff;
+            add.u32 %r6, %r6, %r7;
+            shfl.sync.bfly.b32 %r7, %r6, 4, 31, 0xffffffff;
+            add.u32 %r6, %r6, %r7;
+            shfl.sync.bfly.b32 %r7, %r6, 2, 31, 0xffffffff;
+            add.u32 %r6, %r6, %r7;
+            shfl.sync.bfly.b32 %r7, %r6, 1, 31, 0xffffffff;
+            add.u32 %r6, %r6, %r7;
+            shfl.sync.idx.b32 %r8, %r6, 0, 31, 0xffffffff;
+
+            cvta.to.global.u64 %rd1, %rd0;
+            st.global.u32 [%rd1], %r8;
+            ret;
+        }
+    "#;
+
+    let parsed = parse_ptx(ptx).expect("quant_decode_ops PTX parses");
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        let ir = lower_ptx_to_ir(&parsed, target).expect("lowers");
+        assert_eq!(ir.kernels[0].metadata.max_flat_workgroup_size, 128);
+        let llvm_ir = amda_compiler::emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm_ir).unwrap_or_else(|e| panic!("{target}: {e}\n{llvm_ir}"));
+        assert!(llvm_ir.contains("\"amdgpu-flat-work-group-size\"=\"1,128\""));
+        assert!(llvm_ir.contains("call i32 @llvm.amdgcn.perm("));
+        assert!(llvm_ir.contains("call i32 @__amda_prmt_b32(")); // even-byte sign fill 0x8A40 falls back
+        assert!(llvm_ir.contains("call i32 @llvm.amdgcn.update.dpp.i32("));
+        assert!(llvm_ir.contains("call i32 @llvm.amdgcn.ds.swizzle("));
+        assert!(!llvm_ir.contains("call i32 @llvm.amdgcn.ds.bpermute("));
+
+        if LlvmToolchain::discover().has_codegen_tools() {
+            let hsaco = compile_llvm_ir_to_hsaco(&llvm_ir, target).expect("llc/lld");
+            if let Some(asm) =
+                amda_compiler::disassemble_hsaco_with_objdump(&hsaco, target).expect("objdump")
+            {
+                assert!(asm.contains("v_perm_b32"), "missing v_perm_b32 on {target}:\n{asm}");
+                assert!(asm.contains("quad_perm"), "missing DPP quad_perm on {target}:\n{asm}");
+                assert!(asm.contains("row_ror:8"), "missing DPP row_ror:8 on {target}:\n{asm}");
+                assert!(asm.contains("ds_swizzle_b32"), "missing ds_swizzle_b32 in {target}:\n{asm}");
+            }
+        }
+    }
+}
+
+#[test]
+fn m3b_flash_attention_module_compiles_with_zero_spilling() {
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    assert!(compiler.compile_flash_attn_module(IsaTarget::Gfx1100).is_err());
+
+    let tc = LlvmToolchain::discover();
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") {
+        if let Some(llc) = &tc.llc {
+            let ir = amda_compiler::emit_flash_attn_module_llvm_ir(IsaTarget::Gfx942)
+                .expect("gfx942 flash attn llvm ir");
+            let tmp_ll =
+                std::env::temp_dir().join(format!("amda_flash_attn_verify_{}.ll", std::process::id()));
+            std::fs::write(&tmp_ll, &ir).expect("write temp ll");
+            let out = std::process::Command::new(llc)
+                .args(["-mtriple=amdgcn-amd-amdhsa", "-mcpu=gfx942", "-O3", "-o", "-"])
+                .arg(&tmp_ll)
+                .output()
+                .expect("spawn llc");
+            let _ = std::fs::remove_file(&tmp_ll);
+            assert!(
+                out.status.success(),
+                "llc rejected flash attention module:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(asm.contains("v_mfma_f32_16x16x16_f16") || asm.contains("v_mfma_f32_16x16x16f16"));
+            assert!(asm.contains("global_load_dwordx4"));
+            assert!(asm.contains("ds_swizzle_b32"));
+            assert!(
+                asm.lines()
+                    .filter(|l| l.trim_start().starts_with(".amdhsa_private_segment_fixed_size"))
+                    .all(|l| l.trim() == ".amdhsa_private_segment_fixed_size 0"),
+                "flash attention spilled to scratch:\n{}",
+                asm.lines()
+                    .filter(|l| l.contains("private_segment_fixed_size"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") && tc.has_codegen_tools() {
+        let art = compiler
+            .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v1\0", IsaTarget::Gfx942)
+            .expect("flash attn hsaco");
+        let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
+        assert_eq!(image.kernels.len(), 2);
+        for meta in &image.kernels {
+            assert_eq!(meta.private_segment_fixed_size, 0);
+            assert_eq!(meta.kernarg_segment_size, 64);
+        }
     }
 }

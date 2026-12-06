@@ -65,7 +65,8 @@ impl LoadedModule {
         data: &[u8],
     ) -> Result<Self, RuntimeError> {
         let eager_forced = std::env::var("AMDA_EAGER_MODULE_COMPILE").as_deref() == Ok("1")
-            || amda_compiler::is_tile_gemm_module_request(data);
+            || amda_compiler::is_tile_gemm_module_request(data)
+            || amda_compiler::is_flash_attn_module_request(data);
         if !eager_forced {
             let extracted = inspect_module_bytes(data)?;
             let maybe_ptx = match &extracted {

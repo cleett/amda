@@ -6080,13 +6080,30 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
         out,
         "declare i32 @llvm.amdgcn.sudot4(i1 immarg, i32, i1 immarg, i32, i32, i1 immarg) #1"
     );
+    let _ = writeln!(out, "declare i32 @llvm.amdgcn.perm(i32, i32, i32) #1");
+    let _ = writeln!(
+        out,
+        "declare i32 @llvm.amdgcn.update.dpp.i32(i32, i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg) #4"
+    );
+    let _ = writeln!(out, "declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #4");
     let _ = writeln!(out);
 
     // Self-contained AMDA math & quantization bitcode helpers
     emit_llvm_math_helpers(&mut out);
 
+    let mut custom_wg_sizes: Vec<u32> = Vec::new();
     for kernel in &module.kernels {
-        emit_llvm_kernel(&mut out, kernel, target);
+        let max_wg = kernel.metadata.max_flat_workgroup_size.clamp(1, 1024);
+        let attr_idx = if max_wg == 1024 {
+            0usize
+        } else if let Some(pos) = custom_wg_sizes.iter().position(|&w| w == max_wg) {
+            5 + pos
+        } else {
+            let idx = 5 + custom_wg_sizes.len();
+            custom_wg_sizes.push(max_wg);
+            idx
+        };
+        emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx);
     }
 
     let wave_feat = if target.native_wave_size() == 32 {
@@ -6104,6 +6121,19 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
     let _ = writeln!(out, "attributes #1 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}");
     let _ = writeln!(out, "attributes #2 = {{ convergent nocallback nofree nounwind willreturn }}");
     let _ = writeln!(out, "attributes #3 = {{ nocallback nofree nosync nounwind willreturn }}");
+    let _ = writeln!(
+        out,
+        "attributes #4 = {{ convergent nocallback nofree nosync nounwind willreturn memory(none) }}"
+    );
+    for (pos, max_wg) in custom_wg_sizes.iter().enumerate() {
+        let attr_idx = 5 + pos;
+        let _ = writeln!(
+            out,
+            "attributes #{attr_idx} = {{ \"amdgpu-flat-work-group-size\"=\"1,{max_wg}\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+            target.as_str(),
+            wave_feat
+        );
+    }
 
     out
 }
@@ -6917,6 +6947,42 @@ impl<'a> LlvmEmitter<'a> {
                     )
                 };
                 let s = self.eval_operand(src, val_ty);
+                if let (Some(raw_p), Some(raw_l)) =
+                    (const_u32_operand(pos), const_u32_operand(len))
+                {
+                    let cp = raw_p & 0xff;
+                    let cl = raw_l & 0xff;
+                    let shr_op = if *signed { "ashr" } else { "lshr" };
+                    let res_val = if cl == 0 {
+                        "0".to_owned()
+                    } else if cp >= bw {
+                        if *signed {
+                            let sgn = self.next_tmp();
+                            let _ = writeln!(self.out, "  {sgn} = ashr {lt} {s}, {max_bit}");
+                            sgn
+                        } else {
+                            "0".to_owned()
+                        }
+                    } else if cp + cl >= bw {
+                        if cp == 0 {
+                            s
+                        } else {
+                            let r = self.next_tmp();
+                            let _ = writeln!(self.out, "  {r} = {shr_op} {lt} {s}, {cp}");
+                            r
+                        }
+                    } else {
+                        let shl_amt = bw - (cp + cl);
+                        let shr_amt = bw - cl;
+                        let pre = self.next_tmp();
+                        let r = self.next_tmp();
+                        let _ = writeln!(self.out, "  {pre} = shl {lt} {s}, {shl_amt}");
+                        let _ = writeln!(self.out, "  {r} = {shr_op} {lt} {pre}, {shr_amt}");
+                        r
+                    };
+                    self.store_reg(*dst, &res_val, out_ty);
+                    return;
+                }
                 let p_raw32 = self.eval_operand(pos, IrType::U32);
                 let l_raw32 = self.eval_operand(len, IrType::U32);
                 let p32 = self.next_tmp();
@@ -7010,6 +7076,51 @@ impl<'a> LlvmEmitter<'a> {
                 };
                 let ins = self.eval_operand(insert, val_ty);
                 let b = self.eval_operand(base, val_ty);
+                if let (Some(raw_p), Some(raw_l)) =
+                    (const_u32_operand(pos), const_u32_operand(len))
+                {
+                    let cp = raw_p & 0xff;
+                    let cl = raw_l & 0xff;
+                    let res_val = if cl == 0 || cp >= bw {
+                        b
+                    } else if cp == 0 && cl >= bw {
+                        ins
+                    } else {
+                        let eff_l = cl.min(bw - cp);
+                        let field_mask: u64 = if eff_l >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << eff_l) - 1
+                        };
+                        let pos_mask: u64 = field_mask << cp;
+                        let keep_lit: i64 = if is_64 {
+                            (!pos_mask) as i64
+                        } else {
+                            ((!pos_mask as u32) as i32) as i64
+                        };
+                        let field_lit: i64 = if is_64 {
+                            field_mask as i64
+                        } else {
+                            ((field_mask as u32) as i32) as i64
+                        };
+                        let b_clr = self.next_tmp();
+                        let ins_m = self.next_tmp();
+                        let _ = writeln!(self.out, "  {b_clr} = and {lt} {b}, {keep_lit}");
+                        let _ = writeln!(self.out, "  {ins_m} = and {lt} {ins}, {field_lit}");
+                        let ins_s = if cp == 0 {
+                            ins_m
+                        } else {
+                            let s = self.next_tmp();
+                            let _ = writeln!(self.out, "  {s} = shl {lt} {ins_m}, {cp}");
+                            s
+                        };
+                        let r = self.next_tmp();
+                        let _ = writeln!(self.out, "  {r} = or {lt} {b_clr}, {ins_s}");
+                        r
+                    };
+                    self.store_reg(*dst, &res_val, val_ty);
+                    return;
+                }
                 let p_raw32 = self.eval_operand(pos, IrType::U32);
                 let l_raw32 = self.eval_operand(len, IrType::U32);
                 let p32 = self.next_tmp();
@@ -7080,12 +7191,20 @@ impl<'a> LlvmEmitter<'a> {
             IrOp::Prmt { dst, a, b, sel } => {
                 let va = self.eval_operand(a, IrType::U32);
                 let vb = self.eval_operand(b, IrType::U32);
-                let vs = self.eval_operand(sel, IrType::U32);
                 let res = self.next_tmp();
-                let _ = writeln!(
-                    self.out,
-                    "  {res} = call i32 @__amda_prmt_b32(i32 {va}, i32 {vb}, i32 {vs})"
-                );
+                if let Some(amd_perm) = try_ptx_prmt_to_amd_perm(sel) {
+                    let _ = writeln!(
+                        self.out,
+                        "  {res} = call i32 @llvm.amdgcn.perm(i32 {vb}, i32 {va}, i32 {})",
+                        amd_perm as i32
+                    );
+                } else {
+                    let vs = self.eval_operand(sel, IrType::U32);
+                    let _ = writeln!(
+                        self.out,
+                        "  {res} = call i32 @__amda_prmt_b32(i32 {va}, i32 {vb}, i32 {vs})"
+                    );
+                }
                 self.store_reg(*dst, &res, IrType::U32);
             }
             IrOp::Dp4a {
@@ -7310,9 +7429,56 @@ impl<'a> LlvmEmitter<'a> {
                 width,
             } => {
                 let val = self.eval_operand(src, IrType::U32);
+                let eff_w = (*width).clamp(1, 32);
+                if std::env::var("AMDA_DISABLE_FAST_SHFL").as_deref() != Ok("1")
+                    && eff_w.is_power_of_two()
+                {
+                    if let Some(d) = const_u32_operand(lane_delta) {
+                        match mode {
+                            ShuffleMode::Bfly if d < eff_w => {
+                                if d == 0 {
+                                    self.store_reg(*dst, &val, IrType::U32);
+                                    return;
+                                }
+                                let res = self.next_tmp();
+                                if let Some(dpp_ctrl) = match d {
+                                    1 => Some(177i32), // quad_perm:[1,0,3,2]
+                                    2 => Some(78i32),  // quad_perm:[2,3,0,1]
+                                    8 => Some(296i32), // row_ror:8
+                                    _ => None,
+                                } {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {dpp_ctrl}, i32 15, i32 15, i1 false)"
+                                    );
+                                } else {
+                                    let swiz = (((d & 31) << 10) | 31) as i32;
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {res} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 {swiz})"
+                                    );
+                                }
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Idx => {
+                                let k = d & (eff_w - 1);
+                                let and_mask = 31 & !(eff_w - 1);
+                                let swiz = ((k << 5) | and_mask) as i32;
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 {swiz})"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let delta = self.eval_operand(lane_delta, IrType::U32);
                 let hw_lane = self.emit_special(SpecialReg::LaneId);
-                let eff_w = (*width).clamp(1, 32);
                 let emit_target_lane = |em: &mut Self, base_lane: &str| -> String {
                     let (seg_base, seg_lane) = if eff_w < 32 && eff_w.is_power_of_two() {
                         let sb = em.next_tmp();
@@ -8023,7 +8189,43 @@ fn dot4_lowering(target: IsaTarget, a_signed: bool, b_signed: bool) -> Dot4Lower
     }
 }
 
-fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
+const fn const_u32_operand(op: &IrOperand) -> Option<u32> {
+    match op {
+        IrOperand::ImmU64(v) => Some(*v as u32),
+        IrOperand::ImmI64(v) => Some(*v as u32),
+        _ => None,
+    }
+}
+
+/// Converts a constant PTX `prmt.b32` 16-bit selector into an AMDGPU `v_perm_b32` 32-bit selector
+/// when every nibble is either a direct byte select (`0..=7`) or odd-byte sign-fill (`9, 11, 13, 15`).
+fn try_ptx_prmt_to_amd_perm(sel: &IrOperand) -> Option<u32> {
+    if std::env::var("AMDA_DISABLE_HW_PERM").as_deref() == Ok("1") {
+        return None;
+    }
+    let ptx_sel = const_u32_operand(sel)?;
+    let mut out = 0u32;
+    for i in 0..4 {
+        let nib = (ptx_sel >> (i * 4)) & 0x0f;
+        let perm_byte = if nib < 8 {
+            nib
+        } else if (nib & 1) == 1 {
+            // `v_perm_b32` codes 8..=11 sign-extend bit 7 of bytes 1, 3, 5, 7 respectively.
+            0x08 + ((nib - 8) >> 1)
+        } else {
+            return None;
+        };
+        out |= perm_byte << (i * 8);
+    }
+    Some(out)
+}
+
+fn emit_llvm_kernel_with_attr(
+    out: &mut String,
+    kernel: &IrKernel,
+    target: IsaTarget,
+    attr_idx: usize,
+) {
     let lds_bytes = kernel.shared_bytes.max(1);
     if kernel.shared_bytes > 0
         || kernel.insts.iter().any(|i| {
@@ -8083,7 +8285,7 @@ fn emit_llvm_kernel(out: &mut String, kernel: &IrKernel, target: IsaTarget) {
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
         }
     }
-    let _ = writeln!(out, ") #0 {{");
+    let _ = writeln!(out, ") #{attr_idx} {{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,

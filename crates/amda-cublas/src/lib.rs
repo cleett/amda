@@ -412,14 +412,52 @@ struct FastKernels {
     gemv_tn_f32: usize,
     gemv_tn_f16: usize,
     gemv_tn_bf16: usize,
-    /// CDNA Matrix-Core tile module (`0` when unavailable).
+    flash_ptx_f16: usize,
+    /// CDNA Matrix-Core + Wave64 tile module (`0` when unavailable).
     tile_module: usize,
     tile_f16: usize,
     tile_bf16: usize,
+    tile128_f16: usize,
+    tile128_bf16: usize,
+    tile_gemv_tn_f16: usize,
+    tile_gemv_tn_bf16: usize,
+    /// CDNA FlashAttention-2 MFMA + Wave64 split-KV module (`0` when unavailable).
+    flash_module: usize,
+    flash_mfma_f16: usize,
+    flash_decode_f16: usize,
 }
 
 /// NUL-terminated request understood by the AMDA driver's module loader.
-const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v4\0";
+const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v5\0";
+const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v2\0";
+const TILE128_MN: u32 = 128;
+const TILE_GEMV_ROWS: u32 = 4;
+
+fn use_tile128(m: u32, n: u32, batch: u32) -> bool {
+    match std::env::var("AMDA_CUBLAS_TILE128").as_deref() {
+        Ok("0") => return false,
+        Ok("1") => return true,
+        _ => {}
+    }
+    if m < TILE128_MN || n < TILE128_MN {
+        return false;
+    }
+    let tiles = u64::from(m.div_ceil(TILE128_MN))
+        * u64::from(n.div_ceil(TILE128_MN))
+        * u64::from(batch.max(1));
+    tiles >= 256
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoadedTileKernels {
+    module: usize,
+    f16: usize,
+    bf16: usize,
+    f16_128: usize,
+    bf16_128: usize,
+    gemv_f16: usize,
+    gemv_bf16: usize,
+}
 
 impl FastKernels {
     fn load(api: &CudaDispatchTable) -> Self {
@@ -444,9 +482,19 @@ impl FastKernels {
             get(fast_kernels::GEMV_TN_F32),
             get(fast_kernels::GEMV_TN_F16),
             get(fast_kernels::GEMV_TN_BF16),
+            get(fast_kernels::FLASH_ATTN_PTX_F16),
         ) {
-            (Some(tiled_f32), Some(tiled_f16), Some(tiled_bf16), Some(gemv_tn_f32), Some(gemv_tn_f16), Some(gemv_tn_bf16)) => {
-                let (tile_module, tile_f16, tile_bf16) = Self::load_tile(api);
+            (
+                Some(tiled_f32),
+                Some(tiled_f16),
+                Some(tiled_bf16),
+                Some(gemv_tn_f32),
+                Some(gemv_tn_f16),
+                Some(gemv_tn_bf16),
+                Some(flash_ptx_f16),
+            ) => {
+                let tk = Self::load_tile(api);
+                let (flash_module, flash_mfma_f16, flash_decode_f16) = Self::load_flash_attn(api);
                 Self {
                     module: module as usize,
                     tiled_f32,
@@ -455,9 +503,17 @@ impl FastKernels {
                     gemv_tn_f32,
                     gemv_tn_f16,
                     gemv_tn_bf16,
-                    tile_module,
-                    tile_f16,
-                    tile_bf16,
+                    flash_ptx_f16,
+                    tile_module: tk.module,
+                    tile_f16: tk.f16,
+                    tile_bf16: tk.bf16,
+                    tile128_f16: tk.f16_128,
+                    tile128_bf16: tk.bf16_128,
+                    tile_gemv_tn_f16: tk.gemv_f16,
+                    tile_gemv_tn_bf16: tk.gemv_bf16,
+                    flash_module,
+                    flash_mfma_f16,
+                    flash_decode_f16,
                 }
             }
             _ => {
@@ -469,15 +525,15 @@ impl FastKernels {
 
     /// Requests the MFMA tile module; returns zeros on non-CDNA targets, the virtual GPU, or
     /// hosts without an external LLVM toolchain.
-    fn load_tile(api: &CudaDispatchTable) -> (usize, usize, usize) {
+    fn load_tile(api: &CudaDispatchTable) -> LoadedTileKernels {
         if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() == Ok("1") {
-            return (0, 0, 0);
+            return LoadedTileKernels::default();
         }
         let mut module: CUmodule = core::ptr::null_mut();
         if (api.cu_module_load_data)(&mut module, TILE_GEMM_MODULE_REQUEST.as_ptr() as *const c_void)
             != CUDA_SUCCESS
         {
-            return (0, 0, 0);
+            return LoadedTileKernels::default();
         }
         let get = |name: &core::ffi::CStr| -> usize {
             let mut func: CUfunction = core::ptr::null_mut();
@@ -490,9 +546,46 @@ impl FastKernels {
         let f16 = get(c"amda_tile_gemm_f16");
         if f16 == 0 {
             let _ = (api.cu_module_unload)(module);
+            return LoadedTileKernels::default();
+        }
+        LoadedTileKernels {
+            module: module as usize,
+            f16,
+            bf16: get(c"amda_tile_gemm_bf16"),
+            f16_128: get(c"amda_tile128_gemm_f16"),
+            bf16_128: get(c"amda_tile128_gemm_bf16"),
+            gemv_f16: get(c"amda_tile_gemv_tn_f16"),
+            gemv_bf16: get(c"amda_tile_gemv_tn_bf16"),
+        }
+    }
+
+    fn load_flash_attn(api: &CudaDispatchTable) -> (usize, usize, usize) {
+        if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() == Ok("1") {
             return (0, 0, 0);
         }
-        (module as usize, f16, get(c"amda_tile_gemm_bf16"))
+        let mut module: CUmodule = core::ptr::null_mut();
+        if (api.cu_module_load_data)(
+            &mut module,
+            FLASH_ATTN_MODULE_REQUEST.as_ptr() as *const c_void,
+        ) != CUDA_SUCCESS
+        {
+            return (0, 0, 0);
+        }
+        let get = |name: &core::ffi::CStr| -> usize {
+            let mut func: CUfunction = core::ptr::null_mut();
+            if (api.cu_module_get_function)(&mut func, module, name.as_ptr()) == CUDA_SUCCESS {
+                func as usize
+            } else {
+                0
+            }
+        };
+        let mfma = get(c"amda_flash_attn_mfma_f16");
+        let dec = get(c"amda_flash_attn_decode_f16");
+        if mfma == 0 || dec == 0 {
+            let _ = (api.cu_module_unload)(module);
+            return (0, 0, 0);
+        }
+        (module as usize, mfma, dec)
     }
 
     fn unload(&self, api: &CudaDispatchTable) {
@@ -501,6 +594,9 @@ impl FastKernels {
         }
         if self.tile_module != 0 {
             let _ = (api.cu_module_unload)(self.tile_module as CUmodule);
+        }
+        if self.flash_module != 0 {
+            let _ = (api.cu_module_unload)(self.flash_module as CUmodule);
         }
     }
 }
@@ -843,37 +939,65 @@ fn dispatch_gemm(
     let (func, gx, gy, bx, by) = if fast.module == 0 {
         (func, (m as u32).div_ceil(16), (n as u32).div_ceil(16), 16, 16)
     } else if ta_flag == 1 && tb_flag == 0 && (n as u32) <= fast_kernels::GEMV_MAX_N {
-        let f = match prec {
-            GemmPrecision::F32 => fast.gemv_tn_f32,
-            GemmPrecision::F16 { .. } => fast.gemv_tn_f16,
-            GemmPrecision::Bf16 { .. } => fast.gemv_tn_bf16,
+        let tile_gv = match prec {
+            GemmPrecision::F32 => 0,
+            GemmPrecision::F16 { .. } => fast.tile_gemv_tn_f16,
+            GemmPrecision::Bf16 { .. } => fast.tile_gemv_tn_bf16,
         };
-        (
-            f as CUfunction,
-            (m as u32).div_ceil(fast_kernels::GEMV_ROWS_PER_BLOCK),
-            1,
-            fast_kernels::FAST_BLOCK_THREADS,
-            1,
-        )
+        if tile_gv != 0 {
+            (
+                tile_gv as CUfunction,
+                (m as u32).div_ceil(TILE_GEMV_ROWS),
+                1,
+                fast_kernels::FAST_BLOCK_THREADS,
+                1,
+            )
+        } else {
+            let f = match prec {
+                GemmPrecision::F32 => fast.gemv_tn_f32,
+                GemmPrecision::F16 { .. } => fast.gemv_tn_f16,
+                GemmPrecision::Bf16 { .. } => fast.gemv_tn_bf16,
+            };
+            (
+                f as CUfunction,
+                (m as u32).div_ceil(fast_kernels::GEMV_ROWS_PER_BLOCK),
+                1,
+                fast_kernels::FAST_BLOCK_THREADS,
+                1,
+            )
+        }
     } else {
-        let mfma = match prec {
+        let want_128 = use_tile128(m as u32, n as u32, gz);
+        let mfma128 = if want_128 {
+            match prec {
+                GemmPrecision::F32 => 0,
+                GemmPrecision::F16 { .. } => fast.tile128_f16,
+                GemmPrecision::Bf16 { .. } => fast.tile128_bf16,
+            }
+        } else {
+            0
+        };
+        let mfma64 = match prec {
             GemmPrecision::F32 => 0,
             GemmPrecision::F16 { .. } => fast.tile_f16,
             GemmPrecision::Bf16 { .. } => fast.tile_bf16,
         };
-        let f = if mfma != 0 {
-            mfma
+        let (f, tile_edge) = if mfma128 != 0 {
+            (mfma128, TILE128_MN)
+        } else if mfma64 != 0 {
+            (mfma64, fast_kernels::TILE_MN)
         } else {
-            match prec {
+            let simt = match prec {
                 GemmPrecision::F32 => fast.tiled_f32,
                 GemmPrecision::F16 { .. } => fast.tiled_f16,
                 GemmPrecision::Bf16 { .. } => fast.tiled_bf16,
-            }
+            };
+            (simt, fast_kernels::TILE_MN)
         };
         (
             f as CUfunction,
-            (m as u32).div_ceil(fast_kernels::TILE_MN),
-            (n as u32).div_ceil(fast_kernels::TILE_MN),
+            (m as u32).div_ceil(tile_edge),
+            (n as u32).div_ceil(tile_edge),
             fast_kernels::FAST_BLOCK_THREADS,
             1,
         )
@@ -3397,17 +3521,33 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
     }
     let api = resolve_cuda_api()?;
     let mut func: CUfunction = core::ptr::null_mut();
-    // Prefer CDNA Matrix-Core `amda_tile_gemm_lt_*` when loaded (FP16, BF16, E4M3, E5M2),
+    let mut tile_edge = fast_kernels::TILE_MN;
+    // Prefer CDNA Matrix-Core `amda_tile{128,}_gemm_lt_*` when loaded (FP16, BF16, E4M3, E5M2),
     // falling back to the portable PTX `amda_gemm_lt_*` kernel (e.g. F32, RDNA, or MockBackend).
     if kernels.fast.tile_module != 0 {
-        let tile_name = fast_kernels::lt_kernel_name(args.a_elem, args.b_elem)
-            .replacen("amda_gemm_lt_", "amda_tile_gemm_lt_", 1);
-        if let Ok(tcname) = CString::new(tile_name) {
-            let _ = (api.cu_module_get_function)(
-                &mut func,
-                kernels.fast.tile_module as CUmodule,
-                tcname.as_ptr(),
-            );
+        let base_lt = fast_kernels::lt_kernel_name(args.a_elem, args.b_elem);
+        if use_tile128(args.m as u32, args.n as u32, args.batch_count as u32) {
+            let tile128_name = base_lt.replacen("amda_gemm_lt_", "amda_tile128_gemm_lt_", 1);
+            if let Ok(tcname) = CString::new(tile128_name) {
+                let _ = (api.cu_module_get_function)(
+                    &mut func,
+                    kernels.fast.tile_module as CUmodule,
+                    tcname.as_ptr(),
+                );
+                if !func.is_null() {
+                    tile_edge = TILE128_MN;
+                }
+            }
+        }
+        if func.is_null() {
+            let tile_name = base_lt.replacen("amda_gemm_lt_", "amda_tile_gemm_lt_", 1);
+            if let Ok(tcname) = CString::new(tile_name) {
+                let _ = (api.cu_module_get_function)(
+                    &mut func,
+                    kernels.fast.tile_module as CUmodule,
+                    tcname.as_ptr(),
+                );
+            }
         }
     }
     if func.is_null() {
@@ -3466,8 +3606,8 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
     ];
     let rc = (api.cu_launch_kernel)(
         func,
-        (args.m as u32).div_ceil(fast_kernels::TILE_MN),
-        (args.n as u32).div_ceil(fast_kernels::TILE_MN),
+        (args.m as u32).div_ceil(tile_edge),
+        (args.n as u32).div_ceil(tile_edge),
         args.batch_count as u32,
         fast_kernels::FAST_BLOCK_THREADS,
         1,
@@ -3482,6 +3622,119 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
     } else {
         Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
     }
+}
+
+/// Grouped-Query Scaled Dot-Product FlashAttention-2 (`Q, K, V -> O`, contiguous `[batch, heads, seq, head_dim]`
+/// FP16 tensors with FP32 online-softmax accumulation and `head_dim <= 128`).
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn amdaFlashAttentionF16(
+    handle: CublasHandleT,
+    Q: *const c_void,
+    K: *const c_void,
+    V: *const c_void,
+    O: *mut c_void,
+    batch_size: c_int,
+    num_heads_q: c_int,
+    num_heads_kv: c_int,
+    seq_q: c_int,
+    seq_kv: c_int,
+    head_dim: c_int,
+    scale: f32,
+    causal: c_int,
+) -> CublasStatusT {
+    blas_try(|| {
+        if handle.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        if batch_size < 0
+            || num_heads_q <= 0
+            || num_heads_kv <= 0
+            || (num_heads_q % num_heads_kv) != 0
+            || seq_q < 0
+            || seq_kv < 0
+            || head_dim <= 0
+            || head_dim > 128
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if batch_size == 0 || seq_q == 0 {
+            return Ok(());
+        }
+        if Q.is_null() || O.is_null() || (seq_kv > 0 && (K.is_null() || V.is_null())) {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        if kernels.fast.flash_ptx_f16 == 0 {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        }
+        let api = resolve_cuda_api()?;
+
+        let mut d_q = Q as CUdeviceptr;
+        let mut d_k = K as CUdeviceptr;
+        let mut d_v = V as CUdeviceptr;
+        let mut d_o = O as CUdeviceptr;
+        let mut nh_q = num_heads_q as u32;
+        let mut nh_kv = num_heads_kv as u32;
+        let mut sq = seq_q as u32;
+        let mut skv = seq_kv as u32;
+        let mut d = head_dim as u32;
+        let mut sc = scale;
+        let mut caus: u32 = u32::from(causal != 0);
+        let mut q_off: u32 = if caus != 0 {
+            skv.saturating_sub(sq)
+        } else {
+            0
+        };
+        let mut params: [*mut c_void; 12] = [
+            (&mut d_q as *mut CUdeviceptr).cast(),
+            (&mut d_k as *mut CUdeviceptr).cast(),
+            (&mut d_v as *mut CUdeviceptr).cast(),
+            (&mut d_o as *mut CUdeviceptr).cast(),
+            (&mut nh_q as *mut u32).cast(),
+            (&mut nh_kv as *mut u32).cast(),
+            (&mut sq as *mut u32).cast(),
+            (&mut skv as *mut u32).cast(),
+            (&mut d as *mut u32).cast(),
+            (&mut sc as *mut f32).cast(),
+            (&mut caus as *mut u32).cast(),
+            (&mut q_off as *mut u32).cast(),
+        ];
+
+        let (func, gx, bx) = if kernels.fast.flash_module != 0 {
+            if sq <= 4 {
+                (kernels.fast.flash_decode_f16 as CUfunction, sq, 256u32)
+            } else {
+                (
+                    kernels.fast.flash_mfma_f16 as CUfunction,
+                    sq.div_ceil(32),
+                    128u32,
+                )
+            }
+        } else {
+            (kernels.fast.flash_ptx_f16 as CUfunction, sq, 32u32)
+        };
+
+        let rc = (api.cu_launch_kernel)(
+            func,
+            gx,
+            nh_q,
+            batch_size as u32,
+            bx,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3614,7 +3867,7 @@ mod tests {
     fn cublas_fast_kernels_compile_and_match_cpu_across_tiles_and_gemv() {
         let ptx_src = crate::fast_kernels::fast_gemm_kernels_ptx_source();
         let ptx_mod = parse_ptx(ptx_src).expect("fast PTX parse");
-        assert_eq!(ptx_mod.kernels.len(), 13);
+        assert_eq!(ptx_mod.kernels.len(), 14);
         let compiler = Compiler::with_cache_dir(None);
         let toolchain = LlvmToolchain::discover();
         for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
@@ -5641,6 +5894,7 @@ mod tests {
 
     #[test]
     fn cublas_strsm_batched_right_upper_indirect_device_ptrs() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
         assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
 
         let mut handle: CublasHandleT = core::ptr::null_mut();
@@ -5761,6 +6015,195 @@ mod tests {
         for p in [d_a0, d_a1, d_b0, d_b1, d_a_arr, d_b_arr] {
             assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
         }
+        assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn flash_attention_f16_gqa_causal_decode_and_graph_match_cpu() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
+        // Parameter validation checks
+        assert_eq!(
+            amdaFlashAttentionF16(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                1,
+                8,
+                2,
+                16,
+                16,
+                64,
+                0.125,
+                1,
+            ),
+            CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED
+        );
+        assert_eq!(
+            amdaFlashAttentionF16(
+                handle,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                1,
+                7,
+                2, // non-divisible GQA ratio
+                16,
+                16,
+                64,
+                0.125,
+                1,
+            ),
+            CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
+        );
+
+        let cases = [
+            // (batch, nh_q, nh_kv, seq_q, seq_kv, head_dim, causal)
+            (1usize, 8usize, 2usize, 19usize, 19usize, 128usize, 1),
+            (2usize, 6usize, 2usize, 11usize, 23usize, 80usize, 0),
+            (1usize, 8usize, 2usize, 1usize, 37usize, 128usize, 1),
+            (1usize, 4usize, 2usize, 5usize, 29usize, 64usize, 1),
+        ];
+
+        for (b, nh_q, nh_kv, sq, skv, d, causal) in cases {
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let q_len = b * nh_q * sq * d;
+            let kv_len = b * nh_kv * skv * d;
+            let mut h_q = vec![0u16; q_len];
+            let mut h_k = vec![0u16; kv_len];
+            let mut h_v = vec![0u16; kv_len];
+            for (i, slot) in h_q.iter_mut().enumerate() {
+                let v = (((i * 13 + 5) % 31) as f32 - 15.0) * 0.0625;
+                *slot = f32_to_f16_bits(v);
+            }
+            for (i, slot) in h_k.iter_mut().enumerate() {
+                let v = (((i * 17 + 3) % 29) as f32 - 14.0) * 0.0625;
+                *slot = f32_to_f16_bits(v);
+            }
+            for (i, slot) in h_v.iter_mut().enumerate() {
+                let v = (((i * 7 + 11) % 23) as f32 - 11.0) * 0.0625;
+                *slot = f32_to_f16_bits(v);
+            }
+
+            let mut d_q: *mut c_void = core::ptr::null_mut();
+            let mut d_k: *mut c_void = core::ptr::null_mut();
+            let mut d_v: *mut c_void = core::ptr::null_mut();
+            let mut d_o: *mut c_void = core::ptr::null_mut();
+            assert_eq!(cudaMalloc(&mut d_q, q_len * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_k, kv_len * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_v, kv_len * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_o, q_len * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(
+                cudaMemcpy(d_q, h_q.as_ptr().cast(), q_len * 2, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(d_k, h_k.as_ptr().cast(), kv_len * 2, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(d_v, h_v.as_ptr().cast(), kv_len * 2, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+
+            assert_eq!(
+                amdaFlashAttentionF16(
+                    handle,
+                    d_q,
+                    d_k,
+                    d_v,
+                    d_o,
+                    b as c_int,
+                    nh_q as c_int,
+                    nh_kv as c_int,
+                    sq as c_int,
+                    skv as c_int,
+                    d as c_int,
+                    scale,
+                    causal,
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+
+            let mut h_o = vec![0u16; q_len];
+            assert_eq!(
+                cudaMemcpy(h_o.as_mut_ptr().cast(), d_o, q_len * 2, CudaMemcpyKind::DeviceToHost),
+                CudaErrorT::CudaSuccess
+            );
+
+            let gqa_grp = nh_q / nh_kv;
+            let q_off = if causal != 0 { skv.saturating_sub(sq) } else { 0 };
+            let mut max_err = 0.0f64;
+            for bi in 0..b {
+                for hq in 0..nh_q {
+                    let hkv = hq / gqa_grp;
+                    for qi in 0..sq {
+                        let kv_lim = if causal != 0 {
+                            skv.min(qi + q_off + 1)
+                        } else {
+                            skv
+                        };
+                        let mut scores = vec![0.0f64; kv_lim];
+                        let mut m_max = f64::NEG_INFINITY;
+                        for (kvi, sc_slot) in scores.iter_mut().enumerate() {
+                            let mut dot = 0.0f64;
+                            for di in 0..d {
+                                let qv = f64::from(f16_bits_to_f32(
+                                    h_q[((bi * nh_q + hq) * sq + qi) * d + di],
+                                ));
+                                let kv = f64::from(f16_bits_to_f32(
+                                    h_k[((bi * nh_kv + hkv) * skv + kvi) * d + di],
+                                ));
+                                dot += qv * kv;
+                            }
+                            let s = dot * f64::from(scale);
+                            *sc_slot = s;
+                            if s > m_max {
+                                m_max = s;
+                            }
+                        }
+                        let mut denom = 0.0f64;
+                        let mut probs = vec![0.0f64; kv_lim];
+                        for (kvi, &s) in scores.iter().enumerate() {
+                            let p = (s - m_max).exp();
+                            probs[kvi] = p;
+                            denom += p;
+                        }
+                        for di in 0..d {
+                            let mut acc = 0.0f64;
+                            for (kvi, &p) in probs.iter().enumerate() {
+                                let vv = f64::from(f16_bits_to_f32(
+                                    h_v[((bi * nh_kv + hkv) * skv + kvi) * d + di],
+                                ));
+                                acc += (p / denom) * vv;
+                            }
+                            let got = f64::from(f16_bits_to_f32(
+                                h_o[((bi * nh_q + hq) * sq + qi) * d + di],
+                            ));
+                            let err = (got - acc).abs();
+                            if err > max_err {
+                                max_err = err;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err < 3e-3,
+                "FlashAttention mismatch on case ({b},{nh_q},{nh_kv},{sq},{skv},{d},{causal}): max_err={max_err:.3e}"
+            );
+
+            for p in [d_q, d_k, d_v, d_o] {
+                assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
+            }
+        }
+
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 }

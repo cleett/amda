@@ -1,37 +1,48 @@
-//! AMDA Tile IR: CDNA Matrix-Core (MFMA) GEMM kernel generation.
+//! AMDA Tile IR: CDNA Matrix-Core (MFMA) GEMM and Wave64 Vectorized GEMV kernel generation.
 //!
-//! Emits hand-scheduled LLVM AMDGPU IR for 64x64x32 double-buffered workgroup tiles that drive
-//! the CDNA `v_mfma_f32_16x16x16{f16,bf16_1k}` matrix instructions:
+//! Emits hand-scheduled LLVM AMDGPU IR for CDNA (`gfx908`, `gfx90a`, `gfx942`):
 //!
-//! * `amda_tile_gemm_{f16,bf16}` — 17-argument ABI matching the PTX `amda_gemm_*` cuBLAS kernels:
+//! * `amda_tile_gemm_{f16,bf16}` (`64x64x32`) & `amda_tile128_gemm_{f16,bf16}` (`128x128x32`) —
+//!   17-argument ABI matching the PTX `amda_gemm_*` cuBLAS kernels:
 //!   `(A, B, C, m, n, k, lda, ldb, ldc, sa, sb, sc, ta, tb, alpha, beta, out_is_f32)`.
-//! * `amda_tile_gemm_lt_{a}_{b}` — 21-argument `cublasLt` ABI matching `amda_gemm_lt_*`: appends
-//!   `(out_kind, bias_ptr, a_scale_ptr, b_scale_ptr, flags)` and decodes NVIDIA/OCP `e4m3fn`
-//!   (bias 7) and `e5m2` (bias 15) bit-exactly into `half` during the double-buffered global
-//!   prefetch so FP8 GEMMs execute at hardware `v_mfma_f32_16x16x16f16` Matrix-Core throughput
-//!   while preserving exact NVIDIA FP8 exponent range and fused bias / ReLU / GELU epilogues.
+//! * `amda_tile{,128}_gemm_lt_{a}_{b}` — 21-argument `cublasLt` ABI matching `amda_gemm_lt_*`:
+//!   appends `(out_kind, bias_ptr, a_scale_ptr, b_scale_ptr, flags)` and decodes NVIDIA/OCP
+//!   `e4m3fn` (bias 7) and `e5m2` (bias 15) bit-exactly into `half` during the double-buffered
+//!   global prefetch so FP8 GEMMs execute at hardware `v_mfma_f32_16x16x16f16` throughput.
+//! * `amda_tile_gemv_tn_{f16,bf16}` — 17-argument CDNA Wave64 vectorized GEMV (`OP_T x OP_N`,
+//!   `n <= 8`, 4 Wave64s = 4 rows/workgroup) issuing 16-byte `<8 x half>` `global_load_dwordx4`
+//!   coalesced 1 KiB HBM bursts + `ds_swizzle_b32` + LDS cross-half-wave reductions.
 //!
-//! Launch geometry: `block = (256, 1, 1)`, `grid = (ceil(m / 64), ceil(n / 64), batch)`.
+//! Launch geometry:
+//! * `64x64` tile: `block = (256, 1, 1)`, `grid = (ceil(m / 64), ceil(n / 64), batch)`, 18 KiB LDS.
+//! * `128x128` tile: `block = (256, 1, 1)`, `grid = (ceil(m / 128), ceil(n / 128), batch)`, 36 KiB LDS
+//!   (each wave owns a `64x64` quadrant = `4x4 = 16` MFMA accumulators = 32 MFMAs per `K = 32` slab).
+//! * `gemv_tn`: `block = (256, 1, 1)`, `grid = (ceil(m / 4), 1, batch)`, 128 B LDS.
 //!
-//! Lane mapping for `16x16x16` MFMA on Wave64 (AMD CDNA ISA, matrix instruction layout):
-//! * A operand: lane `l` holds `A[i = l % 16][k = 4 * (l / 16) + e]`, `e = 0..3`
-//! * B operand: lane `l` holds `B[k = 4 * (l / 16) + e][j = l % 16]`
-//! * C/D accumulator: lane `l` holds `D[i = 4 * (l / 16) + e][j = l % 16]`
-//!
-//! Each of the four waves owns a 32x32 quadrant (2x2 MFMA sub-tiles). Operand slabs of K = 32 are
-//! staged in double-buffered LDS with K contiguous (`[2][64][36]` 16-bit elements, padded rows) so
-//! every fragment is a single 8-byte `ds_read_b64`; the next slab's global loads are issued before
-//! the current slab's eight MFMAs and only one workgroup barrier is needed per slab.
+//! Global-to-LDS staging uses vectorized `<8 x half>` / `<8 x i16>` (`global_load_dwordx4` +
+//! `ds_write2_b64`) and `<8 x i8>` (`global_load_dwordx2`) loads whenever the K dimension is
+//! contiguous and aligned, with a zero-VMEM fast-exit on the final software-pipelined slab and
+//! predicated scalar fallback on ragged boundary tiles or strided layouts.
 
 use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the Tile GEMM module.
 pub const TILE_GEMM_MODULE_SENTINEL: &str = "; AMDA_TILE_GEMM_MODULE";
-/// FP16 MFMA tile GEMM kernel name.
+/// 64x64 FP16 MFMA tile GEMM kernel name.
 pub const TILE_GEMM_F16: &str = "amda_tile_gemm_f16";
-/// BF16 MFMA tile GEMM kernel name (gfx90a / gfx942).
+/// 64x64 BF16 MFMA tile GEMM kernel name (gfx90a / gfx942).
 pub const TILE_GEMM_BF16: &str = "amda_tile_gemm_bf16";
+/// 128x128 FP16 MFMA tile GEMM kernel name.
+pub const TILE128_GEMM_F16: &str = "amda_tile128_gemm_f16";
+/// 128x128 BF16 MFMA tile GEMM kernel name (gfx90a / gfx942).
+pub const TILE128_GEMM_BF16: &str = "amda_tile128_gemm_bf16";
+/// Wave64 vectorized FP16 `OP_T x OP_N` (`n <= 8`) GEMV kernel name.
+pub const TILE_GEMV_TN_F16: &str = "amda_tile_gemv_tn_f16";
+/// Wave64 vectorized BF16 `OP_T x OP_N` (`n <= 8`) GEMV kernel name (gfx90a / gfx942).
+pub const TILE_GEMV_TN_BF16: &str = "amda_tile_gemv_tn_bf16";
+/// Output rows computed per workgroup by [`TILE_GEMV_TN_F16`] / [`TILE_GEMV_TN_BF16`] (4 Wave64s).
+pub const TILE_GEMV_ROWS_PER_BLOCK: u32 = 4;
 
 /// Returns `true` when `data` (optionally NUL terminated) is a Tile GEMM module request.
 pub fn is_tile_gemm_module_request(data: &[u8]) -> bool {
@@ -93,6 +104,13 @@ impl GlobalElem {
             Self::E4m3 | Self::E5m2 => 1,
         }
     }
+
+    const fn vec8_align(self) -> u32 {
+        match self {
+            Self::F16 | Self::Bf16 => 16,
+            Self::E4m3 | Self::E5m2 => 8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,27 +136,58 @@ impl MfmaKind {
 }
 
 #[derive(Clone, Copy)]
-struct TileKernelSpec {
-    name: &'static str,
+struct TileKernelSpec<'a> {
+    name: &'a str,
     a_elem: GlobalElem,
     b_elem: GlobalElem,
     mfma: MfmaKind,
     is_lt: bool,
 }
 
-const LT_TILE_PAIRS: [(&str, GlobalElem, GlobalElem); 5] = [
-    ("amda_tile_gemm_lt_f16_f16", GlobalElem::F16, GlobalElem::F16),
-    ("amda_tile_gemm_lt_e4m3_e4m3", GlobalElem::E4m3, GlobalElem::E4m3),
-    ("amda_tile_gemm_lt_e4m3_e5m2", GlobalElem::E4m3, GlobalElem::E5m2),
-    ("amda_tile_gemm_lt_e5m2_e4m3", GlobalElem::E5m2, GlobalElem::E4m3),
-    ("amda_tile_gemm_lt_e5m2_e5m2", GlobalElem::E5m2, GlobalElem::E5m2),
+const LT_TILE_PAIRS: [(&str, &str, GlobalElem, GlobalElem); 5] = [
+    (
+        "amda_tile_gemm_lt_f16_f16",
+        "amda_tile128_gemm_lt_f16_f16",
+        GlobalElem::F16,
+        GlobalElem::F16,
+    ),
+    (
+        "amda_tile_gemm_lt_e4m3_e4m3",
+        "amda_tile128_gemm_lt_e4m3_e4m3",
+        GlobalElem::E4m3,
+        GlobalElem::E4m3,
+    ),
+    (
+        "amda_tile_gemm_lt_e4m3_e5m2",
+        "amda_tile128_gemm_lt_e4m3_e5m2",
+        GlobalElem::E4m3,
+        GlobalElem::E5m2,
+    ),
+    (
+        "amda_tile_gemm_lt_e5m2_e4m3",
+        "amda_tile128_gemm_lt_e5m2_e4m3",
+        GlobalElem::E5m2,
+        GlobalElem::E4m3,
+    ),
+    (
+        "amda_tile_gemm_lt_e5m2_e5m2",
+        "amda_tile128_gemm_lt_e5m2_e5m2",
+        GlobalElem::E5m2,
+        GlobalElem::E5m2,
+    ),
 ];
 
 const TILE_LT_BF16: &str = "amda_tile_gemm_lt_bf16_bf16";
+const TILE128_LT_BF16: &str = "amda_tile128_gemm_lt_bf16_bf16";
 
-/// Returns the `amda_tile_gemm_lt_{a}_{b}` symbol name for operand suffixes `(a, b)`.
+/// Returns the 64x64 `amda_tile_gemm_lt_{a}_{b}` symbol name for operand suffixes `(a, b)`.
 pub fn tile_lt_kernel_name(a_suffix: &str, b_suffix: &str) -> String {
     format!("amda_tile_gemm_lt_{a_suffix}_{b_suffix}")
+}
+
+/// Returns the 128x128 `amda_tile128_gemm_lt_{a}_{b}` symbol name for operand suffixes `(a, b)`.
+pub fn tile128_lt_kernel_name(a_suffix: &str, b_suffix: &str) -> String {
+    format!("amda_tile128_gemm_lt_{a_suffix}_{b_suffix}")
 }
 
 /// Kernel argument layout shared with the 17-arg PTX cuBLAS GEMM kernels.
@@ -218,55 +267,89 @@ const TILE_BK: u32 = 32;
 const TILE_LDS_ROW: u32 = 36;
 /// Elements per LDS buffer per operand (64 rows).
 const TILE_LDS_BUF_ELEMS: u32 = 64 * TILE_LDS_ROW;
-/// LDS bytes per workgroup: two operands x two (double-buffered) `[64][36]` 16-bit tiles.
+/// Elements per LDS buffer per operand for 128x128 tiles (128 rows).
+const TILE128_LDS_BUF_ELEMS: u32 = 128 * TILE_LDS_ROW;
+/// LDS bytes per 64x64 workgroup: two operands x two (double-buffered) `[64][36]` 16-bit tiles (18,432 B).
 pub const TILE_GEMM_LDS_BYTES: u32 = 2 * 2 * TILE_LDS_BUF_ELEMS * 2;
+/// LDS bytes per 128x128 workgroup: two operands x two (double-buffered) `[128][36]` 16-bit tiles (36,864 B).
+pub const TILE128_GEMM_LDS_BYTES: u32 = 2 * 2 * TILE128_LDS_BUF_ELEMS * 2;
+/// LDS bytes per Wave64 GEMV workgroup (`[32 x float]` cross-half-wave scratch = 128 B).
+pub const TILE_GEMV_LDS_BYTES: u32 = 32 * 4;
 
-/// Baseline metadata for a 17-arg tile kernel (descriptor-derived fields are patched after linking).
-pub fn tile_gemm_kernel_metadata(name: &str) -> KernelMetadata {
+fn make_tile_meta(name: &str, kernarg_bytes: u32, lds_bytes: u32, args: Vec<KernelArgMetadata>) -> KernelMetadata {
     KernelMetadata {
         name: name.to_owned(),
         symbol: format!("{name}.kd"),
-        kernarg_segment_size: TILE_GEMM_KERNARG_BYTES,
-        group_segment_fixed_size: TILE_GEMM_LDS_BYTES,
+        kernarg_segment_size: kernarg_bytes,
+        group_segment_fixed_size: lds_bytes,
         private_segment_fixed_size: 0,
         wavefront_size: 64,
         max_flat_workgroup_size: 256,
-        args: tile_gemm_kernel_args(),
+        args,
     }
 }
 
-/// Baseline metadata for a 21-arg `cublasLt` tile kernel.
+/// Baseline metadata for a 17-arg 64x64 tile kernel (descriptor-derived fields are patched after linking).
+pub fn tile_gemm_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(name, TILE_GEMM_KERNARG_BYTES, TILE_GEMM_LDS_BYTES, tile_gemm_kernel_args())
+}
+
+/// Baseline metadata for a 21-arg 64x64 `cublasLt` tile kernel.
 pub fn tile_lt_gemm_kernel_metadata(name: &str) -> KernelMetadata {
-    KernelMetadata {
-        name: name.to_owned(),
-        symbol: format!("{name}.kd"),
-        kernarg_segment_size: TILE_LT_GEMM_KERNARG_BYTES,
-        group_segment_fixed_size: TILE_GEMM_LDS_BYTES,
-        private_segment_fixed_size: 0,
-        wavefront_size: 64,
-        max_flat_workgroup_size: 256,
-        args: tile_lt_gemm_kernel_args(),
-    }
+    make_tile_meta(
+        name,
+        TILE_LT_GEMM_KERNARG_BYTES,
+        TILE_GEMM_LDS_BYTES,
+        tile_lt_gemm_kernel_args(),
+    )
+}
+
+/// Baseline metadata for a 17-arg 128x128 tile kernel.
+pub fn tile128_gemm_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(name, TILE_GEMM_KERNARG_BYTES, TILE128_GEMM_LDS_BYTES, tile_gemm_kernel_args())
+}
+
+/// Baseline metadata for a 21-arg 128x128 `cublasLt` tile kernel.
+pub fn tile128_lt_gemm_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(
+        name,
+        TILE_LT_GEMM_KERNARG_BYTES,
+        TILE128_GEMM_LDS_BYTES,
+        tile_lt_gemm_kernel_args(),
+    )
+}
+
+/// Baseline metadata for a 17-arg Wave64 vectorized GEMV kernel.
+pub fn tile_gemv_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(name, TILE_GEMM_KERNARG_BYTES, TILE_GEMV_LDS_BYTES, tile_gemm_kernel_args())
 }
 
 /// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`].
 pub fn tile_module_kernel_metadata_list(bf16: Option<Bf16OperandAbi>) -> Vec<KernelMetadata> {
-    let mut out = vec![tile_gemm_kernel_metadata(TILE_GEMM_F16)];
+    let mut out = vec![
+        tile_gemm_kernel_metadata(TILE_GEMM_F16),
+        tile128_gemm_kernel_metadata(TILE128_GEMM_F16),
+        tile_gemv_kernel_metadata(TILE_GEMV_TN_F16),
+    ];
     if bf16.is_some() {
         out.push(tile_gemm_kernel_metadata(TILE_GEMM_BF16));
+        out.push(tile128_gemm_kernel_metadata(TILE128_GEMM_BF16));
+        out.push(tile_gemv_kernel_metadata(TILE_GEMV_TN_BF16));
     }
-    for &(name, _, _) in &LT_TILE_PAIRS {
-        out.push(tile_lt_gemm_kernel_metadata(name));
+    for &(name64, name128, _, _) in &LT_TILE_PAIRS {
+        out.push(tile_lt_gemm_kernel_metadata(name64));
+        out.push(tile128_lt_gemm_kernel_metadata(name128));
     }
     if bf16.is_some() {
         out.push(tile_lt_gemm_kernel_metadata(TILE_LT_BF16));
+        out.push(tile128_lt_gemm_kernel_metadata(TILE128_LT_BF16));
     }
     out
 }
 
 const TILE_DATALAYOUT: &str = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9";
 
-/// Emits the Tile GEMM LLVM module for `target`, or `None` on targets without MFMA.
+/// Emits the Tile GEMM + Wave64 GEMV LLVM module for `target`, or `None` on targets without MFMA.
 ///
 /// `bf16` selects whether (and with which operand spelling) the BF16 kernels are included.
 pub fn emit_tile_gemm_module_llvm_ir(
@@ -277,7 +360,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
         return None;
     }
     let bf16 = bf16.filter(|_| tile_bf16_mfma_supported(target));
-    let mut out = String::with_capacity(256 * 1024);
+    let mut out = String::with_capacity(512 * 1024);
     let _ = writeln!(out, "; ModuleID = 'amda_tile_gemm'");
     let _ = writeln!(out, "target datalayout = \"{TILE_DATALAYOUT}\"");
     let _ = writeln!(out, "target triple = \"amdgcn-amd-amdhsa\"\n");
@@ -287,6 +370,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
          declare i32 @llvm.amdgcn.workgroup.id.y() #1\n\
          declare i32 @llvm.amdgcn.workgroup.id.z() #1\n\
          declare void @llvm.amdgcn.s.barrier() #2\n\
+         declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #3\n\
          declare float @llvm.fma.f32(float, float, float) #1\n\
          declare float @llvm.fabs.f32(float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
@@ -305,51 +389,66 @@ pub fn emit_tile_gemm_module_llvm_ir(
     out.push('\n');
     emit_tile_helpers(&mut out);
 
-    emit_tile_kernel(
-        &mut out,
-        TileKernelSpec {
-            name: TILE_GEMM_F16,
-            a_elem: GlobalElem::F16,
-            b_elem: GlobalElem::F16,
-            mfma: MfmaKind::F16,
-            is_lt: false,
-        },
-    );
-    if let Some(abi) = bf16 {
-        emit_tile_kernel(
-            &mut out,
-            TileKernelSpec {
-                name: TILE_GEMM_BF16,
-                a_elem: GlobalElem::Bf16,
-                b_elem: GlobalElem::Bf16,
-                mfma: MfmaKind::Bf16(abi),
-                is_lt: false,
-            },
-        );
-    }
-    for &(name, a_elem, b_elem) in &LT_TILE_PAIRS {
+    for (name, tile_mn) in [(TILE_GEMM_F16, 64), (TILE128_GEMM_F16, 128)] {
         emit_tile_kernel(
             &mut out,
             TileKernelSpec {
                 name,
-                a_elem,
-                b_elem,
+                a_elem: GlobalElem::F16,
+                b_elem: GlobalElem::F16,
                 mfma: MfmaKind::F16,
-                is_lt: true,
+                is_lt: false,
             },
+            tile_mn,
         );
     }
+    emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_F16, GlobalElem::F16);
+
     if let Some(abi) = bf16 {
-        emit_tile_kernel(
-            &mut out,
-            TileKernelSpec {
-                name: TILE_LT_BF16,
-                a_elem: GlobalElem::Bf16,
-                b_elem: GlobalElem::Bf16,
-                mfma: MfmaKind::Bf16(abi),
-                is_lt: true,
-            },
-        );
+        for (name, tile_mn) in [(TILE_GEMM_BF16, 64), (TILE128_GEMM_BF16, 128)] {
+            emit_tile_kernel(
+                &mut out,
+                TileKernelSpec {
+                    name,
+                    a_elem: GlobalElem::Bf16,
+                    b_elem: GlobalElem::Bf16,
+                    mfma: MfmaKind::Bf16(abi),
+                    is_lt: false,
+                },
+                tile_mn,
+            );
+        }
+        emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_BF16, GlobalElem::Bf16);
+    }
+    for &(name64, name128, a_elem, b_elem) in &LT_TILE_PAIRS {
+        for (name, tile_mn) in [(name64, 64), (name128, 128)] {
+            emit_tile_kernel(
+                &mut out,
+                TileKernelSpec {
+                    name,
+                    a_elem,
+                    b_elem,
+                    mfma: MfmaKind::F16,
+                    is_lt: true,
+                },
+                tile_mn,
+            );
+        }
+    }
+    if let Some(abi) = bf16 {
+        for (name, tile_mn) in [(TILE_LT_BF16, 64), (TILE128_LT_BF16, 128)] {
+            emit_tile_kernel(
+                &mut out,
+                TileKernelSpec {
+                    name,
+                    a_elem: GlobalElem::Bf16,
+                    b_elem: GlobalElem::Bf16,
+                    mfma: MfmaKind::Bf16(abi),
+                    is_lt: true,
+                },
+                tile_mn,
+            );
+        }
     }
 
     let _ = writeln!(
@@ -456,15 +555,67 @@ fn emit_decode_to_lds_elem(out: &mut String, dst: &str, raw: &str, elem: GlobalE
     }
 }
 
-fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
+fn emit_vec8_decode(out: &mut String, tag: &str, elem: GlobalElem, st: &str) {
+    match elem {
+        GlobalElem::F16 | GlobalElem::Bf16 => {
+            let _ = write!(
+                out,
+                "  %{tag}_vh0 = shufflevector <8 x {st}> %{tag}_vraw, <8 x {st}> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
+                 %{tag}_vh1 = shufflevector <8 x {st}> %{tag}_vraw, <8 x {st}> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n"
+            );
+        }
+        GlobalElem::E4m3 | GlobalElem::E5m2 => {
+            let fn_name = if elem == GlobalElem::E4m3 {
+                "@__amda_e4m3_to_f16"
+            } else {
+                "@__amda_e5m2_to_f16"
+            };
+            for half in 0..2 {
+                for lane in 0..4 {
+                    let idx = 4 * half + lane;
+                    let _ = write!(
+                        out,
+                        "  %{tag}_vb{idx} = extractelement <8 x i8> %{tag}_vraw, i32 {idx}\n  \
+                         %{tag}_vd{idx} = call half {fn_name}(i8 %{tag}_vb{idx})\n"
+                    );
+                    if lane == 0 {
+                        let _ = writeln!(
+                            out,
+                            "  %{tag}_vp{half}_0 = insertelement <4 x half> poison, half %{tag}_vd{idx}, i32 0"
+                        );
+                    } else {
+                        let prev = lane - 1;
+                        let dst = if lane == 3 {
+                            format!("%{tag}_vh{half}")
+                        } else {
+                            format!("%{tag}_vp{half}_{lane}")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {dst} = insertelement <4 x half> %{tag}_vp{half}_{prev}, half %{tag}_vd{idx}, i32 {lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
+    debug_assert!(tile_mn == 64 || tile_mn == 128);
     let name = spec.name;
     let st = spec.mfma.lds_ty();
     let zero = spec.mfma.lds_zero();
+    let tile_shift = if tile_mn == 128 { 7u32 } else { 6u32 };
+    let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+    let chunks = tile_mn / 64;
+    let sub_tiles = tile_mn / 32;
+    let lds_buf_elems = tile_mn * TILE_LDS_ROW;
     let _ = writeln!(
         out,
         "@{name}.lds_a = internal addrspace(3) global [{lds} x {st}] undef, align 16\n\
          @{name}.lds_b = internal addrspace(3) global [{lds} x {st}] undef, align 16\n",
-        lds = 2 * TILE_LDS_BUF_ELEMS
+        lds = 2 * lds_buf_elems
     );
     if spec.is_lt {
         let _ = writeln!(
@@ -482,6 +633,8 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
              i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_f32) #0 {{"
         );
     }
+    let a_va_mask = u64::from(spec.a_elem.vec8_align() - 1);
+    let b_va_mask = u64::from(spec.b_elem.vec8_align() - 1);
     let _ = write!(
         out,
         "entry:\n\
@@ -489,57 +642,105 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
          \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
          \x20 %by = call i32 @llvm.amdgcn.workgroup.id.y()\n\
          \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
-         \x20 %row_base = shl i32 %bx, 6\n\
-         \x20 %col_base = shl i32 %by, 6\n\
+         \x20 %row_base = shl i32 %bx, {tile_shift}\n\
+         \x20 %col_base = shl i32 %by, {tile_shift}\n\
          \x20 %bz64 = zext i32 %bz to i64\n\
          \x20 %a_off = mul i64 %bz64, %sa\n\
          \x20 %b_off = mul i64 %bz64, %sb\n\
          \x20 %c_off = mul i64 %bz64, %sc\n\
          \x20 %ta_nz = icmp ne i32 %ta, 0\n\
          \x20 %tb_nz = icmp ne i32 %tb, 0\n\
+         \x20 %tb_z = icmp eq i32 %tb, 0\n\
          \x20 %lda64 = zext i32 %lda to i64\n\
          \x20 %ldb64 = zext i32 %ldb to i64\n\
          \x20 %ldc64 = zext i32 %ldc to i64\n\
+         \x20 %a_pi = ptrtoint ptr addrspace(1) %A to i64\n\
+         \x20 %a_pm = and i64 %a_pi, {a_va_mask}\n\
+         \x20 %a_pok = icmp eq i64 %a_pm, 0\n\
+         \x20 %a_ldm = and i32 %lda, 7\n\
+         \x20 %a_ldok = icmp eq i32 %a_ldm, 0\n\
+         \x20 %a_ofm = and i64 %a_off, 7\n\
+         \x20 %a_ofok = icmp eq i64 %a_ofm, 0\n\
+         \x20 %a_vc0 = and i1 %ta_nz, %a_pok\n\
+         \x20 %a_vc1 = and i1 %a_ldok, %a_ofok\n\
+         \x20 %a_vec_cfg = and i1 %a_vc0, %a_vc1\n\
+         \x20 %b_pi = ptrtoint ptr addrspace(1) %B to i64\n\
+         \x20 %b_pm = and i64 %b_pi, {b_va_mask}\n\
+         \x20 %b_pok = icmp eq i64 %b_pm, 0\n\
+         \x20 %b_ldm = and i32 %ldb, 7\n\
+         \x20 %b_ldok = icmp eq i32 %b_ldm, 0\n\
+         \x20 %b_ofm = and i64 %b_off, 7\n\
+         \x20 %b_ofok = icmp eq i64 %b_ofm, 0\n\
+         \x20 %b_vc0 = and i1 %tb_z, %b_pok\n\
+         \x20 %b_vc1 = and i1 %b_ldok, %b_ofok\n\
+         \x20 %b_vec_cfg = and i1 %b_vc0, %b_vc1\n\
          \x20 %tid_d4 = lshr i32 %tid, 2\n\
          \x20 %tid_m4 = and i32 %tid, 3\n\
          \x20 %kq_c = shl i32 %tid_m4, 3\n\
          \x20 %tid_m64 = and i32 %tid, 63\n\
          \x20 %tid_d64 = lshr i32 %tid, 6\n\
          \x20 %kq_s = shl i32 %tid_d64, 3\n\
-         \x20 %a_row = select i1 %ta_nz, i32 %tid_d4, i32 %tid_m64\n\
+         \x20 %a_row0 = select i1 %ta_nz, i32 %tid_d4, i32 %tid_m64\n\
          \x20 %a_kq = select i1 %ta_nz, i32 %kq_c, i32 %kq_s\n\
-         \x20 %b_col = select i1 %tb_nz, i32 %tid_m64, i32 %tid_d4\n\
+         \x20 %a_kq_end = add i32 %a_kq, 8\n\
+         \x20 %a_kq64 = zext i32 %a_kq to i64\n\
+         \x20 %b_col0 = select i1 %tb_nz, i32 %tid_m64, i32 %tid_d4\n\
          \x20 %b_kq = select i1 %tb_nz, i32 %kq_s, i32 %kq_c\n\
-         \x20 %a_row_g = add i32 %row_base, %a_row\n\
-         \x20 %a_row_ok = icmp ult i32 %a_row_g, %m\n\
-         \x20 %a_row_g64 = zext i32 %a_row_g to i64\n\
-         \x20 %a_row_ld = mul i64 %a_row_g64, %lda64\n\
-         \x20 %b_col_g = add i32 %col_base, %b_col\n\
-         \x20 %b_col_ok = icmp ult i32 %b_col_g, %n\n\
-         \x20 %b_col_g64 = zext i32 %b_col_g to i64\n\
-         \x20 %b_col_ld = mul i64 %b_col_g64, %ldb64\n\
-         \x20 %a_st_row = mul i32 %a_row, {rs}\n\
-         \x20 %a_st_idx = add i32 %a_st_row, %a_kq\n\
-         \x20 %b_st_row = mul i32 %b_col, {rs}\n\
-         \x20 %b_st_idx = add i32 %b_st_row, %b_kq\n\
-         \x20 %wave = lshr i32 %tid, 6\n\
+         \x20 %b_kq_end = add i32 %b_kq, 8\n\
+         \x20 %b_kq64 = zext i32 %b_kq to i64\n"
+    );
+
+    for c in 0..chunks {
+        let line_off = c * 64;
+        let _ = write!(
+            out,
+            "  %a{c}_row = add i32 %a_row0, {line_off}\n\
+             \x20 %a{c}_row_g = add i32 %row_base, %a{c}_row\n\
+             \x20 %a{c}_row_ok = icmp ult i32 %a{c}_row_g, %m\n\
+             \x20 %a{c}_vbase_ok = and i1 %a_vec_cfg, %a{c}_row_ok\n\
+             \x20 %a{c}_row_g64 = zext i32 %a{c}_row_g to i64\n\
+             \x20 %a{c}_row_ld = mul i64 %a{c}_row_g64, %lda64\n\
+             \x20 %a{c}_vic0 = add i64 %a{c}_row_ld, %a_off\n\
+             \x20 %a{c}_vic_base = add i64 %a{c}_vic0, %a_kq64\n\
+             \x20 %a{c}_st_row = mul i32 %a{c}_row, {rs}\n\
+             \x20 %a{c}_st_idx = add i32 %a{c}_st_row, %a_kq\n\
+             \x20 %b{c}_col = add i32 %b_col0, {line_off}\n\
+             \x20 %b{c}_col_g = add i32 %col_base, %b{c}_col\n\
+             \x20 %b{c}_col_ok = icmp ult i32 %b{c}_col_g, %n\n\
+             \x20 %b{c}_vbase_ok = and i1 %b_vec_cfg, %b{c}_col_ok\n\
+             \x20 %b{c}_col_g64 = zext i32 %b{c}_col_g to i64\n\
+             \x20 %b{c}_col_ld = mul i64 %b{c}_col_g64, %ldb64\n\
+             \x20 %b{c}_vic0 = add i64 %b{c}_col_ld, %b_off\n\
+             \x20 %b{c}_vic_base = add i64 %b{c}_vic0, %b_kq64\n\
+             \x20 %b{c}_st_row = mul i32 %b{c}_col, {rs}\n\
+             \x20 %b{c}_st_idx = add i32 %b{c}_st_row, %b_kq\n",
+            rs = TILE_LDS_ROW
+        );
+    }
+
+    let _ = write!(
+        out,
+        "  %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
          \x20 %l16 = and i32 %lane, 15\n\
          \x20 %lg = lshr i32 %lane, 4\n\
          \x20 %lk = shl i32 %lg, 2\n\
          \x20 %w_and1 = and i32 %wave, 1\n\
-         \x20 %wm = shl i32 %w_and1, 5\n\
+         \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
          \x20 %w_shr1 = lshr i32 %wave, 1\n\
-         \x20 %wn = shl i32 %w_shr1, 5\n",
-        rs = TILE_LDS_ROW
+         \x20 %wn = shl i32 %w_shr1, {wave_shift}\n"
     );
-    for (tag, base, off) in [("a0", "%wm", 0), ("a1", "%wm", 16), ("b0", "%wn", 0), ("b1", "%wn", 16)] {
-        let _ = write!(
-            out,
-            "  %{tag}_r0 = add i32 {base}, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
-             %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
-            rs = TILE_LDS_ROW
-        );
+    for idx in 0..sub_tiles {
+        let off = idx * 16;
+        for (op, base) in [("a", "%wm"), ("b", "%wn")] {
+            let tag = format!("{op}{idx}");
+            let _ = write!(
+                out,
+                "  %{tag}_r0 = add i32 {base}, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
+                 %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
+                rs = TILE_LDS_ROW
+            );
+        }
     }
 
     if spec.is_lt {
@@ -566,70 +767,119 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
     } else {
         out.push_str("  br label %k_chk\n\nk_chk:\n  %alpha = fadd float %alpha_in, 0.0\n");
     }
-    // Guard k == 0 so callers passing null A / B with k == 0 skip staging and go straight to beta*C.
     out.push_str("  %k_zero = icmp eq i32 %k, 0\n  br i1 %k_zero, label %epi, label %pro\n\npro:\n");
 
     let emit_stage = |out: &mut String, pfx: &str, kbase: &str| {
-        for (op, elem, base, off, kq, line_ok, line_ld, gidx, tr) in [
-            ("a", spec.a_elem, "%A", "%a_off", "%a_kq", "%a_row_ok", "%a_row_ld", "%a_row_g64", "%ta_nz"),
-            ("b", spec.b_elem, "%B", "%b_off", "%b_kq", "%b_col_ok", "%b_col_ld", "%b_col_g64", "%tb_nz"),
+        let _ = writeln!(out, "  br label %{pfx}_s0\n{pfx}_s0:");
+        let mut cur_lbl = format!("{pfx}_s0");
+        for (op, elem, base, off, kq, tr) in [
+            ("a", spec.a_elem, "%A", "%a_off", "%a_kq", "%ta_nz"),
+            ("b", spec.b_elem, "%B", "%b_off", "%b_kq", "%tb_nz"),
         ] {
             let ld = if op == "a" { "%lda64" } else { "%ldb64" };
             let gt = elem.global_ty();
             let ga = elem.global_align();
-            for e in 0..8 {
-                let v = format!("{pfx}{op}{e}");
-                let _ = write!(
-                    out,
-                    "  %{v}_kl = add i32 {kq}, {e}\n  %{v}_k = add i32 {kbase}, %{v}_kl\n  \
-                     %{v}_kok = icmp ult i32 %{v}_k, %k\n  %{v}_ok = and i1 {line_ok}, %{v}_kok\n  \
-                     %{v}_k64 = zext i32 %{v}_k to i64\n  %{v}_ic = add i64 {line_ld}, %{v}_k64\n  \
-                     %{v}_ks = mul i64 %{v}_k64, {ld}\n  %{v}_is = add i64 %{v}_ks, {gidx}\n"
-                );
-                if op == "a" {
-                    let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_ic, i64 %{v}_is");
+            let va = elem.vec8_align();
+            for c in 0..chunks {
+                let tag = format!("{pfx}{op}c{c}");
+                let line_ok = if op == "a" {
+                    format!("%a{c}_row_ok")
                 } else {
-                    let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_is, i64 %{v}_ic");
-                }
+                    format!("%b{c}_col_ok")
+                };
+                let line_ld = if op == "a" {
+                    format!("%a{c}_row_ld")
+                } else {
+                    format!("%b{c}_col_ld")
+                };
+                let gidx = if op == "a" {
+                    format!("%a{c}_row_g64")
+                } else {
+                    format!("%b{c}_col_g64")
+                };
                 let _ = write!(
                     out,
-                    "  %{v}_i1 = add i64 %{v}_i0, {off}\n  %{v}_i = select i1 %{v}_ok, i64 %{v}_i1, i64 {off}\n  \
-                     %{v}_p = getelementptr inbounds {gt}, ptr addrspace(1) {base}, i64 %{v}_i\n  \
-                     %{v}_ld = load {gt}, ptr addrspace(1) %{v}_p, align {ga}\n"
+                    "  %{tag}_kin = icmp ult i32 {kbase}, %k\n  \
+                     br i1 %{tag}_kin, label %{tag}_act, label %{tag}_end\n\
+                     {tag}_act:\n  %{tag}_kend = add i32 {kbase}, %{op}_kq_end\n  \
+                     %{tag}_kle = icmp ule i32 %{tag}_kend, %k\n  \
+                     %{tag}_vok = and i1 %{op}{c}_vbase_ok, %{tag}_kle\n  \
+                     br i1 %{tag}_vok, label %{tag}_vec, label %{tag}_scl\n\
+                     {tag}_vec:\n  %{tag}_kb64 = zext i32 {kbase} to i64\n  \
+                     %{tag}_vi = add i64 %{op}{c}_vic_base, %{tag}_kb64\n  \
+                     %{tag}_vp = getelementptr inbounds {gt}, ptr addrspace(1) {base}, i64 %{tag}_vi\n  \
+                     %{tag}_vraw = load <8 x {gt}>, ptr addrspace(1) %{tag}_vp, align {va}\n"
                 );
-                let dec = format!("%{v}_dec");
-                emit_decode_to_lds_elem(out, &dec, &format!("%{v}_ld"), elem);
-                let _ = writeln!(out, "  %{v}_val = select i1 %{v}_ok, {st} {dec}, {st} {zero}");
-            }
-            for half in 0..2 {
-                let h = format!("{pfx}{op}h{half}");
-                let _ = writeln!(
-                    out,
-                    "  %{h}_v0 = insertelement <4 x {st}> poison, {st} %{pfx}{op}{}_val, i32 0",
-                    4 * half
-                );
-                for lane in 1..4 {
+                emit_vec8_decode(out, &tag, elem, st);
+                let _ = writeln!(out, "  br label %{tag}_end\n{tag}_scl:");
+                for e in 0..8 {
+                    let v = format!("{tag}_e{e}");
+                    let _ = write!(
+                        out,
+                        "  %{v}_kl = add i32 {kq}, {e}\n  %{v}_k = add i32 {kbase}, %{v}_kl\n  \
+                         %{v}_kok = icmp ult i32 %{v}_k, %k\n  %{v}_ok = and i1 {line_ok}, %{v}_kok\n  \
+                         %{v}_k64 = zext i32 %{v}_k to i64\n  %{v}_ic = add i64 {line_ld}, %{v}_k64\n  \
+                         %{v}_ks = mul i64 %{v}_k64, {ld}\n  %{v}_is = add i64 %{v}_ks, {gidx}\n"
+                    );
+                    if op == "a" {
+                        let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_ic, i64 %{v}_is");
+                    } else {
+                        let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_is, i64 %{v}_ic");
+                    }
+                    let _ = write!(
+                        out,
+                        "  %{v}_i1 = add i64 %{v}_i0, {off}\n  %{v}_i = select i1 %{v}_ok, i64 %{v}_i1, i64 {off}\n  \
+                         %{v}_p = getelementptr inbounds {gt}, ptr addrspace(1) {base}, i64 %{v}_i\n  \
+                         %{v}_ld = load {gt}, ptr addrspace(1) %{v}_p, align {ga}\n"
+                    );
+                    let dec = format!("%{v}_dec");
+                    emit_decode_to_lds_elem(out, &dec, &format!("%{v}_ld"), elem);
+                    let _ = writeln!(out, "  %{v}_val = select i1 %{v}_ok, {st} {dec}, {st} {zero}");
+                }
+                for half in 0..2 {
+                    let h = format!("{tag}_s{half}");
                     let _ = writeln!(
                         out,
-                        "  %{h}_v{lane} = insertelement <4 x {st}> %{h}_v{}, {st} %{pfx}{op}{}_val, i32 {lane}",
-                        lane - 1,
-                        4 * half + lane
+                        "  %{h}_v0 = insertelement <4 x {st}> poison, {st} %{tag}_e{}_val, i32 0",
+                        4 * half
                     );
+                    for lane in 1..4 {
+                        let dst = if lane == 3 {
+                            format!("%{tag}_sh{half}")
+                        } else {
+                            format!("%{h}_v{lane}")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {dst} = insertelement <4 x {st}> %{h}_v{}, {st} %{tag}_e{}_val, i32 {lane}",
+                            lane - 1,
+                            4 * half + lane
+                        );
+                    }
                 }
+                let _ = write!(
+                    out,
+                    "  br label %{tag}_end\n\
+                     {tag}_end:\n  %{tag}h0_v3 = phi <4 x {st}> [ zeroinitializer, %{cur_lbl} ], [ %{tag}_vh0, %{tag}_vec ], [ %{tag}_sh0, %{tag}_scl ]\n  \
+                     %{tag}h1_v3 = phi <4 x {st}> [ zeroinitializer, %{cur_lbl} ], [ %{tag}_vh1, %{tag}_vec ], [ %{tag}_sh1, %{tag}_scl ]\n"
+                );
+                cur_lbl = format!("{tag}_end");
             }
         }
     };
     let emit_lds_store = |out: &mut String, pfx: &str, buf_off: &str| {
         for op in ["a", "b"] {
-            for half in 0..2 {
-                let h = format!("{pfx}{op}h{half}");
-                let _ = write!(
-                    out,
-                    "  %{h}_si0 = add i32 %{op}_st_idx, {buf_off}\n  %{h}_si = add i32 %{h}_si0, {}\n  \
-                     %{h}_sp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{h}_si\n  \
-                     store <4 x {st}> %{h}_v3, ptr addrspace(3) %{h}_sp, align 8\n",
-                    4 * half
-                );
+            for c in 0..chunks {
+                for half in 0..2 {
+                    let h = format!("{pfx}{op}c{c}h{half}");
+                    let _ = write!(
+                        out,
+                        "  %{h}_si0 = add i32 %{op}{c}_st_idx, {buf_off}\n  %{h}_si = add i32 %{h}_si0, {}\n  \
+                         %{h}_sp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{h}_si\n  \
+                         store <4 x {st}> %{h}_v3, ptr addrspace(3) %{h}_sp, align 8\n",
+                        4 * half
+                    );
+                }
             }
         }
     };
@@ -639,18 +889,21 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
     emit_stage(out, "p", "0");
     emit_lds_store(out, "p", "0");
     out.push_str(barrier);
-    out.push_str("  br label %kloop\n\nkloop:\n  %k0 = phi i32 [ 0, %pro ], [ %k0n, %kbody ]\n");
-    out.push_str("  %buf = phi i32 [ 0, %pro ], [ %bufn, %kbody ]\n");
-    for acc in ["00", "01", "10", "11"] {
-        let _ = writeln!(
-            out,
-            "  %acc{acc} = phi <4 x float> [ zeroinitializer, %pro ], [ %n{acc}, %kbody ]"
-        );
+    out.push_str("  br label %pro_end\npro_end:\n  br label %kloop\n\nkloop:\n");
+    out.push_str("  %k0 = phi i32 [ 0, %pro_end ], [ %k0n, %kbody_end ]\n");
+    out.push_str("  %buf = phi i32 [ 0, %pro_end ], [ %bufn, %kbody_end ]\n");
+    for mi in 0..sub_tiles {
+        for ni in 0..sub_tiles {
+            let _ = writeln!(
+                out,
+                "  %acc{mi}{ni} = phi <4 x float> [ zeroinitializer, %pro_end ], [ %n{mi}{ni}, %kbody_end ]"
+            );
+        }
     }
     out.push_str("  %kdone = icmp uge i32 %k0, %k\n  br i1 %kdone, label %epi, label %kbody\n\nkbody:\n");
     let _ = writeln!(out, "  %k0n = add i32 %k0, {TILE_BK}");
     emit_stage(out, "n", "%k0n");
-    let _ = writeln!(out, "  %buf_off = mul i32 %buf, {TILE_LDS_BUF_ELEMS}");
+    let _ = writeln!(out, "  %buf_off = mul i32 %buf, {lds_buf_elems}");
 
     let (intr, opty) = match spec.mfma {
         MfmaKind::F16 => ("llvm.amdgcn.mfma.f32.16x16x16f16", "<4 x half>"),
@@ -660,52 +913,63 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
         }
     };
     let bfloat = matches!(spec.mfma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat));
-    let mut cur = ["%acc00", "%acc01", "%acc10", "%acc11"].map(str::to_owned);
+    let mut cur: Vec<String> = (0..sub_tiles)
+        .flat_map(|mi| (0..sub_tiles).map(move |ni| format!("%acc{mi}{ni}")))
+        .collect();
     for ks in [0u32, 16] {
-        for (tag, lds) in [("a0", "a"), ("a1", "a"), ("b0", "b"), ("b1", "b")] {
-            let f = format!("{tag}k{ks}");
-            let _ = write!(
-                out,
-                "  %{f}_i0 = add i32 %{tag}_idx, %buf_off\n  %{f}_i = add i32 %{f}_i0, {ks}\n  \
-                 %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{lds}, i32 %{f}_i\n  \
-                 %{f}_f = load <4 x {st}>, ptr addrspace(3) %{f}_fp, align 8\n"
-            );
-            if bfloat {
-                let _ = writeln!(out, "  %{f}_fb = bitcast <4 x i16> %{f}_f to <4 x bfloat>");
+        for op in ["a", "b"] {
+            for idx in 0..sub_tiles {
+                let tag = format!("{op}{idx}");
+                let f = format!("{tag}k{ks}");
+                let _ = write!(
+                    out,
+                    "  %{f}_i0 = add i32 %{tag}_idx, %buf_off\n  %{f}_i = add i32 %{f}_i0, {ks}\n  \
+                     %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i\n  \
+                     %{f}_f = load <4 x {st}>, ptr addrspace(3) %{f}_fp, align 8\n"
+                );
+                if bfloat {
+                    let _ = writeln!(out, "  %{f}_fb = bitcast <4 x i16> %{f}_f to <4 x bfloat>");
+                }
             }
         }
-        let frag = |tag: &str| {
+        let frag = |op: &str, idx: u32| {
             if bfloat {
-                format!("%{tag}k{ks}_fb")
+                format!("%{op}{idx}k{ks}_fb")
             } else {
-                format!("%{tag}k{ks}_f")
+                format!("%{op}{idx}k{ks}_f")
             }
         };
-        for (slot, (acc, a, b)) in [("00", "a0", "b0"), ("01", "a0", "b1"), ("10", "a1", "b0"), ("11", "a1", "b1")]
-            .into_iter()
-            .enumerate()
-        {
-            let dst = if ks == 16 { format!("%n{acc}") } else { format!("%m{acc}") };
-            let _ = writeln!(
-                out,
-                "  {dst} = call <4 x float> @{intr}({opty} {}, {opty} {}, <4 x float> {}, i32 0, i32 0, i32 0)",
-                frag(a),
-                frag(b),
-                cur[slot]
-            );
-            cur[slot] = dst;
+        for mi in 0..sub_tiles {
+            for ni in 0..sub_tiles {
+                let slot = (mi * sub_tiles + ni) as usize;
+                let dst = if ks == 16 {
+                    format!("%n{mi}{ni}")
+                } else {
+                    format!("%m{mi}{ni}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{intr}({opty} {}, {opty} {}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    frag("a", mi),
+                    frag("b", ni),
+                    cur[slot]
+                );
+                cur[slot] = dst;
+            }
         }
     }
     out.push_str("  %bufn = xor i32 %buf, 1\n");
-    let _ = writeln!(out, "  %nbuf_off = mul i32 %bufn, {TILE_LDS_BUF_ELEMS}");
+    let _ = writeln!(out, "  %nbuf_off = mul i32 %bufn, {lds_buf_elems}");
     emit_lds_store(out, "n", "%nbuf_off");
     out.push_str(barrier);
-    out.push_str("  br label %kloop\n\nepi:\n");
-    for acc in ["00", "01", "10", "11"] {
-        let _ = writeln!(
-            out,
-            "  %f{acc} = phi <4 x float> [ zeroinitializer, %k_chk ], [ %acc{acc}, %kloop ]"
-        );
+    out.push_str("  br label %kbody_end\nkbody_end:\n  br label %kloop\n\nepi:\n");
+    for mi in 0..sub_tiles {
+        for ni in 0..sub_tiles {
+            let _ = writeln!(
+                out,
+                "  %f{mi}{ni} = phi <4 x float> [ zeroinitializer, %k_chk ], [ %acc{mi}{ni}, %kloop ]"
+            );
+        }
     }
     out.push_str(
         "  %beta_nz = fcmp une float %beta, 0.0\n\
@@ -724,7 +988,7 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
              \x20 %has_bias = and i1 %fl_bi_nz, %bp_nz\n\
              \x20 %bty_s = lshr i32 %flags, 5\n\
              \x20 %bty = and i32 %bty_s, 3\n\
-             \x20 %bi_f16 = icmp eq i32 %bty, 1\n\
+             \x20 %bi_16 = icmp ne i32 %bty, 0\n\
              \x20 %bi_bf16 = icmp eq i32 %bty, 2\n\
              \x20 %fl_bc = and i32 %flags, 128\n\
              \x20 %bi_col = icmp ne i32 %fl_bc, 0\n\
@@ -743,15 +1007,20 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec) {
 
     let mut first = true;
     let mut prev_next = String::new();
-    for (acc, tm, tn) in [("00", 0, 0), ("01", 0, 16), ("10", 16, 0), ("11", 16, 16)] {
-        for e in 0..4 {
-            let t = format!("{acc}_{e}");
-            if !first {
-                let _ = writeln!(out, "{prev_next}:");
+    for mi in 0..sub_tiles {
+        for ni in 0..sub_tiles {
+            let acc = format!("{mi}{ni}");
+            let tm = mi * 16;
+            let tn = ni * 16;
+            for e in 0..4 {
+                let t = format!("{acc}_{e}");
+                if !first {
+                    let _ = writeln!(out, "{prev_next}:");
+                }
+                first = false;
+                emit_epilogue_elem(out, &t, &acc, e, tm + e, tn, spec.is_lt);
+                prev_next = format!("nx{t}");
             }
-            first = false;
-            emit_epilogue_elem(out, &t, acc, e, tm + e, tn, spec.is_lt);
-            prev_next = format!("nx{t}");
         }
     }
     let _ = writeln!(out, "{prev_next}:\n  ret void\n}}\n");
@@ -776,21 +1045,16 @@ fn emit_epilogue_elem(
          %v{t}0 = fmul float %v{t}r, %alpha\n  %r{t}64 = zext i32 %r{t} to i64\n  \
          %c{t}64 = zext i32 %c{t} to i64\n  %ci{t}a = mul i64 %c{t}64, %ldc64\n  \
          %ci{t}b = add i64 %ci{t}a, %r{t}64\n  %ci{t} = add i64 %ci{t}b, %c_off\n  \
-         br i1 %beta_nz, label %bl{t}, label %ba{t}\n"
-    );
-    let _ = write!(
-        out,
-        "bl{t}:\n  br i1 %of32, label %blf{t}, label %bl16_{t}\n\
+         br i1 %beta_nz, label %bl{t}, label %ba{t}\n\
+         bl{t}:\n  br i1 %of32, label %blf{t}, label %bl16_{t}\n\
          blf{t}:\n  %pbf{t} = getelementptr inbounds float, ptr addrspace(1) %C, i64 %ci{t}\n  \
          %obf{t} = load float, ptr addrspace(1) %pbf{t}, align 4\n  br label %bm{t}\n\
-         bl16_{t}:\n  br i1 %obf16, label %blb{t}, label %blh{t}\n\
-         blh{t}:\n  %pbh{t} = getelementptr inbounds half, ptr addrspace(1) %C, i64 %ci{t}\n  \
-         %obh{t} = load half, ptr addrspace(1) %pbh{t}, align 2\n  \
-         %obhf{t} = fpext half %obh{t} to float\n  br label %bm{t}\n\
-         blb{t}:\n  %pbb{t} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{t}\n  \
-         %obb{t} = load i16, ptr addrspace(1) %pbb{t}, align 2\n  \
-         %obbf{t} = call float @__amda_bf16_to_f32(i16 %obb{t})\n  br label %bm{t}\n\
-         bm{t}:\n  %oldc{t} = phi float [ %obf{t}, %blf{t} ], [ %obhf{t}, %blh{t} ], [ %obbf{t}, %blb{t} ]\n  \
+         bl16_{t}:\n  %pb16_{t} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{t}\n  \
+         %ob16_{t} = load i16, ptr addrspace(1) %pb16_{t}, align 2\n  \
+         %obh{t} = bitcast i16 %ob16_{t} to half\n  %obhf{t} = fpext half %obh{t} to float\n  \
+         %obbf{t} = call float @__amda_bf16_to_f32(i16 %ob16_{t})\n  \
+         %ob16f{t} = select i1 %obf16, float %obbf{t}, float %obhf{t}\n  br label %bm{t}\n\
+         bm{t}:\n  %oldc{t} = phi float [ %obf{t}, %blf{t} ], [ %ob16f{t}, %bl16_{t} ]\n  \
          %vb{t} = call float @llvm.fma.f32(float %beta, float %oldc{t}, float %v{t}0)\n  br label %ba{t}\n\
          ba{t}:\n  %v{t}1 = phi float [ %v{t}0, %st{t} ], [ %vb{t}, %bm{t} ]\n"
     );
@@ -800,17 +1064,15 @@ fn emit_epilogue_elem(
             "  br i1 %has_bias, label %bi{t}, label %ac{t}\n\
              bi{t}:\n  %bix{t} = select i1 %bi_col, i32 %c{t}, i32 %r{t}\n  \
              %bix64_{t} = zext i32 %bix{t} to i64\n  \
-             br i1 %bi_f16, label %bih{t}, label %bi2_{t}\n\
-             bih{t}:\n  %bp_h{t} = getelementptr inbounds half, ptr addrspace(1) %bias_ptr, i64 %bix64_{t}\n  \
-             %bv_h{t} = load half, ptr addrspace(1) %bp_h{t}, align 2\n  \
-             %bv_hf{t} = fpext half %bv_h{t} to float\n  br label %bim{t}\n\
-             bi2_{t}:\n  br i1 %bi_bf16, label %bib{t}, label %bif{t}\n\
-             bib{t}:\n  %bp_b{t} = getelementptr inbounds i16, ptr addrspace(1) %bias_ptr, i64 %bix64_{t}\n  \
-             %bv_b{t} = load i16, ptr addrspace(1) %bp_b{t}, align 2\n  \
-             %bv_bf{t} = call float @__amda_bf16_to_f32(i16 %bv_b{t})\n  br label %bim{t}\n\
+             br i1 %bi_16, label %bi16_{t}, label %bif{t}\n\
+             bi16_{t}:\n  %bp16_{t} = getelementptr inbounds i16, ptr addrspace(1) %bias_ptr, i64 %bix64_{t}\n  \
+             %bv16_{t} = load i16, ptr addrspace(1) %bp16_{t}, align 2\n  \
+             %bvh{t} = bitcast i16 %bv16_{t} to half\n  %bvhf{t} = fpext half %bvh{t} to float\n  \
+             %bvbf{t} = call float @__amda_bf16_to_f32(i16 %bv16_{t})\n  \
+             %bv16f{t} = select i1 %bi_bf16, float %bvbf{t}, float %bvhf{t}\n  br label %bim{t}\n\
              bif{t}:\n  %bp_f{t} = getelementptr inbounds float, ptr addrspace(1) %bias_ptr, i64 %bix64_{t}\n  \
              %bv_f{t} = load float, ptr addrspace(1) %bp_f{t}, align 4\n  br label %bim{t}\n\
-             bim{t}:\n  %bval{t} = phi float [ %bv_hf{t}, %bih{t} ], [ %bv_bf{t}, %bib{t} ], [ %bv_f{t}, %bif{t} ]\n  \
+             bim{t}:\n  %bval{t} = phi float [ %bv16f{t}, %bi16_{t} ], [ %bv_f{t}, %bif{t} ]\n  \
              %vbi{t} = fadd float %v{t}1, %bval{t}\n  br label %ac{t}\n\
              ac{t}:\n  %v{t}2 = phi float [ %v{t}1, %ba{t} ], [ %vbi{t}, %bim{t} ]\n  \
              %vr{t} = call float @llvm.maxnum.f32(float %v{t}2, float 0.0)\n  \
@@ -828,15 +1090,271 @@ fn emit_epilogue_elem(
         "  br i1 %of32, label %sf{t}, label %s16_{t}\n\
          sf{t}:\n  %pf{t} = getelementptr inbounds float, ptr addrspace(1) %C, i64 %ci{t}\n  \
          store float {val_reg}, ptr addrspace(1) %pf{t}, align 4\n  br label %nx{t}\n\
-         s16_{t}:\n  br i1 %obf16, label %sb{t}, label %sh{t}\n\
-         sh{t}:\n  %ph{t} = getelementptr inbounds half, ptr addrspace(1) %C, i64 %ci{t}\n  \
-         %hh{t} = fptrunc float {val_reg} to half\n  \
-         store half %hh{t}, ptr addrspace(1) %ph{t}, align 2\n  br label %nx{t}\n\
-         sb{t}:\n  %pb{t} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{t}\n  \
-         %hb{t} = call i16 @__amda_f32_to_bf16(float {val_reg})\n  \
-         store i16 %hb{t}, ptr addrspace(1) %pb{t}, align 2\n  br label %nx{t}\n"
+         s16_{t}:\n  %p16_{t} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{t}\n  \
+         %hh{t} = fptrunc float {val_reg} to half\n  %hhi{t} = bitcast half %hh{t} to i16\n  \
+         %hbi{t} = call i16 @__amda_f32_to_bf16(float {val_reg})\n  \
+         %o16_{t} = select i1 %obf16, i16 %hbi{t}, i16 %hhi{t}\n  \
+         store i16 %o16_{t}, ptr addrspace(1) %p16_{t}, align 2\n  br label %nx{t}\n"
     );
     let _ = GlobalElem::F16.suffix();
+}
+
+/// Emits a CDNA Wave64 vectorized GEMV (`OP_T x OP_N`, `n <= 8`, 4 Wave64s = 4 rows/workgroup).
+fn emit_gemv_tn_kernel(out: &mut String, name: &str, elem: GlobalElem) {
+    debug_assert!(matches!(elem, GlobalElem::F16 | GlobalElem::Bf16));
+    let gt = elem.global_ty();
+    let is_bf16 = elem == GlobalElem::Bf16;
+    let _ = writeln!(
+        out,
+        "@{name}.lds = internal addrspace(3) global [32 x float] undef, align 16\n\
+         define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
+         i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
+         i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_f32) #0 {{"
+    );
+    let _ = write!(
+        out,
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %wave = lshr i32 %tid, 6\n\
+         \x20 %lane = and i32 %tid, 63\n\
+         \x20 %row_b = shl i32 %bx, 2\n\
+         \x20 %row = add i32 %row_b, %wave\n\
+         \x20 %row_ok = icmp ult i32 %row, %m\n\
+         \x20 %k_pos = icmp ugt i32 %k, 0\n\
+         \x20 %bz64 = zext i32 %bz to i64\n\
+         \x20 %a_off = mul i64 %bz64, %sa\n\
+         \x20 %b_off = mul i64 %bz64, %sb\n\
+         \x20 %c_off = mul i64 %bz64, %sc\n\
+         \x20 %lda64 = zext i32 %lda to i64\n\
+         \x20 %ldb64 = zext i32 %ldb to i64\n\
+         \x20 %ldc64 = zext i32 %ldc to i64\n"
+    );
+    for j in 0..8 {
+        let _ = writeln!(out, "  %cok{j} = icmp ugt i32 %n, {j}");
+    }
+    out.push_str("  %active = and i1 %row_ok, %k_pos\n  br i1 %active, label %kprep, label %red\n\nkprep:\n");
+    out.push_str(
+        "  %row64 = zext i32 %row to i64\n\
+         \x20 %ar_ld = mul i64 %row64, %lda64\n\
+         \x20 %a_base = add i64 %ar_ld, %a_off\n",
+    );
+    for j in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %bj{j}_ld = mul i64 %ldb64, {j}\n  %b_base{j} = add i64 %bj{j}_ld, %b_off"
+        );
+    }
+    out.push_str(
+        "  %a_pi = ptrtoint ptr addrspace(1) %A to i64\n\
+         \x20 %b_pi = ptrtoint ptr addrspace(1) %B to i64\n\
+         \x20 %ab_or = or i64 %a_pi, %b_pi\n\
+         \x20 %ab_m = and i64 %ab_or, 15\n\
+         \x20 %ab_ok = icmp eq i64 %ab_m, 0\n\
+         \x20 %ld_or = or i32 %lda, %ldb\n\
+         \x20 %ld_m = and i32 %ld_or, 7\n\
+         \x20 %ld_ok = icmp eq i32 %ld_m, 0\n\
+         \x20 %of_or = or i64 %a_off, %b_off\n\
+         \x20 %of_m = and i64 %of_or, 7\n\
+         \x20 %of_ok = icmp eq i64 %of_m, 0\n\
+         \x20 %vc0 = and i1 %ab_ok, %ld_ok\n\
+         \x20 %vec_cfg = and i1 %vc0, %of_ok\n\
+         \x20 %k_vlim = and i32 %k, -8\n\
+         \x20 %has_v = icmp uge i32 %k_vlim, 8\n\
+         \x20 %do_vec = and i1 %vec_cfg, %has_v\n\
+         \x20 %lane8 = shl i32 %lane, 3\n\
+         \x20 br i1 %do_vec, label %vloop, label %sinit\n\nvloop:\n\
+         \x20 %kv = phi i32 [ %lane8, %kprep ], [ %kvn, %vnext ]\n",
+    );
+    for j in 0..8 {
+        let _ = writeln!(out, "  %va{j} = phi float [ 0.0, %kprep ], [ %van{j}, %vnext ]");
+    }
+    out.push_str(
+        "  %vcont = icmp ult i32 %kv, %k_vlim\n\
+         \x20 br i1 %vcont, label %vbody, label %sinit\n\nvbody:\n\
+         \x20 %kv64 = zext i32 %kv to i64\n\
+         \x20 %ai = add i64 %a_base, %kv64\n\
+         \x20 %ap = getelementptr inbounds ",
+    );
+    let _ = writeln!(
+        out,
+        "{gt}, ptr addrspace(1) %A, i64 %ai\n  %av = load <8 x {gt}>, ptr addrspace(1) %ap, align 16"
+    );
+    for e in 0..8 {
+        let _ = writeln!(out, "  %ae{e} = extractelement <8 x {gt}> %av, i32 {e}");
+        if is_bf16 {
+            let _ = writeln!(out, "  %af{e} = call float @__amda_bf16_to_f32(i16 %ae{e})");
+        } else {
+            let _ = writeln!(out, "  %af{e} = fpext half %ae{e} to float");
+        }
+    }
+    let mut vcur_lbl = "vbody".to_owned();
+    for j in 0..8 {
+        let _ = write!(
+            out,
+            "  br i1 %cok{j}, label %vb{j}, label %vm{j}\n\
+             vb{j}:\n  %bi{j} = add i64 %b_base{j}, %kv64\n  \
+             %bp{j} = getelementptr inbounds {gt}, ptr addrspace(1) %B, i64 %bi{j}\n  \
+             %bv{j} = load <8 x {gt}>, ptr addrspace(1) %bp{j}, align 16\n"
+        );
+        let mut cur_acc = format!("%va{j}");
+        for e in 0..8 {
+            let _ = writeln!(out, "  %be{j}_{e} = extractelement <8 x {gt}> %bv{j}, i32 {e}");
+            if is_bf16 {
+                let _ = writeln!(out, "  %bf{j}_{e} = call float @__amda_bf16_to_f32(i16 %be{j}_{e})");
+            } else {
+                let _ = writeln!(out, "  %bf{j}_{e} = fpext half %be{j}_{e} to float");
+            }
+            let nxt = format!("%vf{j}_{e}");
+            let _ = writeln!(
+                out,
+                "  {nxt} = call float @llvm.fma.f32(float %af{e}, float %bf{j}_{e}, float {cur_acc})"
+            );
+            cur_acc = nxt;
+        }
+        let _ = write!(
+            out,
+            "  br label %vm{j}\n\
+             vm{j}:\n  %van{j} = phi float [ %va{j}, %{vcur_lbl} ], [ {cur_acc}, %vb{j} ]\n"
+        );
+        vcur_lbl = format!("vm{j}");
+    }
+    out.push_str(
+        "  br label %vnext\nvnext:\n  %kvn = add i32 %kv, 512\n  br label %vloop\n\nsinit:\n\
+         \x20 %ks_base = phi i32 [ 0, %kprep ], [ %k_vlim, %vloop ]\n",
+    );
+    for j in 0..8 {
+        let _ = writeln!(out, "  %sa0_{j} = phi float [ 0.0, %kprep ], [ %va{j}, %vloop ]");
+    }
+    out.push_str(
+        "  %ks0 = add i32 %ks_base, %lane\n  br label %sloop\n\nsloop:\n\
+         \x20 %ks = phi i32 [ %ks0, %sinit ], [ %ksn, %snext ]\n",
+    );
+    for j in 0..8 {
+        let _ = writeln!(out, "  %sa{j} = phi float [ %sa0_{j}, %sinit ], [ %san{j}, %snext ]");
+    }
+    let _ = write!(
+        out,
+        "  %scont = icmp ult i32 %ks, %k\n  br i1 %scont, label %sbody, label %red\n\nsbody:\n\
+         \x20 %ks64 = zext i32 %ks to i64\n  %sai = add i64 %a_base, %ks64\n  \
+         %sap = getelementptr inbounds {gt}, ptr addrspace(1) %A, i64 %sai\n  \
+         %sal = load {gt}, ptr addrspace(1) %sap, align 2\n"
+    );
+    if is_bf16 {
+        out.push_str("  %saf = call float @__amda_bf16_to_f32(i16 %sal)\n");
+    } else {
+        out.push_str("  %saf = fpext half %sal to float\n");
+    }
+    let mut scur_lbl = "sbody".to_owned();
+    for j in 0..8 {
+        let _ = write!(
+            out,
+            "  br i1 %cok{j}, label %sb{j}, label %sm{j}\n\
+             sb{j}:\n  %sbi{j} = add i64 %b_base{j}, %ks64\n  \
+             %sbp{j} = getelementptr inbounds {gt}, ptr addrspace(1) %B, i64 %sbi{j}\n  \
+             %sbl{j} = load {gt}, ptr addrspace(1) %sbp{j}, align 2\n"
+        );
+        if is_bf16 {
+            let _ = writeln!(out, "  %sbf{j} = call float @__amda_bf16_to_f32(i16 %sbl{j})");
+        } else {
+            let _ = writeln!(out, "  %sbf{j} = fpext half %sbl{j} to float");
+        }
+        let _ = write!(
+            out,
+            "  %sfma{j} = call float @llvm.fma.f32(float %saf, float %sbf{j}, float %sa{j})\n  \
+             br label %sm{j}\n\
+             sm{j}:\n  %san{j} = phi float [ %sa{j}, %{scur_lbl} ], [ %sfma{j}, %sb{j} ]\n"
+        );
+        scur_lbl = format!("sm{j}");
+    }
+    out.push_str("  br label %snext\nsnext:\n  %ksn = add i32 %ks, 64\n  br label %sloop\n\nred:\n");
+    for j in 0..8 {
+        let _ = writeln!(out, "  %r0_{j} = phi float [ 0.0, %entry ], [ %sa{j}, %sloop ]");
+    }
+    // Sub-warp butterfly reduction across lanes 0..31 and 32..63 via ds_swizzle_b32.
+    for j in 0..8 {
+        let mut cur = format!("%r0_{j}");
+        for (step, mask) in [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)] {
+            let _ = write!(
+                out,
+                "  %ri{j}_{step} = bitcast float {cur} to i32\n  \
+                 %sw{j}_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 %ri{j}_{step}, i32 {mask})\n  \
+                 %rf{j}_{step} = bitcast i32 %sw{j}_{step} to float\n  \
+                 %rs{j}_{step} = fadd float {cur}, %rf{j}_{step}\n"
+            );
+            cur = format!("%rs{j}_{step}");
+        }
+    }
+    let _ = write!(
+        out,
+        "  %w8 = shl i32 %wave, 3\n  %is_l32 = icmp eq i32 %lane, 32\n  \
+         br i1 %is_l32, label %lds_wr, label %lds_sync\n\nlds_wr:\n"
+    );
+    for j in 0..8 {
+        let _ = write!(
+            out,
+            "  %lwi{j} = add i32 %w8, {j}\n  \
+             %lwp{j} = getelementptr inbounds float, ptr addrspace(3) @{name}.lds, i32 %lwi{j}\n  \
+             store float %rs{j}_1, ptr addrspace(3) %lwp{j}, align 4\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  br label %lds_sync\n\nlds_sync:\n\
+         \x20 fence syncscope(\"workgroup\") release\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 fence syncscope(\"workgroup\") acquire\n\
+         \x20 %is_l0 = icmp eq i32 %lane, 0\n\
+         \x20 %do_st = and i1 %is_l0, %row_ok\n\
+         \x20 br i1 %do_st, label %out_pre, label %exit\n\nout_pre:\n\
+         \x20 %beta_nz = fcmp une float %beta, 0.0\n\
+         \x20 %of32 = icmp ne i32 %out_f32, 0\n\
+         \x20 %obf16 = icmp eq i32 %out_f32, {}\n\
+         \x20 %orow64 = zext i32 %row to i64\n",
+        if is_bf16 { "0" } else { "2" }
+    );
+    let mut prev_lbl = "out_pre".to_owned();
+    for j in 0..8 {
+        if j > 0 {
+            let _ = writeln!(out, "{prev_lbl}:");
+        }
+        let nxt = if j == 7 { "exit".to_owned() } else { format!("onx{j}") };
+        let _ = write!(
+            out,
+            "  br i1 %cok{j}, label %ost{j}, label %{nxt}\n\
+             ost{j}:\n  %lri{j} = add i32 %w8, {j}\n  \
+             %lrp{j} = getelementptr inbounds float, ptr addrspace(3) @{name}.lds, i32 %lri{j}\n  \
+             %hi{j} = load float, ptr addrspace(3) %lrp{j}, align 4\n  \
+             %sum{j} = fadd float %rs{j}_1, %hi{j}\n  \
+             %scv{j} = fmul float %sum{j}, %alpha_in\n  \
+             %cj_ld{j} = mul i64 %ldc64, {j}\n  \
+             %ci0_{j} = add i64 %cj_ld{j}, %orow64\n  \
+             %ci{j} = add i64 %ci0_{j}, %c_off\n  \
+             br i1 %beta_nz, label %obl{j}, label %oba{j}\n\
+             obl{j}:\n  br i1 %of32, label %oblf{j}, label %obl16_{j}\n\
+             oblf{j}:\n  %opbf{j} = getelementptr inbounds float, ptr addrspace(1) %C, i64 %ci{j}\n  \
+             %oobf{j} = load float, ptr addrspace(1) %opbf{j}, align 4\n  br label %obm{j}\n\
+             obl16_{j}:\n  %opb16_{j} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{j}\n  \
+             %oob16_{j} = load i16, ptr addrspace(1) %opb16_{j}, align 2\n  \
+             %oobh{j} = bitcast i16 %oob16_{j} to half\n  %oobhf{j} = fpext half %oobh{j} to float\n  \
+             %oobbf{j} = call float @__amda_bf16_to_f32(i16 %oob16_{j})\n  \
+             %oob16f{j} = select i1 %obf16, float %oobbf{j}, float %oobhf{j}\n  br label %obm{j}\n\
+             obm{j}:\n  %oold{j} = phi float [ %oobf{j}, %oblf{j} ], [ %oob16f{j}, %obl16_{j} ]\n  \
+             %ovb{j} = call float @llvm.fma.f32(float %beta, float %oold{j}, float %scv{j})\n  br label %oba{j}\n\
+             oba{j}:\n  %oval{j} = phi float [ %scv{j}, %ost{j} ], [ %ovb{j}, %obm{j} ]\n  \
+             br i1 %of32, label %osf{j}, label %os16_{j}\n\
+             osf{j}:\n  %opf{j} = getelementptr inbounds float, ptr addrspace(1) %C, i64 %ci{j}\n  \
+             store float %oval{j}, ptr addrspace(1) %opf{j}, align 4\n  br label %{nxt}\n\
+             os16_{j}:\n  %op16_{j} = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %ci{j}\n  \
+             %ohh{j} = fptrunc float %oval{j} to half\n  %ohhi{j} = bitcast half %ohh{j} to i16\n  \
+             %ohbi{j} = call i16 @__amda_f32_to_bf16(float %oval{j})\n  \
+             %oo16_{j} = select i1 %obf16, i16 %ohbi{j}, i16 %ohhi{j}\n  \
+             store i16 %oo16_{j}, ptr addrspace(1) %op16_{j}, align 2\n  br label %{nxt}\n"
+        );
+        prev_lbl = nxt;
+    }
+    out.push_str("exit:\n  ret void\n}\n\n");
 }
 
 #[cfg(test)]
@@ -847,29 +1365,39 @@ mod tests {
     #[test]
     fn tile_module_request_detection_handles_whitespace_and_nul() {
         assert!(is_tile_gemm_module_request(b"; AMDA_TILE_GEMM_MODULE\0"));
-        assert!(is_tile_gemm_module_request(b"  \n; AMDA_TILE_GEMM_MODULE v4"));
+        assert!(is_tile_gemm_module_request(b"  \n; AMDA_TILE_GEMM_MODULE v5"));
         assert!(!is_tile_gemm_module_request(b".version 7.8"));
         assert!(!is_tile_gemm_module_request(b""));
     }
 
     #[test]
-    fn tile_module_emits_mfma_and_fp8_lt_kernels_only_on_cdna() {
+    fn tile_module_emits_mfma_tile128_gemv_and_fp8_lt_kernels_only_on_cdna() {
         assert!(emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx1100, None).is_none());
         let ir = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx942, Some(Bf16OperandAbi::I16))
             .expect("gfx942 module");
         assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x16f16"));
         assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x16bf16.1k"));
+        assert!(ir.contains("load <8 x half>"));
+        assert!(ir.contains("load <8 x i8>"));
         assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE_GEMM_F16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE128_GEMM_F16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE_GEMV_TN_F16}(")));
         assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE_GEMM_BF16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE128_GEMM_BF16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{TILE_GEMV_TN_BF16}(")));
         assert!(ir.contains("define amdgpu_kernel void @amda_tile_gemm_lt_e4m3_e4m3("));
+        assert!(ir.contains("define amdgpu_kernel void @amda_tile128_gemm_lt_e4m3_e4m3("));
         assert!(ir.contains("define amdgpu_kernel void @amda_tile_gemm_lt_bf16_bf16("));
+        assert!(ir.contains("define amdgpu_kernel void @amda_tile128_gemm_lt_bf16_bf16("));
         validate_llvm_ir(&ir).expect("tile module validates");
 
         let ir908 = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx908, Some(Bf16OperandAbi::I16))
             .expect("gfx908 module");
         assert!(!ir908.contains(TILE_GEMM_BF16));
+        assert!(!ir908.contains(TILE128_GEMM_BF16));
+        assert!(!ir908.contains(TILE_GEMV_TN_BF16));
         assert!(!ir908.contains("amda_tile_gemm_lt_bf16_bf16"));
-        assert!(ir908.contains("amda_tile_gemm_lt_e4m3_e5m2"));
+        assert!(ir908.contains("amda_tile128_gemm_lt_e4m3_e5m2"));
         validate_llvm_ir(&ir908).expect("gfx908 tile module validates");
 
         let irb = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx90a, Some(Bf16OperandAbi::Bfloat))
@@ -898,6 +1426,14 @@ mod tests {
         assert_eq!(meta.kernarg_segment_size, 96);
         assert_eq!(meta.group_segment_fixed_size, 18432);
         assert_eq!(meta.symbol, "amda_tile_gemm_f16.kd");
+        let meta128 = tile128_gemm_kernel_metadata(TILE128_GEMM_F16);
+        assert_eq!(meta128.group_segment_fixed_size, 36864);
+        let metagv = tile_gemv_kernel_metadata(TILE_GEMV_TN_F16);
+        assert_eq!(metagv.group_segment_fixed_size, 128);
         assert_eq!(tile_lt_kernel_name("e4m3", "e5m2"), "amda_tile_gemm_lt_e4m3_e5m2");
+        assert_eq!(
+            tile128_lt_kernel_name("e4m3", "e5m2"),
+            "amda_tile128_gemm_lt_e4m3_e5m2"
+        );
     }
 }

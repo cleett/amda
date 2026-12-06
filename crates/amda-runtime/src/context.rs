@@ -100,10 +100,9 @@ impl Runtime {
             .get(device_index)
             .cloned()
             .ok_or(amda_hal::HalError::DeviceNotFound(device_index))?;
-        let default_queue = self.backend.create_queue(device_index, 256)?;
         // On KFD, pre-allocate the async kernarg ring and a warm signal pool (initializing the KFD
-        // signal event page) while the newly created queue is completely idle, so host-side
-        // `MAP_FIXED` BO mappings never race an in-flight AQL dispatch on the first synchronize.
+        // signal event page) BEFORE creating the hardware AQL queue so host-side `MAP_FIXED` BO
+        // mappings complete before any active queue is registered with `amdkfd`.
         let (initial_ring, initial_signals) = if info.backend_name == "kfd" {
             let ring = self
                 .backend
@@ -121,6 +120,7 @@ impl Runtime {
         } else {
             (None, Vec::new())
         };
+        let default_queue = self.backend.create_queue(device_index, 4096)?;
         Ok(Arc::new(Context {
             device_index,
             device_info: info,
@@ -763,7 +763,7 @@ impl Context {
         if self.device_info.backend_name == "kfd" {
             self.flush_dirty_queues()?;
         }
-        let queue_id = self.backend.create_queue(self.device_index, 256)?;
+        let queue_id = self.backend.create_queue(self.device_index, 4096)?;
         Ok(Stream { queue_id, flags })
     }
 
@@ -1208,6 +1208,9 @@ impl Context {
         graph: &ExecutionGraph,
         enable_fusion: bool,
     ) -> Result<ExecutableGraph, RuntimeError> {
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
         let promoted_snapshot: PromotedKernelMap = self
             .promoted_kernels
             .lock()

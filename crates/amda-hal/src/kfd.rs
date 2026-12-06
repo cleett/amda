@@ -3811,6 +3811,13 @@ pub mod linux {
         }
 
         fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
+            self.submit_aql_packets(queue, core::slice::from_ref(packet))
+        }
+
+        fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
+            if packets.is_empty() {
+                return Ok(());
+            }
             let guard = self.queues.read().expect("queues read lock");
             let q = guard
                 .get(&queue.0)
@@ -3826,53 +3833,63 @@ pub mod linux {
             }
 
             let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
-            let idx = *w_guard;
             let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
-            if !aql_ring_has_space(idx, rptr_atom.load(Ordering::Acquire), q.ring_cap) {
-                let start = Instant::now();
-                let timeout = Duration::from_millis(self.watchdog_ms);
-                let mut spins = 0u32;
-                while !aql_ring_has_space(idx, rptr_atom.load(Ordering::Acquire), q.ring_cap) {
-                    if start.elapsed() >= timeout {
-                        let observed_rptr = rptr_atom.load(Ordering::Acquire);
-                        return Err(HalError::ExecutionError(format!(
-                            "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={observed_rptr}, cap={})",
-                            q.kfd_queue_id, self.watchdog_ms, q.ring_cap
-                        )));
-                    }
-                    spins += 1;
-                    if spins < 256 {
-                        core::hint::spin_loop();
-                    } else if spins < 1024 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(Duration::from_micros(50));
+            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
+            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
+
+            let mut offset = 0usize;
+            while offset < packets.len() {
+                let idx = *w_guard;
+                let mut rptr = rptr_atom.load(Ordering::Acquire);
+                if !aql_ring_has_space(idx, rptr, q.ring_cap) {
+                    let start = Instant::now();
+                    let timeout = Duration::from_millis(self.watchdog_ms);
+                    let mut spins = 0u32;
+                    loop {
+                        rptr = rptr_atom.load(Ordering::Acquire);
+                        if aql_ring_has_space(idx, rptr, q.ring_cap) {
+                            break;
+                        }
+                        if start.elapsed() >= timeout {
+                            return Err(HalError::ExecutionError(format!(
+                                "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={rptr}, cap={})",
+                                q.kfd_queue_id, self.watchdog_ms, q.ring_cap
+                            )));
+                        }
+                        spins += 1;
+                        if spins < 256 {
+                            core::hint::spin_loop();
+                        } else if spins < 1024 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
                     }
                 }
+
+                let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
+                let avail = q.ring_cap.saturating_sub(used).max(1);
+                let batch_len = (packets.len() - offset).min(avail);
+                unsafe {
+                    for i in 0..batch_len {
+                        let pkt = &packets[offset + i];
+                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
+                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
+                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
+                        hdr_atom.store(1u16.to_le(), Ordering::Release);
+                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
+                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
+                        hdr_atom.store(header, Ordering::Release);
+                    }
+                    let new_idx = idx + batch_len as u64;
+                    wptr_atom.store(new_idx, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
+                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
+                    *w_guard = new_idx;
+                }
+                offset += batch_len;
             }
-
-            let slot_idx = (idx as usize) & (q.ring_cap - 1);
-            let slot_ptr = unsafe { (q.ring_host as *mut u8).add(slot_idx * 64) };
-
-            unsafe {
-                // Mark slot `HSA_PACKET_TYPE_INVALID` (1) before rewriting payload bytes [2..64],
-                // then Release-store the live 16-bit header at [0..2].
-                let hdr_atom = &*(slot_ptr as *const AtomicU16);
-                hdr_atom.store(1u16.to_le(), Ordering::Release);
-                core::ptr::copy_nonoverlapping(packet[2..64].as_ptr(), slot_ptr.add(2), 62);
-                let header = u16::from_le_bytes([packet[0], packet[1]]);
-                hdr_atom.store(header, Ordering::Release);
-
-                // Publish updated write_index and ring the 64-bit KFD doorbell.
-                let new_idx = idx + 1;
-                let wptr_atom = &*(q.wptr_host as *const AtomicU64);
-                wptr_atom.store(new_idx, Ordering::Release);
-                fence(Ordering::SeqCst);
-
-                let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
-                core::ptr::write_volatile(doorbell_ptr, idx);
-            }
-            *w_guard = idx + 1;
             Ok(())
         }
     }
@@ -3989,6 +4006,10 @@ pub mod linux {
 
         fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
             self.0.submit_aql_packet(queue, packet)
+        }
+
+        fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
+            self.0.submit_aql_packets(queue, packets)
         }
     }
 }

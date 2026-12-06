@@ -27,6 +27,7 @@ pub struct MockStats {
     pub packets_processed: u64,
     pub kernels_dispatched: u64,
     pub barriers_processed: u64,
+    pub doorbell_rings: u64,
     pub bytes_copied_htod: u64,
     pub bytes_copied_dtoh: u64,
     pub bytes_copied_dtod: u64,
@@ -252,6 +253,9 @@ impl MockBackend {
     }
 
     fn ring_doorbell(&self, queue: &MockQueue) -> Result<(), HalError> {
+        if let Ok(mut st) = self.stats.lock() {
+            st.doorbell_rings += 1;
+        }
         while let Some(raw_pkt) = queue.ring.pop_packet() {
             self.execute_aql_packet(queue.device, &raw_pkt)?;
         }
@@ -1912,5 +1916,26 @@ impl DeviceBackend for MockBackend {
         };
         q.ring.push_packet(packet)?;
         self.ring_doorbell(&q)
+    }
+
+    fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        let q = {
+            let guard = self.queues.read().expect("queues read lock");
+            guard
+                .get(&queue.0)
+                .cloned()
+                .ok_or(HalError::InvalidHandle("AQL queue"))?
+        };
+        let cap = q.ring.capacity().max(1);
+        for chunk in packets.chunks(cap) {
+            for pkt in chunk {
+                q.ring.push_packet(pkt)?;
+            }
+            self.ring_doorbell(&q)?;
+        }
+        Ok(())
     }
 }

@@ -428,6 +428,23 @@ cublasStatus_t cublasLtMatmul(
     cudaStream_t stream
 );
 
+/* AMDA Grouped-Query Scaled Dot-Product FlashAttention-2 (BHSD contiguous FP16, head_dim <= 128). */
+cublasStatus_t amdaFlashAttentionF16(
+    cublasHandle_t handle,
+    const void *Q,
+    const void *K,
+    const void *V,
+    void *O,
+    int batch_size,
+    int num_heads_q,
+    int num_heads_kv,
+    int seq_q,
+    int seq_kv,
+    int head_dim,
+    float scale,
+    int causal
+);
+
 #ifdef __cplusplus
 }
 #endif

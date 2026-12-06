@@ -2,6 +2,7 @@
 //! BarraCUDA-inspired Tier 0 zero-LLVM native AMDGPU ISA backend, Tier 1 LLVM IR emitter,
 //! HSACO packaging, and SHA-256 caching.
 
+pub mod attention;
 pub mod backend;
 pub mod cache;
 pub mod deflate;
@@ -15,6 +16,12 @@ pub mod tier;
 pub mod tile;
 pub mod zstd_dec;
 
+pub use attention::{
+    emit_flash_attn_module_llvm_ir, flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
+    is_flash_attn_module_request, FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES,
+    FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16,
+    FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL,
+};
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
     DecodedInst, Divergence, KernelAllocation, NativeKernelCode, NativeModuleCode, PhysReg,
@@ -28,8 +35,9 @@ pub use fatbin::{
     lz4_decompress_block, unpack_fatbin, ExtractedInput,
 };
 pub use fusion::{
-    find_fusible_buffer_params, fuse_elementwise_kernels, pack_fused_kernargs, FusedKernelPlan,
-    FusedParamSource,
+    emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
+    match_gemm_epilogue_consumer, pack_fused_kernargs, FusedKernelPlan, FusedParamSource,
+    GemmEpilogueMatch,
 };
 pub use ir::{
     analyze_kernel_fusion, emit_llvm_ir, lower_ptx_to_ir, validate_llvm_ir, AddressSpace,
@@ -42,11 +50,14 @@ pub use llvm_toolchain::{
 pub use ptx::{parse_ptx, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
 pub use tile::{
-    emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile_bf16_mfma_supported,
-    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_lt_gemm_kernel_args,
-    tile_lt_gemm_kernel_metadata, tile_lt_kernel_name, tile_mfma_supported,
-    tile_module_kernel_metadata_list, Bf16OperandAbi, TILE_GEMM_BF16, TILE_GEMM_F16,
-    TILE_GEMM_MODULE_SENTINEL,
+    emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile128_gemm_kernel_metadata,
+    tile128_lt_gemm_kernel_metadata, tile128_lt_kernel_name, tile_bf16_mfma_supported,
+    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_gemv_kernel_metadata,
+    tile_lt_gemm_kernel_args, tile_lt_gemm_kernel_metadata, tile_lt_kernel_name,
+    tile_mfma_supported, tile_module_kernel_metadata_list, Bf16OperandAbi, TILE128_GEMM_BF16,
+    TILE128_GEMM_F16, TILE128_GEMM_LDS_BYTES, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
+    TILE_GEMM_MODULE_SENTINEL, TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16,
+    TILE_GEMV_TN_F16,
 };
 
 use amda_elf::{
@@ -558,6 +569,9 @@ impl Compiler {
         if is_tile_gemm_module_request(data) {
             return self.compile_tile_gemm_module(target);
         }
+        if is_flash_attn_module_request(data) {
+            return self.compile_flash_attn_module(target);
+        }
         match inspect_module_bytes(data)? {
             ExtractedInput::Hsaco(bytes) => {
                 let parsed = parse_hsaco(bytes)
@@ -613,7 +627,7 @@ impl Compiler {
         let key = ArtifactCache::compute_key(
             target,
             CompileTier::Tier1Optimizing,
-            b"; AMDA_TILE_GEMM_MODULE v4",
+            b"; AMDA_TILE_GEMM_MODULE v5",
         );
         let empty_ir = || IrModule {
             target,
@@ -679,6 +693,75 @@ impl Compiler {
         Err(last_err.unwrap_or_else(|| {
             CompileError::LoweringError("tile GEMM module emission failed".to_owned())
         }))
+    }
+
+    /// Compiles the CDNA FlashAttention-2 module (`amda_flash_attn_mfma_f16` and
+    /// `amda_flash_attn_decode_f16`) through the external LLVM toolchain.
+    pub fn compile_flash_attn_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if !tile_mfma_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "FlashAttention MFMA module requires CDNA matrix cores (target {target})"
+            )));
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "FlashAttention MFMA module requires external LLVM (llc + ld.lld)".to_owned(),
+            ));
+        }
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            b"; AMDA_FLASH_ATTN_MODULE v2",
+        );
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let llvm = emit_flash_attn_module_llvm_ir(target).ok_or_else(|| {
+            CompileError::LoweringError("FlashAttention module emission failed".to_owned())
+        })?;
+        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let mut metas = flash_attn_module_kernel_metadata_list();
+        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+        let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+            .unwrap_or(llvm_hsaco);
+        let text_len = parse_hsaco(&hsaco)
+            .ok()
+            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+            .unwrap_or(0);
+        let regalloc = synthesize_regalloc_from_descriptors(
+            target,
+            &descriptors,
+            text_len,
+            &empty_ir(),
+            Some(&metas),
+        );
+        self.cache.put(key, &hsaco)?;
+        Ok(CompiledArtifact {
+            tier: CompileTier::Tier1Optimizing,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: None,
+            regalloc,
+            ir: empty_ir(),
+            cache_hit: false,
+        })
     }
 }
 

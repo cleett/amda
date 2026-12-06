@@ -2,7 +2,7 @@
 
 use crate::error::CompileError;
 use crate::ir::{
-    AddressSpace, BinOp, IrInst, IrKernel, IrOp, IrOperand, IrParam, IrPredGuard, IrType,
+    AddressSpace, BinOp, CmpOp, IrInst, IrKernel, IrOp, IrOperand, IrParam, IrPredGuard, IrType,
     SpecialReg, WaveMode,
 };
 use amda_elf::{KernelArgMetadata, KernelMetadata, ValueKind};
@@ -124,22 +124,35 @@ fn contains_special(expr: &AddrExpr) -> bool {
     }
 }
 
-fn strip_param(expr: &AddrExpr, target_param: u32) -> Option<AddrExpr> {
+fn contains_ptr_param(expr: &AddrExpr, kernel: &IrKernel) -> bool {
+    match expr {
+        AddrExpr::Param(p) => kernel
+            .params
+            .get(*p as usize)
+            .is_some_and(|pm| pm.is_global_ptr),
+        AddrExpr::Add(a, b) | AddrExpr::Sub(a, b) | AddrExpr::Mul(a, b) => {
+            contains_ptr_param(a, kernel) || contains_ptr_param(b, kernel)
+        }
+        AddrExpr::Unknown | AddrExpr::Imm(_) | AddrExpr::Special(_) => false,
+    }
+}
+
+fn strip_param(expr: &AddrExpr, target_param: u32, kernel: &IrKernel) -> Option<AddrExpr> {
     match expr {
         AddrExpr::Unknown => None,
         AddrExpr::Param(p) if *p == target_param => Some(AddrExpr::Imm(0)),
         AddrExpr::Add(l, r) => {
-            if !contains_any_param(r) && **r != AddrExpr::Unknown {
-                strip_param(l, target_param).map(|rest| norm_add(rest, (**r).clone()))
-            } else if !contains_any_param(l) && **l != AddrExpr::Unknown {
-                strip_param(r, target_param).map(|rest| norm_add((**l).clone(), rest))
+            if !contains_ptr_param(r, kernel) && **r != AddrExpr::Unknown {
+                strip_param(l, target_param, kernel).map(|rest| norm_add(rest, (**r).clone()))
+            } else if !contains_ptr_param(l, kernel) && **l != AddrExpr::Unknown {
+                strip_param(r, target_param, kernel).map(|rest| norm_add((**l).clone(), rest))
             } else {
                 None
             }
         }
         AddrExpr::Sub(l, r) => {
-            if !contains_any_param(r) && **r != AddrExpr::Unknown {
-                strip_param(l, target_param).map(|rest| norm_sub(rest, (**r).clone()))
+            if !contains_ptr_param(r, kernel) && **r != AddrExpr::Unknown {
+                strip_param(l, target_param, kernel).map(|rest| norm_sub(rest, (**r).clone()))
             } else {
                 None
             }
@@ -148,8 +161,13 @@ fn strip_param(expr: &AddrExpr, target_param: u32) -> Option<AddrExpr> {
     }
 }
 
-fn extract_relative_offset(addr: &AddrExpr, target_param: u32, const_off: i64) -> Option<AddrExpr> {
-    let stripped = strip_param(addr, target_param)?;
+fn extract_relative_offset(
+    addr: &AddrExpr,
+    target_param: u32,
+    const_off: i64,
+    kernel: &IrKernel,
+) -> Option<AddrExpr> {
+    let stripped = strip_param(addr, target_param, kernel)?;
     let rel = norm_add(stripped, AddrExpr::Imm(const_off));
     if rel == AddrExpr::Unknown || !contains_special(&rel) {
         None
@@ -186,18 +204,23 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
 
     for (idx, inst) in kernel.insts.iter().enumerate() {
         match &inst.op {
-            IrOp::LoadParam { dst, param_idx, .. } => {
-                reg_origin.insert(*dst, Some(*param_idx));
-                let expr = if kernel
-                    .params
-                    .get(*param_idx as usize)
-                    .is_some_and(|p| p.is_global_ptr)
-                {
-                    AddrExpr::Param(*param_idx)
+            IrOp::LoadParam {
+                dst,
+                param_idx,
+                offset,
+                ..
+            } => {
+                let p_opt = kernel.params.get(*param_idx as usize);
+                if p_opt.is_some_and(|p| p.is_global_ptr && *offset == 0) {
+                    reg_origin.insert(*dst, Some(*param_idx));
+                    reg_expr.insert(*dst, AddrExpr::Param(*param_idx));
+                } else if p_opt.is_some_and(|p| is_integer_ir_ty(p.ty) && *offset == 0) {
+                    reg_origin.remove(dst);
+                    reg_expr.insert(*dst, AddrExpr::Param(*param_idx));
                 } else {
-                    AddrExpr::Unknown
-                };
-                reg_expr.insert(*dst, expr);
+                    reg_origin.remove(dst);
+                    reg_expr.insert(*dst, AddrExpr::Unknown);
+                }
             }
             IrOp::CvtaToGlobal { dst, src } | IrOp::Mov { dst, src, .. } => {
                 let orig = origin_of_operand(src, &reg_origin);
@@ -292,7 +315,7 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
                 if matches!(space, AddressSpace::Global | AddressSpace::Generic) {
                     if let Some(pidx) = origin_of_operand(base, &reg_origin) {
                         let base_expr = eval_operand(base, &reg_expr);
-                        let rel = extract_relative_offset(&base_expr, pidx, *offset);
+                        let rel = extract_relative_offset(&base_expr, pidx, *offset, kernel);
                         loads_by_param
                             .entry(pidx)
                             .or_default()
@@ -317,7 +340,7 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
                 if matches!(space, AddressSpace::Global | AddressSpace::Generic) {
                     if let Some(pidx) = origin_of_operand(base, &reg_origin) {
                         let base_expr = eval_operand(base, &reg_expr);
-                        let rel = extract_relative_offset(&base_expr, pidx, *offset);
+                        let rel = extract_relative_offset(&base_expr, pidx, *offset, kernel);
                         stores_by_param
                             .entry(pidx)
                             .or_default()
@@ -870,9 +893,10 @@ pub fn fuse_elementwise_kernels(
             "fusion rejected: producer store address is not statically thread-indexed".to_owned(),
         )
     })?;
-    if cons_loads
-        .iter()
-        .any(|(_, lt, loff)| *lt != prod_val_ty || loff.as_ref() != Some(prod_off))
+    if contains_any_param(prod_off)
+        || cons_loads
+            .iter()
+            .any(|(_, lt, loff)| *lt != prod_val_ty || loff.as_ref() != Some(prod_off))
     {
         return Err(CompileError::LoweringError(
             "fusion rejected: producer store and consumer load types or index expressions differ"
@@ -1133,6 +1157,584 @@ pub fn pack_fused_kernargs(
         buf[d_start..d_end].copy_from_slice(slice);
     }
     Ok(buf)
+}
+
+/// Matched consumer epilogue (`D = act(C + bias)`) for fusing into a preceding GEMM node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmEpilogueMatch {
+    /// Final output device pointer (`D_ptr`) written by the consumer.
+    pub out_ptr: u64,
+    /// Optional bias vector device pointer (`0` when no bias is added).
+    pub bias_ptr: u64,
+    /// Packed `amda_gemm_lt_*` / `amda_tile*_gemm_lt_*` `flags` bitmask:
+    /// bit 0 (`1`) = ReLU, bit 4 (`16`) = Bias, bits 5..6 = bias dtype (`0`=f32, `1`=f16, `2`=bf16),
+    /// bit 7 (`128`) = bias indexed by column.
+    pub lt_flags: u32,
+}
+
+type Affine2D = (i64, i64, i64, i64, i64); // (tid.x, ctaid.x, tid.y, ctaid.y, const)
+
+fn read_scalar_param_i64(kernel: &IrKernel, kernargs: &[u8], idx: u32) -> Option<i64> {
+    let p = kernel.params.get(idx as usize)?;
+    if p.is_global_ptr {
+        return None;
+    }
+    let s = p.offset as usize;
+    let slice = kernargs.get(s..s.checked_add(p.size as usize)?)?;
+    match (p.ty, p.size) {
+        (IrType::I32, 4) => Some(i64::from(i32::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3],
+        ]))),
+        (_, 4) => Some(i64::from(u32::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3],
+        ]))),
+        (IrType::I64, 8) => Some(i64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ])),
+        (_, 8) => i64::try_from(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+        .ok(),
+        _ => None,
+    }
+}
+
+fn read_ptr_param_u64(kernel: &IrKernel, kernargs: &[u8], idx: u32) -> Option<u64> {
+    let p = kernel.params.get(idx as usize)?;
+    if !p.is_global_ptr || p.size != 8 {
+        return None;
+    }
+    let s = p.offset as usize;
+    let slice = kernargs.get(s..s + 8)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn eval_affine_2d(
+    expr: &AddrExpr,
+    kernel: &IrKernel,
+    kernargs: &[u8],
+    block_dim: [u32; 3],
+) -> Option<Affine2D> {
+    match expr {
+        AddrExpr::Unknown => None,
+        AddrExpr::Imm(k) => Some((0, 0, 0, 0, *k)),
+        AddrExpr::Param(p) => Some((0, 0, 0, 0, read_scalar_param_i64(kernel, kernargs, *p)?)),
+        AddrExpr::Special(tag) => {
+            if *tag == special_tag(SpecialReg::TidX) {
+                Some((1, 0, 0, 0, 0))
+            } else if *tag == special_tag(SpecialReg::CtaIdX) {
+                Some((0, 1, 0, 0, 0))
+            } else if *tag == special_tag(SpecialReg::NtidX) {
+                Some((0, 0, 0, 0, i64::from(block_dim[0])))
+            } else if *tag == special_tag(SpecialReg::TidY) {
+                Some((0, 0, 1, 0, 0))
+            } else if *tag == special_tag(SpecialReg::CtaIdY) {
+                Some((0, 0, 0, 1, 0))
+            } else if *tag == special_tag(SpecialReg::NtidY) {
+                Some((0, 0, 0, 0, i64::from(block_dim[1])))
+            } else if *tag == special_tag(SpecialReg::TidZ)
+                || *tag == special_tag(SpecialReg::CtaIdZ)
+            {
+                Some((0, 0, 0, 0, 0))
+            } else if *tag == special_tag(SpecialReg::NtidZ) {
+                Some((0, 0, 0, 0, 1))
+            } else {
+                None
+            }
+        }
+        AddrExpr::Add(a, b) => {
+            let l = eval_affine_2d(a, kernel, kernargs, block_dim)?;
+            let r = eval_affine_2d(b, kernel, kernargs, block_dim)?;
+            Some((
+                l.0.checked_add(r.0)?,
+                l.1.checked_add(r.1)?,
+                l.2.checked_add(r.2)?,
+                l.3.checked_add(r.3)?,
+                l.4.checked_add(r.4)?,
+            ))
+        }
+        AddrExpr::Sub(a, b) => {
+            let l = eval_affine_2d(a, kernel, kernargs, block_dim)?;
+            let r = eval_affine_2d(b, kernel, kernargs, block_dim)?;
+            Some((
+                l.0.checked_sub(r.0)?,
+                l.1.checked_sub(r.1)?,
+                l.2.checked_sub(r.2)?,
+                l.3.checked_sub(r.3)?,
+                l.4.checked_sub(r.4)?,
+            ))
+        }
+        AddrExpr::Mul(a, b) => {
+            let l = eval_affine_2d(a, kernel, kernargs, block_dim)?;
+            let r = eval_affine_2d(b, kernel, kernargs, block_dim)?;
+            if (l.0, l.1, l.2, l.3) == (0, 0, 0, 0) {
+                Some((
+                    r.0.checked_mul(l.4)?,
+                    r.1.checked_mul(l.4)?,
+                    r.2.checked_mul(l.4)?,
+                    r.3.checked_mul(l.4)?,
+                    r.4.checked_mul(l.4)?,
+                ))
+            } else if (r.0, r.1, r.2, r.3) == (0, 0, 0, 0) {
+                Some((
+                    l.0.checked_mul(r.4)?,
+                    l.1.checked_mul(r.4)?,
+                    l.2.checked_mul(r.4)?,
+                    l.3.checked_mul(r.4)?,
+                    l.4.checked_mul(r.4)?,
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpiVal {
+    In,
+    Bias,
+    Zero,
+    InPlusBias,
+    ReluIn,
+    ReluInPlusBias,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EpiPred {
+    GtZero(EpiVal),
+    LtZero(EpiVal),
+}
+
+/// Analyzes `consumer` to check whether it computes `D = act(C + bias)` (`ReLU`, `Bias`, or
+/// `Bias + ReLU`) over the full `m x n` column-major output of a preceding GEMM writing `gemm_c_ptr`.
+#[allow(clippy::too_many_arguments)]
+pub fn match_gemm_epilogue_consumer(
+    consumer: &IrKernel,
+    cons_kernargs: &[u8],
+    cons_grid: [u32; 3],
+    cons_block: [u32; 3],
+    gemm_c_ptr: u64,
+    m: u32,
+    n: u32,
+    gemm_out_ty: IrType,
+) -> Option<GemmEpilogueMatch> {
+    if m == 0
+        || n == 0
+        || gemm_c_ptr == 0
+        || cons_grid.contains(&0)
+        || cons_block.contains(&0)
+        || cons_grid[2] != 1
+        || cons_block[2] != 1
+    {
+        return None;
+    }
+    let elem_bytes = i64::from(gemm_out_ty.byte_size());
+    if !matches!(gemm_out_ty, IrType::F32 | IrType::F16 | IrType::Bf16) || elem_bytes <= 0 {
+        return None;
+    }
+
+    let summary = analyze_kernel_accesses(consumer);
+    if summary.disallowed_ops || summary.stores_by_param.len() != 1 {
+        return None;
+    }
+    let (&out_param, out_stores) = summary.stores_by_param.iter().next()?;
+    if out_stores.len() != 1 {
+        return None;
+    }
+    let (store_pc, store_ty, ref store_off_opt) = out_stores[0];
+    if store_ty != gemm_out_ty {
+        return None;
+    }
+    let store_off = store_off_opt.as_ref()?;
+    let out_ptr = read_ptr_param_u64(consumer, cons_kernargs, out_param)?;
+    if out_ptr == 0 {
+        return None;
+    }
+
+    let mut all_loads: Vec<(u32, usize, IrType, &AddrExpr)> = Vec::new();
+    for (&p, loads) in &summary.loads_by_param {
+        for (pc, ty, off_opt) in loads {
+            all_loads.push((p, *pc, *ty, off_opt.as_ref()?));
+        }
+    }
+    if all_loads.is_empty() || all_loads.len() > 2 {
+        return None;
+    }
+
+    let in_pos = all_loads.iter().position(|&(p, _, ty, off)| {
+        ty == gemm_out_ty
+            && off == store_off
+            && read_ptr_param_u64(consumer, cons_kernargs, p) == Some(gemm_c_ptr)
+    })?;
+    let (in_param, in_pc, _, _) = all_loads[in_pos];
+    let bias_entry = if all_loads.len() == 2 {
+        let b = all_loads[1 - in_pos];
+        if b.0 == in_param || b.0 == out_param {
+            return None;
+        }
+        Some(b)
+    } else {
+        None
+    };
+
+    let bx = i64::from(cons_block[0]);
+    let by = i64::from(cons_block[1]);
+    let total_elems = u64::from(m) * u64::from(n);
+    let store_aff = eval_affine_2d(store_off, consumer, cons_kernargs, cons_block)?;
+    let is_1d = cons_grid[1] == 1 && cons_block[1] == 1;
+
+    if is_1d {
+        if u64::from(cons_grid[0]) * u64::from(cons_block[0]) < total_elems {
+            return None;
+        }
+        if store_aff != (elem_bytes, elem_bytes * bx, 0, 0, 0) {
+            return None;
+        }
+    } else {
+        if u64::from(cons_grid[0]) * u64::from(cons_block[0]) < u64::from(m)
+            || u64::from(cons_grid[1]) * u64::from(cons_block[1]) < u64::from(n)
+        {
+            return None;
+        }
+        let m64 = i64::from(m);
+        if store_aff != (elem_bytes, elem_bytes * bx, elem_bytes * m64, elem_bytes * m64 * by, 0) {
+            return None;
+        }
+    }
+
+    let mut bias_ptr = 0u64;
+    let mut bias_type_code = 0u32;
+    let mut bias_by_col = false;
+    let bias_pc = if let Some((b_param, b_pc, b_ty, b_off)) = bias_entry {
+        bias_ptr = read_ptr_param_u64(consumer, cons_kernargs, b_param)?;
+        if bias_ptr == 0 || bias_ptr == gemm_c_ptr || bias_ptr == out_ptr {
+            return None;
+        }
+        bias_type_code = match b_ty {
+            IrType::F32 => 0,
+            IrType::F16 => 1,
+            IrType::Bf16 => 2,
+            _ => return None,
+        };
+        let bb = i64::from(b_ty.byte_size());
+        let b_aff = eval_affine_2d(b_off, consumer, cons_kernargs, cons_block)?;
+        if is_1d {
+            if n == 1 && b_aff == (bb, bb * bx, 0, 0, 0) {
+                bias_by_col = false;
+            } else if m == 1 && b_aff == (bb, bb * bx, 0, 0, 0) {
+                bias_by_col = true;
+            } else {
+                return None;
+            }
+        } else if b_aff == (bb, bb * bx, 0, 0, 0) {
+            bias_by_col = false;
+        } else if b_aff == (0, 0, bb, bb * by, 0) {
+            bias_by_col = true;
+        } else {
+            return None;
+        }
+        Some(b_pc)
+    } else {
+        None
+    };
+
+    // Ensure any scalar parameter bounds check covers the full GEMM output domain, and all
+    // branches jump forward to an exit tail after `store_pc`.
+    if consumer.insts.get(store_pc)?.pred.is_some() {
+        return None;
+    }
+    let mut label_pcs: HashMap<&str, usize> = HashMap::new();
+    for (idx, inst) in consumer.insts.iter().enumerate() {
+        if let IrOp::Label(lbl) = &inst.op {
+            label_pcs.insert(lbl.as_str(), idx);
+        }
+    }
+    for (idx, inst) in consumer.insts.iter().enumerate() {
+        if let IrOp::Branch(lbl) = &inst.op {
+            let &target_pc = label_pcs.get(lbl.as_str())?;
+            if target_pc <= store_pc || target_pc <= idx {
+                return None;
+            }
+            for tail in &consumer.insts[target_pc..] {
+                if !matches!(tail.op, IrOp::Label(_) | IrOp::Return) {
+                    return None;
+                }
+            }
+        }
+    }
+    for param in &consumer.params {
+        if !param.is_global_ptr && matches!(param.ty, IrType::U32 | IrType::I32 | IrType::U64 | IrType::I64) {
+            let s = param.offset as usize;
+            if let Some(slice) = cons_kernargs.get(s..s + param.size as usize) {
+                let val = match param.size {
+                    4 => i64::from(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])),
+                    8 => i64::try_from(u64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]))
+                    .unwrap_or(0),
+                    _ => 0,
+                };
+                let min_req = if is_1d {
+                    total_elems as i64
+                } else {
+                    i64::from(m.min(n))
+                };
+                if val < min_req {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Symbolic dataflow evaluation of the scalar epilogue value stored at `store_pc`.
+    let mut vals: HashMap<u32, EpiVal> = HashMap::new();
+    let mut preds: HashMap<u32, EpiPred> = HashMap::new();
+    let eval_val = |op: &IrOperand, map: &HashMap<u32, EpiVal>| -> EpiVal {
+        match op {
+            IrOperand::Reg(r) => map.get(r).copied().unwrap_or(EpiVal::Unknown),
+            IrOperand::ImmF64(v) if *v == 0.0 => EpiVal::Zero,
+            IrOperand::ImmU64(0) | IrOperand::ImmI64(0) => EpiVal::Zero,
+            _ => EpiVal::Unknown,
+        }
+    };
+    let make_relu = |v: EpiVal| -> EpiVal {
+        match v {
+            EpiVal::In => EpiVal::ReluIn,
+            EpiVal::InPlusBias => EpiVal::ReluInPlusBias,
+            _ => EpiVal::Unknown,
+        }
+    };
+
+    for (pc, inst) in consumer.insts.iter().enumerate() {
+        if pc > store_pc {
+            break;
+        }
+        if inst.pred.is_some() && !matches!(inst.op, IrOp::Branch(_)) {
+            return None;
+        }
+        match &inst.op {
+            IrOp::Load { dst, .. } if pc == in_pc => {
+                vals.insert(*dst, EpiVal::In);
+            }
+            IrOp::Load { dst, .. } if Some(pc) == bias_pc => {
+                vals.insert(*dst, EpiVal::Bias);
+            }
+            IrOp::Mov { dst, src, .. } => {
+                let v = eval_val(src, &vals);
+                vals.insert(*dst, v);
+            }
+            IrOp::Cvt {
+                dst,
+                dst_ty,
+                src_ty,
+                src,
+            } => {
+                let v = if matches!(dst_ty, IrType::F32 | IrType::F16 | IrType::Bf16)
+                    && matches!(src_ty, IrType::F32 | IrType::F16 | IrType::Bf16)
+                {
+                    eval_val(src, &vals)
+                } else {
+                    EpiVal::Unknown
+                };
+                vals.insert(*dst, v);
+            }
+            IrOp::Bin {
+                op,
+                dst,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let l = eval_val(lhs, &vals);
+                let r = eval_val(rhs, &vals);
+                let res = if matches!(ty, IrType::F32 | IrType::F16) {
+                    match op {
+                        BinOp::Add => match (l, r) {
+                            (EpiVal::In, EpiVal::Bias) | (EpiVal::Bias, EpiVal::In) => {
+                                EpiVal::InPlusBias
+                            }
+                            (x, EpiVal::Zero) | (EpiVal::Zero, x) => x,
+                            _ => EpiVal::Unknown,
+                        },
+                        BinOp::Max => match (l, r) {
+                            (x, EpiVal::Zero) | (EpiVal::Zero, x) => make_relu(x),
+                            _ => EpiVal::Unknown,
+                        },
+                        _ => EpiVal::Unknown,
+                    }
+                } else {
+                    EpiVal::Unknown
+                };
+                vals.insert(*dst, res);
+            }
+            IrOp::Setp {
+                cmp,
+                dst,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                preds.remove(dst);
+                if matches!(ty, IrType::F32 | IrType::F16) {
+                    let l = eval_val(lhs, &vals);
+                    let r = eval_val(rhs, &vals);
+                    match (cmp, l, r) {
+                        (CmpOp::Gt | CmpOp::Ge, x, EpiVal::Zero)
+                        | (CmpOp::Lt | CmpOp::Le, EpiVal::Zero, x) => {
+                            preds.insert(*dst, EpiPred::GtZero(x));
+                        }
+                        (CmpOp::Lt | CmpOp::Le, x, EpiVal::Zero)
+                        | (CmpOp::Gt | CmpOp::Ge, EpiVal::Zero, x) => {
+                            preds.insert(*dst, EpiPred::LtZero(x));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            IrOp::Selp {
+                dst, a, b, pred, ..
+            } => {
+                let va = eval_val(a, &vals);
+                let vb = eval_val(b, &vals);
+                let out_v = match preds.get(pred).copied() {
+                    Some(EpiPred::GtZero(x)) if va == x && vb == EpiVal::Zero => make_relu(x),
+                    Some(EpiPred::LtZero(x)) if va == EpiVal::Zero && vb == x => make_relu(x),
+                    _ => EpiVal::Unknown,
+                };
+                vals.insert(*dst, out_v);
+            }
+            IrOp::Store { src, .. } if pc == store_pc => {
+                let stored = eval_val(src, &vals);
+                let lt_flags = match (stored, bias_pc.is_some()) {
+                    (EpiVal::ReluIn, false) => 1u32,
+                    (EpiVal::InPlusBias, true) => {
+                        16u32 | (bias_type_code << 5) | if bias_by_col { 128 } else { 0 }
+                    }
+                    (EpiVal::ReluInPlusBias, true) => {
+                        1u32 | 16u32 | (bias_type_code << 5) | if bias_by_col { 128 } else { 0 }
+                    }
+                    _ => return None,
+                };
+                return Some(GemmEpilogueMatch {
+                    out_ptr,
+                    bias_ptr,
+                    lt_flags,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Emits a self-contained Tier-0-compatible PTX module defining `amda_gemm_lt_fused_{f32,f16,bf16}`
+/// with the exact 21-argument `cublasLt` ABI (`tile_lt_gemm_kernel_args()`), used by graph fusion
+/// when CDNA Matrix-Core `amda_tile*_gemm_lt_*` is unavailable (e.g. F32, RDNA, or `MockBackend`).
+pub fn emit_portable_gemm_lt_ptx(operand_ty: IrType) -> Option<(String, &'static str)> {
+    use std::fmt::Write as _;
+    let (kname, es, ld_a, ld_b) = match operand_ty {
+        IrType::F32 => (
+            "amda_gemm_lt_fused_f32",
+            2u32,
+            "ld.global.f32 %f5, [%rd27];",
+            "ld.global.f32 %f6, [%rd28];",
+        ),
+        IrType::F16 => (
+            "amda_gemm_lt_fused_f16",
+            1u32,
+            "ld.global.f16 %h0, [%rd27];\n    cvt.f32.f16 %f5, %h0;",
+            "ld.global.f16 %h0, [%rd28];\n    cvt.f32.f16 %f6, %h0;",
+        ),
+        IrType::Bf16 => (
+            "amda_gemm_lt_fused_bf16",
+            1u32,
+            "ld.global.bf16 %h0, [%rd27];\n    cvt.f32.bf16 %f5, %h0;",
+            "ld.global.bf16 %h0, [%rd28];\n    cvt.f32.bf16 %f6, %h0;",
+        ),
+        _ => return None,
+    };
+
+    let mut out = String::with_capacity(4096);
+    let _ = write!(
+        out,
+        ".version 7.8\n.target sm_80\n.address_size 64\n\n\
+         .visible .entry {kname}(\n    \
+         .param .u64 A_ptr,\n    .param .u64 B_ptr,\n    .param .u64 C_ptr,\n    \
+         .param .u32 m,\n    .param .u32 n,\n    .param .u32 k,\n    \
+         .param .u32 lda,\n    .param .u32 ldb,\n    .param .u32 ldc,\n    \
+         .param .u64 stride_a,\n    .param .u64 stride_b,\n    .param .u64 stride_c,\n    \
+         .param .u32 trans_a,\n    .param .u32 trans_b,\n    \
+         .param .f32 alpha,\n    .param .f32 beta,\n    \
+         .param .u32 out_kind,\n    .param .u64 bias_ptr,\n    \
+         .param .u64 a_scale_ptr,\n    .param .u64 b_scale_ptr,\n    .param .u32 flags\n)\n{{\n    \
+         .reg .pred %p<16>;\n    .reg .b16 %h<4>;\n    .reg .f32 %f<16>;\n    \
+         .reg .b32 %r<32>;\n    .reg .b64 %rd<36>;\n\n    \
+         mov.u32 %r12, %ctaid.x;\n    mov.u32 %r13, %ntid.x;\n    mov.u32 %r14, %tid.x;\n    \
+         mad.lo.u32 %r1, %r12, %r13, %r14;\n    \
+         mov.u32 %r12, %ctaid.y;\n    mov.u32 %r13, %ntid.y;\n    mov.u32 %r14, %tid.y;\n    \
+         mad.lo.u32 %r2, %r12, %r13, %r14;\n    \
+         ld.param.u32 %r3, [m];\n    ld.param.u32 %r4, [n];\n    ld.param.u32 %r5, [k];\n    \
+         setp.ge.u32 %p1, %r1, %r3;\n    @%p1 bra $L_EXIT;\n    \
+         setp.ge.u32 %p1, %r2, %r4;\n    @%p1 bra $L_EXIT;\n\n    \
+         ld.param.u64 %rd1, [A_ptr];\n    ld.param.u64 %rd2, [B_ptr];\n    ld.param.u64 %rd3, [C_ptr];\n    \
+         cvta.to.global.u64 %rd1, %rd1;\n    cvta.to.global.u64 %rd2, %rd2;\n    cvta.to.global.u64 %rd3, %rd3;\n    \
+         ld.param.u32 %r6, [lda];\n    ld.param.u32 %r7, [ldb];\n    ld.param.u32 %r8, [ldc];\n    \
+         ld.param.u64 %rd10, [stride_a];\n    ld.param.u64 %rd11, [stride_b];\n    ld.param.u64 %rd12, [stride_c];\n    \
+         mov.u32 %r9, %ctaid.z;\n    cvt.u64.u32 %rd9, %r9;\n    \
+         mul.lo.u64 %rd13, %rd9, %rd10;\n    mul.lo.u64 %rd14, %rd9, %rd11;\n    mul.lo.u64 %rd15, %rd9, %rd12;\n    \
+         ld.param.u32 %r10, [trans_a];\n    ld.param.u32 %r11, [trans_b];\n    \
+         setp.ne.u32 %p2, %r10, 0;\n    setp.ne.u32 %p3, %r11, 0;\n    \
+         ld.param.f32 %f1, [alpha];\n    ld.param.f32 %f2, [beta];\n\n    \
+         mov.f32 %f4, 0f00000000;\n    mov.u32 %r15, 0;\n\
+         $L_K:\n    setp.ge.u32 %p1, %r15, %r5;\n    @%p1 bra $L_EPI;\n    \
+         mul.wide.u32 %rd16, %r15, %r6;\n    cvt.u64.u32 %rd17, %r1;\n    add.u64 %rd16, %rd16, %rd17;\n    \
+         mul.wide.u32 %rd18, %r1, %r6;\n    cvt.u64.u32 %rd19, %r15;\n    add.u64 %rd18, %rd18, %rd19;\n    \
+         selp.u64 %rd20, %rd18, %rd16, %p2;\n    add.u64 %rd20, %rd20, %rd13;\n    \
+         shl.b64 %rd20, %rd20, {es};\n    add.u64 %rd27, %rd1, %rd20;\n    {ld_a}\n    \
+         mul.wide.u32 %rd16, %r2, %r7;\n    add.u64 %rd16, %rd16, %rd19;\n    \
+         mul.wide.u32 %rd18, %r15, %r7;\n    cvt.u64.u32 %rd17, %r2;\n    add.u64 %rd18, %rd18, %rd17;\n    \
+         selp.u64 %rd20, %rd18, %rd16, %p3;\n    add.u64 %rd20, %rd20, %rd14;\n    \
+         shl.b64 %rd20, %rd20, {es};\n    add.u64 %rd28, %rd2, %rd20;\n    {ld_b}\n    \
+         fma.rn.f32 %f4, %f5, %f6, %f4;\n    add.u32 %r15, %r15, 1;\n    bra $L_K;\n\n\
+         $L_EPI:\n    mul.f32 %f4, %f4, %f1;\n    \
+         mul.wide.u32 %rd20, %r2, %r8;\n    cvt.u64.u32 %rd21, %r1;\n    \
+         add.u64 %rd20, %rd20, %rd21;\n    add.u64 %rd20, %rd20, %rd15;\n    \
+         ld.param.u32 %r16, [out_kind];\n    setp.eq.u32 %p4, %r16, 1;\n    setp.eq.u32 %p5, %r16, 2;\n    \
+         shl.b64 %rd22, %rd20, 2;\n    add.u64 %rd22, %rd3, %rd22;\n    \
+         shl.b64 %rd23, %rd20, 1;\n    add.u64 %rd23, %rd3, %rd23;\n    \
+         setp.eq.f32 %p6, %f2, 0f00000000;\n    @%p6 bra $L_NOBETA;\n    \
+         @%p4 bra $L_BLF;\n    @%p5 bra $L_BLB;\n    \
+         ld.global.f16 %h1, [%rd23];\n    cvt.f32.f16 %f7, %h1;\n    bra $L_BMA;\n\
+         $L_BLB:\n    ld.global.bf16 %h1, [%rd23];\n    cvt.f32.bf16 %f7, %h1;\n    bra $L_BMA;\n\
+         $L_BLF:\n    ld.global.f32 %f7, [%rd22];\n\
+         $L_BMA:\n    fma.rn.f32 %f4, %f2, %f7, %f4;\n\
+         $L_NOBETA:\n    ld.param.u32 %r17, [flags];\n    \
+         and.b32 %r18, %r17, 16;\n    setp.eq.u32 %p7, %r18, 0;\n    @%p7 bra $L_NOBIAS;\n    \
+         ld.param.u64 %rd24, [bias_ptr];\n    setp.eq.u64 %p7, %rd24, 0;\n    @%p7 bra $L_NOBIAS;\n    \
+         cvta.to.global.u64 %rd24, %rd24;\n    \
+         and.b32 %r18, %r17, 128;\n    setp.ne.u32 %p8, %r18, 0;\n    \
+         selp.u32 %r19, %r2, %r1, %p8;\n    cvt.u64.u32 %rd25, %r19;\n    \
+         shr.u32 %r18, %r17, 5;\n    and.b32 %r18, %r18, 3;\n    \
+         setp.eq.u32 %p9, %r18, 1;\n    setp.eq.u32 %p10, %r18, 2;\n    \
+         @%p9 bra $L_BIH;\n    @%p10 bra $L_BIB;\n    \
+         shl.b64 %rd26, %rd25, 2;\n    add.u64 %rd26, %rd24, %rd26;\n    ld.global.f32 %f8, [%rd26];\n    bra $L_BIA;\n\
+         $L_BIH:\n    shl.b64 %rd26, %rd25, 1;\n    add.u64 %rd26, %rd24, %rd26;\n    ld.global.f16 %h2, [%rd26];\n    cvt.f32.f16 %f8, %h2;\n    bra $L_BIA;\n\
+         $L_BIB:\n    shl.b64 %rd26, %rd25, 1;\n    add.u64 %rd26, %rd24, %rd26;\n    ld.global.bf16 %h2, [%rd26];\n    cvt.f32.bf16 %f8, %h2;\n\
+         $L_BIA:\n    add.f32 %f4, %f4, %f8;\n\
+         $L_NOBIAS:\n    and.b32 %r18, %r17, 15;\n    setp.eq.u32 %p11, %r18, 1;\n    \
+         @%p11 max.f32 %f4, %f4, 0f00000000;\n    \
+         @%p4 bra $L_STF;\n    @%p5 bra $L_STB;\n    \
+         cvt.rn.f16.f32 %h3, %f4;\n    st.global.f16 [%rd23], %h3;\n    bra $L_EXIT;\n\
+         $L_STB:\n    cvt.rn.bf16.f32 %h3, %f4;\n    st.global.bf16 [%rd23], %h3;\n    bra $L_EXIT;\n\
+         $L_STF:\n    st.global.f32 [%rd22], %f4;\n\
+         $L_EXIT:\n    ret;\n}}\n"
+    );
+    Some((out, kname))
 }
 
 #[cfg(test)]

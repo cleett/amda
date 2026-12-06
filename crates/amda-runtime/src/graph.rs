@@ -8,8 +8,9 @@ use crate::memory::{
 use crate::module::{pack_kernargs, KernelFunction};
 use crate::stream::Stream;
 use amda_compiler::{
-    analyze_kernel_fusion, find_fusible_buffer_params, fuse_elementwise_kernels,
-    pack_fused_kernargs, CompileTier, Compiler, FusionCandidate, IrKernel, IrModule,
+    analyze_kernel_fusion, emit_portable_gemm_lt_ptx, find_fusible_buffer_params,
+    fuse_elementwise_kernels, match_gemm_epilogue_consumer, pack_fused_kernargs, CompileTier,
+    Compiler, FusionCandidate, IrKernel, IrModule, IrType,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -159,12 +160,19 @@ pub struct ExecutionGraph {
     captured_allocs: Option<Arc<CapturedAllocsGuard>>,
     transient_allocs: Vec<TransientAlloc>,
     next_synthetic_transient_va: u64,
+    force_gpu_memops: bool,
 }
 
 impl ExecutionGraph {
     /// Creates an empty [`ExecutionGraph`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forces aligned `MemcpyDtoD`, `MemsetD8`, and `MemsetD32` nodes to bake into in-graph GPU AQL
+    /// packets even on non-KFD backends (used by tests to exercise the KFD GPU memop path).
+    pub fn set_force_gpu_memops(&mut self, force: bool) {
+        self.force_gpu_memops = force;
     }
 
     /// Attaches stream-captured `cudaMallocAsync` allocations so they stay alive until this
@@ -837,6 +845,264 @@ impl ExecutionGraph {
         )))
     }
 
+    /// Fuses a cuBLAS GEMM producer node (`amda_gemm_*` / `amda_tile*_gemm_*`) with an immediately
+    /// following elementwise `ReLU` / `Bias` / `Bias + ReLU` consumer node into a single 21-arg
+    /// `cublasLt` Matrix-Core (`amda_tile{128,}_gemm_lt_*`) or portable PTX (`amda_gemm_lt_fused_*`)
+    /// kernel launch, eliminating the intermediate `M x N` HBM write + read.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fuse_gemm_epilogue_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        backend: &dyn DeviceBackend,
+        memory: &MemoryPool,
+        compiler: &Compiler,
+        isa: IsaTarget,
+        device: usize,
+        fused_code_objects: &mut Vec<CodeObjectId>,
+    ) -> Result<Option<(StagedStep, usize)>, RuntimeError> {
+        let idx_a = topo[pos];
+        let idx_b = topo[pos + 1];
+        if idx_b != idx_a + 1 {
+            return Ok(None);
+        }
+        if !self.edges.is_empty()
+            && (!self.edges.contains(&(idx_a, idx_b))
+                || self
+                    .edges
+                    .iter()
+                    .any(|&(src, dst)| dst == idx_b && src != idx_a)
+                || self
+                    .edges
+                    .iter()
+                    .any(|&(src, dst)| src == idx_a && dst != idx_b))
+        {
+            return Ok(None);
+        }
+
+        let GraphNode::KernelLaunch {
+            metadata: prod_meta,
+            grid_dim: prod_grid,
+            kernarg_bytes: prod_ka,
+            ..
+        } = &self.nodes[idx_a]
+        else {
+            return Ok(None);
+        };
+        if prod_grid[2] != 1 {
+            return Ok(None);
+        }
+
+        let (op_ty, has_out_flag) = match prod_meta.name.as_str() {
+            "amda_gemm_f32" | "amda_gemm_tiled_f32" => (IrType::F32, false),
+            "amda_gemm_f16" | "amda_gemm_tiled_f16" | "amda_tile_gemm_f16"
+            | "amda_tile128_gemm_f16" => (IrType::F16, true),
+            "amda_gemm_bf16" | "amda_gemm_tiled_bf16" | "amda_tile_gemm_bf16"
+            | "amda_tile128_gemm_bf16" => (IrType::Bf16, true),
+            _ => return Ok(None),
+        };
+        let min_ka = if has_out_flag { 92usize } else { 88usize };
+        if prod_ka.len() < min_ka {
+            return Ok(None);
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([
+                prod_ka[off],
+                prod_ka[off + 1],
+                prod_ka[off + 2],
+                prod_ka[off + 3],
+            ])
+        };
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                prod_ka[off],
+                prod_ka[off + 1],
+                prod_ka[off + 2],
+                prod_ka[off + 3],
+                prod_ka[off + 4],
+                prod_ka[off + 5],
+                prod_ka[off + 6],
+                prod_ka[off + 7],
+            ])
+        };
+
+        let a_ptr = read_u64(0);
+        let b_ptr = read_u64(8);
+        let c_ptr = read_u64(16);
+        let m = read_u32(24);
+        let n = read_u32(28);
+        let k = read_u32(32);
+        let lda = read_u32(36);
+        let ldb = read_u32(40);
+        let ldc = read_u32(44);
+        let sa = read_u64(48);
+        let sb = read_u64(56);
+        let sc = read_u64(64);
+        let ta = read_u32(72);
+        let tb = read_u32(76);
+        let alpha_bits = read_u32(80);
+        let beta = f32::from_bits(read_u32(84));
+        let out_is_f32 = if has_out_flag { read_u32(88) } else { 1 };
+
+        if m == 0 || n == 0 || ldc != m || c_ptr == 0 || c_ptr == a_ptr || c_ptr == b_ptr {
+            return Ok(None);
+        }
+        let (gemm_out_ty, lt_out_kind) = if out_is_f32 != 0 {
+            (IrType::F32, 1u32)
+        } else if op_ty == IrType::F16 {
+            (IrType::F16, 0u32)
+        } else {
+            (IrType::Bf16, 2u32)
+        };
+
+        let GraphNode::KernelLaunch {
+            ir_kernel: Some(cons_ir),
+            grid_dim: cons_grid,
+            block_dim: cons_block,
+            shared_mem: cons_smem,
+            kernarg_bytes: cons_ka,
+            ..
+        } = &self.nodes[idx_b]
+        else {
+            return Ok(None);
+        };
+        if *cons_smem != 0 {
+            return Ok(None);
+        }
+
+        let Some(epi) = match_gemm_epilogue_consumer(
+            cons_ir,
+            cons_ka,
+            *cons_grid,
+            *cons_block,
+            c_ptr,
+            m,
+            n,
+            gemm_out_ty,
+        ) else {
+            return Ok(None);
+        };
+        if epi.out_ptr == a_ptr || epi.out_ptr == b_ptr {
+            return Ok(None);
+        }
+        if epi.out_ptr != c_ptr
+            && (beta != 0.0 || self.pointer_used_outside_chain(memory, c_ptr, idx_a, idx_a, idx_b))
+        {
+            return Ok(None);
+        }
+
+        // Prefer CDNA Matrix-Core `amda_tile{128,}_gemm_lt_*` when available on KFD hardware;
+        // otherwise compile the Tier-0-compatible portable 21-arg PTX kernel (`MockBackend` / RDNA / F32).
+        let is_kfd = backend
+            .devices()
+            .get(device)
+            .is_some_and(|d| d.backend_name == "kfd");
+        let mut selected: Option<(KernelHandle, KernelMetadata, [u32; 3], [u32; 3])> = None;
+        if is_kfd && matches!(op_ty, IrType::F16 | IrType::Bf16) {
+            if let Ok(tile_art) = compiler.compile_tile_gemm_module(isa) {
+                if let Ok(code_obj) = backend.load_code_object(device, &tile_art.hsaco) {
+                    let use_128 = prod_meta.name.starts_with("amda_tile128_")
+                        || (m >= 128
+                            && n >= 128
+                            && u64::from(m.div_ceil(128)) * u64::from(n.div_ceil(128)) >= 256);
+                    let sfx = if op_ty == IrType::F16 {
+                        "f16_f16"
+                    } else {
+                        "bf16_bf16"
+                    };
+                    let cand128 = format!("amda_tile128_gemm_lt_{sfx}");
+                    let cand64 = format!("amda_tile_gemm_lt_{sfx}");
+                    let got = if use_128 {
+                        backend
+                            .get_kernel(code_obj, &cand128)
+                            .map(|(h, meta)| (h, meta, 128u32))
+                            .or_else(|_| {
+                                backend
+                                    .get_kernel(code_obj, &cand64)
+                                    .map(|(h, meta)| (h, meta, 64u32))
+                            })
+                    } else {
+                        backend
+                            .get_kernel(code_obj, &cand64)
+                            .map(|(h, meta)| (h, meta, 64u32))
+                    };
+                    match got {
+                        Ok((kh, km, te)) => {
+                            fused_code_objects.push(code_obj);
+                            selected = Some((
+                                kh,
+                                km,
+                                [m.div_ceil(te), n.div_ceil(te), 1],
+                                [256, 1, 1],
+                            ));
+                        }
+                        Err(_) => {
+                            let _ = backend.unload_code_object(code_obj);
+                        }
+                    }
+                }
+            }
+        }
+
+        if selected.is_none() {
+            let Some((ptx, kname)) = emit_portable_gemm_lt_ptx(op_ty) else {
+                return Ok(None);
+            };
+            let art = compiler.compile_ptx(&ptx, isa)?;
+            let code_obj = backend.load_code_object(device, &art.hsaco)?;
+            let (kh, km) = match backend.get_kernel(code_obj, kname) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = backend.unload_code_object(code_obj);
+                    return Err(e.into());
+                }
+            };
+            fused_code_objects.push(code_obj);
+            selected = Some((kh, km, [m.div_ceil(16), n.div_ceil(16), 1], [16, 16, 1]));
+        }
+
+        let (fused_handle, fused_meta, fused_grid, fused_block) = selected.expect("selected set");
+        let zero_u64 = 0u64.to_le_bytes();
+        let a_b = a_ptr.to_le_bytes();
+        let b_b = b_ptr.to_le_bytes();
+        let d_b = epi.out_ptr.to_le_bytes();
+        let m_b = m.to_le_bytes();
+        let n_b = n.to_le_bytes();
+        let k_b = k.to_le_bytes();
+        let lda_b = lda.to_le_bytes();
+        let ldb_b = ldb.to_le_bytes();
+        let ldc_b = ldc.to_le_bytes();
+        let sa_b = sa.to_le_bytes();
+        let sb_b = sb.to_le_bytes();
+        let sc_b = sc.to_le_bytes();
+        let ta_b = ta.to_le_bytes();
+        let tb_b = tb.to_le_bytes();
+        let al_b = alpha_bits.to_le_bytes();
+        let be_b = beta.to_bits().to_le_bytes();
+        let ok_b = lt_out_kind.to_le_bytes();
+        let bi_b = epi.bias_ptr.to_le_bytes();
+        let fl_b = epi.lt_flags.to_le_bytes();
+        let fused_ka = pack_kernargs(
+            &fused_meta,
+            &[
+                &a_b, &b_b, &d_b, &m_b, &n_b, &k_b, &lda_b, &ldb_b, &ldc_b, &sa_b, &sb_b, &sc_b,
+                &ta_b, &tb_b, &al_b, &be_b, &ok_b, &bi_b, &zero_u64, &zero_u64, &fl_b,
+            ],
+        )?;
+
+        Ok(Some((
+            StagedStep::Kernel {
+                kernel_handle: fused_handle,
+                metadata: fused_meta,
+                grid_dim: fused_grid,
+                block_dim: fused_block,
+                shared_mem: 0,
+                kernarg_bytes: fused_ka,
+            },
+            2,
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn instantiate_internal(
         &self,
@@ -865,6 +1131,21 @@ impl ExecutionGraph {
                 let idx = topo[pos];
                 if enable_fusion && pos + 1 < topo.len() && topo[pos + 1] == idx + 1 {
                     if let Some(comp) = compiler {
+                        if let Some((fused_staged, consumed)) = self.try_fuse_gemm_epilogue_staged(
+                            &topo,
+                            pos,
+                            &*backend,
+                            &memory,
+                            comp,
+                            isa,
+                            device,
+                            &mut fused_code_objects,
+                        )? {
+                            staged_steps.push(fused_staged);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            continue;
+                        }
                         if let Some((fused_staged, consumed)) = self.try_fuse_chain_staged(
                             &topo,
                             pos,
@@ -1050,7 +1331,35 @@ impl ExecutionGraph {
                 }
             }
 
-            // Bake staged steps into pre-uploaded kernarg buffers and 64-byte AQL packets
+            // Bake staged steps into pre-uploaded kernarg buffers and coalesced 64-byte AQL batches.
+            let gpu_memops_enabled = self.force_gpu_memops
+                || backend
+                    .devices()
+                    .get(device)
+                    .is_some_and(|d| d.backend_name == "kfd")
+                || std::env::var("AMDA_GRAPH_GPU_MEMOPS").as_deref() == Ok("1");
+            let mut memop_code_obj: Option<CodeObjectId> = None;
+            let ensure_memop_kernel = |comp: &Compiler,
+                                       obj_slot: &mut Option<CodeObjectId>,
+                                       code_objs: &mut Vec<CodeObjectId>,
+                                       kname: &str|
+             -> Result<(KernelHandle, KernelMetadata), RuntimeError> {
+                let obj = match *obj_slot {
+                    Some(o) => o,
+                    None => {
+                        let hsaco = comp.compile_module_bytes(
+                            crate::launch::DTOD_KERNEL_PTX.as_bytes(),
+                            isa,
+                        )?;
+                        let loaded = backend.load_code_object(device, &hsaco)?;
+                        code_objs.push(loaded);
+                        *obj_slot = Some(loaded);
+                        loaded
+                    }
+                };
+                Ok(backend.get_kernel(obj, kname)?)
+            };
+
             for staged in staged_steps {
                 match staged {
                     StagedStep::Kernel {
@@ -1061,7 +1370,7 @@ impl ExecutionGraph {
                         shared_mem,
                         kernarg_bytes,
                     } => {
-                        let step = bake_kernel_dispatch_step(
+                        let pkt = bake_kernel_dispatch_packet(
                             &*backend,
                             &memory,
                             device,
@@ -1073,15 +1382,141 @@ impl ExecutionGraph {
                             &kernarg_bytes,
                             &mut kernarg_allocs,
                         )?;
-                        steps.push(step);
+                        push_baked_aql_packet(&mut steps, pkt);
                     }
                     StagedStep::MemcpyDtoD { dst, src, len } => {
+                        if len == 0 || dst == src {
+                            continue;
+                        }
+                        if gpu_memops_enabled && dst.abs_diff(src) >= len as u64 {
+                            if let Some(comp) = compiler {
+                                let chosen = if dst.is_multiple_of(16)
+                                    && src.is_multiple_of(16)
+                                    && len.is_multiple_of(16)
+                                {
+                                    Some((crate::launch::DTOD_KERNEL_NAME, (len / 16) as u64))
+                                } else if dst.is_multiple_of(4)
+                                    && src.is_multiple_of(4)
+                                    && len.is_multiple_of(4)
+                                {
+                                    Some((crate::launch::DTOD_U32_KERNEL_NAME, (len / 4) as u64))
+                                } else {
+                                    None
+                                };
+                                if let Some((kname, n_items)) = chosen {
+                                    if let Ok((kh, km)) = ensure_memop_kernel(
+                                        comp,
+                                        &mut memop_code_obj,
+                                        &mut fused_code_objects,
+                                        kname,
+                                    ) {
+                                        let blocks = n_items
+                                            .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                            .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                            as u32;
+                                        let d_b = dst.to_le_bytes();
+                                        let s_b = src.to_le_bytes();
+                                        let n_b = n_items.to_le_bytes();
+                                        let ka = pack_kernargs(&km, &[&d_b, &s_b, &n_b])?;
+                                        let pkt = bake_kernel_dispatch_packet(
+                                            &*backend,
+                                            &memory,
+                                            device,
+                                            kh,
+                                            &km,
+                                            [blocks, 1, 1],
+                                            [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
+                                            0,
+                                            &ka,
+                                            &mut kernarg_allocs,
+                                        )?;
+                                        push_baked_aql_packet(&mut steps, pkt);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         steps.push(BakedStep::MemcpyDtoD { dst, src, len });
                     }
                     StagedStep::MemsetD8 { dst, value, count } => {
+                        if count == 0 {
+                            continue;
+                        }
+                        if gpu_memops_enabled && dst.is_multiple_of(4) && count.is_multiple_of(4) {
+                            if let Some(comp) = compiler {
+                                if let Ok((kh, km)) = ensure_memop_kernel(
+                                    comp,
+                                    &mut memop_code_obj,
+                                    &mut fused_code_objects,
+                                    crate::launch::MEMSET_D32_KERNEL_NAME,
+                                ) {
+                                    let n_words = (count / 4) as u64;
+                                    let word = u32::from_le_bytes([value; 4]);
+                                    let blocks = n_words
+                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                        as u32;
+                                    let d_b = dst.to_le_bytes();
+                                    let v_b = word.to_le_bytes();
+                                    let n_b = n_words.to_le_bytes();
+                                    let ka = pack_kernargs(&km, &[&d_b, &v_b, &n_b])?;
+                                    let pkt = bake_kernel_dispatch_packet(
+                                        &*backend,
+                                        &memory,
+                                        device,
+                                        kh,
+                                        &km,
+                                        [blocks, 1, 1],
+                                        [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
+                                        0,
+                                        &ka,
+                                        &mut kernarg_allocs,
+                                    )?;
+                                    push_baked_aql_packet(&mut steps, pkt);
+                                    continue;
+                                }
+                            }
+                        }
                         steps.push(BakedStep::MemsetD8 { dst, value, count });
                     }
                     StagedStep::MemsetD32 { dst, value, count } => {
+                        if count == 0 {
+                            continue;
+                        }
+                        if gpu_memops_enabled && dst.is_multiple_of(4) {
+                            if let Some(comp) = compiler {
+                                if let Ok((kh, km)) = ensure_memop_kernel(
+                                    comp,
+                                    &mut memop_code_obj,
+                                    &mut fused_code_objects,
+                                    crate::launch::MEMSET_D32_KERNEL_NAME,
+                                ) {
+                                    let n_words = count as u64;
+                                    let blocks = n_words
+                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                        as u32;
+                                    let d_b = dst.to_le_bytes();
+                                    let v_b = value.to_le_bytes();
+                                    let n_b = n_words.to_le_bytes();
+                                    let ka = pack_kernargs(&km, &[&d_b, &v_b, &n_b])?;
+                                    let pkt = bake_kernel_dispatch_packet(
+                                        &*backend,
+                                        &memory,
+                                        device,
+                                        kh,
+                                        &km,
+                                        [blocks, 1, 1],
+                                        [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
+                                        0,
+                                        &ka,
+                                        &mut kernarg_allocs,
+                                    )?;
+                                    push_baked_aql_packet(&mut steps, pkt);
+                                    continue;
+                                }
+                            }
+                        }
                         steps.push(BakedStep::MemsetD32 { dst, value, count });
                     }
                     StagedStep::MemcpyHtoD { dst, data } => {
@@ -1134,7 +1569,7 @@ impl ExecutionGraph {
                             reserved2: 0,
                             completion_signal: 0,
                         };
-                        steps.push(BakedStep::AqlPacket(pkt.to_bytes()));
+                        push_baked_aql_packet(&mut steps, pkt.to_bytes());
                     }
                 }
             }
@@ -1376,7 +1811,7 @@ fn rewrite_staged_transient_pointers(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake_kernel_dispatch_step(
+fn bake_kernel_dispatch_packet(
     backend: &dyn DeviceBackend,
     memory: &MemoryPool,
     device: usize,
@@ -1387,7 +1822,7 @@ fn bake_kernel_dispatch_step(
     shared_mem: u32,
     kernarg_bytes: &[u8],
     kernarg_allocs: &mut Vec<u64>,
-) -> Result<BakedStep, RuntimeError> {
+) -> Result<[u8; 64], RuntimeError> {
     let kernarg_ptr = if metadata.kernarg_segment_size > 0 {
         let ptr = memory.alloc(
             backend,
@@ -1431,13 +1866,21 @@ fn bake_kernel_dispatch_step(
         reserved2: 0,
         completion_signal: 0,
     };
-    Ok(BakedStep::AqlPacket(pkt.to_bytes()))
+    Ok(pkt.to_bytes())
+}
+
+fn push_baked_aql_packet(steps: &mut Vec<BakedStep>, pkt: [u8; 64]) {
+    if let Some(BakedStep::AqlBatch(batch)) = steps.last_mut() {
+        batch.push(pkt);
+    } else {
+        steps.push(BakedStep::AqlBatch(vec![pkt]));
+    }
 }
 
 const GRAPH_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
 
 enum BakedStep {
-    AqlPacket([u8; 64]),
+    AqlBatch(Vec<[u8; 64]>),
     MemcpyDtoD {
         dst: u64,
         src: u64,
@@ -1474,6 +1917,15 @@ enum BakedStep {
     },
 }
 
+impl BakedStep {
+    fn logical_len(&self) -> usize {
+        match self {
+            Self::AqlBatch(batch) => batch.len(),
+            _ => 1,
+        }
+    }
+}
+
 /// Instantiated GPU execution graph holding pre-baked AQL packets ready for fast replay.
 pub struct ExecutableGraph {
     backend: Arc<dyn DeviceBackend>,
@@ -1494,7 +1946,7 @@ pub struct ExecutableGraph {
 impl ExecutableGraph {
     /// Returns the number of pre-baked execution steps.
     pub fn step_count(&self) -> usize {
-        self.steps.len()
+        self.steps.iter().map(BakedStep::logical_len).sum()
     }
 
     /// Returns how many producer-consumer kernel pairs were fused into single AQL packets.
@@ -1555,8 +2007,8 @@ impl ExecutableGraph {
         let run_res = (|| -> Result<(), RuntimeError> {
             for step in &self.steps {
                 match step {
-                    BakedStep::AqlPacket(pkt) => {
-                        self.backend.submit_aql_packet(stream.queue_id, pkt)?;
+                    BakedStep::AqlBatch(batch) => {
+                        self.backend.submit_aql_packets(stream.queue_id, batch)?;
                         has_pending_gpu_work = true;
                     }
                     BakedStep::MemcpyDtoD { dst, src, len } => {

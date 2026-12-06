@@ -1711,4 +1711,363 @@ mod tests {
         ctx.free(d_out).unwrap();
         ctx.unload_module(module).unwrap();
     }
+
+    #[test]
+    fn batched_single_doorbell_graph_and_gpu_memops_execute_bit_exact() {
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+
+        let n = 64u32;
+        let bytes = (n as usize) * 4;
+        let d_a = ctx.alloc(bytes).unwrap();
+        let d_b = ctx.alloc(bytes).unwrap();
+        let d_tmp = ctx.alloc(bytes).unwrap();
+        let d_cpy = ctx.alloc(bytes).unwrap();
+        let d_out = ctx.alloc(bytes).unwrap();
+
+        // Fill `d_a` = 1.0 (0x3F80_0000) via MemsetD32, `d_b` = 0 via MemsetD8, then:
+        //   d_tmp = d_a + d_b (1.0)
+        //   d_cpy <- d_tmp (16B-aligned GPU DtoD)
+        //   d_out = d_cpy + d_a (2.0)
+        //   d_out+4..bytes-4 also exercise 4B-aligned GPU DtoD.
+        let mut graph = ExecutionGraph::new();
+        graph.set_force_gpu_memops(true);
+        let m0 = graph
+            .add_memset_d32_node(d_a, 1.0f32.to_bits(), n as usize, &[])
+            .unwrap();
+        let m1 = graph.add_memset_d8_node(d_b, 0, bytes, &[m0]).unwrap();
+        let ka1 = pack_kernargs(
+            &func.metadata,
+            &[
+                &d_a.to_le_bytes(),
+                &d_b.to_le_bytes(),
+                &d_tmp.to_le_bytes(),
+                &n.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let k1 = graph
+            .add_kernel_node(&func, [1, 1, 1], [64, 1, 1], 0, ka1, &[m1])
+            .unwrap();
+        let c1 = graph
+            .add_memcpy_dtod_node(d_cpy, d_tmp, bytes, &[k1])
+            .unwrap();
+        // Exercise the 4B-aligned (`amda_dtod_u32`) path on an interior +4 offset of 8 bytes.
+        let c2 = graph
+            .add_memcpy_dtod_node(d_cpy + 4, d_tmp + 4, 8, &[c1])
+            .unwrap();
+        let ka2 = pack_kernargs(
+            &func.metadata,
+            &[
+                &d_cpy.to_le_bytes(),
+                &d_a.to_le_bytes(),
+                &d_out.to_le_bytes(),
+                &n.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        graph
+            .add_kernel_node(&func, [1, 1, 1], [64, 1, 1], 0, ka2, &[c2])
+            .unwrap();
+
+        let exec = ctx.instantiate_graph_with_fusion(&graph, false).unwrap();
+        assert_eq!(exec.step_count(), 6);
+
+        let before = mock.stats();
+        ctx.launch_graph(&exec, None).unwrap();
+        let after_launch = mock.stats();
+        // All 6 AQL packets (MemsetD32 + MemsetD8 + Kernel + DtoD_v4 + DtoD_u32 + Kernel)
+        // coalesce into one AQL batch and ring the queue doorbell exactly once!
+        assert_eq!(after_launch.doorbell_rings - before.doorbell_rings, 1);
+        assert_eq!(after_launch.packets_processed - before.packets_processed, 6);
+
+        let mut raw = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut raw, d_out).unwrap();
+        for (idx, chunk) in raw.chunks_exact(4).enumerate() {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!((v - 2.0).abs() < 1e-6, "idx {idx}: got {v}");
+        }
+
+        ctx.free(d_a).unwrap();
+        ctx.free(d_b).unwrap();
+        ctx.free(d_tmp).unwrap();
+        ctx.free(d_cpy).unwrap();
+        ctx.free(d_out).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn gemm_epilogue_bias_relu_graph_fusion_eliminates_intermediate_buffer_and_matches_unfused() {
+        const GEMM_PRODUCER_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry amda_gemm_f32(
+                .param .u64 A_ptr,
+                .param .u64 B_ptr,
+                .param .u64 C_ptr,
+                .param .u32 m,
+                .param .u32 n,
+                .param .u32 k,
+                .param .u32 lda,
+                .param .u32 ldb,
+                .param .u32 ldc,
+                .param .u64 stride_a,
+                .param .u64 stride_b,
+                .param .u64 stride_c,
+                .param .u32 trans_a,
+                .param .u32 trans_b,
+                .param .f32 alpha,
+                .param .f32 beta
+            ) {
+                .reg .pred %p<4>;
+                .reg .f32 %f<8>;
+                .reg .b32 %r<20>;
+                .reg .b64 %rd<20>;
+
+                mov.u32 %r10, %ctaid.x;
+                mov.u32 %r11, %ntid.x;
+                mov.u32 %r12, %tid.x;
+                mad.lo.u32 %r1, %r10, %r11, %r12;
+                mov.u32 %r10, %ctaid.y;
+                mov.u32 %r11, %ntid.y;
+                mov.u32 %r12, %tid.y;
+                mad.lo.u32 %r2, %r10, %r11, %r12;
+                ld.param.u32 %r3, [m];
+                ld.param.u32 %r4, [n];
+                ld.param.u32 %r5, [k];
+                setp.ge.u32 %p1, %r1, %r3;
+                @%p1 bra $L_DONE;
+                setp.ge.u32 %p1, %r2, %r4;
+                @%p1 bra $L_DONE;
+
+                ld.param.u64 %rd1, [A_ptr];
+                ld.param.u64 %rd2, [B_ptr];
+                ld.param.u64 %rd3, [C_ptr];
+                cvta.to.global.u64 %rd1, %rd1;
+                cvta.to.global.u64 %rd2, %rd2;
+                cvta.to.global.u64 %rd3, %rd3;
+                ld.param.u32 %r6, [lda];
+                ld.param.u32 %r7, [ldb];
+                ld.param.u32 %r8, [ldc];
+                ld.param.f32 %f1, [alpha];
+
+                mov.f32 %f4, 0f00000000;
+                mov.u32 %r9, 0;
+            $L_LOOP:
+                setp.ge.u32 %p2, %r9, %r5;
+                @%p2 bra $L_ST;
+                mul.wide.u32 %rd10, %r9, %r6;
+                cvt.u64.u32 %rd11, %r1;
+                add.u64 %rd10, %rd10, %rd11;
+                shl.b64 %rd10, %rd10, 2;
+                add.u64 %rd10, %rd1, %rd10;
+                ld.global.f32 %f2, [%rd10];
+
+                mul.wide.u32 %rd12, %r2, %r7;
+                cvt.u64.u32 %rd13, %r9;
+                add.u64 %rd12, %rd12, %rd13;
+                shl.b64 %rd12, %rd12, 2;
+                add.u64 %rd12, %rd2, %rd12;
+                ld.global.f32 %f3, [%rd12];
+
+                fma.rn.f32 %f4, %f2, %f3, %f4;
+                add.u32 %r9, %r9, 1;
+                bra $L_LOOP;
+            $L_ST:
+                mul.f32 %f4, %f4, %f1;
+                mul.wide.u32 %rd14, %r2, %r8;
+                cvt.u64.u32 %rd15, %r1;
+                add.u64 %rd14, %rd14, %rd15;
+                shl.b64 %rd14, %rd14, 2;
+                add.u64 %rd14, %rd3, %rd14;
+                st.global.f32 [%rd14], %f4;
+            $L_DONE:
+                ret;
+            }
+        "#;
+
+        const BIAS_RELU_2D_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry bias_relu_2d(
+                .param .u64 in_ptr,
+                .param .u64 bias_ptr,
+                .param .u64 out_ptr,
+                .param .u32 rows,
+                .param .u32 cols
+            ) {
+                .reg .pred %p<3>;
+                .reg .f32 %f<6>;
+                .reg .b32 %r<16>;
+                .reg .b64 %rd<16>;
+
+                mov.u32 %r10, %ctaid.x;
+                mov.u32 %r11, %ntid.x;
+                mov.u32 %r12, %tid.x;
+                mad.lo.u32 %r1, %r10, %r11, %r12;
+                mov.u32 %r10, %ctaid.y;
+                mov.u32 %r11, %ntid.y;
+                mov.u32 %r12, %tid.y;
+                mad.lo.u32 %r2, %r10, %r11, %r12;
+                ld.param.u32 %r3, [rows];
+                ld.param.u32 %r4, [cols];
+                setp.ge.u32 %p1, %r1, %r3;
+                @%p1 bra $L_END;
+                setp.ge.u32 %p1, %r2, %r4;
+                @%p1 bra $L_END;
+
+                ld.param.u64 %rd1, [in_ptr];
+                ld.param.u64 %rd2, [bias_ptr];
+                ld.param.u64 %rd3, [out_ptr];
+                cvta.to.global.u64 %rd1, %rd1;
+                cvta.to.global.u64 %rd2, %rd2;
+                cvta.to.global.u64 %rd3, %rd3;
+
+                mul.wide.u32 %rd4, %r2, %r3;
+                cvt.u64.u32 %rd5, %r1;
+                add.u64 %rd4, %rd4, %rd5;
+                shl.b64 %rd4, %rd4, 2;
+
+                add.u64 %rd6, %rd1, %rd4;
+                ld.global.f32 %f1, [%rd6];
+
+                shl.b64 %rd7, %rd5, 2;
+                add.u64 %rd7, %rd2, %rd7;
+                ld.global.f32 %f2, [%rd7];
+
+                add.f32 %f3, %f1, %f2;
+                max.f32 %f4, %f3, 0f00000000;
+
+                add.u64 %rd8, %rd3, %rd4;
+                st.global.f32 [%rd8], %f4;
+            $L_END:
+                ret;
+            }
+        "#;
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let mod_gemm = ctx.load_module(GEMM_PRODUCER_PTX.as_bytes()).unwrap();
+        let fn_gemm = mod_gemm.get_function("amda_gemm_f32").unwrap();
+        let mod_epi = ctx.load_module(BIAS_RELU_2D_PTX.as_bytes()).unwrap();
+        let fn_epi = mod_epi.get_function("bias_relu_2d").unwrap();
+
+        let m = 12u32;
+        let n = 10u32;
+        let k = 8u32;
+        let a_bytes = (m * k * 4) as usize;
+        let b_bytes = (k * n * 4) as usize;
+        let c_bytes = (m * n * 4) as usize;
+        let bias_bytes = (m * 4) as usize;
+
+        let d_a = ctx.alloc(a_bytes).unwrap();
+        let d_b = ctx.alloc(b_bytes).unwrap();
+        let d_bias = ctx.alloc(bias_bytes).unwrap();
+        let d_out_fused = ctx.alloc(c_bytes).unwrap();
+        let d_out_ref = ctx.alloc(c_bytes).unwrap();
+
+        let h_a: Vec<u8> = (0..(m * k))
+            .flat_map(|i| ((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25).to_le_bytes())
+            .collect();
+        let h_b: Vec<u8> = (0..(k * n))
+            .flat_map(|i| ((((i * 11 + 5) % 17) as f32 - 8.0) * 0.25).to_le_bytes())
+            .collect();
+        let h_bias: Vec<u8> = (0..m)
+            .flat_map(|i| (((i as f32) - 5.5) * 0.5).to_le_bytes())
+            .collect();
+        ctx.copy_htod(d_a, &h_a).unwrap();
+        ctx.copy_htod(d_b, &h_b).unwrap();
+        ctx.copy_htod(d_bias, &h_bias).unwrap();
+
+        let build_graph = |d_out: u64| -> ExecutionGraph {
+            let mut g = ExecutionGraph::new();
+            let d_tmp = g.alloc_transient(c_bytes).unwrap();
+            let zero_u64 = 0u64.to_le_bytes();
+            let zero_u32 = 0u32.to_le_bytes();
+            let alpha = 1.25f32.to_le_bytes();
+            let beta = 0.0f32.to_le_bytes();
+            let ka_gemm = pack_kernargs(
+                &fn_gemm.metadata,
+                &[
+                    &d_a.to_le_bytes(),
+                    &d_b.to_le_bytes(),
+                    &d_tmp.to_le_bytes(),
+                    &m.to_le_bytes(),
+                    &n.to_le_bytes(),
+                    &k.to_le_bytes(),
+                    &m.to_le_bytes(),
+                    &k.to_le_bytes(),
+                    &m.to_le_bytes(),
+                    &zero_u64,
+                    &zero_u64,
+                    &zero_u64,
+                    &zero_u32,
+                    &zero_u32,
+                    &alpha,
+                    &beta,
+                ],
+            )
+            .unwrap();
+            let ka_epi = pack_kernargs(
+                &fn_epi.metadata,
+                &[
+                    &d_tmp.to_le_bytes(),
+                    &d_bias.to_le_bytes(),
+                    &d_out.to_le_bytes(),
+                    &m.to_le_bytes(),
+                    &n.to_le_bytes(),
+                ],
+            )
+            .unwrap();
+            let n0 = g
+                .add_kernel_node(&fn_gemm, [1, 1, 1], [16, 16, 1], 0, ka_gemm, &[])
+                .unwrap();
+            g.add_kernel_node(&fn_epi, [1, 1, 1], [16, 16, 1], 0, ka_epi, &[n0])
+                .unwrap();
+            g
+        };
+
+        let g_ref = build_graph(d_out_ref);
+        let exec_ref = ctx.instantiate_graph_with_fusion(&g_ref, false).unwrap();
+        assert_eq!(exec_ref.fused_pairs(), 0);
+        assert!(exec_ref.alias_stats().physical_bytes > 0);
+        ctx.launch_graph(&exec_ref, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let g_fused = build_graph(d_out_fused);
+        let exec_fused = ctx.instantiate_graph_with_fusion(&g_fused, true).unwrap();
+        assert_eq!(exec_fused.fused_pairs(), 1);
+        assert_eq!(exec_fused.step_count(), 1);
+        // Transient intermediate matrix `d_tmp` is completely eliminated (0 physical VRAM bytes!).
+        assert_eq!(exec_fused.alias_stats().physical_bytes, 0);
+
+        let before = mock.stats();
+        ctx.launch_graph(&exec_fused, None).unwrap();
+        ctx.synchronize().unwrap();
+        let after = mock.stats();
+        // Single fused kernel dispatch instead of two!
+        assert_eq!(after.kernels_dispatched - before.kernels_dispatched, 1);
+
+        let mut out_ref = vec![0u8; c_bytes];
+        let mut out_fused = vec![0u8; c_bytes];
+        ctx.copy_dtoh(&mut out_ref, d_out_ref).unwrap();
+        ctx.copy_dtoh(&mut out_fused, d_out_fused).unwrap();
+        assert_eq!(out_fused, out_ref, "fused GEMM+Bias+ReLU output must match unfused bit-for-bit");
+
+        drop(exec_ref);
+        drop(exec_fused);
+        for p in [d_a, d_b, d_bias, d_out_fused, d_out_ref] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(mod_gemm).unwrap();
+        ctx.unload_module(mod_epi).unwrap();
+    }
 }

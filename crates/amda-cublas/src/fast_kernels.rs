@@ -37,6 +37,7 @@ pub const TILED_BF16: &str = "amda_gemm_tiled_bf16";
 pub const GEMV_TN_F32: &str = "amda_gemv_tn_f32";
 pub const GEMV_TN_F16: &str = "amda_gemv_tn_f16";
 pub const GEMV_TN_BF16: &str = "amda_gemv_tn_bf16";
+pub const FLASH_ATTN_PTX_F16: &str = "amda_flash_attn_ptx_f16";
 
 /// `out_kind` values for the cuBLASLt kernel family.
 pub const LT_OUT_F16: u32 = 0;
@@ -483,7 +484,124 @@ pub fn build_fast_gemm_kernels_ptx() -> String {
     for (a, b) in LT_TYPE_PAIRS {
         emit_tiled(&mut out, &lt_kernel_name(a, b), a, b, OutMode::Lt);
     }
+    emit_flash_attn_ptx(&mut out);
     out
+}
+
+/// Emits portable warp-per-query online-softmax GQA FlashAttention (`head_dim <= 128`) sharing the
+/// 12-argument 64-byte ABI of the CDNA MFMA / split-KV FlashAttention kernels.
+fn emit_flash_attn_ptx(out: &mut String) {
+    let _ = write!(
+        out,
+        ".visible .entry {FLASH_ATTN_PTX_F16}(\n    \
+         .param .u64 Q_ptr,\n    .param .u64 K_ptr,\n    .param .u64 V_ptr,\n    .param .u64 O_ptr,\n    \
+         .param .u32 num_heads_q,\n    .param .u32 num_heads_kv,\n    .param .u32 seq_q,\n    \
+         .param .u32 seq_kv,\n    .param .u32 head_dim,\n    .param .f32 scale,\n    \
+         .param .u32 causal,\n    .param .u32 q_offset\n)\n{{\n    \
+         .reg .pred %p<10>;\n    .reg .b16 %h<4>;\n    .reg .f32 %f<28>;\n    \
+         .reg .b32 %r<32>;\n    .reg .b64 %rd<24>;\n\n    \
+         mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ctaid.y;\n    mov.u32 %r3, %ctaid.z;\n    \
+         mov.u32 %r4, %tid.x;\n    ld.param.u32 %r5, [num_heads_q];\n    \
+         ld.param.u32 %r6, [num_heads_kv];\n    ld.param.u32 %r7, [seq_q];\n    \
+         ld.param.u32 %r8, [seq_kv];\n    ld.param.u32 %r9, [head_dim];\n    \
+         ld.param.f32 %f1, [scale];\n    ld.param.u32 %r10, [causal];\n    \
+         ld.param.u32 %r11, [q_offset];\n    \
+         setp.ge.u32 %p6, %r1, %r7;\n    @%p6 bra $L_FA_EXIT;\n\n    \
+         mul.lo.u32 %r12, %r2, %r6;\n    mov.u32 %r13, 0;\n    mov.u32 %r14, %r5;\n\
+         $L_FA_HKV:\n    setp.gt.u32 %p6, %r14, %r12;\n    @%p6 bra $L_FA_HKV_DONE;\n    \
+         add.u32 %r13, %r13, 1;\n    add.u32 %r14, %r14, %r5;\n    bra $L_FA_HKV;\n\
+         $L_FA_HKV_DONE:\n    \
+         ld.param.u64 %rd1, [Q_ptr];\n    ld.param.u64 %rd2, [K_ptr];\n    \
+         ld.param.u64 %rd3, [V_ptr];\n    ld.param.u64 %rd4, [O_ptr];\n    \
+         cvta.to.global.u64 %rd1, %rd1;\n    cvta.to.global.u64 %rd2, %rd2;\n    \
+         cvta.to.global.u64 %rd3, %rd3;\n    cvta.to.global.u64 %rd4, %rd4;\n    \
+         cvt.u64.u32 %rd5, %r3;\n    cvt.u64.u32 %rd6, %r5;\n    mul.lo.u64 %rd5, %rd5, %rd6;\n    \
+         cvt.u64.u32 %rd6, %r2;\n    add.u64 %rd5, %rd5, %rd6;\n    cvt.u64.u32 %rd6, %r7;\n    \
+         mul.lo.u64 %rd5, %rd5, %rd6;\n    cvt.u64.u32 %rd6, %r1;\n    add.u64 %rd5, %rd5, %rd6;\n    \
+         cvt.u64.u32 %rd9, %r9;\n    mul.lo.u64 %rd5, %rd5, %rd9;\n    shl.b64 %rd5, %rd5, 1;\n    \
+         add.u64 %rd10, %rd1, %rd5;\n    add.u64 %rd11, %rd4, %rd5;\n\n    \
+         cvt.u64.u32 %rd5, %r3;\n    cvt.u64.u32 %rd6, %r6;\n    mul.lo.u64 %rd5, %rd5, %rd6;\n    \
+         cvt.u64.u32 %rd6, %r13;\n    add.u64 %rd5, %rd5, %rd6;\n    cvt.u64.u32 %rd6, %r8;\n    \
+         mul.lo.u64 %rd5, %rd5, %rd6;\n    mul.lo.u64 %rd5, %rd5, %rd9;\n    shl.b64 %rd5, %rd5, 1;\n    \
+         add.u64 %rd12, %rd2, %rd5;\n    add.u64 %rd13, %rd3, %rd5;\n\n"
+    );
+    for c in 0..4u32 {
+        let off = c * 32;
+        let _ = write!(
+            out,
+            "    add.u32 %r{dr}, %r4, {off};\n    setp.lt.u32 %p{p}, %r{dr}, %r9;\n    \
+             cvt.u64.u32 %rd{doff}, %r{dr};\n    shl.b64 %rd{doff}, %rd{doff}, 1;\n    \
+             mov.f32 %f{qf}, 0f00000000;\n    add.u64 %rd20, %rd10, %rd{doff};\n    \
+             @%p{p} ld.global.f16 %h0, [%rd20];\n    @%p{p} cvt.f32.f16 %f{qf}, %h0;\n    \
+             mov.f32 %f{of}, 0f00000000;\n",
+            dr = 20 + c,
+            p = 1 + c,
+            doff = 16 + c,
+            qf = 10 + c,
+            of = 20 + c,
+        );
+    }
+    out.push_str(
+        "    add.u32 %r14, %r1, %r11;\n    add.u32 %r14, %r14, 1;\n    \
+         setp.lt.u32 %p6, %r14, %r8;\n    selp.u32 %r14, %r14, %r8, %p6;\n    \
+         setp.ne.u32 %p6, %r10, 0;\n    selp.u32 %r14, %r14, %r8, %p6;\n    \
+         mov.f32 %f14, 0fF1000000;\n    mov.f32 %f15, 0f00000000;\n    mov.u32 %r15, 0;\n\
+         $L_FA_KV:\n    setp.ge.u32 %p6, %r15, %r14;\n    @%p6 bra $L_FA_DONE;\n    \
+         cvt.u64.u32 %rd20, %r15;\n    mul.lo.u64 %rd20, %rd20, %rd9;\n    shl.b64 %rd20, %rd20, 1;\n    \
+         add.u64 %rd14, %rd12, %rd20;\n    add.u64 %rd15, %rd13, %rd20;\n    \
+         mov.f32 %f16, 0f00000000;\n",
+    );
+    for c in 0..4u32 {
+        let _ = write!(
+            out,
+            "    mov.f32 %f17, 0f00000000;\n    add.u64 %rd20, %rd14, %rd{doff};\n    \
+             @%p{p} ld.global.f16 %h0, [%rd20];\n    @%p{p} cvt.f32.f16 %f17, %h0;\n    \
+             fma.rn.f32 %f16, %f{qf}, %f17, %f16;\n",
+            doff = 16 + c,
+            p = 1 + c,
+            qf = 10 + c,
+        );
+    }
+    for d in [16, 8, 4, 2, 1] {
+        let _ = write!(
+            out,
+            "    shfl.sync.bfly.b32 %f17, %f16, {d}, 31, 0xffffffff;\n    add.f32 %f16, %f16, %f17;\n"
+        );
+    }
+    out.push_str(
+        "    mul.f32 %f16, %f16, %f1;\n    max.f32 %f17, %f14, %f16;\n    \
+         sub.f32 %f18, %f14, %f17;\n    mul.f32 %f18, %f18, 0f3FB8AA3B;\n    \
+         ex2.approx.f32 %f18, %f18;\n    sub.f32 %f19, %f16, %f17;\n    \
+         mul.f32 %f19, %f19, 0f3FB8AA3B;\n    ex2.approx.f32 %f19, %f19;\n    \
+         fma.rn.f32 %f15, %f15, %f18, %f19;\n    mov.f32 %f14, %f17;\n",
+    );
+    for c in 0..4u32 {
+        let _ = write!(
+            out,
+            "    mul.f32 %f{of}, %f{of}, %f18;\n    mov.f32 %f17, 0f00000000;\n    \
+             add.u64 %rd20, %rd15, %rd{doff};\n    @%p{p} ld.global.f16 %h0, [%rd20];\n    \
+             @%p{p} cvt.f32.f16 %f17, %h0;\n    fma.rn.f32 %f{of}, %f19, %f17, %f{of};\n",
+            of = 20 + c,
+            doff = 16 + c,
+            p = 1 + c,
+        );
+    }
+    out.push_str(
+        "    add.u32 %r15, %r15, 1;\n    bra $L_FA_KV;\n\
+         $L_FA_DONE:\n    setp.gt.f32 %p6, %f15, 0f00000000;\n    \
+         mov.f32 %f18, 0f00000000;\n    @%p6 rcp.approx.f32 %f18, %f15;\n",
+    );
+    for c in 0..4u32 {
+        let _ = write!(
+            out,
+            "    mul.f32 %f17, %f{of}, %f18;\n    cvt.rn.f16.f32 %h0, %f17;\n    \
+             add.u64 %rd20, %rd11, %rd{doff};\n    @%p{p} st.global.f16 [%rd20], %h0;\n",
+            of = 20 + c,
+            doff = 16 + c,
+            p = 1 + c,
+        );
+    }
+    out.push_str("$L_FA_EXIT:\n    ret;\n}\n\n");
 }
 
 static FAST_PTX: OnceLock<String> = OnceLock::new();

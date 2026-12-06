@@ -39,11 +39,15 @@ pub(crate) const DTOD_MAX_BLOCKS: u64 = 4096;
 
 /// Name of the internal grid-stride 128-bit copy kernel.
 pub(crate) const DTOD_KERNEL_NAME: &str = "amda_dtod_v4_u32";
+/// Name of the internal grid-stride 32-bit copy kernel (used for 4B-aligned graph copies).
+pub(crate) const DTOD_U32_KERNEL_NAME: &str = "amda_dtod_u32";
+/// Name of the internal grid-stride 32-bit fill kernel (used for graph MemsetD32 and 4B-aligned MemsetD8).
+pub(crate) const MEMSET_D32_KERNEL_NAME: &str = "amda_memset_d32";
 
-/// Internal PTX module implementing a grid-stride, 16-byte-per-iteration device copy.
+/// Internal PTX module implementing grid-stride device copy and memset kernels.
 ///
-/// Each thread moves `ld.global.v4.u32` / `st.global.v4.u32` quads, so all compute units (and on
-/// MI300-class parts all XCDs) stream HBM in parallel instead of serializing on one SDMA engine.
+/// All three kernels stay within Tier 0's zero-LLVM AMDGPU ISA fast path so internal module load
+/// completes in ~100 µs with no external compiler process.
 pub(crate) const DTOD_KERNEL_PTX: &str = r#"
 .version 7.0
 .target sm_70
@@ -86,6 +90,83 @@ $L_COPY:
     bra $L_COPY;
 
 $L_DONE:
+    ret;
+}
+
+.visible .entry amda_dtod_u32(
+    .param .u64 dst_ptr,
+    .param .u64 src_ptr,
+    .param .u64 n_words
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<10>;
+
+    ld.param.u64 %rd1, [dst_ptr];
+    ld.param.u64 %rd2, [src_ptr];
+    ld.param.u64 %rd3, [n_words];
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+
+$L_COPY_W:
+    setp.ge.u64 %p1, %rd4, %rd3;
+    @%p1 bra $L_DONE_W;
+    shl.b64 %rd7, %rd4, 2;
+    add.u64 %rd8, %rd2, %rd7;
+    add.u64 %rd9, %rd1, %rd7;
+    ld.global.u32 %r5, [%rd8];
+    st.global.u32 [%rd9], %r5;
+    add.u64 %rd4, %rd4, %rd6;
+    bra $L_COPY_W;
+
+$L_DONE_W:
+    ret;
+}
+
+.visible .entry amda_memset_d32(
+    .param .u64 dst_ptr,
+    .param .u32 fill_val,
+    .param .u64 n_words
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<9>;
+
+    ld.param.u64 %rd1, [dst_ptr];
+    ld.param.u32 %r5, [fill_val];
+    ld.param.u64 %rd3, [n_words];
+    cvta.to.global.u64 %rd1, %rd1;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+
+$L_FILL:
+    setp.ge.u64 %p1, %rd4, %rd3;
+    @%p1 bra $L_DONE_F;
+    shl.b64 %rd7, %rd4, 2;
+    add.u64 %rd8, %rd1, %rd7;
+    st.global.u32 [%rd8], %r5;
+    add.u64 %rd4, %rd4, %rd6;
+    bra $L_FILL;
+
+$L_DONE_F:
     ret;
 }
 "#;

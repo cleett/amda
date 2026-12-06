@@ -97,4 +97,13 @@ pub trait DeviceBackend: Send + Sync {
 
     /// Publishes a 64-byte AQL packet into `queue`'s ring buffer and rings its doorbell.
     fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError>;
+
+    /// Publishes a slice of 64-byte AQL packets in order, coalescing doorbell notifications when
+    /// supported by the queue's ring capacity.
+    fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
+        for pkt in packets {
+            self.submit_aql_packet(queue, pkt)?;
+        }
+        Ok(())
+    }
 }
