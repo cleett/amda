@@ -194,6 +194,105 @@ int main(int argc, char **argv) {
     bench_gemm(h, 2048, 2048, 2048, iters);
     bench_gemm(h, 4096, 4096, 4096, iters > 5 ? 5 : iters);
 
+    // 4. cuBLASLt FP8 (E4M3 -> F16 + A/B scales + fused GELU_BIAS).
+    {
+        printf("[4] cuBLASLt FP8 E4M3 -> F16 + scales + GELU_BIAS\n");
+        cublasLtHandle_t lt;
+        CHECK_CUBLAS(cublasLtCreate(&lt));
+        const int shapes[2][3] = {{18944, 128, 3584}, {4096, 4096, 4096}};
+        // Exact E4M3 byte table for {-1.5, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 1.5}
+        const uint8_t codes[8] = {0xBC, 0xB8, 0xB0, 0x00, 0x28, 0x30, 0x38, 0x3C};
+        const float vals[8] = {-1.5f, -1.0f, -0.5f, 0.0f, 0.25f, 0.5f, 1.0f, 1.5f};
+        for (int si = 0; si < 2; si++) {
+            int m = shapes[si][0], n = shapes[si][1], k = shapes[si][2];
+            int reps = (m == 4096 && iters > 5) ? 5 : iters;
+            size_t a_elems = (size_t)k * m, b_elems = (size_t)k * n, d_elems = (size_t)m * n;
+            uint8_t *ha = (uint8_t *)malloc(a_elems), *hb = (uint8_t *)malloc(b_elems);
+            uint16_t *hbias = (uint16_t *)malloc((size_t)m * 2);
+            for (size_t i = 0; i < a_elems; i++) ha[i] = codes[(i * 7 + 1) & 7];
+            for (size_t i = 0; i < b_elems; i++) hb[i] = codes[(i * 5 + 3) & 7];
+            for (int r = 0; r < m; r++) hbias[r] = f32_to_f16((float)(r % 5) * 0.25f - 0.5f);
+            float a_scale = 0.25f, b_scale = 0.25f, alpha = 1.0f, beta = 0.0f;
+            void *da, *db, *dd, *dbias, *das, *dbs;
+            CHECK_CUDA(cudaMalloc(&da, a_elems));
+            CHECK_CUDA(cudaMalloc(&db, b_elems));
+            CHECK_CUDA(cudaMalloc(&dd, d_elems * 2));
+            CHECK_CUDA(cudaMalloc(&dbias, (size_t)m * 2));
+            CHECK_CUDA(cudaMalloc(&das, 4));
+            CHECK_CUDA(cudaMalloc(&dbs, 4));
+            CHECK_CUDA(cudaMemcpy(da, ha, a_elems, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(db, hb, b_elems, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbias, hbias, (size_t)m * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(das, &a_scale, 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbs, &b_scale, 4, cudaMemcpyHostToDevice));
+
+            cublasLtMatmulDesc_t desc;
+            CHECK_CUBLAS(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            int op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N, ep = CUBLASLT_EPILOGUE_GELU_BIAS;
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, 4));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, 4));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, 4));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dbias, 8));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &das, 8));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dbs, 8));
+
+            cublasLtMatrixLayout_t la, lb, lc, ld;
+            CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, m, k));
+            CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, n, k));
+            CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, m, n, m));
+            CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&ld, CUDA_R_16F, m, n, m));
+
+            CHECK_CUBLAS(cublasLtMatmul(lt, desc, &alpha, da, la, db, lb, &beta, dd, lc, dd, ld,
+                                        NULL, NULL, 0, NULL));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            double t0 = now_s();
+            for (int i = 0; i < reps; i++) {
+                CHECK_CUBLAS(cublasLtMatmul(lt, desc, &alpha, da, la, db, lb, &beta, dd, lc, dd, ld,
+                                            NULL, NULL, 0, NULL));
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            double dt = (now_s() - t0) / reps;
+            double tflops = 2.0 * m * n * (double)k / dt / 1e12;
+
+            uint16_t *hd = (uint16_t *)malloc(d_elems * 2);
+            CHECK_CUDA(cudaMemcpy(hd, dd, d_elems * 2, cudaMemcpyDeviceToHost));
+            double max_rel = 0.0;
+            for (int s = 0; s < 16; s++) {
+                int row = (int)(((long)s * 7919) % m), col = (int)(((long)s * 104729) % n);
+                double acc = 0.0;
+                for (int p = 0; p < k; p++) {
+                    float va = vals[(((size_t)row * k + p) * 7 + 1) & 7];
+                    float vb = vals[(((size_t)col * k + p) * 5 + 3) & 7];
+                    acc += (double)va * vb;
+                }
+                double x = alpha * a_scale * b_scale * acc + f16_to_f32(hbias[row]);
+                double ref = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+                double got = f16_to_f32(hd[(size_t)col * m + row]);
+                double rel = fabs(got - ref) / (1.0 + fabs(ref));
+                if (rel > max_rel) max_rel = rel;
+            }
+            printf("  Lt FP8 E4M3->F16 + GELU_BIAS m=%-5d n=%-5d k=%-5d : %9.3f ms  %8.2f TFLOP/s  max_rel_err=%.2e %s\n",
+                   m, n, k, dt * 1e3, tflops, max_rel, max_rel < 2e-2 ? "OK" : "MISMATCH");
+
+            free(ha);
+            free(hb);
+            free(hbias);
+            free(hd);
+            cublasLtMatrixLayoutDestroy(la);
+            cublasLtMatrixLayoutDestroy(lb);
+            cublasLtMatrixLayoutDestroy(lc);
+            cublasLtMatrixLayoutDestroy(ld);
+            cublasLtMatmulDescDestroy(desc);
+            CHECK_CUDA(cudaFree(da));
+            CHECK_CUDA(cudaFree(db));
+            CHECK_CUDA(cudaFree(dd));
+            CHECK_CUDA(cudaFree(dbias));
+            CHECK_CUDA(cudaFree(das));
+            CHECK_CUDA(cudaFree(dbs));
+        }
+        cublasLtDestroy(lt);
+    }
+
     CHECK_CUBLAS(cublasDestroy(h));
     return 0;
 }

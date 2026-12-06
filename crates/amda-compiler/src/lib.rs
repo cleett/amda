@@ -43,8 +43,10 @@ pub use ptx::{parse_ptx, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
 pub use tile::{
     emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile_bf16_mfma_supported,
-    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_mfma_supported, Bf16OperandAbi,
-    TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_MODULE_SENTINEL,
+    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_lt_gemm_kernel_args,
+    tile_lt_gemm_kernel_metadata, tile_lt_kernel_name, tile_mfma_supported,
+    tile_module_kernel_metadata_list, Bf16OperandAbi, TILE_GEMM_BF16, TILE_GEMM_F16,
+    TILE_GEMM_MODULE_SENTINEL,
 };
 
 use amda_elf::{
@@ -602,7 +604,7 @@ impl Compiler {
         let key = ArtifactCache::compute_key(
             target,
             CompileTier::Tier1Optimizing,
-            b"; AMDA_TILE_GEMM_MODULE v3",
+            b"; AMDA_TILE_GEMM_MODULE v4",
         );
         let empty_ir = || IrModule {
             target,
@@ -639,12 +641,7 @@ impl Compiler {
                     continue;
                 }
             };
-            let mut names = vec![TILE_GEMM_F16];
-            if bf16.is_some() {
-                names.push(TILE_GEMM_BF16);
-            }
-            let mut metas: Vec<amda_elf::KernelMetadata> =
-                names.iter().map(|n| tile_gemm_kernel_metadata(n)).collect();
+            let mut metas = tile_module_kernel_metadata_list(bf16);
             let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
             let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
                 .unwrap_or(llvm_hsaco);

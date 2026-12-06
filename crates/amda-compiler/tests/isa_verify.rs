@@ -638,12 +638,27 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert_eq!(image.isa, IsaTarget::Gfx942);
     let names: Vec<&str> = image.kernels.iter().map(|k| k.name.as_str()).collect();
     assert!(names.contains(&amda_compiler::TILE_GEMM_F16), "kernels: {names:?}");
+    assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     for meta in &image.kernels {
-        assert!(meta.kernarg_segment_size >= 92);
         assert_eq!(meta.group_segment_fixed_size, 18432);
         assert_eq!(meta.private_segment_fixed_size, 0);
         let offsets: Vec<u32> = meta.args.iter().map(|a| a.offset).collect();
-        assert_eq!(offsets, vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84, 88]);
+        if meta.name.starts_with("amda_tile_gemm_lt_") {
+            assert!(meta.kernarg_segment_size >= 124);
+            assert_eq!(
+                offsets,
+                vec![
+                    0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84, 88, 96, 104,
+                    112, 120
+                ]
+            );
+        } else {
+            assert!(meta.kernarg_segment_size >= 92);
+            assert_eq!(
+                offsets,
+                vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84, 88]
+            );
+        }
     }
     if let Some(asm) =
         amda_compiler::disassemble_hsaco_with_objdump(&art.hsaco, IsaTarget::Gfx942).expect("objdump")

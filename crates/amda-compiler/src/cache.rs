@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.4.1";
+const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.5.0";
 
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")

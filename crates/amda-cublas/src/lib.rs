@@ -419,7 +419,7 @@ struct FastKernels {
 }
 
 /// NUL-terminated request understood by the AMDA driver's module loader.
-const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v1\0";
+const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v4\0";
 
 impl FastKernels {
     fn load(api: &CudaDispatchTable) -> Self {
@@ -3396,13 +3396,28 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
     }
     let api = resolve_cuda_api()?;
-    let cname = CString::new(fast_kernels::lt_kernel_name(args.a_elem, args.b_elem))
-        .map_err(|_| CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
     let mut func: CUfunction = core::ptr::null_mut();
-    if (api.cu_module_get_function)(&mut func, kernels.fast.module as CUmodule, cname.as_ptr())
-        != CUDA_SUCCESS
-    {
-        return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+    // Prefer CDNA Matrix-Core `amda_tile_gemm_lt_*` when loaded (FP16, BF16, E4M3, E5M2),
+    // falling back to the portable PTX `amda_gemm_lt_*` kernel (e.g. F32, RDNA, or MockBackend).
+    if kernels.fast.tile_module != 0 {
+        let tile_name = fast_kernels::lt_kernel_name(args.a_elem, args.b_elem)
+            .replacen("amda_gemm_lt_", "amda_tile_gemm_lt_", 1);
+        if let Ok(tcname) = CString::new(tile_name) {
+            let _ = (api.cu_module_get_function)(
+                &mut func,
+                kernels.fast.tile_module as CUmodule,
+                tcname.as_ptr(),
+            );
+        }
+    }
+    if func.is_null() {
+        let cname = CString::new(fast_kernels::lt_kernel_name(args.a_elem, args.b_elem))
+            .map_err(|_| CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
+        if (api.cu_module_get_function)(&mut func, kernels.fast.module as CUmodule, cname.as_ptr())
+            != CUDA_SUCCESS
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        }
     }
 
     let mut d_a = args.a_ptr as CUdeviceptr;

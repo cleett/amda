@@ -118,7 +118,13 @@ impl LtElem {
                      setp.ne.u32 %p16, %r53, 0;\n    @%p16 neg.f32 %f41, %f41;\n    \
                      setp.eq.u32 %p16, %r51, 0;\n    @%p16 mov.f32 %f40, %f41;\n"
                 );
-                if self == Self::E5m2 {
+                if self == Self::E4m3 {
+                    // OCP e4m3fn: exp == 15 && mant == 7 (0x7F / 0xFF) is quiet NaN.
+                    out.push_str(
+                        "    and.b32 %r55, %r50, 127;\n    setp.eq.u32 %p16, %r55, 127;\n    \
+                         @%p16 mov.b32 %f40, 2143289344;\n",
+                    );
+                } else {
                     // exp == 31 encodes Inf (mant == 0) / NaN: force the f32 exponent to all ones.
                     out.push_str(
                         "    setp.eq.u32 %p16, %r51, 31;\n    @%p16 or.b32 %r54, %r54, 2139095040;\n    \
@@ -498,6 +504,9 @@ pub fn fast_gemm_kernels_ptx_source() -> &'static str {
 
 /// Host reference decoder for OCP `e4m3fn` bytes (used by tests and the CPU fallback).
 pub fn decode_e4m3(byte: u8) -> f32 {
+    if (byte & 0x7F) == 0x7F {
+        return f32::NAN;
+    }
     let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
     let e = i32::from((byte >> 3) & 0xF);
     let m = f32::from(byte & 0x7);
