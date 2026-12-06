@@ -403,9 +403,18 @@ impl Compiler {
                                             kd.private_segment_fixed_size;
                                         meta.kernarg_segment_size = kd.kernarg_size;
                                         if let Some(ir_k) = ir.kernels.get_mut(idx) {
-                                            ir_k.shared_bytes = kd.group_segment_fixed_size;
-                                            ir_k.private_bytes = kd.private_segment_fixed_size;
-                                            ir_k.metadata = meta.clone();
+                                            // `opt -O3` can SROA `.local` arrays into VGPRs so `kd`
+                                            // reports `private_segment_fixed_size = 0`, whereas the
+                                            // pre-LLVM AMDA IR still executes `.local` loads/stores.
+                                            ir_k.shared_bytes =
+                                                ir_k.shared_bytes.max(kd.group_segment_fixed_size);
+                                            ir_k.private_bytes = ir_k
+                                                .private_bytes
+                                                .max(kd.private_segment_fixed_size);
+                                            let mut ir_meta = meta.clone();
+                                            ir_meta.group_segment_fixed_size = ir_k.shared_bytes;
+                                            ir_meta.private_segment_fixed_size = ir_k.private_bytes;
+                                            ir_k.metadata = ir_meta;
                                         }
                                         packed_rodata.extend_from_slice(&kd.to_bytes());
                                         descriptors.push(kd);

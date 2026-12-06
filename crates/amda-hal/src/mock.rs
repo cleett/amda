@@ -392,6 +392,10 @@ impl MockBackend {
         let total_threads = (block_dims[0] * block_dims[1] * block_dims[2]) as usize;
         let num_regs = kernel.reg_types.len();
 
+        let priv_size = kernel
+            .metadata
+            .private_segment_fixed_size
+            .max(kernel.private_bytes) as usize;
         let mut threads = Vec::with_capacity(total_threads);
         for tz in 0..block_dims[2] {
             for ty in 0..block_dims[1] {
@@ -402,7 +406,7 @@ impl MockBackend {
                         lane_id: flat_tid % 32,
                         pc: 0,
                         regs: vec![0u64; num_regs],
-                        private_mem: vec![0u8; kernel.metadata.private_segment_fixed_size as usize],
+                        private_mem: vec![0u8; priv_size],
                         waiting: WaitKind::Running,
                         steps: 0,
                     });

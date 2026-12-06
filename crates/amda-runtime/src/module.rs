@@ -156,6 +156,19 @@ impl LoadedModule {
         })
     }
 
+    /// Returns `true` when `name` is already materialized in memory (no lazy HSACO load required).
+    pub fn is_function_compiled(&self, name: &str) -> bool {
+        if self.kernels.contains_key(name) {
+            return true;
+        }
+        self.lazy.as_ref().is_some_and(|l| {
+            l.compiled_kernels
+                .lock()
+                .expect("lazy compiled_kernels lock")
+                .contains_key(name)
+        })
+    }
+
     /// Looks up a kernel entry point by name (compiling it on demand for large template modules).
     pub fn get_function(&self, name: &str) -> Result<KernelFunction, RuntimeError> {
         if let Some(kf) = self.kernels.get(name) {

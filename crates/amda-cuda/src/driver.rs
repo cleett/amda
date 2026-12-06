@@ -2278,14 +2278,21 @@ pub extern "C" fn cuModuleGetFunction(
                 .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?
         };
         let mod_id = hmod as usize;
-        let (ctx_id, mod_arc) = {
+        let (ctx_id, ctx_opt, mod_arc) = {
             let g = global().lock().expect("global lock");
             let m = g
                 .modules
                 .get(&mod_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            (m.ctx_id, Arc::clone(&m.module))
+            (m.ctx_id, g.contexts.get(&m.ctx_id).cloned(), Arc::clone(&m.module))
         };
+        if !mod_arc.is_function_compiled(kname) {
+            if let Some(ctx) = &ctx_opt {
+                if ctx.device_info().backend_name == "kfd" {
+                    ctx.flush_dirty_queues().map_err(map_runtime_err)?;
+                }
+            }
+        }
         let func = mod_arc.get_function(kname).map_err(map_runtime_err)?;
         let mut g = global().lock().expect("global lock");
         if !g.modules.contains_key(&mod_id) {

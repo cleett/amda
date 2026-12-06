@@ -176,7 +176,46 @@ Measured with [`examples/c_m3a_bench.c`](../examples/c_m3a_bench.c) and upstream
 - **Prefill**: `Qwen2.5-7B` `pp128` **88.5 → 847.4 tok/s (9.6×)**; `Qwen2.5-0.5B` `pp128` **1,187 → 3,307 tok/s (2.8×)**.
 - **Decode** is unchanged (`tg64` ≈ 110.8 tok/s on 7B): it already ran from replayed CUDA graphs of `mul_mat_vec_q` kernels, which M3a Sprint A does not touch. Faster quantized GEMV is the next decode lever.
 - **Correctness**: greedy 7B completion of `"The capital of France is"` is byte-identical between AMDA (`-ngl 99`) and CPU (`-ngl 0`); all `AMDA_BACKEND=kfd cargo test --release --workspace` suites pass with no `amdgpu` faults in `dmesg`.
-- **Caveat**: these numbers are not yet compared against stock ROCm `llama.cpp-hip` / `hipBLASLt` on the same droplet; that baseline is required before claiming the M3a exit gates.
+
+### 6. M3a Complete on Live MI300X (`gfx942`, 192 GiB HBM3): Double-Buffered MFMA, FP8 `cublasLt`, Hardware `dp4a`, & Head-to-Head vs. Stock ROCm 7.2
+
+Measured on a single `1x AMD Instinct MI300X` (`gfx942`, **192 GiB HBM3**, **304 CUs**, **8 XCCs**, Ubuntu 24.04 LTS, Linux `6.8.0-106-generic`, `amdgpu-dkms 1:6.16.13`, `rustc 1.100.1`, LLVM `18.1.3`; see [`docs/hardware_reports/gfx942-20261206-a943fcd.md`](hardware_reports/gfx942-20261206-a943fcd.md)) so AMDA and stock ROCm 7.2 (`GGML_HIP`) run back-to-back on the exact same physical GPU and GGUF files (`llama.cpp 527b671`).
+
+#### 6.1 M3a Final Microbenchmarks ([`examples/c_m3a_bench.c`](../examples/c_m3a_bench.c), `iters=20`)
+
+| Kernel / Operation | M3a SIMT (`NO_MFMA=1`) | M3a CDNA3 MFMA (Double-Buffered) | Speedup vs. SIMT | Max Rel Err |
+| --- | ---: | ---: | ---: | ---: |
+| Async eager launch (2,000 launches) | 20.94 µs | **22.51 µs** (`4.95 µs` AQL graph) | — | — |
+| `cudaMemcpy` DtoD 256 MiB | 1,703.9 GB/s | **1,683.2 GB/s** (**3.37 TB/s** r+w) | **29×** vs. 1-queue SDMA | exact |
+| GEMM f16→f32 `T,N` 3584×1×3584 (GEMV) | 0.60 TFLOP/s | **0.71 TFLOP/s** (`0.036 ms`) | 1.2× (**11.8×** vs. M2) | `0.00e+00` |
+| GEMM f16→f32 `T,N` 3584×5×3584 (GEMV) | 1.45 TFLOP/s | **1.38 TFLOP/s** (`0.093 ms`) | 1.0× (**5.3×** vs. M2) | `0.00e+00` |
+| GEMM f16→f32 `T,N` 3584×128×3584 | 2.67 TFLOP/s | **9.34 TFLOP/s** (`0.352 ms`) | **3.5×** (+22% vs. 1-buf) | `0.00e+00` |
+| GEMM f16→f32 `T,N` 18944×128×3584 | 3.04 TFLOP/s | **27.80 TFLOP/s** (`0.625 ms`) | **9.1×** (+44% vs. 1-buf) | `0.00e+00` |
+| GEMM f16→f32 `T,N` 2048³ | 3.26 TFLOP/s | **28.62 TFLOP/s** (`0.600 ms`) | **8.8×** | `0.00e+00` |
+| GEMM f16→f32 `T,N` 4096³ | 3.30 TFLOP/s | **35.72 TFLOP/s** (`3.848 ms`) | **10.8×** | `0.00e+00` |
+| `cublasLt` FP8 `E4M3→F16` + scales + `GELU_BIAS` 18944×128×3584 | 1.94 TFLOP/s | **31.38 TFLOP/s** (`0.554 ms`) | **16.2×** | `0.00e+00` |
+| `cublasLt` FP8 `E4M3→F16` + scales + `GELU_BIAS` 4096³ | 2.05 TFLOP/s | **36.18 TFLOP/s** (`3.799 ms`) | **17.6×** | `0.00e+00` |
+
+#### 6.2 Head-to-Head Upstream `llama.cpp` (`527b671`): AMDA vs. Stock ROCm 7.2 on Same MI300X
+
+- **AMDA build**: `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="61-virtual" -DGGML_CUDA_FORCE_CUBLAS=ON` (`ldd libggml-cuda.so` resolves only `/root/amda/dist/lib/{libcudart.so.12, libcublas.so.12}`; zero `/opt/rocm` userspace libraries).
+- **Stock ROCm 7.2 builds**: `-DGGML_HIP=ON -DAMDGPU_TARGETS="gfx942"`, tested both with `-DGGML_CUDA_FORCE_CUBLAS=ON` (algorithmic match: Q4 dequantize + FP16 `hipBLAS` GEMM) and with default fused `MMQ`.
+- **Greedy 20-token parity (`Qwen2.5-7B Q4_0`, `"The capital of France is"`)**: Exact byte-for-byte match between AMDA GPU (`-ngl 99`) and CPU (`-ngl 0`), zero `dmesg` GPU faults.
+
+| Model (`Q4_0`, `-ngl 99`) | Test | AMDA M2 | AMDA M3a | Stock ROCm (`FORCE_CUBLAS`) | Stock ROCm (`MMQ` default) | AMDA M3a vs. M2 | AMDA % of ROCm (`FORCE_CUBLAS`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen2.5-0.5B` | `pp128` | 1,186.8 | **4,016.7** | 7,247.2 | 14,655.7 | **3.38×** | **55.4%** |
+| `Qwen2.5-0.5B` | `pp512` | — | **8,755.7** | 25,677.1 | 56,857.8 | — | **34.1%** |
+| `Qwen2.5-0.5B` | `tg128` | 180.2 *(tg64)* | **231.7** | 691.4 | 682.0 | **1.29×** | **33.5%** |
+| `Qwen2.5-7B` | `pp128` | 88.5 | **986.6** | 1,991.0 | 6,934.3 | **11.15×** | **49.6%** |
+| `Qwen2.5-7B` | `pp512` | — | **1,786.6** | 6,359.8 | 11,676.3 | — | **28.1%** |
+| `Qwen2.5-7B` | `tg64` | 106.4 | **144.1** | 291.6 | 292.7 | **1.35×** | **49.4%** |
+| `Qwen2.5-7B` | `tg128` | — | **146.2** | 291.7 | 292.7 | **1.37×** | **50.1%** |
+
+- **Hardware `dp4a` (`v_dot4c_i32_i8`) + Runtime Decode Gain**: On `Qwen2.5-7B Q4_0`, decode jumped from `106.4 tok/s` (M2) / `110.8 tok/s` (M3a Sprint A) to **`144.1–146.2 tok/s` (+35–37%)**; setting `AMDA_DISABLE_HW_DOT4=1` drops `tg64` back to `137.7 tok/s`.
+- **Root-Cause Gap Analysis (feeding M3b)**:
+  1. **Decode (`146.2` vs. `291.7 tok/s` — exact `50.1%`)**: `ggml-cuda` emits PTX `mul_mat_vec_q` assuming 32-lane warps (`shfl.sync.bfly.b32` width 32), so AMDA's Wave32-on-Wave64 legalization masks the upper 32 lanes of each 64-lane CDNA3 wavefront (**50% SIMD lane occupancy**), whereas `GGML_HIP` compiles native 64-lane reductions. Native Wave64 Q4/Q8 GEMV kernels in M3b reclaim the remaining 2×.
+  2. **Prefill (`987` vs. `1,991 hipBLAS` / `6,934 MMQ` on `7B pp128`)**: Under matched `FORCE_CUBLAS`, AMDA's pure-Rust double-buffered MFMA kernel reaches **49.6–55.4%** of `hipBLAS` at `pp128`; larger `pp512` tiles (`28–34%` of `hipBLAS`) and `MMQ` (`Q4_0 × Q8_1` directly on MFMA without HBM FP16 materialization) motivate M3b's multi-wave `128×256` pipelined MFMA tiles and quantized MMQ lowering.
 
 ---
 

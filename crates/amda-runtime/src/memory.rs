@@ -266,6 +266,28 @@ impl MemoryPool {
         }
     }
 
+    /// Fast-path allocation from an already-cached slab bucket without calling `backend.alloc_vram`.
+    pub fn try_alloc_cached(&self, size: usize, align: usize) -> Option<u64> {
+        let bucket = if size == 0 {
+            MIN_BUCKET_SIZE
+        } else if size <= MAX_POOL_BUCKET_SIZE {
+            size.max(MIN_BUCKET_SIZE).next_power_of_two()
+        } else {
+            return None;
+        };
+        if align > MIN_BUCKET_SIZE {
+            return None;
+        }
+        let mut st = self.state.lock().expect("memory pool lock");
+        let ptr = st.free_buckets.get_mut(&bucket)?.pop()?;
+        st.stats.pool_hits += 1;
+        st.stats.pooled_bytes = st.stats.pooled_bytes.saturating_sub(bucket);
+        st.stats.active_allocations += 1;
+        st.stats.active_bytes += bucket;
+        st.live.insert(ptr, bucket);
+        Some(ptr)
+    }
+
     /// Allocates at least `size` bytes, reusing a pooled slab when available.
     pub fn alloc(
         &self,

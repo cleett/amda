@@ -101,6 +101,26 @@ impl Runtime {
             .cloned()
             .ok_or(amda_hal::HalError::DeviceNotFound(device_index))?;
         let default_queue = self.backend.create_queue(device_index, 256)?;
+        // On KFD, pre-allocate the async kernarg ring and a warm signal pool (initializing the KFD
+        // signal event page) while the newly created queue is completely idle, so host-side
+        // `MAP_FIXED` BO mappings never race an in-flight AQL dispatch on the first synchronize.
+        let (initial_ring, initial_signals) = if info.backend_name == "kfd" {
+            let ring = self
+                .backend
+                .alloc_vram(device_index, KERNARG_RING_BYTES, 4096)
+                .ok()
+                .map(|base| KernargRing::new(base, KERNARG_RING_BYTES));
+            let mut sigs = Vec::with_capacity(16);
+            for _ in 0..16 {
+                match self.backend.create_signal(0) {
+                    Ok(sig) => sigs.push(sig),
+                    Err(_) => break,
+                }
+            }
+            (ring, sigs)
+        } else {
+            (None, Vec::new())
+        };
         Ok(Arc::new(Context {
             device_index,
             device_info: info,
@@ -110,13 +130,13 @@ impl Runtime {
             vmm: VmmRegistry::new(),
             default_queue,
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
-            signal_pool: Arc::new(Mutex::new(Vec::new())),
+            signal_pool: Arc::new(Mutex::new(initial_signals)),
             retired_signals: Mutex::new(Vec::new()),
             kernel_tiers: Mutex::new(HashMap::new()),
             promoted_kernels: Mutex::new(HashMap::new()),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
-            kernarg_ring: Mutex::new(None),
+            kernarg_ring: Mutex::new(initial_ring),
             internal_module: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
         }))
@@ -267,6 +287,12 @@ impl Context {
 
     /// Allocates `size` bytes of GPU VRAM using the caching slab allocator.
     pub fn alloc(&self, size: usize) -> Result<u64, RuntimeError> {
+        if let Some(ptr) = self.memory.try_alloc_cached(size, 256) {
+            return Ok(ptr);
+        }
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
         self.memory.alloc(&*self.backend, self.device_index, size, 256)
     }
 
@@ -651,6 +677,9 @@ impl Context {
                 "tile GEMM module requires a hardware (KFD) backend".to_owned(),
             ));
         }
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
         let t0 = trace_enabled().then(Instant::now);
         let module = LoadedModule::load_shared(
             &self.backend,
@@ -731,6 +760,9 @@ impl Context {
 
     /// Creates a new stream backed by an independent AQL queue.
     pub fn create_stream(&self, flags: u32) -> Result<Stream, RuntimeError> {
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
         let queue_id = self.backend.create_queue(self.device_index, 256)?;
         Ok(Stream { queue_id, flags })
     }
@@ -1117,6 +1149,9 @@ impl Context {
                     self.device_info.isa,
                     CompileTier::Tier1Optimizing,
                 )?;
+                if self.device_info.backend_name == "kfd" {
+                    self.flush_dirty_queues()?;
+                }
                 let code_obj = self
                     .backend
                     .load_code_object(self.device_index, &promoted.hsaco)?;
