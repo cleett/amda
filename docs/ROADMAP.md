@@ -29,6 +29,9 @@ Broadly beating the full NVIDIA CUDA ecosystem across every closed library (`cuD
 M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B GGUF + SDMA) ──► M3a (Done: MFMA + FP8 + sm_80 + ROCm Baseline)
                                                                                              │
 M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
+ │
+ ▼  Phase II: Beat Stock ROCm Across Every GPU Performance Regime
+M6 (Next: >360 tok/s 7B Decode & Whole-Layer Fusion) ──► M7 (>7.8k tok/s INT8-MFMA MMQ) ──► M8 (600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<10 µs 1-Shot xGMI4 AllReduce)
 ```
 
 ---
@@ -133,7 +136,64 @@ M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (D
 
 ---
 
-## 4. Constraint & Risk Mitigation Summary
+## 4. Phase II — Full-Spectrum Performance Supremacy Over Stock ROCm (`M6`–`M9`)
+
+With `M0`–`M5` complete, AMDA already beats Stock ROCm 7.2 on short-prompt `hipBLAS` prefill (`+11.7%` to `+31.3%`), cold-start footprint (`6.12 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69 µs/node`), and consumer/APU SKU coverage. **Phase II (`M6`–`M9`)** systematically closes every remaining kernel gap and beats Stock ROCm (`GGML_HIP`, `hipBLASLt`/`Tensile`, `Composable Kernel`, and `RCCL`) by **`1.10×–1.45×`** across all four GPU performance regimes while preserving `< 10 MiB` zero-ROCm packaging.
+
+### Unified Drop-In-First + `amda-nvcc` Strategy
+- **Priority #1 — Zero-Recompile Binary Drop-In (`LD_LIBRARY_PATH` on unmodified `nvcc` builds)**: Prebuilt wheels/containers (`llama.cpp`, `vLLM`, `PyTorch`) are AMDA's primary adoption wedge—requiring users to recompile from source forfeits our UX advantage over `hipcc`. Every `M6`–`M9` optimization therefore lands first in (a) **universal PTX-to-Wave64 lowering**, (b) **ABI-verified symbol/PTX kernel interception** in `LoadedModule`, and (c) **cross-boundary `ExecutionGraph` fusion** (an optimization `HIP → ROCr` fundamentally cannot perform on opaque HSACO blobs).
+- **Priority #2 — Clean-Room `CMAKE_CUDA_COMPILER=amda-nvcc` Parity**: Source builds via `amda-nvcc` (`zero nvcc` EULA path) reuse the exact same native Wave64 kernel library and `ExecutionGraph` fusion passes, plus optional native `__AMDGCN_WAVEFRONT_SIZE__ == 64` compilation in `--mode=amdgpu`.
+
+---
+
+### M6 — LLM Token Decode & Whole-Layer Graph Fusion Dominance *(Next)*
+**Goal**: Beat Stock ROCm 7.2 (`GGML_HIP`) on quantized GGUF token decode (`tg64`/`tg128`) by **`>= 1.23×`** on unmodified `llama.cpp` CUDA binaries (`152.7 → 360–420+ tok/s` on `Qwen2.5-7B Q4_0`; `262.2 → 800+ tok/s` on `0.5B`).
+
+- **Deliverables**:
+  - **Zero-LDS DPP `shfl.sync.{down,up}` & Scalar `s_load` Promotion ([ir.rs](../crates/amda-compiler/src/ir.rs))**: Lower constant-delta `ShuffleMode::Down`/`Up` (`d = 16, 8, 4, 2, 1` in `nvcc` `warp_reduce_sum`) to `ds_swizzle_b32` / DPP `quad_perm` + `row_shr` (eliminating `mbcnt + ds.bpermute` LDS stalls), and emit `addrspace(4)` `!amdgpu.noclobber` scalar pointer loads (`s_load_dwordx4`) + vectorized `global_load_dwordx4` hints.
+  - **Shared-Memory-Aware Wave64 CTA-Pair Packing ([ir.rs](../crates/amda-compiler/src/ir.rs), [context.rs](../crates/amda-runtime/src/context.rs))**: Extend `@<name>__amda_wp64` to pack `block = [32, 1, 1]` kernels that allocate static `.shared` memory (`2 × shared_bytes` partitioned by sub-warp).
+  - **Native Wave64 Quantized `mmvq` Suite (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0` × `Q8_1`) + Split-K XCC Scheduling ([q4_gemv.rs](../crates/amda-compiler/src/q4_gemv.rs), [module.rs](../crates/amda-runtime/src/module.rs))**: Hardware `v_dot4_i32_i8` + Split-K across all 304 CUs for small-row shapes, wired into ABI-verified `ggml-cuda` `mul_mat_vec_q` symbol interception and `amda-cublas` C ABIs.
+  - **Whole-Layer Decode CUDA Graph Fusion ([graph.rs](../crates/amda-runtime/src/graph.rs), [fusion.rs](../crates/amda-compiler/src/fusion.rs))**: Horizontal sibling GEMV fusion (`Q + K + V` → 1 launch; `Gate + Up` → 1 launch + fused `SwiGLU`) plus `RMSNorm → Quantize_Q8_1` and `GEMV → ResidualAdd` epilogue fusion at `cudaGraphInstantiate` time, cutting per-token launches by ~60%.
+- **Exit Gate (Live MI300X `gfx942`)**:
+  - Unmodified `llama-bench` (`Qwen2.5-7B Q4_0` `tg128` **`>= 360 tok/s`** vs. ROCm `291.7 tok/s`; `Qwen2.5-0.5B Q4_0` `tg128` **`>= 800 tok/s`** vs. ROCm `691.4 tok/s`) with 100% greedy CPU parity.
+
+---
+
+### M7 — Hardware INT8-MFMA / WMMA `MMQ` & Subgroup `mma.sync` Lowering *(Planned)*
+**Goal**: Beat Stock ROCm 7.2's native `MMQ` quantized prefill (`6,934 tok/s` `pp128`, `11,676 tok/s` `pp512` on `Qwen2.5-7B Q4_0`) by **`>= 1.12×`**.
+
+- **Deliverables**:
+  - **Subgroup-Repacked `mma.sync` → Hardware `MFMA` / `WMMA` ([legalize_sm80.rs](../crates/amda-compiler/src/ptx/legalize_sm80.rs), [ir.rs](../crates/amda-compiler/src/ir.rs))**: Map `mma.sync.aligned.m16n8k16.{f16,bf16,s8}` / `m16n8k32.s8` directly onto `@llvm.amdgcn.mfma.{f32.16x16x16f16, i32.16x16x32.i8}` (CDNA) and `@llvm.amdgcn.wmma.{f32.16x16x16.f16, i32.16x16x16.iu8}` (RDNA3/4) via warp-level fragment relayout.
+  - **Double-Buffered `128×128×64` INT8-MFMA `MMQ` Engine + 8-XCC Swizzling ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Direct HBM→LDS `@llvm.amdgcn.raw.buffer.load.lds` streaming of `Q4_0`/`Q4_K` & `Q8_1` tiles into `v_mfma_i32_16x16x32_i8` (`2,614 TOPS` peak on MI300X) with `@llvm.amdgcn.sched.group.barrier` and `WGM = 8` XCC-aligned L2 tile swizzling.
+- **Exit Gate (Live MI300X `gfx942`)**:
+  - `Qwen2.5-7B Q4_0` default `MMQ` **`>= 7,800 tok/s` (`pp128`)** and **`>= 13,200 tok/s` (`pp512`)** (`>= 1.12×` Stock ROCm 7.2 `MMQ`).
+
+---
+
+### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Planned)*
+**Goal**: Surpass `hipBLASLt` / `Tensile` on LLM prefill GEMM shapes (`pp512+`) and ROCm Composable Kernel / AOTriton on GQA FlashAttention-2.
+
+- **Deliverables**:
+  - **Hardware Native FP8 Matrix Cores ([tile.rs](../crates/amda-compiler/src/tile.rs))**: Emit `@llvm.amdgcn.mfma.f32.16x16x32.{fp8.fp8, fp8.bf8, bf8.fp8, bf8.bf8}` (`gfx942`/`gfx950`) and `@llvm.amdgcn.wmma.f32.16x16x16.fp8_fp8` (`gfx1200`/`gfx1201`), lifting `4096³` FP8 `cublasLt` from `87.1 TFLOP/s` to **`1,050+ TFLOP/s` (`> 12×`)**.
+  - **8-Wave `256×128×64` Ping-Pong GEMM + Direct `buffer_load_lds` + Stream-K ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Interleave 4-wave `v_mfma` clusters with 4-wave `ds_read_b128` + `buffer_load_lds` clusters via `@llvm.amdgcn.sched.group.barrier`, add persistent 304-WG **Stream-K** decomposition to eliminate wave-quantization tail stalls on non-square LLM/MoE shapes, and cache 100 MHz KFD signal micro-autotuning winners.
+  - **4-Wave `128×64` Ping-Pong FlashAttention-2 + Paged KV ([attention.rs](../crates/amda-compiler/src/attention.rs))**: Overlap `Q @ K^T` MFMAs on waves 0–1 with online-softmax `exp2` VALU on waves 2–3 (`FP16`/`BF16` + `FP8` KV-cache + PagedAttention block tables).
+- **Exit Gate (Live MI300X `gfx942`)**:
+  - `4096³` FP16 GEMM **`>= 600 TFLOP/s`**, FP8 GEMM **`>= 1,050 TFLOP/s`**, GQA FA2 (`sq=2048`) **`>= 250 TFLOP/s`**, and `Qwen2.5-7B Q4_0` `pp512` (`FORCE_CUBLAS`) **`>= 7,000 tok/s`** (`>= 1.10×` Stock ROCm `hipBLAS` `6,359.8 tok/s`).
+
+---
+
+### M9 — Direct xGMI4 One-Shot / Two-Shot `amda-nccl` & Fused TP Collectives *(Planned)*
+**Goal**: Beat ROCm `RCCL` on `8× MI300X` tensor-parallel LLM inference latency (`<= 10 µs` small/medium `AllReduce`) and match/beat `RCCL` bus bandwidth (`>= 360 GB/s` large `AllReduce`).
+
+- **Deliverables**:
+  - **Coherent SVM One-Shot (`<= 2 MiB`) & Two-Shot Multimem (`> 2 MiB`) xGMI4 Kernels ([kernels.rs](../crates/amda-nccl/src/kernels.rs), [lib.rs](../crates/amda-nccl/src/lib.rs))**: Single-kernel concurrent 7-peer `global_load_dwordx4` over mapped `AMDKFD_IOC_MAP_MEMORY_TO_GPU` xGMI4 VAs with VRAM hardware atomic epoch barriers (`0` host round-trips, `1–2` xGMI hops vs. `14` ring steps).
+  - **In-Graph Fused `GEMM/GEMV + AllReduce + ResidualAdd + RMSNorm` ([graph.rs](../crates/amda-runtime/src/graph.rs))**: Fuse stream-captured TP=2/4/8 projection + `ncclAllReduce` + residual norm sequences into a single dispatch per GPU.
+- **Exit Gate (`8× MI300X` `1.536 TiB` xGMI4)**:
+  - `256 KiB` 8-GPU `ncclAllReduce` **`<= 10 µs`** (`~2×` faster than `RCCL`) and `128 MiB` `ncclAllReduce` **`>= 360 GB/s` busbw**.
+
+---
+
+## 5. Constraint & Risk Mitigation Summary
 
 | Structural Constraint | Why Naive Clones Fail | AMDA Mitigation Milestone |
 | :--- | :--- | :--- |
