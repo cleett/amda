@@ -2,6 +2,7 @@
 //! BarraCUDA-inspired Tier 0 zero-LLVM native AMDGPU ISA backend, Tier 1 LLVM IR emitter,
 //! HSACO packaging, and SHA-256 caching.
 
+pub mod aot;
 pub mod attention;
 pub mod backend;
 pub mod cache;
@@ -16,18 +17,23 @@ pub mod tier;
 pub mod tile;
 pub mod zstd_dec;
 
+pub use aot::{
+    aot_bundle_summary, aot_enabled, lookup_aot_hsaco, parse_hex_key, probe_aot_exists,
+    scan_embedded_fatbin_ptx, AotBundleBuilder, AotIndex, AotSummary, CORE_BUILTIN_AOT_BYTES,
+};
 pub use attention::{
     emit_flash_attn_module_llvm_ir, flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
-    is_flash_attn_module_request, FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES,
-    FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16,
-    FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL,
+    flash_attn_module_kernel_metadata_list_for_target, is_flash_attn_module_request,
+    FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES, FLASH_ATTN_DECODE_THREADS,
+    FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16, FLASH_ATTN_MFMA_LDS_BYTES,
+    FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL, FLASH_ATTN_WMMA_LDS_BYTES,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
     DecodedInst, Divergence, KernelAllocation, NativeKernelCode, NativeModuleCode, PhysReg,
     RegAllocSummary,
 };
-pub use cache::{sha256, to_hex, ArtifactCache, CacheStats};
+pub use cache::{sha256, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH};
 pub use error::CompileError;
 pub use fatbin::{
     build_compressed_ptx_fatbin_from_payload, build_lz4_ptx_fatbin, build_uncompressed_ptx_fatbin,
@@ -52,10 +58,12 @@ pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy}
 pub use tile::{
     emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile128_gemm_kernel_metadata,
     tile128_lt_gemm_kernel_metadata, tile128_lt_kernel_name, tile_bf16_mfma_supported,
-    tile_gemm_kernel_args, tile_gemm_kernel_metadata, tile_gemv_kernel_metadata,
-    tile_lt_gemm_kernel_args, tile_lt_gemm_kernel_metadata, tile_lt_kernel_name,
-    tile_mfma_supported, tile_module_kernel_metadata_list, Bf16OperandAbi, TILE128_GEMM_BF16,
-    TILE128_GEMM_F16, TILE128_GEMM_LDS_BYTES, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
+    tile_bf16_supported, tile_gemm_kernel_args, tile_gemm_kernel_metadata,
+    tile_gemv_kernel_metadata, tile_lt_gemm_kernel_args, tile_lt_gemm_kernel_metadata,
+    tile_lt_kernel_name, tile_matrix_core_supported, tile_mfma_supported,
+    tile_module_kernel_metadata_list, tile_module_kernel_metadata_list_for_target,
+    tile_wmma_supported, Bf16OperandAbi, TILE128_GEMM_BF16, TILE128_GEMM_F16,
+    TILE128_GEMM_LDS_BYTES, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
     TILE_GEMM_MODULE_SENTINEL, TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16,
     TILE_GEMV_TN_F16,
 };
@@ -120,6 +128,16 @@ impl Compiler {
         self.cache.stats()
     }
 
+    /// Returns `true` when a Tier 1 HSACO for `(target, source)` already exists in AOT or cache.
+    pub fn has_tier1_aot_or_cached(&self, target: IsaTarget, source: &[u8]) -> bool {
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, source);
+        if probe_aot_exists(&aot_key) {
+            return true;
+        }
+        let cache_key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, source);
+        self.cache.probe_cached(&cache_key).is_some()
+    }
+
     /// Compiles UTF-8 PTX assembly using [`TierPolicy::from_env`].
     pub fn compile_ptx(
         &self,
@@ -147,6 +165,15 @@ impl Compiler {
         };
 
         if let Some(tier) = known_tier {
+            let aot_key = ArtifactCache::compute_aot_key(target, tier, ptx_src.as_bytes());
+            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
+                if let Ok(art) =
+                    self.hydrate_cached_artifact(aot_hsaco, Some(ptx_src), None, target, tier)
+                {
+                    self.cache.record_hit();
+                    return Ok(art);
+                }
+            }
             let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
             if let Some(cached_hsaco) = self.cache.get(&key) {
                 if let Ok(art) =
@@ -162,10 +189,29 @@ impl Compiler {
             return Ok(artifact);
         }
 
+        let auto_key = compute_auto_key(target, ptx_src.as_bytes());
+        for &aot_tier in &[CompileTier::Tier1Optimizing, CompileTier::Tier0Fast] {
+            let aot_key = ArtifactCache::compute_aot_key(target, aot_tier, ptx_src.as_bytes());
+            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
+                if let Ok(art) = self.hydrate_cached_artifact(
+                    aot_hsaco,
+                    Some(ptx_src),
+                    None,
+                    target,
+                    aot_tier,
+                ) {
+                    if let Ok(mut g) = self.auto_tiers.write() {
+                        g.insert(auto_key, aot_tier);
+                    }
+                    self.cache.record_hit();
+                    return Ok(art);
+                }
+            }
+        }
+
         // `TierPolicy::Auto` with cold `auto_tiers`: probe cache (`Tier0Fast` then `Tier1Optimizing`,
         // or `Tier1Optimizing` only when `promote_threshold == 0` or target requires Tier 1) before parsing PTX!
         let threshold = promote_threshold_from_env();
-        let auto_key = compute_auto_key(target, ptx_src.as_bytes());
         let probe_order: &[CompileTier] = if threshold == 0
             || matches!(
                 target,
@@ -223,6 +269,13 @@ impl Compiler {
         tier: CompileTier,
     ) -> Result<CompiledArtifact, CompileError> {
         let ir_bytes = ir.to_bytes();
+        let aot_key = ArtifactCache::compute_aot_key(target, tier, &ir_bytes);
+        if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
+            if let Ok(art) = self.hydrate_cached_artifact(aot_hsaco, None, Some(ir), target, tier) {
+                self.cache.record_hit();
+                return Ok(art);
+            }
+        }
         let key = ArtifactCache::compute_key(target, tier, &ir_bytes);
         if let Some(cached_hsaco) = self.cache.get(&key) {
             if let Ok(art) =
@@ -276,6 +329,22 @@ impl Compiler {
         key_payload.extend_from_slice(kernel_name.as_bytes());
 
         let ir = lower_ptx_to_ir(&single_ptx, target)?;
+        let aot_candidates: &[CompileTier] = match policy {
+            TierPolicy::ForceTier0 => &[CompileTier::Tier0Fast],
+            TierPolicy::ForceTier1 => &[CompileTier::Tier1Optimizing],
+            TierPolicy::Auto => &[CompileTier::Tier1Optimizing, CompileTier::Tier0Fast],
+        };
+        for &aot_tier in aot_candidates {
+            let aot_key = ArtifactCache::compute_aot_key(target, aot_tier, &key_payload);
+            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
+                if let Ok(art) =
+                    self.hydrate_cached_artifact(aot_hsaco, None, Some(&ir), target, aot_tier)
+                {
+                    self.cache.record_hit();
+                    return Ok(art);
+                }
+            }
+        }
         let threshold = promote_threshold_from_env();
         let tier = select_tier(&ir, policy, 0, false, threshold);
         let key = ArtifactCache::compute_key(target, tier, &key_payload);
@@ -608,31 +677,38 @@ impl Compiler {
 }
 
 impl Compiler {
-    /// Compiles the CDNA Matrix-Core Tile GEMM module (`amda_tile_gemm_f16` and, on gfx90a /
-    /// gfx942, `amda_tile_gemm_bf16`) through the external LLVM toolchain.
+    /// Compiles the Matrix-Core Tile GEMM module (`MFMA` on CDNA, `WMMA` on RDNA3/3.5/4)
+    /// through the external LLVM toolchain.
     ///
-    /// Returns an error on targets without MFMA or when external LLVM is unavailable, so callers
-    /// (the cuBLAS layer) cleanly fall back to the portable PTX kernels.
+    /// Returns an error on targets without matrix cores (`gfx1030`) or when external LLVM is
+    /// unavailable (unless pre-populated in cache/AOT), so callers cleanly fall back to portable PTX.
     pub fn compile_tile_gemm_module(&self, target: IsaTarget) -> Result<CompiledArtifact, CompileError> {
-        if !tile_mfma_supported(target) {
+        if !tile_matrix_core_supported(target) {
             return Err(CompileError::LoweringError(format!(
-                "tile GEMM module requires CDNA matrix cores (target {target})"
+                "tile GEMM module requires CDNA MFMA or RDNA3/4 WMMA matrix cores (target {target})"
             )));
         }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "tile GEMM module requires external LLVM (llc + ld.lld)".to_owned(),
-            ));
-        }
-        let key = ArtifactCache::compute_key(
-            target,
-            CompileTier::Tier1Optimizing,
-            b"; AMDA_TILE_GEMM_MODULE v5",
-        );
+        let src_tag = b"; AMDA_TILE_GEMM_MODULE v6";
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
         };
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
         if let Some(hsaco) = self.cache.get(&key) {
             if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
                 return Ok(CompiledArtifact {
@@ -646,8 +722,13 @@ impl Compiler {
                 });
             }
         }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "tile GEMM module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
+            ));
+        }
 
-        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_mfma_supported(target) {
+        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
             &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
         } else {
             &[None]
@@ -664,7 +745,7 @@ impl Compiler {
                     continue;
                 }
             };
-            let mut metas = tile_module_kernel_metadata_list(bf16);
+            let mut metas = tile_module_kernel_metadata_list_for_target(target, bf16);
             let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
             let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
                 .unwrap_or(llvm_hsaco);
@@ -695,31 +776,38 @@ impl Compiler {
         }))
     }
 
-    /// Compiles the CDNA FlashAttention-2 module (`amda_flash_attn_mfma_f16` and
-    /// `amda_flash_attn_decode_f16`) through the external LLVM toolchain.
+    /// Compiles the Matrix-Core FlashAttention-2 module (`amda_flash_attn_mfma_f16` and
+    /// `amda_flash_attn_decode_f16`) for CDNA (`MFMA`) and RDNA3/3.5/4 (`WMMA`).
     pub fn compile_flash_attn_module(
         &self,
         target: IsaTarget,
     ) -> Result<CompiledArtifact, CompileError> {
-        if !tile_mfma_supported(target) {
+        if !tile_matrix_core_supported(target) {
             return Err(CompileError::LoweringError(format!(
-                "FlashAttention MFMA module requires CDNA matrix cores (target {target})"
+                "FlashAttention Matrix-Core module requires CDNA MFMA or RDNA3/4 WMMA (target {target})"
             )));
         }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "FlashAttention MFMA module requires external LLVM (llc + ld.lld)".to_owned(),
-            ));
-        }
-        let key = ArtifactCache::compute_key(
-            target,
-            CompileTier::Tier1Optimizing,
-            b"; AMDA_FLASH_ATTN_MODULE v2",
-        );
+        let src_tag = b"; AMDA_FLASH_ATTN_MODULE v3";
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
         };
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
         if let Some(hsaco) = self.cache.get(&key) {
             if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
                 return Ok(CompiledArtifact {
@@ -733,11 +821,17 @@ impl Compiler {
                 });
             }
         }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "FlashAttention module requires external LLVM (llc + ld.lld) or AOT bundle"
+                    .to_owned(),
+            ));
+        }
         let llvm = emit_flash_attn_module_llvm_ir(target).ok_or_else(|| {
             CompileError::LoweringError("FlashAttention module emission failed".to_owned())
         })?;
         let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let mut metas = flash_attn_module_kernel_metadata_list();
+        let mut metas = flash_attn_module_kernel_metadata_list_for_target(target);
         let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
         let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
             .unwrap_or(llvm_hsaco);
@@ -814,15 +908,7 @@ fn compute_auto_key(target: IsaTarget, source: &[u8]) -> [u8; 32] {
 }
 
 const fn fallback_endpgm_bytes(target: IsaTarget) -> [u8; 4] {
-    if matches!(
-        target,
-        IsaTarget::Gfx1100
-            | IsaTarget::Gfx1101
-            | IsaTarget::Gfx1102
-            | IsaTarget::Gfx1103
-            | IsaTarget::Gfx1200
-            | IsaTarget::Gfx1201
-    ) {
+    if target.is_gfx11_family() || target.is_gfx12_family() {
         0xBFB0_0000u32.to_le_bytes()
     } else {
         0xBF81_0000u32.to_le_bytes()

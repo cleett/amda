@@ -22,8 +22,12 @@ pub struct LlvmToolchain {
 
 impl LlvmToolchain {
     /// Probes `AMDA_OPT`, `AMDA_LLC`, `AMDA_LLD`, `AMDA_LLVM_OBJDUMP`, `AMDA_LLVM_MC`,
-    /// `llc` sibling binaries, `PATH`, and `/opt/rocm/llvm/bin`.
+    /// `AMDA_SIDECAR_DIR`, `<prefix>/sidecar/bin`, `PATH`, and system LLVM directories.
+    /// Returns an empty toolchain when `AMDA_DISABLE_EXTERNAL_LLVM=1` is set.
     pub fn discover() -> Self {
+        if env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1") {
+            return Self::default();
+        }
         let llc = find_tool(
             "AMDA_LLC",
             &[
@@ -256,18 +260,139 @@ fn find_tool(env_var: &str, candidates: &[&str]) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|path_env| env::split_paths(&path_env).collect())
-        .unwrap_or_default();
-    let rocm_llvm_bin = PathBuf::from("/opt/rocm/llvm/bin");
-    if !dirs.iter().any(|d| d == &rocm_llvm_bin) {
-        dirs.push(rocm_llvm_bin);
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    };
+
+    // 1. Optional Tier 1 LLVM Sidecar (`AMDA_SIDECAR_DIR` or `<prefix>/{sidecar,llvm}/bin`)
+    if let Some(sidecar) = env::var_os("AMDA_SIDECAR_DIR").filter(|v| !v.is_empty()) {
+        let sp = PathBuf::from(sidecar);
+        push_unique(sp.join("bin"));
+        push_unique(sp);
     }
+    for prefix in discover_amda_install_prefixes() {
+        push_unique(prefix.join("sidecar").join("bin"));
+        push_unique(prefix.join("llvm").join("bin"));
+        push_unique(prefix.join("bin"));
+    }
+
+    let sidecar_only = env::var("AMDA_DISABLE_SYSTEM_LLVM").as_deref() == Ok("1");
+
+    // 2. User `PATH`
+    if !sidecar_only {
+        if let Some(path_env) = env::var_os("PATH") {
+            for p in env::split_paths(&path_env) {
+                push_unique(p);
+            }
+        }
+
+        // 3. System / distro / Homebrew LLVM locations
+        for fixed in [
+            "/opt/rocm/llvm/bin",
+            "/usr/lib/llvm-22/bin",
+            "/usr/lib/llvm-21/bin",
+            "/usr/lib/llvm-20/bin",
+            "/usr/lib/llvm-19/bin",
+            "/usr/lib/llvm-18/bin",
+            "/usr/lib/llvm-17/bin",
+            "/opt/homebrew/opt/llvm/bin",
+            "/opt/homebrew/opt/lld/bin",
+            "/usr/local/opt/llvm/bin",
+            "/usr/local/opt/lld/bin",
+        ] {
+            push_unique(PathBuf::from(fixed));
+        }
+    }
+
     for dir in dirs {
         for name in candidates {
             let full = dir.join(name);
             if full.is_file() {
                 return Some(full);
+            }
+        }
+    }
+
+    // 4. Pure-Rust toolchain fallback for `ld.lld`: rustup ships an ELF-capable `gcc-ld/ld.lld`
+    if env_var == "AMDA_LLD" {
+        if let Some(rustup_lld) = find_rustup_lld() {
+            return Some(rustup_lld);
+        }
+    }
+    None
+}
+
+/// Discovers AMDA distribution prefixes (`<prefix>`) from both `current_exe()` and `/proc/self/maps`
+/// (when loaded via `LD_LIBRARY_PATH` / `dlopen` as `libcuda.so.1` or `libcudart.so.12`).
+pub fn discover_amda_install_prefixes() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut add_prefix = |p: PathBuf| {
+        if !out.iter().any(|existing| existing == &p) {
+            out.push(p);
+        }
+    };
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            add_prefix(bin_dir.to_path_buf());
+            if let Some(parent) = bin_dir.parent() {
+                add_prefix(parent.to_path_buf());
+            }
+        }
+    }
+
+    if let Ok(maps) = fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let Some(pos) = line.find('/') else {
+                continue;
+            };
+            let mapped = line[pos..].trim();
+            if !(mapped.contains("libamda_")
+                || mapped.contains("libcuda.so")
+                || mapped.contains("libcudart.so")
+                || mapped.contains("libcublas"))
+            {
+                continue;
+            }
+            let pb = PathBuf::from(mapped);
+            if let Some(lib_dir) = pb.parent() {
+                add_prefix(lib_dir.to_path_buf());
+                if let Some(parent) = lib_dir.parent() {
+                    add_prefix(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_rustup_lld() -> Option<PathBuf> {
+    let home = env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))?;
+    let toolchains = fs::read_dir(home.join("toolchains")).ok()?;
+    let mut tc_paths: Vec<PathBuf> = toolchains.flatten().map(|e| e.path()).collect();
+    tc_paths.sort();
+    // Prefer `stable-*` toolchains first.
+    tc_paths.sort_by_key(|p| {
+        let is_stable = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("stable"));
+        !is_stable
+    });
+    for tc in tc_paths {
+        let rustlib = tc.join("lib").join("rustlib");
+        let Ok(hosts) = fs::read_dir(&rustlib) else {
+            continue;
+        };
+        for host in hosts.flatten() {
+            let cand = host.path().join("bin").join("gcc-ld").join("ld.lld");
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }

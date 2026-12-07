@@ -1,6 +1,10 @@
-//! AMDA CLI tool (`amda info`, `amda compile`, `amda demo`, `amda diff`, `amda bench`).
+//! AMDA CLI tool (`amda info`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
 
-use amda_compiler::{CompileTier, Compiler, TierPolicy};
+use amda_compiler::{
+    aot_bundle_summary, parse_hex_key, parse_ptx, scan_embedded_fatbin_ptx, sha256,
+    tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache, CompileTier, Compiler,
+    LlvmToolchain, TierPolicy,
+};
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
     CublasHandleT, CublasOperationT, CublasStatusT,
@@ -125,6 +129,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") => cmd_info(),
         Some("compile") => cmd_compile(&args[1..]),
+        Some("bundle") => cmd_bundle(&args[1..]),
         Some("demo") => cmd_demo(),
         Some("diff") => cmd_diff(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
@@ -141,7 +146,8 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("  amda info");
-    println!("  amda compile <file.ptx> [--target gfx1100|gfx942] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
+    println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
+    println!("  amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <file.amda-aot>] [--targets gfx942,gfx1100,gfx1151,gfx1201] [-o out.amda-aot]");
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
@@ -167,6 +173,29 @@ fn cmd_info() -> Result<(), String> {
         println!("  Dispatch Ring : HSA AQL 64-byte packet ring + direct doorbell");
         println!("  Tiered JIT    : Tier 0 zero-LLVM native ISA + Tier 1 Tile/LLVM IR");
     }
+    let aot = aot_bundle_summary();
+    let targets_str: Vec<String> = aot.embedded_targets.iter().map(ToString::to_string).collect();
+    println!(
+        "AOT Bundle      : enabled={}, embedded={} artifacts ({:.1} KiB, ISAs=[{}]), external_packs={}",
+        aot.aot_enabled,
+        aot.embedded_entries,
+        (aot.embedded_bytes as f64) / 1024.0,
+        targets_str.join(","),
+        aot.external_bundles.len()
+    );
+    let tc = LlvmToolchain::discover();
+    let tc_disabled = env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1");
+    println!(
+        "Tier 1 Sidecar  : ready={} (disabled_by_env={}, llc={}, lld={})",
+        tc.has_codegen_tools() && !tc_disabled,
+        tc_disabled,
+        tc.llc
+            .as_deref()
+            .map_or("none".to_owned(), |p| p.display().to_string()),
+        tc.lld
+            .as_deref()
+            .map_or("none".to_owned(), |p| p.display().to_string()),
+    );
     Ok(())
 }
 
@@ -1502,6 +1531,270 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_target_list(csv: &str) -> Result<Vec<IsaTarget>, String> {
+    let mut out = Vec::new();
+    for item in csv.split(',') {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let isa = IsaTarget::from_str(t).map_err(|e| e.to_string())?;
+        if !out.contains(&isa) {
+            out.push(isa);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --targets list".to_owned());
+    }
+    Ok(out)
+}
+
+fn cmd_bundle(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <bundle.amda-aot>] [--targets ...] [-o out.amda-aot]"
+                .to_owned(),
+        );
+    }
+
+    let mut builtin = false;
+    let mut binary_paths: Vec<String> = Vec::new();
+    let mut cache_dirs: Vec<String> = Vec::new();
+    let mut inspect_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut kernel_filter: Option<String> = None;
+    let mut targets = vec![
+        IsaTarget::Gfx942,
+        IsaTarget::Gfx1100,
+        IsaTarget::Gfx1103,
+        IsaTarget::Gfx1151,
+        IsaTarget::Gfx1200,
+        IsaTarget::Gfx1201,
+    ];
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--builtin" => builtin = true,
+            "--from-binary" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after --from-binary")?;
+                binary_paths.push(p.to_owned());
+            }
+            "--from-cache" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing dir after --from-cache")?;
+                cache_dirs.push(p.to_owned());
+            }
+            "--inspect" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after --inspect")?;
+                inspect_path = Some(p.to_owned());
+            }
+            "--targets" => {
+                i += 1;
+                let csv = args.get(i).ok_or("missing value after --targets")?;
+                targets = parse_target_list(csv)?;
+            }
+            "--kernel-filter" => {
+                i += 1;
+                let pat = args.get(i).ok_or("missing pattern after --kernel-filter")?;
+                kernel_filter = Some(pat.to_owned());
+            }
+            "-o" | "--output" => {
+                i += 1;
+                let o = args.get(i).ok_or("missing path after -o/--output")?;
+                output_path = Some(o.to_owned());
+            }
+            other => return Err(format!("unknown bundle option '{other}'")),
+        }
+        i += 1;
+    }
+
+    if let Some(insp) = inspect_path {
+        let raw = fs::read(&insp).map_err(|e| format!("read '{insp}': {e}"))?;
+        let idx = AotIndex::from_bytes(raw).map_err(|e| e.to_string())?;
+        let ts: Vec<String> = idx.targets().into_iter().map(|t| t.to_string()).collect();
+        println!("AMDA AOT Bundle: {insp}");
+        println!("  Entries         : {}", idx.len());
+        println!(
+            "  Compressed Size : {} bytes ({:.2} KiB)",
+            idx.byte_len(),
+            (idx.byte_len() as f64) / 1024.0
+        );
+        println!("  ISA Targets     : {}", ts.join(", "));
+        return Ok(());
+    }
+
+    let out_file = output_path.ok_or("missing -o/--output <file.amda-aot>")?;
+    if !builtin && binary_paths.is_empty() && cache_dirs.is_empty() {
+        return Err("specify at least one of --builtin, --from-binary, or --from-cache".to_owned());
+    }
+
+    let mut builder = AotBundleBuilder::new();
+    let t0 = Instant::now();
+
+    if builtin || !binary_paths.is_empty() {
+        let tc = LlvmToolchain::discover();
+        if !tc.has_codegen_tools() {
+            return Err(
+                "amda bundle requires LLVM codegen tools (llc + ld.lld); set AMDA_SIDECAR_DIR or install llvm/lld"
+                    .to_owned(),
+            );
+        }
+        // Temporarily bypass existing AOT hits while generating fresh artifacts when `--builtin` is requested.
+        if builtin {
+            env::set_var("AMDA_DISABLE_AOT", "1");
+        }
+        let compiler = Compiler::with_cache_dir(None);
+
+        if builtin {
+            let fast_ptx = amda_cublas::fast_kernels::fast_gemm_kernels_ptx().trim_end_matches('\0');
+            let base_ptx = amda_cublas::kernels::gemm_kernels_ptx_source();
+            for &target in &targets {
+                if tile_matrix_core_supported(target) {
+                    let tile_art = compiler
+                        .compile_tile_gemm_module(target)
+                        .map_err(|e| format!("tile GEMM AOT ({target}): {e}"))?;
+                    let tile_key = ArtifactCache::compute_aot_key(
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        b"; AMDA_TILE_GEMM_MODULE v6",
+                    );
+                    builder.insert(tile_key, target, CompileTier::Tier1Optimizing, tile_art.hsaco);
+
+                    let fa_art = compiler
+                        .compile_flash_attn_module(target)
+                        .map_err(|e| format!("FlashAttention AOT ({target}): {e}"))?;
+                    let fa_key = ArtifactCache::compute_aot_key(
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        b"; AMDA_FLASH_ATTN_MODULE v3",
+                    );
+                    builder.insert(fa_key, target, CompileTier::Tier1Optimizing, fa_art.hsaco);
+                }
+
+                for ptx_src in [fast_ptx, base_ptx] {
+                    let art = compiler
+                        .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)
+                        .map_err(|e| format!("cuBLAS PTX AOT ({target}): {e}"))?;
+                    let key = ArtifactCache::compute_aot_key(
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        ptx_src.as_bytes(),
+                    );
+                    builder.insert(key, target, CompileTier::Tier1Optimizing, art.hsaco);
+                }
+            }
+            env::remove_var("AMDA_DISABLE_AOT");
+        }
+
+        for bin_path in &binary_paths {
+            let raw = fs::read(bin_path).map_err(|e| format!("read '{bin_path}': {e}"))?;
+            let ptx_modules =
+                scan_embedded_fatbin_ptx(&raw).map_err(|e| format!("scan '{bin_path}': {e}"))?;
+            if ptx_modules.is_empty() {
+                return Err(format!("no PTX or fatbin payloads found in '{bin_path}'"));
+            }
+            for ptx_src in &ptx_modules {
+                let ptx_mod =
+                    parse_ptx(ptx_src).map_err(|e| format!("parse PTX from '{bin_path}': {e}"))?;
+                let module_digest = sha256(ptx_src.as_bytes());
+                for &target in &targets {
+                    if ptx_mod.kernels.len() <= 8 && kernel_filter.is_none() {
+                        let art = compiler
+                            .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)
+                            .map_err(|e| format!("compile '{bin_path}' ({target}): {e}"))?;
+                        let key = ArtifactCache::compute_aot_key(
+                            target,
+                            CompileTier::Tier1Optimizing,
+                            ptx_src.as_bytes(),
+                        );
+                        builder.insert(key, target, CompileTier::Tier1Optimizing, art.hsaco);
+                    } else {
+                        for k in &ptx_mod.kernels {
+                            if let Some(pat) = &kernel_filter {
+                                if !k.name.contains(pat.as_str()) {
+                                    continue;
+                                }
+                            }
+                            let art = compiler
+                                .compile_ptx_single_kernel(
+                                    &ptx_mod,
+                                    &module_digest,
+                                    &k.name,
+                                    target,
+                                    TierPolicy::ForceTier1,
+                                )
+                                .map_err(|e| {
+                                    format!("compile kernel '{}' ({target}): {e}", k.name)
+                                })?;
+                            let mut key_payload = Vec::with_capacity(48 + k.name.len());
+                            key_payload.extend_from_slice(b"single-kernel\0");
+                            key_payload.extend_from_slice(&module_digest);
+                            key_payload.push(0);
+                            key_payload.extend_from_slice(k.name.as_bytes());
+                            let key = ArtifactCache::compute_aot_key(
+                                target,
+                                CompileTier::Tier1Optimizing,
+                                &key_payload,
+                            );
+                            builder.insert(key, target, CompileTier::Tier1Optimizing, art.hsaco);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for dir in &cache_dirs {
+        let entries = fs::read_dir(dir).map_err(|e| format!("read cache dir '{dir}': {e}"))?;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("hsaco") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(key) = parse_hex_key(stem) else {
+                continue;
+            };
+            let Ok(hsaco) = fs::read(&p) else {
+                continue;
+            };
+            let Ok(parsed) = parse_hsaco(&hsaco) else {
+                continue;
+            };
+            if targets.contains(&parsed.isa) {
+                builder.insert(key, parsed.isa, CompileTier::Tier1Optimizing, hsaco);
+            }
+        }
+    }
+
+    if builder.is_empty() {
+        return Err("no HSACO entries matched for AOT bundle".to_owned());
+    }
+
+    let (blob, uncomp_bytes) = builder.finish().map_err(|e| e.to_string())?;
+    if let Some(parent) = std::path::Path::new(&out_file).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create output dir: {e}"))?;
+        }
+    }
+    fs::write(&out_file, &blob).map_err(|e| format!("write '{out_file}': {e}"))?;
+    println!(
+        "Wrote {} AOT HSACO artifacts to {} ({:.1} KiB LZ4 from {:.1} KiB raw, {:.2}x ratio, {:.2}s)",
+        builder.len(),
+        out_file,
+        (blob.len() as f64) / 1024.0,
+        (uncomp_bytes as f64) / 1024.0,
+        (uncomp_bytes as f64) / (blob.len().max(1) as f64),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,5 +1805,91 @@ mod tests {
         cmd_demo().expect("amda demo should succeed");
         cmd_diff(&[]).expect("amda diff should succeed");
         cmd_bench(&["--iters".to_owned(), "2".to_owned()]).expect("amda bench should succeed");
+    }
+
+    #[test]
+    fn cli_bundle_from_cache_and_binary_roundtrip() {
+        let tmp = env::temp_dir().join(format!("amda_cli_aot_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&cache_dir).expect("create temp cache dir");
+
+        let custom_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\
+            .visible .entry custom_aot_add(.param .u64 out_ptr) {\n\
+                .reg .b64 %rd<2>;\n\
+                .reg .b32 %r<2>;\n\
+                ld.param.u64 %rd1, [out_ptr];\n\
+                mov.u32 %r1, 42;\n\
+                st.global.u32 [%rd1], %r1;\n\
+                ret;\n\
+            }\n";
+
+        // Populate cache_dir with a Tier 0 artifact (works even without external LLVM)
+        let comp_seed = Compiler::with_cache_dir(Some(cache_dir.clone()));
+        let seeded = comp_seed
+            .compile_ptx_with_policy(custom_ptx, IsaTarget::Gfx1151, TierPolicy::ForceTier0)
+            .expect("seed Tier 0 HSACO");
+        assert!(!seeded.cache_hit);
+
+        let cache_bundle = tmp.join("from_cache.amda-aot");
+        cmd_bundle(&[
+            "--from-cache".to_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+            "--targets".to_owned(),
+            "gfx1151".to_owned(),
+            "-o".to_owned(),
+            cache_bundle.to_string_lossy().into_owned(),
+        ])
+        .expect("bundle --from-cache");
+        cmd_bundle(&[
+            "--inspect".to_owned(),
+            cache_bundle.to_string_lossy().into_owned(),
+        ])
+        .expect("bundle --inspect");
+
+        // Verify AMDA_AOT_BUNDLE resolves the bundled HSACO with external LLVM disabled
+        let prev_aot = env::var_os("AMDA_AOT_BUNDLE");
+        let prev_no_llvm = env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
+        env::set_var("AMDA_AOT_BUNDLE", &cache_bundle);
+        env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
+
+        let comp_zero = Compiler::with_cache_dir(None);
+        let hit = comp_zero
+            .compile_ptx_with_policy(custom_ptx, IsaTarget::Gfx1151, TierPolicy::Auto)
+            .expect("load from external AMDA_AOT_BUNDLE");
+        assert!(hit.cache_hit);
+
+        match prev_no_llvm {
+            Some(v) => env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
+            None => env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
+        }
+
+        if LlvmToolchain::discover().has_codegen_tools() {
+            let fb = amda_compiler::build_lz4_ptx_fatbin(custom_ptx);
+            let mut fake_elf = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0];
+            fake_elf.extend_from_slice(&[0u8; 64]);
+            fake_elf.extend_from_slice(&fb);
+            let elf_path = tmp.join("fake_cuda_app");
+            fs::write(&elf_path, &fake_elf).expect("write fake ELF");
+            let bin_bundle = tmp.join("from_bin.amda-aot");
+            cmd_bundle(&[
+                "--from-binary".to_owned(),
+                elf_path.to_string_lossy().into_owned(),
+                "--targets".to_owned(),
+                "gfx942,gfx1151,gfx1201".to_owned(),
+                "-o".to_owned(),
+                bin_bundle.to_string_lossy().into_owned(),
+            ])
+            .expect("bundle --from-binary");
+            let raw = fs::read(&bin_bundle).expect("read bin bundle");
+            let idx = AotIndex::from_bytes(raw).expect("parse bin bundle");
+            assert_eq!(idx.len(), 3);
+        }
+
+        match prev_aot {
+            Some(v) => env::set_var("AMDA_AOT_BUNDLE", v),
+            None => env::remove_var("AMDA_AOT_BUNDLE"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

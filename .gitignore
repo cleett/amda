@@ -7,3 +7,5 @@
 examples/c_vector_add
 examples/c_nvcc_abi
 examples/c_llama_mvp
+examples/c_m3b_bench
+examples/c_m4_unified_bench

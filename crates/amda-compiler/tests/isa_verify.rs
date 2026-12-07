@@ -625,8 +625,8 @@ fn bfi_b64_full_width_and_oob_shifts_emit_poison_free_llvm_ir() {
 #[test]
 fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     let compiler = amda_compiler::Compiler::with_cache_dir(None);
-    // Non-CDNA targets must refuse so cuBLAS falls back to portable PTX kernels.
-    assert!(compiler.compile_tile_gemm_module(IsaTarget::Gfx1100).is_err());
+    // Targets without matrix cores (`gfx1030`) must refuse so cuBLAS falls back to portable PTX kernels.
+    assert!(compiler.compile_tile_gemm_module(IsaTarget::Gfx1030).is_err());
     let tc = amda_compiler::LlvmToolchain::discover();
     if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") {
         if let Some(llc) = &tc.llc {
@@ -668,12 +668,14 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     }
     let has_llvm = std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
         && tc.has_codegen_tools();
-    let res = compiler.compile_module_artifact(b"; AMDA_TILE_GEMM_MODULE v1\0", IsaTarget::Gfx942);
-    if !has_llvm {
+    let has_aot = amda_compiler::aot_bundle_summary().embedded_entries > 0
+        && amda_compiler::aot_enabled();
+    let res = compiler.compile_module_artifact(b"; AMDA_TILE_GEMM_MODULE v6\0", IsaTarget::Gfx942);
+    if !has_llvm && !has_aot {
         assert!(res.is_err());
         return;
     }
-    let art = res.expect("tile module compiles with external LLVM");
+    let art = res.expect("tile module compiles via embedded AOT or external LLVM");
     let image = amda_elf::parse_hsaco(&art.hsaco).expect("tile HSACO parses");
     assert_eq!(image.isa, IsaTarget::Gfx942);
     let names: Vec<&str> = image.kernels.iter().map(|k| k.name.as_str()).collect();
@@ -808,7 +810,7 @@ fn m3b_perm_bfe_dpp_swizzle_and_maxntid_codegen() {
 #[test]
 fn m3b_flash_attention_module_compiles_with_zero_spilling() {
     let compiler = amda_compiler::Compiler::with_cache_dir(None);
-    assert!(compiler.compile_flash_attn_module(IsaTarget::Gfx1100).is_err());
+    assert!(compiler.compile_flash_attn_module(IsaTarget::Gfx1030).is_err());
 
     let tc = LlvmToolchain::discover();
     if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") {
@@ -847,13 +849,158 @@ fn m3b_flash_attention_module_compiles_with_zero_spilling() {
     }
     if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") && tc.has_codegen_tools() {
         let art = compiler
-            .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v1\0", IsaTarget::Gfx942)
+            .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v3\0", IsaTarget::Gfx942)
             .expect("flash attn hsaco");
         let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(image.kernels.len(), 2);
         for meta in &image.kernels {
             assert_eq!(meta.private_segment_fixed_size, 0);
             assert_eq!(meta.kernarg_segment_size, 64);
+        }
+    }
+}
+
+#[test]
+fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    let tc = LlvmToolchain::discover();
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1") || !tc.has_codegen_tools() {
+        return;
+    }
+
+    for target in [
+        IsaTarget::Gfx950,
+        IsaTarget::Gfx1100,
+        IsaTarget::Gfx1103,
+        IsaTarget::Gfx1151,
+        IsaTarget::Gfx1200,
+        IsaTarget::Gfx1201,
+    ] {
+        // 1. Matrix-Core Tile GEMM + FP8 cublasLt + GEMV HSACO
+        let tile_art = compiler
+            .compile_tile_gemm_module(target)
+            .unwrap_or_else(|e| panic!("tile module failed on {target}: {e}"));
+        let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
+        assert_eq!(tile_img.isa, target);
+        assert_eq!(tile_img.kernels.len(), 18, "all F16/BF16/FP8/GEMV kernels must emit on {target}");
+        for meta in &tile_img.kernels {
+            assert_eq!(
+                meta.private_segment_fixed_size, 0,
+                "tile kernel {} spilled to scratch on {target}",
+                meta.name
+            );
+            assert_eq!(meta.wavefront_size, target.native_wave_size());
+        }
+        if let Some(dis) = disassemble_hsaco_with_objdump(&tile_art.hsaco, target)
+            .unwrap_or_else(|e| panic!("llvm-objdump tile failed on {target}: {e}"))
+        {
+            if target == IsaTarget::Gfx950 {
+                assert!(dis.contains("v_mfma_f32_16x16x16"));
+            } else {
+                assert!(
+                    dis.contains("v_wmma_f32_16x16x16_f16"),
+                    "missing v_wmma_f32_16x16x16_f16 on {target}"
+                );
+                assert!(
+                    dis.contains("v_wmma_f32_16x16x16_bf16"),
+                    "missing v_wmma_f32_16x16x16_bf16 on {target}"
+                );
+            }
+        }
+
+        // 2. Matrix-Core FlashAttention-2 Prefill + Split-KV Decode HSACO
+        let fa_art = compiler
+            .compile_flash_attn_module(target)
+            .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
+        let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
+        assert_eq!(fa_img.isa, target);
+        assert_eq!(fa_img.kernels.len(), 2);
+        for meta in &fa_img.kernels {
+            assert_eq!(
+                meta.private_segment_fixed_size, 0,
+                "flash attn kernel {} spilled to scratch on {target}",
+                meta.name
+            );
+            assert_eq!(meta.wavefront_size, target.native_wave_size());
+        }
+        if let Some(dis) = disassemble_hsaco_with_objdump(&fa_art.hsaco, target)
+            .unwrap_or_else(|e| panic!("llvm-objdump flash attn failed on {target}: {e}"))
+        {
+            if target == IsaTarget::Gfx950 {
+                assert!(dis.contains("v_mfma_f32_16x16x16"));
+            } else {
+                assert!(
+                    dis.contains("v_wmma_f32_16x16x16_f16"),
+                    "missing v_wmma_f32_16x16x16_f16 in flash attn on {target}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m4_multi_sku_elf_flags_and_tier0_bfi_verification() {
+    let ptx = r#"
+        .version 8.0
+        .target sm_80
+        .address_size 64
+        .visible .entry bfi_multi_sku(
+            .param .u64 out_ptr,
+            .param .u32 dyn_pos,
+            .param .u32 dyn_len
+        ) {
+            .reg .b32 %r<10>;
+            .reg .b64 %rd<4>;
+            ld.param.u64 %rd0, [out_ptr];
+            ld.param.u32 %r0, [dyn_pos];
+            ld.param.u32 %r1, [dyn_len];
+            cvta.to.global.u64 %rd1, %rd0;
+            mov.u32 %r2, 0xCAFE;
+            mov.u32 %r3, 0x12345678;
+            bfi.b32 %r4, %r2, %r3, 8, 12;
+            bfi.b32 %r5, %r2, %r3, %r0, %r1;
+            st.global.u32 [%rd1], %r4;
+            st.global.u32 [%rd1+4], %r5;
+            ret;
+        }
+    "#;
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    let tc = LlvmToolchain::discover();
+    let targets = [
+        IsaTarget::Gfx942,
+        IsaTarget::Gfx950,
+        IsaTarget::Gfx1100,
+        IsaTarget::Gfx1101,
+        IsaTarget::Gfx1102,
+        IsaTarget::Gfx1103,
+        IsaTarget::Gfx1150,
+        IsaTarget::Gfx1151,
+        IsaTarget::Gfx1200,
+        IsaTarget::Gfx1201,
+    ];
+    for target in targets {
+        let art0 = compiler
+            .compile_ptx_with_policy(ptx, target, TierPolicy::ForceTier0)
+            .unwrap_or_else(|e| panic!("Tier 0 BFI failed on {target}: {e}"));
+        let parsed0 = amda_elf::parse_hsaco(&art0.hsaco)
+            .unwrap_or_else(|e| panic!("parse_hsaco Tier 0 failed on {target}: {e}"));
+        assert_eq!(parsed0.isa, target);
+        if let Some(txt) = disassemble_hsaco_with_objdump(&art0.hsaco, target)
+            .unwrap_or_else(|e| panic!("llvm-objdump Tier 0 failed on {target}: {e}"))
+        {
+            assert!(
+                txt.contains("v_bfi_b32"),
+                "expected v_bfi_b32 in Tier 0 disasm on {target}:\n{txt}"
+            );
+        }
+
+        if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") && tc.has_codegen_tools() {
+            let art1 = compiler
+                .compile_ptx_with_policy(ptx, target, TierPolicy::ForceTier1)
+                .unwrap_or_else(|e| panic!("Tier 1 BFI failed on {target}: {e}"));
+            let parsed1 = amda_elf::parse_hsaco(&art1.hsaco)
+                .unwrap_or_else(|e| panic!("parse_hsaco Tier 1 failed on {target}: {e}"));
+            assert_eq!(parsed1.isa, target);
         }
     }
 }

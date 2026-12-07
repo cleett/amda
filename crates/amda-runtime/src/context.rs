@@ -138,6 +138,7 @@ impl Runtime {
             tier_stats: Mutex::new(TierStats::default()),
             kernarg_ring: Mutex::new(initial_ring),
             internal_module: Mutex::new(None),
+            userptr_mappings: Mutex::new(HashMap::new()),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
         }))
     }
@@ -163,6 +164,8 @@ pub struct Context {
     kernarg_ring: Mutex<Option<KernargRing>>,
     /// Lazily compiled internal kernels (vectorized device-to-device copy).
     internal_module: Mutex<Option<Arc<LoadedModule>>>,
+    /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
+    userptr_mappings: Mutex<HashMap<u64, (usize, usize)>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
 }
@@ -319,6 +322,64 @@ impl Context {
     /// Checks whether `ptr` belongs to an active device allocation in this context.
     pub fn contains_device_ptr(&self, ptr: u64) -> Option<(u64, usize)> {
         self.memory.contains_ptr(ptr)
+    }
+
+    /// Maps an existing host virtual range `[host_ptr .. host_ptr + size)` directly into GPU
+    /// virtual memory (`KFD_IOC_ALLOC_MEM_FLAGS_USERPTR` on `/dev/kfd`) and returns its GPU VA.
+    pub fn register_userptr(&self, host_ptr: *mut u8, size: usize) -> Result<u64, RuntimeError> {
+        if host_ptr.is_null() || size == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "USERPTR host pointer must be non-null and size > 0".to_owned(),
+            ));
+        }
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
+        let gpu_ptr = self
+            .backend
+            .register_userptr(self.device_index, host_ptr, size)?;
+        self.userptr_mappings
+            .lock()
+            .expect("userptr mappings lock")
+            .insert(gpu_ptr, (host_ptr as usize, size));
+        Ok(gpu_ptr)
+    }
+
+    /// Unmaps a previously registered `USERPTR` GPU virtual address.
+    pub fn unregister_userptr(&self, gpu_ptr: u64) -> Result<(), RuntimeError> {
+        self.flush_dirty_queues()?;
+        let removed = self
+            .userptr_mappings
+            .lock()
+            .expect("userptr mappings lock")
+            .remove(&gpu_ptr);
+        if removed.is_none() {
+            return Err(RuntimeError::InvalidArgument(
+                "unknown USERPTR mapping".to_owned(),
+            ));
+        }
+        self.backend
+            .unregister_userptr(self.device_index, gpu_ptr)?;
+        Ok(())
+    }
+
+    /// Checks whether `ptr` lies inside a zero-copy `USERPTR` GPUVM mapping in this context,
+    /// returning `(gpu_ptr, host_addr, remaining_size)`.
+    pub fn contains_userptr(&self, ptr: u64) -> Option<(u64, usize, usize)> {
+        let map = self.userptr_mappings.lock().expect("userptr mappings lock");
+        for (&gpu_base, &(host_base, size)) in &*map {
+            if ptr >= gpu_base && ptr < gpu_base.saturating_add(size as u64) {
+                let off = (ptr - gpu_base) as usize;
+                return Some((ptr, host_base + off, size - off));
+            }
+        }
+        None
+    }
+
+    /// Returns a direct host-accessible pointer for `[gpu_ptr .. gpu_ptr + size)` when coherent.
+    pub fn vram_host_ptr(&self, gpu_ptr: u64, size: usize) -> Option<*mut u8> {
+        self.backend
+            .vram_host_ptr(self.device_index, gpu_ptr, size)
     }
 
     /// Returns cumulative Tier 0/1 compilation and hot-promotion counters.
@@ -668,13 +729,14 @@ impl Context {
 
     /// Compiles and loads a module from HSACO, fatbin, or PTX source bytes.
     pub fn load_module(&self, data: &[u8]) -> Result<LoadedModule, RuntimeError> {
-        if amda_compiler::is_tile_gemm_module_request(data)
+        if (amda_compiler::is_tile_gemm_module_request(data)
+            || amda_compiler::is_flash_attn_module_request(data))
             && self.device_info.backend_name != "kfd"
         {
-            // The MFMA tile module is native LLVM machine code without an `.amda.ir` payload, so
-            // the virtual GPU cannot execute it; callers fall back to portable PTX kernels.
+            // Matrix-Core (MFMA/WMMA) modules are native LLVM machine code without an `.amda.ir`
+            // payload, so the virtual GPU cannot execute them; callers fall back to portable PTX.
             return Err(RuntimeError::InvalidArgument(
-                "tile GEMM module requires a hardware (KFD) backend".to_owned(),
+                "Matrix-Core module requires a hardware (KFD) backend".to_owned(),
             ));
         }
         if self.device_info.backend_name == "kfd" {
@@ -1289,6 +1351,11 @@ impl Drop for Context {
         }
         for va in self.vmm.drain_pool_backed_vas() {
             let _ = self.memory.free(&*self.backend, self.device_index, va);
+        }
+        if let Ok(mut umap) = self.userptr_mappings.lock() {
+            for (gpu_ptr, _) in umap.drain() {
+                let _ = self.backend.unregister_userptr(self.device_index, gpu_ptr);
+            }
         }
         let _ = self.memory.trim(&*self.backend, self.device_index);
         if let Ok(mut pool) = self.signal_pool.lock() {

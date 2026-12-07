@@ -304,13 +304,17 @@ pub(crate) fn is_device_ptr(ptr: u64) -> Option<(usize, usize)> {
     if ptr == 0 {
         return None;
     }
+    let managed_dev = crate::runtime::lookup_managed_device_ptr(ptr);
     let g = GLOBAL.get()?.lock().ok()?;
     for (&ctx_id, ctx) in &g.contexts {
-        if ctx.contains_device_ptr(ptr).is_some() || ctx.vmm().contains_va(ptr) {
+        if ctx.contains_device_ptr(ptr).is_some()
+            || ctx.vmm().contains_va(ptr)
+            || managed_dev == Some(ctx.device_index())
+        {
             return Some((ctx_id, ctx.device_index()));
         }
     }
-    None
+    managed_dev.map(|dev| (0, dev))
 }
 
 pub(crate) fn default_limit_value(limit: c_int) -> Result<usize, CUresult> {
@@ -698,9 +702,13 @@ pub extern "C" fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUres
 pub(crate) fn isa_hw_metrics(isa: IsaTarget) -> (c_int, c_int, c_int, c_int) {
     // Returns (core_clock_khz, mem_clock_khz, bus_width_bits, l2_cache_bytes).
     match isa {
+        IsaTarget::Gfx950 => (2_200_000, 1_600_000, 8192, 256 * 1024 * 1024),
         IsaTarget::Gfx942 => (2_100_000, 1_300_000, 8192, 256 * 1024 * 1024),
         IsaTarget::Gfx90a | IsaTarget::Gfx908 => (1_700_000, 1_600_000, 4096, 8 * 1024 * 1024),
-        IsaTarget::Gfx1201 | IsaTarget::Gfx1200 => (2_970_000, 2_500_000, 256, 64 * 1024 * 1024),
+        IsaTarget::Gfx1201 => (2_970_000, 2_500_000, 256, 64 * 1024 * 1024),
+        IsaTarget::Gfx1200 => (3_130_000, 2_518_000, 128, 32 * 1024 * 1024),
+        IsaTarget::Gfx1151 => (2_900_000, 4_000_000, 256, 32 * 1024 * 1024),
+        IsaTarget::Gfx1150 => (2_900_000, 3_750_000, 128, 8 * 1024 * 1024),
         IsaTarget::Gfx1100 => (2_500_000, 2_500_000, 384, 96 * 1024 * 1024),
         IsaTarget::Gfx1101 => (2_430_000, 2_438_000, 256, 64 * 1024 * 1024),
         IsaTarget::Gfx1102 => (2_655_000, 2_250_000, 128, 32 * 1024 * 1024),
@@ -1358,7 +1366,99 @@ pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
             return Ok(());
         }
         let (_, ctx) = current_context()?;
+        if let Some(managed_res) = crate::runtime::try_free_managed_zero_copy(&ctx, dptr) {
+            return managed_res;
+        }
         ctx.free(dptr).map_err(map_runtime_err)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAllocManaged(
+    dptr: *mut CUdeviceptr,
+    bytesize: usize,
+    flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if dptr.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        let ptr = crate::runtime::alloc_managed_zero_copy(&ctx, bytesize, flags)?;
+        unsafe {
+            *dptr = ptr;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostAlloc(
+    pp: *mut *mut c_void,
+    bytesize: usize,
+    Flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if pp.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        let ptr = crate::runtime::host_alloc_zero_copy(Some(&ctx), bytesize, Flags)?;
+        unsafe {
+            *pp = ptr;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAllocHost_v2(pp: *mut *mut c_void, bytesize: usize) -> CUresult {
+    cuMemHostAlloc(pp, bytesize, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemFreeHost(p: *mut c_void) -> CUresult {
+    ffi_try(|| {
+        if p.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        crate::runtime::host_free_zero_copy(p)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostRegister_v2(
+    p: *mut c_void,
+    bytesize: usize,
+    Flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        let (_, ctx) = current_context()?;
+        crate::runtime::host_register_zero_copy(&ctx, p, bytesize, Flags)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostUnregister(p: *mut c_void) -> CUresult {
+    ffi_try(|| crate::runtime::host_unregister_zero_copy(p))
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostGetDevicePointer_v2(
+    pdptr: *mut CUdeviceptr,
+    p: *mut c_void,
+    Flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if pdptr.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (_, ctx) = current_context()?;
+        let dptr = crate::runtime::host_get_device_pointer_zero_copy(&ctx, p, Flags)?;
+        unsafe {
+            *pdptr = dptr;
+        }
+        Ok(())
     })
 }
 
@@ -3647,6 +3747,15 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuMemGetInfo" | "cuMemGetInfo_v2" => cuMemGetInfo_v2 as *const c_void,
         "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const c_void,
         "cuMemFree" | "cuMemFree_v2" => cuMemFree_v2 as *const c_void,
+        "cuMemAllocManaged" => cuMemAllocManaged as *const c_void,
+        "cuMemHostAlloc" => cuMemHostAlloc as *const c_void,
+        "cuMemAllocHost" | "cuMemAllocHost_v2" => cuMemAllocHost_v2 as *const c_void,
+        "cuMemFreeHost" => cuMemFreeHost as *const c_void,
+        "cuMemHostRegister" | "cuMemHostRegister_v2" => cuMemHostRegister_v2 as *const c_void,
+        "cuMemHostUnregister" => cuMemHostUnregister as *const c_void,
+        "cuMemHostGetDevicePointer" | "cuMemHostGetDevicePointer_v2" => {
+            cuMemHostGetDevicePointer_v2 as *const c_void
+        }
         "cuMemAllocAsync" => cuMemAllocAsync as *const c_void,
         "cuMemFreeAsync" => cuMemFreeAsync as *const c_void,
         "cuMemsetD8" | "cuMemsetD8_v2" => cuMemsetD8_v2 as *const c_void,

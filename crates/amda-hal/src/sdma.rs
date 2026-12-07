@@ -134,12 +134,16 @@ pub fn encode_sdma_nop_header(pad_dwords: usize) -> Result<u32, HalError> {
 /// `5 | (3 << 16)` UC MTYPE on RDNA/GFX10+).
 pub const fn sdma_fence_header(isa: IsaTarget) -> u32 {
     match isa {
-        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 => SDMA_OP_FENCE,
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => {
+            SDMA_OP_FENCE
+        }
         IsaTarget::Gfx1030
         | IsaTarget::Gfx1100
         | IsaTarget::Gfx1101
         | IsaTarget::Gfx1102
         | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151
         | IsaTarget::Gfx1200
         | IsaTarget::Gfx1201 => SDMA_OP_FENCE | (SDMA_FENCE_MTYPE_UC << 16),
     }

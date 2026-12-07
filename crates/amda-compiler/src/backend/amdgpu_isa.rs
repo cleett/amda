@@ -76,29 +76,15 @@ const fn is_scalar_or_lit(enc: u32) -> bool {
 }
 
 const fn is_gfx11_plus(isa: IsaTarget) -> bool {
-    matches!(
-        isa,
-        IsaTarget::Gfx1100
-            | IsaTarget::Gfx1101
-            | IsaTarget::Gfx1102
-            | IsaTarget::Gfx1103
-            | IsaTarget::Gfx1200
-            | IsaTarget::Gfx1201
-    )
+    isa.is_gfx11_family() || isa.is_gfx12_family()
 }
 
 const fn has_packed_tid(isa: IsaTarget) -> bool {
     matches!(
         isa,
-        IsaTarget::Gfx90a
-            | IsaTarget::Gfx942
-            | IsaTarget::Gfx1100
-            | IsaTarget::Gfx1101
-            | IsaTarget::Gfx1102
-            | IsaTarget::Gfx1103
-            | IsaTarget::Gfx1200
-            | IsaTarget::Gfx1201
-    )
+        IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+    ) || isa.is_gfx11_family()
+        || isa.is_gfx12_family()
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +151,19 @@ impl Emitter {
         idx
     }
 
+    fn emit3(&mut self, w0: u32, w1: u32, w2: u32, text: String) -> usize {
+        let idx = self.dwords.len();
+        self.dwords.push(w0);
+        self.dwords.push(w1);
+        self.dwords.push(w2);
+        self.lines.push(AsmLine {
+            byte_offset: idx * 4,
+            words: vec![w0, w1, w2],
+            text,
+        });
+        idx
+    }
+
     fn record_label(&mut self, label: &str) {
         self.labels.insert(label.to_owned(), self.dwords.len());
         self.lines.push(AsmLine {
@@ -178,12 +177,17 @@ impl Emitter {
         if !self.lgkm_dirty {
             return;
         }
-        let w = if is_gfx11_plus(self.isa) {
-            0xBF89_FC07 // s_waitcnt lgkmcnt(0) on GFX11
+        if self.isa.is_gfx12_family() {
+            self.emit1(0xBFC7_0000, "s_wait_kmcnt 0x0".to_owned());
+            self.emit1(0xBFC6_0000, "s_wait_dscnt 0x0".to_owned());
         } else {
-            0xBF8C_C07F // s_waitcnt lgkmcnt(0) on GFX9/10
-        };
-        self.emit1(w, "s_waitcnt lgkmcnt(0)".to_owned());
+            let w = if is_gfx11_plus(self.isa) {
+                0xBF89_FC07 // s_waitcnt lgkmcnt(0) on GFX11
+            } else {
+                0xBF8C_C07F // s_waitcnt lgkmcnt(0) on GFX9/10
+            };
+            self.emit1(w, "s_waitcnt lgkmcnt(0)".to_owned());
+        }
         self.lgkm_dirty = false;
     }
 
@@ -191,12 +195,17 @@ impl Emitter {
         if !self.vm_dirty {
             return;
         }
-        let w = if is_gfx11_plus(self.isa) {
-            0xBF89_03F7 // s_waitcnt vmcnt(0) on GFX11
+        if self.isa.is_gfx12_family() {
+            self.emit1(0xBFC0_0000, "s_wait_loadcnt 0x0".to_owned());
+            self.emit1(0xBFC1_0000, "s_wait_storecnt 0x0".to_owned());
         } else {
-            0xBF8C_0F70 // s_waitcnt vmcnt(0) on GFX9/10
-        };
-        self.emit1(w, "s_waitcnt vmcnt(0)".to_owned());
+            let w = if is_gfx11_plus(self.isa) {
+                0xBF89_03F7 // s_waitcnt vmcnt(0) on GFX11
+            } else {
+                0xBF8C_0F70 // s_waitcnt vmcnt(0) on GFX9/10
+            };
+            self.emit1(w, "s_waitcnt vmcnt(0)".to_owned());
+        }
         self.vm_dirty = false;
         self.in_flight_vm_vregs.clear();
     }
@@ -216,6 +225,11 @@ impl Emitter {
     }
 
     fn emit_s_barrier(&mut self) {
+        if self.isa.is_gfx12_family() {
+            self.emit1(0xBE80_4EC1, "s_barrier_signal -1 ; s_barrier".to_owned());
+            self.emit1(0xBF94_FFFF, "s_barrier_wait -1".to_owned());
+            return;
+        }
         let w = if is_gfx11_plus(self.isa) {
             0xBFBD_0000
         } else {
@@ -237,7 +251,12 @@ impl Emitter {
     }
 
     fn emit_s_load(&mut self, sdst: u8, sbase: u8, offset: u32, is_64: bool) {
-        let (w0, w1, mnem) = if is_gfx11_plus(self.isa) {
+        let (w0, w1, mnem) = if self.isa.is_gfx12_family() {
+            let op = if is_64 { 0x01u32 } else { 0x00u32 };
+            let w0 = 0xF400_0000 | (op << 13) | (u32::from(sdst) << 6) | u32::from(sbase >> 1);
+            let w1 = (0x7Cu32 << 25) | (offset & 0x00FF_FFFF);
+            (w0, w1, if is_64 { "s_load_b64" } else { "s_load_b32" })
+        } else if is_gfx11_plus(self.isa) {
             let op = if is_64 { 0x01u32 } else { 0x00u32 };
             let w0 = 0xF400_0000 | (op << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1);
             let w1 = (0x7Cu32 << 25) | (offset & 0x00FF_FFFF);
@@ -379,7 +398,24 @@ impl Emitter {
         }
     }
 
+    fn emit_valu_dep_hazard_barrier(&mut self) {
+        if matches!(
+            self.isa,
+            IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+        ) {
+            self.emit1(0xBF80_0000, "s_nop 0".to_owned());
+        } else if self.isa.is_gfx12_family() {
+            self.emit1(0xBF88_0F9F, "s_wait_alu depctr_va_vdst(0)".to_owned());
+        } else if self.isa.is_gfx11_family() {
+            self.emit1(
+                0xBF88_0F9F,
+                "s_waitcnt_depctr depctr_va_vdst(0)".to_owned(),
+            );
+        }
+    }
+
     fn emit_v_readfirstlane_b32(&mut self, sdst: u8, vsrc: u8) {
+        self.emit_valu_dep_hazard_barrier();
         let w0 = 0x7E00_0400 | (u32::from(sdst) << 17) | (256 + u32::from(vsrc));
         self.emit1(w0, format!("v_readfirstlane_b32 s{sdst}, v{vsrc}"));
     }
@@ -399,6 +435,18 @@ impl Emitter {
     fn emit_vop1(&mut self, op: u32, mnem: &str, vdst: u8, src0_enc: u32, src_desc: &str) {
         let w0 = 0x7E00_0000 | (u32::from(vdst) << 17) | ((op & 0xff) << 9) | (src0_enc & 0x1ff);
         self.emit1(w0, format!("{mnem} v{vdst}, {src_desc}"));
+        if matches!(
+            mnem,
+            "v_rcp_f32"
+                | "v_sqrt_f32"
+                | "v_rsq_f32"
+                | "v_exp_f32"
+                | "v_log_f32"
+                | "v_sin_f32"
+                | "v_cos_f32"
+        ) {
+            self.emit_valu_dep_hazard_barrier();
+        }
     }
 
     fn emit_sop2(
@@ -703,19 +751,31 @@ impl Emitter {
             (true, MemWidth::B64) => (0x15u32, "global_load_b64"),
             (false, MemWidth::B64) => (0x15u32, "global_load_dwordx2"),
         };
-        let seg = if gfx11 { 2 << 16 } else { 2 << 14 };
-        let w0 = 0xDC00_0000 | (op << 18) | seg | ((offset as u32) & 0x1fff);
-        let w1 = (u32::from(vdst) << 24) | (saddr_off << 16) | u32::from(vaddr);
         let dst_fmt = if width == MemWidth::B64 {
             format!("v[{vdst}:{}]", vdst + 1)
         } else {
             format!("v{vdst}")
         };
-        self.emit2(
-            w0,
-            w1,
-            format!("{mnem} {dst_fmt}, v[{vaddr}:{}], off offset:{offset}", vaddr + 1),
-        );
+        if self.isa.is_gfx12_family() {
+            let w0 = 0xEE00_0000 | (op << 14) | 0x7C;
+            let w1 = u32::from(vdst);
+            let w2 = (((offset as u32) & 0x00FF_FFFF) << 8) | u32::from(vaddr);
+            self.emit3(
+                w0,
+                w1,
+                w2,
+                format!("{mnem} {dst_fmt}, v[{vaddr}:{}], off offset:{offset}", vaddr + 1),
+            );
+        } else {
+            let seg = if gfx11 { 2 << 16 } else { 2 << 14 };
+            let w0 = 0xDC00_0000 | (op << 18) | seg | ((offset as u32) & 0x1fff);
+            let w1 = (u32::from(vdst) << 24) | (saddr_off << 16) | u32::from(vaddr);
+            self.emit2(
+                w0,
+                w1,
+                format!("{mnem} {dst_fmt}, v[{vaddr}:{}], off offset:{offset}", vaddr + 1),
+            );
+        }
         self.vm_dirty = true;
     }
 
@@ -730,19 +790,31 @@ impl Emitter {
             (true, MemWidth::B64) => (0x1Bu32, "global_store_b64"),
             (false, MemWidth::B64) => (0x1Du32, "global_store_dwordx2"),
         };
-        let seg = if gfx11 { 2 << 16 } else { 2 << 14 };
-        let w0 = 0xDC00_0000 | (op << 18) | seg | ((offset as u32) & 0x1fff);
-        let w1 = (saddr_off << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
         let data_fmt = if width == MemWidth::B64 {
             format!("v[{vdata}:{}]", vdata + 1)
         } else {
             format!("v{vdata}")
         };
-        self.emit2(
-            w0,
-            w1,
-            format!("{mnem} v[{vaddr}:{}], {data_fmt}, off offset:{offset}", vaddr + 1),
-        );
+        if self.isa.is_gfx12_family() {
+            let w0 = 0xEE00_0000 | (op << 14) | 0x7C;
+            let w1 = u32::from(vdata) << 23;
+            let w2 = (((offset as u32) & 0x00FF_FFFF) << 8) | u32::from(vaddr);
+            self.emit3(
+                w0,
+                w1,
+                w2,
+                format!("{mnem} v[{vaddr}:{}], {data_fmt}, off offset:{offset}", vaddr + 1),
+            );
+        } else {
+            let seg = if gfx11 { 2 << 16 } else { 2 << 14 };
+            let w0 = 0xDC00_0000 | (op << 18) | seg | ((offset as u32) & 0x1fff);
+            let w1 = (saddr_off << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
+            self.emit2(
+                w0,
+                w1,
+                format!("{mnem} v[{vaddr}:{}], {data_fmt}, off offset:{offset}", vaddr + 1),
+            );
+        }
         self.vm_dirty = true;
     }
 
@@ -819,11 +891,17 @@ impl Emitter {
                     "  0x{:04x}: {:08X}           {}",
                     line.byte_offset, line.words[0], line.text
                 );
-            } else {
+            } else if line.words.len() == 2 {
                 let _ = writeln!(
                     disasm,
                     "  0x{:04x}: {:08X} {:08X}  {}",
                     line.byte_offset, line.words[0], line.words[1], line.text
+                );
+            } else {
+                let _ = writeln!(
+                    disasm,
+                    "  0x{:04x}: {:08X} {:08X} {:08X}  {}",
+                    line.byte_offset, line.words[0], line.words[1], line.words[2], line.text
                 );
             }
         }
@@ -2452,19 +2530,235 @@ fn emit_ir_inst_body(
             };
             e.emit_vop3(op, mnem, vdst, s0, s1, s2, "src, pos, len");
         }
-        IrOp::Bfi { dst, insert, base, pos, len } => {
+        IrOp::Bfi {
+            dst,
+            insert,
+            base,
+            pos,
+            len,
+        } => {
             e.emit_waitcnt_all();
             let vdst = alloc.reg_map[*dst as usize].base_idx();
-            let s0 =
-                operand_to_vop3_src(e, alloc, kernel.wave_mode, insert, SCRATCH_S0, SCRATCH_V0);
-            let _ =
-                operand_to_vop3_src(e, alloc, kernel.wave_mode, pos, SCRATCH_S1, SCRATCH_V2);
-            let _ =
-                operand_to_vop3_src(e, alloc, kernel.wave_mode, len, SCRATCH_S2, SCRATCH_V3);
-            let s1 =
-                operand_to_vop3_src(e, alloc, kernel.wave_mode, base, SCRATCH_S3, SCRATCH_V1);
-            let op = if is_gfx11_plus(e.isa) { 0x212 } else { 0x1CA };
-            e.emit_vop3(op, "v_bfi_b32", vdst, s0, s1, 256 + u32::from(SCRATCH_V1), "mask, ins, base");
+            let gfx11 = is_gfx11_plus(e.isa);
+            let bfi_op = if gfx11 { 0x212 } else { 0x1CA };
+            let lshl_op = if gfx11 { 0x18 } else { 0x12 };
+
+            let const_u32 = |op: &IrOperand| -> Option<u32> {
+                match op {
+                    IrOperand::ImmU64(v) => Some(*v as u32),
+                    IrOperand::ImmI64(v) => Some(*v as u32),
+                    _ => None,
+                }
+            };
+
+            if let (Some(raw_pos), Some(raw_len)) = (const_u32(pos), const_u32(len)) {
+                let p = raw_pos & 0xff;
+                let l = raw_len & 0xff;
+                let mask: u32 = if l == 0 || p >= 32 {
+                    0
+                } else if l >= 32 {
+                    0xFFFF_FFFFu32 << p
+                } else {
+                    ((1u32 << l) - 1) << p
+                };
+                if mask == 0 {
+                    emit_mov_value(e, alloc, kernel.wave_mode, *dst, IrType::U32, base);
+                    return Ok(());
+                }
+                if mask == 0xFFFF_FFFF {
+                    emit_mov_value(e, alloc, kernel.wave_mode, *dst, IrType::U32, insert);
+                    return Ok(());
+                }
+                let ins_v = ensure_vgpr_with_scratch(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    insert,
+                    SCRATCH_S0,
+                    SCRATCH_V0,
+                );
+                let shifted_ins_v = if p > 0 {
+                    e.emit_vop2(
+                        lshl_op,
+                        "v_lshlrev_b32",
+                        SCRATCH_V0,
+                        128 + p,
+                        ins_v,
+                        &format!("{p}, v{ins_v} ; ins << pos"),
+                    );
+                    SCRATCH_V0
+                } else {
+                    ins_v
+                };
+                let base_src = operand_to_vop3_src(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    base,
+                    SCRATCH_S1,
+                    SCRATCH_V1,
+                );
+                let (m_enc, m_lit, m_desc) = encode_u32_src0(mask);
+                e.emit_v_mov_b32(SCRATCH_V2, m_enc, m_lit, &m_desc);
+                e.emit_vop3(
+                    bfi_op,
+                    "v_bfi_b32",
+                    vdst,
+                    256 + u32::from(SCRATCH_V2),
+                    256 + u32::from(shifted_ins_v),
+                    base_src,
+                    &format!("v{SCRATCH_V2}, v{shifted_ins_v}, base"),
+                );
+            } else {
+                // Dynamic `(pos, len)`: construct poison-free 32-bit mask across 0..=255
+                // keeping `SCRATCH_V1` free as a temp until `base` is loaded right before `v_bfi_b32`.
+                let (pos_enc, pos_lit, pos_desc) = load_operand_into_src0_with_scratch(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    pos,
+                    false,
+                    SCRATCH_S0,
+                    SCRATCH_V3,
+                );
+                e.emit_v_mov_b32(SCRATCH_V3, pos_enc, pos_lit, &pos_desc);
+                let (len_enc, len_lit, len_desc) = load_operand_into_src0_with_scratch(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    len,
+                    false,
+                    SCRATCH_S1,
+                    SCRATCH_V2,
+                );
+                e.emit_v_mov_b32(SCRATCH_V2, len_enc, len_lit, &len_desc);
+
+                let and_op = if gfx11 { 0x1B } else { 0x13 };
+                let le_u32 = if gfx11 { 0x4B } else { 0xCB };
+                let cnd_op = if gfx11 { 0x01 } else { 0x00 };
+                let vcc_name = if e.isa.native_wave_size() == 32 {
+                    "vcc_lo"
+                } else {
+                    "vcc"
+                };
+
+                e.emit_s_mov_b32(SCRATCH_S0, 0xFF, true, "0xff");
+                e.emit_vop2(
+                    and_op,
+                    "v_and_b32",
+                    SCRATCH_V3,
+                    u32::from(SCRATCH_S0),
+                    SCRATCH_V3,
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V3} ; pos & 0xff"),
+                );
+                e.emit_vop2(
+                    and_op,
+                    "v_and_b32",
+                    SCRATCH_V2,
+                    u32::from(SCRATCH_S0),
+                    SCRATCH_V2,
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V2} ; len & 0xff"),
+                );
+
+                // SCRATCH_V1 = (1 << (len & 31)) - 1
+                e.emit_v_mov_b32(SCRATCH_V1, 128 + 1, None, "1");
+                e.emit_vop2(
+                    lshl_op,
+                    "v_lshlrev_b32",
+                    SCRATCH_V1,
+                    256 + u32::from(SCRATCH_V2),
+                    SCRATCH_V1,
+                    &format!("v{SCRATCH_V2}, v{SCRATCH_V1}"),
+                );
+                e.emit_v_add_u32(
+                    SCRATCH_V1,
+                    0xC1,
+                    SCRATCH_V1,
+                    &format!("-1, v{SCRATCH_V1}"),
+                );
+
+                // Select 0xFFFF_FFFF when 32 <= len
+                e.emit_s_mov_b32(SCRATCH_S0, 32, true, "32");
+                e.emit_v_cmp(
+                    le_u32,
+                    "v_cmp_le_u32",
+                    u32::from(SCRATCH_S0),
+                    SCRATCH_V2,
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V2} ; 32 <= len"),
+                );
+                e.emit_v_mov_b32(SCRATCH_V2, 0xC1, None, "-1");
+                e.emit_vop2(
+                    cnd_op,
+                    "v_cndmask_b32",
+                    SCRATCH_V2,
+                    256 + u32::from(SCRATCH_V1),
+                    SCRATCH_V2,
+                    &format!("v{SCRATCH_V1}, v{SCRATCH_V2}, {vcc_name}"),
+                );
+
+                // Shift mask left by (pos & 31), then zero when 32 <= pos
+                e.emit_vop2(
+                    lshl_op,
+                    "v_lshlrev_b32",
+                    SCRATCH_V2,
+                    256 + u32::from(SCRATCH_V3),
+                    SCRATCH_V2,
+                    &format!("v{SCRATCH_V3}, v{SCRATCH_V2}"),
+                );
+                e.emit_v_cmp(
+                    le_u32,
+                    "v_cmp_le_u32",
+                    u32::from(SCRATCH_S0),
+                    SCRATCH_V3,
+                    &format!("s{SCRATCH_S0}, v{SCRATCH_V3} ; 32 <= pos"),
+                );
+                e.emit_v_mov_b32(SCRATCH_V1, 128, None, "0");
+                e.emit_vop2(
+                    cnd_op,
+                    "v_cndmask_b32",
+                    SCRATCH_V2,
+                    256 + u32::from(SCRATCH_V2),
+                    SCRATCH_V1,
+                    &format!("v{SCRATCH_V2}, v{SCRATCH_V1}, {vcc_name}"),
+                );
+
+                // Load `insert` -> SCRATCH_V0, shift left by (pos & 31), load `base`, emit `v_bfi_b32`
+                let (ins_enc, ins_lit, ins_desc) = load_operand_into_src0_with_scratch(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    insert,
+                    false,
+                    SCRATCH_S0,
+                    SCRATCH_V0,
+                );
+                e.emit_v_mov_b32(SCRATCH_V0, ins_enc, ins_lit, &ins_desc);
+                e.emit_vop2(
+                    lshl_op,
+                    "v_lshlrev_b32",
+                    SCRATCH_V0,
+                    256 + u32::from(SCRATCH_V3),
+                    SCRATCH_V0,
+                    &format!("v{SCRATCH_V3}, v{SCRATCH_V0}"),
+                );
+                let base_src = operand_to_vop3_src(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    base,
+                    SCRATCH_S1,
+                    SCRATCH_V1,
+                );
+                e.emit_vop3(
+                    bfi_op,
+                    "v_bfi_b32",
+                    vdst,
+                    256 + u32::from(SCRATCH_V2),
+                    256 + u32::from(SCRATCH_V0),
+                    base_src,
+                    &format!("v{SCRATCH_V2}, v{SCRATCH_V0}, base"),
+                );
+            }
         }
         IrOp::Prmt { dst, a, b, sel } => {
             e.emit_waitcnt_all();
@@ -2723,23 +3017,42 @@ fn emit_ir_inst_body(
                         SCRATCH_V0,
                     )
                 };
-                let saddr_off: u32 = if gfx11 { 0x7C } else { 0x7F };
-                let w0 = if gfx11 {
-                    let glc = if has_dst { 1 << 14 } else { 0 };
-                    0xDC00_0000 | (glob_op << 18) | (2 << 16) | glc | ((disp as u32) & 0x1fff)
+                if e.isa.is_gfx12_family() {
+                    let th = if has_dst { 1u32 << 20 } else { 0 };
+                    let w0 = 0xEE00_0000 | (glob_op << 14) | 0x7C;
+                    let w1 = u32::from(vdst) | th | (u32::from(glob_vdata) << 23);
+                    let w2 = (((disp as u32) & 0x00FF_FFFF) << 8) | u32::from(vaddr);
+                    e.emit3(
+                        w0,
+                        w1,
+                        w2,
+                        format!(
+                            "global_atomic_{mnem} v{vdst}, v[{vaddr}:{}], v{glob_vdata}, off offset:{disp}",
+                            vaddr + 1
+                        ),
+                    );
                 } else {
-                    let sc0 = if has_dst { 1 << 16 } else { 0 };
-                    0xDC00_0000 | (glob_op << 18) | (2 << 14) | sc0 | ((disp as u32) & 0x1fff)
-                };
-                let w1 = (u32::from(vdst) << 24)
-                    | (saddr_off << 16)
-                    | (u32::from(glob_vdata) << 8)
-                    | u32::from(vaddr);
-                e.emit2(
-                    w0,
-                    w1,
-                    format!("global_atomic_{mnem} v{vdst}, v[{vaddr}:{}], v{glob_vdata}, off offset:{disp}", vaddr + 1),
-                );
+                    let saddr_off: u32 = if gfx11 { 0x7C } else { 0x7F };
+                    let w0 = if gfx11 {
+                        let glc = if has_dst { 1 << 14 } else { 0 };
+                        0xDC00_0000 | (glob_op << 18) | (2 << 16) | glc | ((disp as u32) & 0x1fff)
+                    } else {
+                        let sc0 = if has_dst { 1 << 16 } else { 0 };
+                        0xDC00_0000 | (glob_op << 18) | (2 << 14) | sc0 | ((disp as u32) & 0x1fff)
+                    };
+                    let w1 = (u32::from(vdst) << 24)
+                        | (saddr_off << 16)
+                        | (u32::from(glob_vdata) << 8)
+                        | u32::from(vaddr);
+                    e.emit2(
+                        w0,
+                        w1,
+                        format!(
+                            "global_atomic_{mnem} v{vdst}, v[{vaddr}:{}], v{glob_vdata}, off offset:{disp}",
+                            vaddr + 1
+                        ),
+                    );
+                }
                 e.vm_dirty = true;
                 if let Some(d) = dst {
                     e.in_flight_vm_vregs.push(*d);
@@ -3922,6 +4235,30 @@ pub fn verify_encoded_machine_code(
         let byte_offset = idx * 4;
         inst_starts.insert(byte_offset);
         let w0 = dwords[idx];
+
+        if (w0 >> 24) == 0xEE && isa.is_gfx12_family() {
+            if idx + 2 >= dwords.len() {
+                return Err(CompileError::LoweringError(format!(
+                    "truncated 96-bit VFLAT instruction at byte 0x{byte_offset:04x}"
+                )));
+            }
+            let saddr = (w0 & 0x7F) as u8;
+            if saddr != expected_saddr {
+                return Err(CompileError::LoweringError(format!(
+                    "VFLAT instruction at 0x{byte_offset:04x} has saddr=0x{saddr:02X}, expected 0x{expected_saddr:02X}"
+                )));
+            }
+            let second = dwords[idx + 1];
+            idx += 3;
+            decoded.push(DecodedInst {
+                byte_offset,
+                len_bytes: 12,
+                format: "VFLAT",
+                w0,
+                w1: Some(second),
+            });
+            continue;
+        }
 
         let (format, is_64) = if (w0 >> 26) == 0b111101 || (w0 >> 26) == 0b110000 {
             ("SMEM", true)

@@ -8177,9 +8177,15 @@ fn dot4_lowering(target: IsaTarget, a_signed: bool, b_signed: bool) -> Dot4Lower
         | IsaTarget::Gfx1101
         | IsaTarget::Gfx1102
         | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151
         | IsaTarget::Gfx1200
         | IsaTarget::Gfx1201 => Dot4Lowering::Sudot4,
-        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx1030 => {
+        IsaTarget::Gfx908
+        | IsaTarget::Gfx90a
+        | IsaTarget::Gfx942
+        | IsaTarget::Gfx950
+        | IsaTarget::Gfx1030 => {
             match (a_signed, b_signed) {
                 (true, true) => Dot4Lowering::Sdot4,
                 (false, false) => Dot4Lowering::Udot4,

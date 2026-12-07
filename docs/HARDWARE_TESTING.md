@@ -17,7 +17,8 @@ Because AMDA supports two distinct AMD GPU families in [elf64.rs](../crates/amda
 | **Radeon RX 7800 XT** *(used)* | `gfx1101` (RDNA3) | 16 GB | 256-bit / ~624 GB/s | **~$400–$450** | Wave32, WMMA, BF16 | Roughly **2× memory bandwidth** vs. RX 9060 XT at similar price for faster memory-bound kernels/LLMs. |
 | **Radeon RX 9070 XT** | `gfx1201` (RDNA4) | 16 GB | 256-bit / ~640–645 GB/s | **~$700–$950+** | Wave32, WMMA, BF16, **FP8** | High-bandwidth RDNA4 + FP8; overkill solely for basic KFD tests unless high throughput is needed. |
 | **Radeon RX 7900 XT / XTX** *(used)* | `gfx1100` (RDNA3) | **20–24 GB** | 320–384-bit / **800–960 GB/s** | **~$550–$750** | Wave32, WMMA, BF16 | **Best dual-purpose RDNA3 card** if running larger local LLMs alongside `gfx1100` kernel development. |
-| **Radeon 780M APU** *(e.g. Picopulse R7H 24GB)* | `gfx1103` (RDNA3 APU) | **~16–20 GB** *(shared)* | LPDDR5 / ~102–120 GB/s | **All-in-one Mini-PC** | Wave32, WMMA, BF16, **Unified Mem** | **Best all-in-one Linux box** if you have no desktop PCIe host; great for KFD + `unified_memory` dev, slower for LLMs. |
+| **Radeon 780M / 890M APU** *(Phoenix / Strix Point)* | `gfx1103` / `gfx1150` | **~16–48 GB** *(shared)* | LPDDR5X / ~102–136 GB/s | **All-in-one Mini-PC** | Wave32, WMMA, BF16, **Unified Mem** | **Compact zero-copy APU dev box** (`unified_memory = true`, zero `HSA_OVERRIDE_GFX_VERSION`). |
+| **Ryzen AI Max+ 395 (Strix Halo)** | `gfx1151` (RDNA3.5 APU) | **Up to 96–112 GB** *(of 128 GB)* | 256-bit LPDDR5X / **~256 GB/s** | **~$1,800–$2,300** | 40 CUs, Wave32, WMMA, BF16, **Zero-Copy Unified Mem** | **Best single-box local 70B+ / MoE host.** AMDA discovers unified GTT capacity (`mem_info_gtt_total` / `mem_banks` `heap_type 0`) and maps `cudaMallocHost`/`cudaMallocManaged` zero-copy via `USERPTR`. |
 
 ---
 
@@ -69,6 +70,7 @@ $$\text{tok/s} \approx 0.75 \times \frac{\text{Memory Bandwidth (GB/s)}}{\text{A
 | **RX 7800 XT** *(used)* | 16 GB | 624 GB/s | **8B–14B** comfortably, **20B–24B** tight | ~85 tok/s (8B) / ~50 tok/s (14B) |
 | **RX 9070 XT** | 16 GB | ~640 GB/s | **8B–14B** + **FP8** models | ~90 tok/s (8B) / ~55 tok/s (14B) |
 | **RX 7900 XT / XTX** *(used)* | 20–24 GB | 800–960 GB/s | **27B–32B dense** & **30B MoE** (long context) | ~35–45 tok/s (32B dense) / **100+ tok/s (30B-A3B MoE)** |
+| **Ryzen AI Max+ 395 (`gfx1151`, 128 GB Strix Halo)** | **96–112 GB GTT** | ~256 GB/s | **70B Q4/Q8 dense** & **100B–235B MoE** | ~12–16 tok/s (70B Q4) / **40–65 tok/s (MoE)** |
 
 ### Key Trade-Offs for Local LLM Testing
 - **8 GB (`RX 7600`)**: Adequate for running 7B–8B models and validating AMDA's inference kernels (`llama.cpp` / `vLLM`), but long context KV caches quickly exhaust 8 GB.

@@ -151,11 +151,15 @@ fn amd_pci_device_id(isa: IsaTarget) -> c_uint {
         IsaTarget::Gfx1101 => 0x747E_1002,
         IsaTarget::Gfx1102 => 0x7480_1002,
         IsaTarget::Gfx1103 => 0x15BF_1002,
+        IsaTarget::Gfx1150 => 0x150E_1002,
+        IsaTarget::Gfx1151 => 0x1586_1002,
+        IsaTarget::Gfx950 => 0x74A5_1002,
         IsaTarget::Gfx942 => 0x74A1_1002,
         IsaTarget::Gfx90a => 0x740C_1002,
         IsaTarget::Gfx908 => 0x738C_1002,
         IsaTarget::Gfx1030 => 0x73BF_1002,
-        IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => 0x7550_1002,
+        IsaTarget::Gfx1200 => 0x7590_1002,
+        IsaTarget::Gfx1201 => 0x7550_1002,
     }
 }
 

@@ -95,8 +95,8 @@ impl AmdhsaKernelDescriptor {
         let rsrc2 = (4 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11);
 
         let rsrc3 = match isa {
-            // CDNA2/3 (gfx90a/gfx942): [5:0] ACCUM_OFFSET = ceil(arch_vgprs / 4) - 1 when AGPRs == 0
-            IsaTarget::Gfx90a | IsaTarget::Gfx942 => {
+            // CDNA2/3/4 (gfx90a/gfx942/gfx950): [5:0] ACCUM_OFFSET = ceil(arch_vgprs / 4) - 1 when AGPRs == 0
+            IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => {
                 vgpr_count.max(1).div_ceil(4).saturating_sub(1).min(0x3f)
             }
             _ => 0,

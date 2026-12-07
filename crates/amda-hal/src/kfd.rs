@@ -399,11 +399,17 @@ pub const fn compute_amd_queue_tmpring_size(
     per_wave64_bytes: usize,
 ) -> u32 {
     let unit = match isa {
-        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx1030 => 1024usize,
+        IsaTarget::Gfx908
+        | IsaTarget::Gfx90a
+        | IsaTarget::Gfx942
+        | IsaTarget::Gfx950
+        | IsaTarget::Gfx1030 => 1024usize,
         IsaTarget::Gfx1100
         | IsaTarget::Gfx1101
         | IsaTarget::Gfx1102
         | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151
         | IsaTarget::Gfx1200
         | IsaTarget::Gfx1201 => 256usize,
     };
@@ -600,22 +606,30 @@ pub struct KfdNodeProps {
     pub cwsr_size: u32,
     pub ctl_stack_size: u32,
     pub vram_bytes: u64,
+    pub unified_mem_bytes: u64,
     pub name: String,
 }
 
-/// Decodes Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + stepping`) into [`IsaTarget`].
+/// Decodes Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + stepping`) into [`IsaTarget`]
+/// with zero-allowlist architectural family fallback across compute dGPUs and APUs so unlisted minor
+/// steppings work without `HSA_OVERRIDE_GFX_VERSION`, while keeping non-compute desktop display iGPUs
+/// (such as Ryzen Raphael/Granite Ridge `gfx1036` = `100306`) excluded so workstation `dev_idx 0`
+/// resolves to the discrete compute GPU.
 pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
     match ver {
         90008 => Ok(IsaTarget::Gfx908),
         90010 => Ok(IsaTarget::Gfx90a),
-        90402 => Ok(IsaTarget::Gfx942),
-        100300 => Ok(IsaTarget::Gfx1030),
+        90400..=90402 => Ok(IsaTarget::Gfx942),
+        90500..=90509 => Ok(IsaTarget::Gfx950),
+        100300..=100304 => Ok(IsaTarget::Gfx1030),
         110000 => Ok(IsaTarget::Gfx1100),
         110001 => Ok(IsaTarget::Gfx1101),
         110002 => Ok(IsaTarget::Gfx1102),
-        110003 => Ok(IsaTarget::Gfx1103),
-        120000 => Ok(IsaTarget::Gfx1200),
-        120100 => Ok(IsaTarget::Gfx1201),
+        110003 | 110004 => Ok(IsaTarget::Gfx1103),
+        110500 => Ok(IsaTarget::Gfx1150),
+        110501..=110503 => Ok(IsaTarget::Gfx1151),
+        120000..=120009 => Ok(IsaTarget::Gfx1200),
+        120100..=120109 => Ok(IsaTarget::Gfx1201),
         other => Err(HalError::KfdError(format!(
             "unrecognized KFD gfx_target_version {other}"
         ))),
@@ -696,13 +710,16 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         cwsr_size,
         ctl_stack_size,
         vram_bytes,
+        unified_mem_bytes: 0,
         name: marketing_name.unwrap_or_else(|| format!("AMD GPU ({isa_name})")),
     })
 }
 
-/// Parses a KFD `mem_banks/<n>/properties` file and returns device-local VRAM bytes
-/// (`heap_type` 1 = `FB_PUBLIC` or 2 = `FB_PRIVATE`), returning `0` for system/LDS/scratch banks.
-pub fn parse_kfd_mem_bank_properties(text: &str) -> u64 {
+/// Parses a KFD `mem_banks/<n>/properties` file and returns `(vram_bytes, system_unified_bytes)`:
+/// - `heap_type` 1 (`FB_PUBLIC`) or 2 (`FB_PRIVATE`) -> `(size_in_bytes, 0)`
+/// - `heap_type` 0 (`HSA_HEAPTYPE_SYSTEM`) -> `(0, size_in_bytes)`
+/// - all other banks (LDS / scratch / GDS) -> `(0, 0)`.
+pub fn parse_kfd_mem_bank_sizes(text: &str) -> (u64, u64) {
     let mut heap_type: Option<u32> = None;
     let mut size_in_bytes: u64 = 0;
 
@@ -724,9 +741,16 @@ pub fn parse_kfd_mem_bank_properties(text: &str) -> u64 {
     }
 
     match heap_type {
-        Some(1 | 2) => size_in_bytes,
-        _ => 0,
+        Some(1 | 2) => (size_in_bytes, 0),
+        Some(0) => (0, size_in_bytes),
+        _ => (0, 0),
     }
+}
+
+/// Parses a KFD `mem_banks/<n>/properties` file and returns device-local VRAM bytes
+/// (`heap_type` 1 = `FB_PUBLIC` or 2 = `FB_PRIVATE`), returning `0` for system/LDS/scratch banks.
+pub fn parse_kfd_mem_bank_properties(text: &str) -> u64 {
+    parse_kfd_mem_bank_sizes(text).0
 }
 
 /// Hardware queue auxiliary buffer sizes required by KFD/MEC across `num_xcc` XCCs.
@@ -1266,20 +1290,30 @@ pub fn resolve_kernel_text_entry_offset(
 pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<DeviceInfo, HalError> {
     let isa = decode_gfx_target_version(props.gfx_target_version)?;
     let cus = (props.simd_count / props.simd_per_cu.max(1)).max(1);
-    let unified_memory = props.vram_bytes == 0 || isa == IsaTarget::Gfx1103;
+    let unified_memory =
+        props.vram_bytes == 0 || isa.is_apu() || props.gfx_target_version == 90_400;
     let mut features = HardwareFeatures::from_isa(isa, cus, unified_memory);
     features.lds_bytes_per_cu = props.lds_size_in_kb.saturating_mul(1024);
     features.max_waves_per_cu = props.max_waves_per_simd.saturating_mul(props.simd_per_cu);
+
+    let effective_vram = if unified_memory {
+        let pooled = props.vram_bytes.max(props.unified_mem_bytes);
+        if pooled > 0 {
+            pooled
+        } else {
+            16 * 1024 * 1024 * 1024
+        }
+    } else if props.vram_bytes > 0 {
+        props.vram_bytes
+    } else {
+        8 * 1024 * 1024 * 1024
+    };
 
     Ok(DeviceInfo {
         index,
         name: props.name.clone(),
         isa,
-        vram_bytes: if props.vram_bytes > 0 {
-            props.vram_bytes
-        } else {
-            8 * 1024 * 1024 * 1024
-        },
+        vram_bytes: effective_vram,
         features,
         backend_name: "kfd",
     })
@@ -1354,6 +1388,8 @@ pub mod linux {
         per_xcc_cwsr_size: u32,
         lds_base: u64,
         scratch_base: u64,
+        gpuvm_base: u64,
+        gpuvm_limit: u64,
     }
 
     #[derive(Clone)]
@@ -1365,6 +1401,7 @@ pub mod linux {
         kfd_handle: u64,
         host_addr: usize,
         has_gpuvm_reservation: bool,
+        owns_va_alloc: bool,
         mapped_gpu_ids: Vec<u32>,
     }
 
@@ -1599,6 +1636,8 @@ pub mod linux {
                     per_xcc_cwsr_size,
                     lds_base: 0,
                     scratch_base: 0,
+                    gpuvm_base: 0x1_0000,
+                    gpuvm_limit: 0x0000_7FFF_FFFF_F000,
                 });
             }
 
@@ -1644,6 +1683,8 @@ pub mod linux {
                         if ap.gpu_id == rt.gpu_id && ap.gpuvm_limit > ap.gpuvm_base {
                             rt.lds_base = ap.lds_base;
                             rt.scratch_base = ap.scratch_base;
+                            rt.gpuvm_base = ap.gpuvm_base;
+                            rt.gpuvm_limit = ap.gpuvm_limit;
                             let safe_base = if ap.gpuvm_limit > MIN_SAFE_HOST_SVM_BASE + (1 << 32) {
                                 ap.gpuvm_base.max(MIN_SAFE_HOST_SVM_BASE)
                             } else {
@@ -2074,6 +2115,7 @@ pub mod linux {
                 kfd_handle: alloc_args.handle,
                 host_addr,
                 has_gpuvm_reservation: true,
+                owns_va_alloc: true,
                 mapped_gpu_ids: target_gpu_ids,
             };
             self.allocations
@@ -2081,6 +2123,182 @@ pub mod linux {
                 .expect("allocations lock")
                 .insert(gpu_va, rec.clone());
             Ok(rec)
+        }
+
+        fn allocations_overlap(&self, start_va: u64, len: usize) -> bool {
+            let Some(end_va) = start_va.checked_add(len as u64) else {
+                return true;
+            };
+            let allocs = self.allocations.read().expect("allocations read lock");
+            if let Some((&base, rec)) = allocs.range(..end_va).next_back() {
+                if base.saturating_add(rec.va_reserve_len as u64) > start_va {
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// Registers an existing host virtual range `[host_ptr .. host_ptr + size)` directly into
+        /// KFD GPUVM using `KFD_IOC_ALLOC_MEM_FLAGS_USERPTR`.
+        ///
+        /// Prefers a 1:1 SVM mapping (`va_addr == host_page_base`) when `host_page_base` lies
+        /// within `rt.gpuvm_base..rt.gpuvm_limit` outside the internal bump arena, and falls back
+        /// to a dedicated GPUVM alias from `alloc_gpu_va` otherwise.
+        fn register_userptr_buffer(
+            &self,
+            device: usize,
+            host_ptr: *mut u8,
+            size: usize,
+        ) -> Result<u64, HalError> {
+            if host_ptr.is_null() || size == 0 {
+                return Err(HalError::InvalidHandle("USERPTR host buffer"));
+            }
+            let rt = self.check_device(device)?;
+            let host_addr = host_ptr as usize;
+            let host_page_base = host_addr & !(PAGE_SIZE - 1);
+            let in_page_off = host_addr - host_page_base;
+            let span = in_page_off
+                .checked_add(size)
+                .ok_or(HalError::InvalidHandle("USERPTR size overflow"))?;
+            let map_len = span.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+
+            let direct_va = host_page_base as u64;
+            let outside_bump_arena =
+                direct_va.saturating_add(map_len as u64) <= 0x0000_0100_0000_0000
+                    || direct_va >= 0x0000_1000_0000_0000;
+            let can_try_direct = outside_bump_arena
+                && direct_va >= rt.gpuvm_base.max(0x1_0000)
+                && direct_va
+                    .checked_add(map_len as u64)
+                    .is_some_and(|end| end <= rt.gpuvm_limit)
+                && !self.allocations_overlap(direct_va, map_len);
+
+            let flag_candidates = [
+                KFD_IOC_ALLOC_MEM_FLAGS_USERPTR
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT,
+                KFD_IOC_ALLOC_MEM_FLAGS_USERPTR | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE,
+            ];
+
+            let try_ioc_alloc = |va_addr: u64| -> Result<u64, std::io::Error> {
+                let mut last_err = std::io::Error::from_raw_os_error(EINVAL);
+                for flags in flag_candidates {
+                    let mut args = KfdIoctlAllocMemoryOfGpuArgs {
+                        va_addr,
+                        size: map_len as u64,
+                        handle: 0,
+                        mmap_offset: host_page_base as u64,
+                        gpu_id: rt.gpu_id,
+                        flags,
+                    };
+                    let rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_ALLOC_MEMORY_OF_GPU),
+                            &mut args as *mut KfdIoctlAllocMemoryOfGpuArgs as *mut c_void,
+                        )
+                    };
+                    if rc >= 0 {
+                        return Ok(args.handle);
+                    }
+                    last_err = std::io::Error::last_os_error();
+                }
+                Err(last_err)
+            };
+
+            let (gpu_page_va, kfd_handle, owns_va_alloc) = if can_try_direct {
+                match try_ioc_alloc(direct_va) {
+                    Ok(h) => (direct_va, h, false),
+                    Err(_) => {
+                        let va = self.alloc_gpu_va(device, map_len, PAGE_SIZE)?;
+                        match try_ioc_alloc(va) {
+                            Ok(h) => (va, h, true),
+                            Err(err) => {
+                                self.free_gpu_va(device, va, map_len);
+                                return Err(HalError::KfdError(format!(
+                                    "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(USERPTR) failed ({err})"
+                                )));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let va = self.alloc_gpu_va(device, map_len, PAGE_SIZE)?;
+                match try_ioc_alloc(va) {
+                    Ok(h) => (va, h, true),
+                    Err(err) => {
+                        self.free_gpu_va(device, va, map_len);
+                        return Err(HalError::KfdError(format!(
+                            "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(USERPTR) failed ({err})"
+                        )));
+                    }
+                }
+            };
+
+            let mut target_gpu_ids = vec![rt.gpu_id];
+            let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                handle: kfd_handle,
+                device_ids_array_ptr: target_gpu_ids.as_mut_ptr() as u64,
+                n_devices: 1,
+                n_success: 0,
+            };
+            let map_rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                    &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                )
+            };
+            if map_rc < 0 || map_args.n_success < 1 {
+                let err = std::io::Error::last_os_error();
+                let free_args = KfdIoctlFreeMemoryOfGpuArgs { handle: kfd_handle };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_FREE_MEMORY_OF_GPU),
+                        &free_args as *const KfdIoctlFreeMemoryOfGpuArgs as *mut c_void,
+                    );
+                }
+                if owns_va_alloc {
+                    self.free_gpu_va(device, gpu_page_va, map_len);
+                }
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_MAP_MEMORY_TO_GPU(USERPTR) failed ({err})"
+                )));
+            }
+
+            let rec = KfdAllocation {
+                device,
+                gpu_va: gpu_page_va,
+                map_len,
+                va_reserve_len: map_len,
+                kfd_handle,
+                host_addr: host_page_base,
+                has_gpuvm_reservation: false,
+                owns_va_alloc,
+                mapped_gpu_ids: target_gpu_ids,
+            };
+            self.allocations
+                .write()
+                .expect("allocations lock")
+                .insert(gpu_page_va, rec);
+            Ok(gpu_page_va + in_page_off as u64)
+        }
+
+        fn unregister_userptr_buffer(&self, device: usize, gpu_ptr: u64) -> Result<(), HalError> {
+            self.check_device(device)?;
+            let page_va = {
+                let allocs = self.allocations.read().expect("allocations read lock");
+                let (&base, rec) = allocs
+                    .range(..=gpu_ptr)
+                    .next_back()
+                    .ok_or(HalError::InvalidHandle("KFD USERPTR mapping"))?;
+                if rec.has_gpuvm_reservation || (gpu_ptr - base) >= rec.map_len as u64 {
+                    return Err(HalError::InvalidHandle("KFD USERPTR mapping"));
+                }
+                base
+            };
+            self.free_kfd_buffer(page_va)
         }
 
         fn free_kfd_buffer(&self, gpu_va: u64) -> Result<(), HalError> {
@@ -2119,7 +2337,9 @@ pub mod linux {
                     munmap(rec.gpu_va as *mut c_void, rec.va_reserve_len);
                 }
             }
-            self.free_gpu_va(rec.device, rec.gpu_va, rec.va_reserve_len);
+            if rec.owns_va_alloc {
+                self.free_gpu_va(rec.device, rec.gpu_va, rec.va_reserve_len);
+            }
             Ok(())
         }
 
@@ -2839,12 +3059,37 @@ pub mod linux {
             self.free_kfd_buffer(ptr)
         }
 
+        fn register_userptr(
+            &self,
+            device: usize,
+            host_ptr: *mut u8,
+            size: usize,
+        ) -> Result<u64, HalError> {
+            self.register_userptr_buffer(device, host_ptr, size)
+        }
+
+        fn unregister_userptr(&self, device: usize, gpu_ptr: u64) -> Result<(), HalError> {
+            self.unregister_userptr_buffer(device, gpu_ptr)
+        }
+
+        fn vram_host_ptr(&self, device: usize, gpu_ptr: u64, size: usize) -> Option<*mut u8> {
+            let rt = self.check_device(device).ok()?;
+            let resolved = self.resolve_gpu_slice(gpu_ptr, size.max(1), rt.gpu_id).ok()?;
+            (!resolved.host_ptr.is_null()).then_some(resolved.host_ptr)
+        }
+
         fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
             let rt = self.check_device(device)?;
             if src.is_empty() {
                 return Ok(());
             }
             let dst_info = self.resolve_gpu_slice(dst, src.len(), rt.gpu_id)?;
+            if !dst_info.host_ptr.is_null()
+                && core::ptr::eq(dst_info.host_ptr as *const u8, src.as_ptr())
+            {
+                fence(Ordering::SeqCst);
+                return Ok(());
+            }
             if dst_info.mapped_on_gpu
                 && ((!rt.is_apu && src.len() >= SDMA_STAGE_THRESHOLD_BYTES)
                     || dst_info.host_ptr.is_null())
@@ -2879,7 +3124,11 @@ pub mod linux {
                 ));
             }
             unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_info.host_ptr, src.len());
+                if (dst_info.host_ptr as usize).abs_diff(src.as_ptr() as usize) >= src.len() {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_info.host_ptr, src.len());
+                } else {
+                    core::ptr::copy(src.as_ptr(), dst_info.host_ptr, src.len());
+                }
             }
             Ok(())
         }
@@ -2890,6 +3139,12 @@ pub mod linux {
                 return Ok(());
             }
             let src_info = self.resolve_gpu_slice(src, dst.len(), rt.gpu_id)?;
+            if !src_info.host_ptr.is_null()
+                && core::ptr::eq(src_info.host_ptr as *const u8, dst.as_ptr())
+            {
+                fence(Ordering::SeqCst);
+                return Ok(());
+            }
             if src_info.mapped_on_gpu
                 && ((!rt.is_apu && dst.len() >= SDMA_STAGE_THRESHOLD_BYTES)
                     || src_info.host_ptr.is_null())
@@ -2923,11 +3178,15 @@ pub mod linux {
                 ));
             }
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_info.host_ptr as *const u8,
-                    dst.as_mut_ptr(),
-                    dst.len(),
-                );
+                if (src_info.host_ptr as usize).abs_diff(dst.as_mut_ptr() as usize) >= dst.len() {
+                    core::ptr::copy_nonoverlapping(
+                        src_info.host_ptr as *const u8,
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
+                } else {
+                    core::ptr::copy(src_info.host_ptr as *const u8, dst.as_mut_ptr(), dst.len());
+                }
             }
             Ok(())
         }
@@ -3931,6 +4190,23 @@ pub mod linux {
             self.0.free_vram(device, ptr)
         }
 
+        fn register_userptr(
+            &self,
+            device: usize,
+            host_ptr: *mut u8,
+            size: usize,
+        ) -> Result<u64, HalError> {
+            self.0.register_userptr(device, host_ptr, size)
+        }
+
+        fn unregister_userptr(&self, device: usize, gpu_ptr: u64) -> Result<(), HalError> {
+            self.0.unregister_userptr(device, gpu_ptr)
+        }
+
+        fn vram_host_ptr(&self, device: usize, gpu_ptr: u64, size: usize) -> Option<*mut u8> {
+            self.0.vram_host_ptr(device, gpu_ptr, size)
+        }
+
         fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
             self.0.copy_htod(device, dst, src)
         }
@@ -4053,21 +4329,33 @@ pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, 
                 if props.gpu_id == 0 {
                     continue;
                 }
-                if props.vram_bytes == 0 {
-                    let mut banked_vram = 0u64;
-                    if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
-                        for bank in banks.flatten() {
-                            let bprop = bank.path().join("properties");
-                            if let Ok(btext) = std::fs::read_to_string(&bprop) {
-                                banked_vram = banked_vram
-                                    .saturating_add(parse_kfd_mem_bank_properties(&btext));
-                            }
+                let mut banked_vram = 0u64;
+                let mut banked_sys = 0u64;
+                if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
+                    for bank in banks.flatten() {
+                        let bprop = bank.path().join("properties");
+                        if let Ok(btext) = std::fs::read_to_string(&bprop) {
+                            let (vr, sy) = parse_kfd_mem_bank_sizes(&btext);
+                            banked_vram = banked_vram.saturating_add(vr);
+                            banked_sys = banked_sys.saturating_add(sy);
                         }
                     }
-                    if banked_vram > 0 {
-                        props.vram_bytes = banked_vram;
+                }
+                if props.vram_bytes == 0 && banked_vram > 0 {
+                    props.vram_bytes = banked_vram;
+                }
+                if props.drm_render_minor >= 128 {
+                    let gtt_path = format!(
+                        "/sys/class/drm/renderD{}/device/mem_info_gtt_total",
+                        props.drm_render_minor
+                    );
+                    if let Ok(gtt_str) = std::fs::read_to_string(gtt_path) {
+                        if let Ok(gtt_bytes) = gtt_str.trim().parse::<u64>() {
+                            banked_sys = banked_sys.max(gtt_bytes);
+                        }
                     }
                 }
+                props.unified_mem_bytes = banked_sys;
                 if props.drm_render_minor >= 128 && props.name.starts_with("AMD GPU (") {
                     let prod_path = format!(
                         "/sys/class/drm/renderD{}/device/product_name",

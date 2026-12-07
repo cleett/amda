@@ -53,14 +53,67 @@ pub fn is_tile_gemm_module_request(data: &[u8]) -> bool {
     trimmed.starts_with(TILE_GEMM_MODULE_SENTINEL.as_bytes())
 }
 
-/// Returns `true` if `target` has CDNA matrix cores usable by the FP16 tile kernel.
+/// Returns `true` if `target` has CDNA matrix cores usable by the FP16 MFMA tile kernel.
 pub const fn tile_mfma_supported(target: IsaTarget) -> bool {
-    matches!(target, IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942)
+    matches!(
+        target,
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+    )
 }
 
-/// Returns `true` if `target` supports the `16x16x16bf16_1k` MFMA used by the BF16 tile kernel.
+/// Returns `true` if `target` supports the `16x16x16bf16` MFMA used by the CDNA BF16 tile kernel.
 pub const fn tile_bf16_mfma_supported(target: IsaTarget) -> bool {
-    matches!(target, IsaTarget::Gfx90a | IsaTarget::Gfx942)
+    matches!(target, IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950)
+}
+
+/// Returns `true` if `target` has RDNA3 / RDNA3.5 / RDNA4 Wave32 `WMMA` matrix cores.
+pub const fn tile_wmma_supported(target: IsaTarget) -> bool {
+    target.is_gfx11_family() || target.is_gfx12_family()
+}
+
+/// Returns `true` if `target` supports hardware Matrix-Core Tile GEMM (`MFMA` on CDNA or `WMMA` on RDNA3/3.5/4).
+pub const fn tile_matrix_core_supported(target: IsaTarget) -> bool {
+    tile_mfma_supported(target) || tile_wmma_supported(target)
+}
+
+/// Returns `true` if `target` supports BF16 Matrix-Core Tile GEMM.
+pub const fn tile_bf16_supported(target: IsaTarget) -> bool {
+    tile_bf16_mfma_supported(target) || tile_wmma_supported(target)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixArch {
+    CdnaMfma,
+    Gfx11Wmma,
+    Gfx12Wmma,
+}
+
+impl MatrixArch {
+    const fn from_target(target: IsaTarget) -> Option<Self> {
+        if tile_mfma_supported(target) {
+            Some(Self::CdnaMfma)
+        } else if target.is_gfx11_family() {
+            Some(Self::Gfx11Wmma)
+        } else if target.is_gfx12_family() {
+            Some(Self::Gfx12Wmma)
+        } else {
+            None
+        }
+    }
+
+    const fn acc_lanes(self) -> u32 {
+        match self {
+            Self::CdnaMfma => 4,
+            Self::Gfx11Wmma | Self::Gfx12Wmma => 8,
+        }
+    }
+
+    const fn target_features(self) -> &'static str {
+        match self {
+            Self::CdnaMfma => "-wavefrontsize32,+wavefrontsize64",
+            Self::Gfx11Wmma | Self::Gfx12Wmma => "+wavefrontsize32,-wavefrontsize64",
+        }
+    }
 }
 
 /// LLVM spelling of the BF16 MFMA operand vector (changed across LLVM releases).
@@ -138,6 +191,7 @@ impl MfmaKind {
 #[derive(Clone, Copy)]
 struct TileKernelSpec<'a> {
     name: &'a str,
+    arch: MatrixArch,
     a_elem: GlobalElem,
     b_elem: GlobalElem,
     mfma: MfmaKind,
@@ -324,8 +378,16 @@ pub fn tile_gemv_kernel_metadata(name: &str) -> KernelMetadata {
     make_tile_meta(name, TILE_GEMM_KERNARG_BYTES, TILE_GEMV_LDS_BYTES, tile_gemm_kernel_args())
 }
 
-/// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`].
+/// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`] on Wave64 CDNA.
 pub fn tile_module_kernel_metadata_list(bf16: Option<Bf16OperandAbi>) -> Vec<KernelMetadata> {
+    tile_module_kernel_metadata_list_for_target(IsaTarget::Gfx942, bf16)
+}
+
+/// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`] on `target`.
+pub fn tile_module_kernel_metadata_list_for_target(
+    target: IsaTarget,
+    bf16: Option<Bf16OperandAbi>,
+) -> Vec<KernelMetadata> {
     let mut out = vec![
         tile_gemm_kernel_metadata(TILE_GEMM_F16),
         tile128_gemm_kernel_metadata(TILE128_GEMM_F16),
@@ -344,22 +406,25 @@ pub fn tile_module_kernel_metadata_list(bf16: Option<Bf16OperandAbi>) -> Vec<Ker
         out.push(tile_lt_gemm_kernel_metadata(TILE_LT_BF16));
         out.push(tile128_lt_gemm_kernel_metadata(TILE128_LT_BF16));
     }
+    let wf = target.native_wave_size();
+    for m in &mut out {
+        m.wavefront_size = wf;
+    }
     out
 }
 
 const TILE_DATALAYOUT: &str = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9";
 
-/// Emits the Tile GEMM + Wave64 GEMV LLVM module for `target`, or `None` on targets without MFMA.
+/// Emits the Matrix-Core Tile GEMM (`MFMA` on CDNA, `WMMA` on RDNA3/3.5/4) + vectorized GEMV
+/// LLVM module for `target`, or `None` on targets without matrix cores (`gfx1030`).
 ///
 /// `bf16` selects whether (and with which operand spelling) the BF16 kernels are included.
 pub fn emit_tile_gemm_module_llvm_ir(
     target: IsaTarget,
     bf16: Option<Bf16OperandAbi>,
 ) -> Option<String> {
-    if !tile_mfma_supported(target) {
-        return None;
-    }
-    let bf16 = bf16.filter(|_| tile_bf16_mfma_supported(target));
+    let arch = MatrixArch::from_target(target)?;
+    let bf16 = bf16.filter(|_| tile_bf16_supported(target));
     let mut out = String::with_capacity(512 * 1024);
     let _ = writeln!(out, "; ModuleID = 'amda_tile_gemm'");
     let _ = writeln!(out, "target datalayout = \"{TILE_DATALAYOUT}\"");
@@ -374,17 +439,51 @@ pub fn emit_tile_gemm_module_llvm_ir(
          declare float @llvm.fma.f32(float, float, float) #1\n\
          declare float @llvm.fabs.f32(float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
-         declare float @llvm.maxnum.f32(float, float) #1\n\
-         declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+         declare float @llvm.maxnum.f32(float, float) #1\n",
     );
-    match bf16 {
-        Some(Bf16OperandAbi::I16) => out.push_str(
-            "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x i16>, <4 x i16>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
-        ),
-        Some(Bf16OperandAbi::Bfloat) => out.push_str(
-            "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x bfloat>, <4 x bfloat>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
-        ),
-        None => {}
+    match arch {
+        MatrixArch::CdnaMfma => {
+            out.push_str(
+                "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+            );
+            match bf16 {
+                Some(Bf16OperandAbi::I16) => out.push_str(
+                    "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x i16>, <4 x i16>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+                ),
+                Some(Bf16OperandAbi::Bfloat) => out.push_str(
+                    "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x bfloat>, <4 x bfloat>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+                ),
+                None => {}
+            }
+        }
+        MatrixArch::Gfx11Wmma => {
+            out.push_str(
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<16 x half>, <16 x half>, <8 x float>) #3\n",
+            );
+            match bf16 {
+                Some(Bf16OperandAbi::I16) => out.push_str(
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<16 x i16>, <16 x i16>, <8 x float>) #3\n",
+                ),
+                Some(Bf16OperandAbi::Bfloat) => out.push_str(
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<16 x bfloat>, <16 x bfloat>, <8 x float>) #3\n",
+                ),
+                None => {}
+            }
+        }
+        MatrixArch::Gfx12Wmma => {
+            out.push_str(
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n",
+            );
+            match bf16 {
+                Some(Bf16OperandAbi::I16) => out.push_str(
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<8 x i16>, <8 x i16>, <8 x float>) #3\n",
+                ),
+                Some(Bf16OperandAbi::Bfloat) => out.push_str(
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<8 x bfloat>, <8 x bfloat>, <8 x float>) #3\n",
+                ),
+                None => {}
+            }
+        }
     }
     out.push('\n');
     emit_tile_helpers(&mut out);
@@ -394,6 +493,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
             &mut out,
             TileKernelSpec {
                 name,
+                arch,
                 a_elem: GlobalElem::F16,
                 b_elem: GlobalElem::F16,
                 mfma: MfmaKind::F16,
@@ -410,6 +510,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 &mut out,
                 TileKernelSpec {
                     name,
+                    arch,
                     a_elem: GlobalElem::Bf16,
                     b_elem: GlobalElem::Bf16,
                     mfma: MfmaKind::Bf16(abi),
@@ -426,6 +527,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 &mut out,
                 TileKernelSpec {
                     name,
+                    arch,
                     a_elem,
                     b_elem,
                     mfma: MfmaKind::F16,
@@ -441,6 +543,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 &mut out,
                 TileKernelSpec {
                     name,
+                    arch,
                     a_elem: GlobalElem::Bf16,
                     b_elem: GlobalElem::Bf16,
                     mfma: MfmaKind::Bf16(abi),
@@ -453,8 +556,9 @@ pub fn emit_tile_gemm_module_llvm_ir(
 
     let _ = writeln!(
         out,
-        "attributes #0 = {{ \"amdgpu-flat-work-group-size\"=\"256,256\" \"target-cpu\"=\"{}\" \"target-features\"=\"-wavefrontsize32,+wavefrontsize64\" \"uniform-work-group-size\"=\"true\" }}",
-        target.as_str()
+        "attributes #0 = {{ \"amdgpu-flat-work-group-size\"=\"256,256\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        arch.target_features()
     );
     out.push_str("attributes #1 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n");
     out.push_str("attributes #2 = { convergent nocallback nofree nounwind willreturn }\n");
@@ -606,10 +710,14 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     let name = spec.name;
     let st = spec.mfma.lds_ty();
     let zero = spec.mfma.lds_zero();
+    let arch = spec.arch;
     let tile_shift = if tile_mn == 128 { 7u32 } else { 6u32 };
-    let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
     let chunks = tile_mn / 64;
-    let sub_tiles = tile_mn / 32;
+    let (sub_m, sub_n) = match arch {
+        MatrixArch::CdnaMfma => (tile_mn / 32, tile_mn / 32),
+        MatrixArch::Gfx11Wmma | MatrixArch::Gfx12Wmma => (tile_mn / 64, tile_mn / 32),
+    };
+    let acc_lanes = arch.acc_lanes();
     let lds_buf_elems = tile_mn * TILE_LDS_ROW;
     let _ = writeln!(
         out,
@@ -718,29 +826,74 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
         );
     }
 
-    let _ = write!(
-        out,
-        "  %wave = lshr i32 %tid, 6\n\
-         \x20 %lane = and i32 %tid, 63\n\
-         \x20 %l16 = and i32 %lane, 15\n\
-         \x20 %lg = lshr i32 %lane, 4\n\
-         \x20 %lk = shl i32 %lg, 2\n\
-         \x20 %w_and1 = and i32 %wave, 1\n\
-         \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
-         \x20 %w_shr1 = lshr i32 %wave, 1\n\
-         \x20 %wn = shl i32 %w_shr1, {wave_shift}\n"
-    );
-    for idx in 0..sub_tiles {
-        let off = idx * 16;
-        for (op, base) in [("a", "%wm"), ("b", "%wn")] {
-            let tag = format!("{op}{idx}");
+    match arch {
+        MatrixArch::CdnaMfma => {
+            let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
             let _ = write!(
                 out,
-                "  %{tag}_r0 = add i32 {base}, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
-                 %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
-                rs = TILE_LDS_ROW
+                "  %wave = lshr i32 %tid, 6\n\
+                 \x20 %lane = and i32 %tid, 63\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = shl i32 %lg, 2\n\
+                 \x20 %w_and1 = and i32 %wave, 1\n\
+                 \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
+                 \x20 %w_shr1 = lshr i32 %wave, 1\n\
+                 \x20 %wn = shl i32 %w_shr1, {wave_shift}\n"
             );
         }
+        MatrixArch::Gfx11Wmma => {
+            let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
+            let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+            let _ = write!(
+                out,
+                "  %wave = lshr i32 %tid, 5\n\
+                 \x20 %lane = and i32 %tid, 31\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = add i32 0, 0\n\
+                 \x20 %w_m = and i32 %wave, 3\n\
+                 \x20 %wm = shl i32 %w_m, {wm_shift}\n\
+                 \x20 %w_n = lshr i32 %wave, 2\n\
+                 \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+            );
+        }
+        MatrixArch::Gfx12Wmma => {
+            let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
+            let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+            let _ = write!(
+                out,
+                "  %wave = lshr i32 %tid, 5\n\
+                 \x20 %lane = and i32 %tid, 31\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = shl i32 %lg, 3\n\
+                 \x20 %w_m = and i32 %wave, 3\n\
+                 \x20 %wm = shl i32 %w_m, {wm_shift}\n\
+                 \x20 %w_n = lshr i32 %wave, 2\n\
+                 \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+            );
+        }
+    }
+    for idx in 0..sub_m {
+        let off = idx * 16;
+        let tag = format!("a{idx}");
+        let _ = write!(
+            out,
+            "  %{tag}_r0 = add i32 %wm, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
+             %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
+            rs = TILE_LDS_ROW
+        );
+    }
+    for idx in 0..sub_n {
+        let off = idx * 16;
+        let tag = format!("b{idx}");
+        let _ = write!(
+            out,
+            "  %{tag}_r0 = add i32 %wn, %l16\n  %{tag}_r = add i32 %{tag}_r0, {off}\n  \
+             %{tag}_rs = mul i32 %{tag}_r, {rs}\n  %{tag}_idx = add i32 %{tag}_rs, %lk\n",
+            rs = TILE_LDS_ROW
+        );
     }
 
     if spec.is_lt {
@@ -892,11 +1045,11 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     out.push_str("  br label %pro_end\npro_end:\n  br label %kloop\n\nkloop:\n");
     out.push_str("  %k0 = phi i32 [ 0, %pro_end ], [ %k0n, %kbody_end ]\n");
     out.push_str("  %buf = phi i32 [ 0, %pro_end ], [ %bufn, %kbody_end ]\n");
-    for mi in 0..sub_tiles {
-        for ni in 0..sub_tiles {
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
             let _ = writeln!(
                 out,
-                "  %acc{mi}{ni} = phi <4 x float> [ zeroinitializer, %pro_end ], [ %n{mi}{ni}, %kbody_end ]"
+                "  %acc{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %pro_end ], [ %n{mi}{ni}, %kbody_end ]"
             );
         }
     }
@@ -905,30 +1058,62 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     emit_stage(out, "n", "%k0n");
     let _ = writeln!(out, "  %buf_off = mul i32 %buf, {lds_buf_elems}");
 
-    let (intr, opty) = match spec.mfma {
-        MfmaKind::F16 => ("llvm.amdgcn.mfma.f32.16x16x16f16", "<4 x half>"),
-        MfmaKind::Bf16(Bf16OperandAbi::I16) => ("llvm.amdgcn.mfma.f32.16x16x16bf16.1k", "<4 x i16>"),
-        MfmaKind::Bf16(Bf16OperandAbi::Bfloat) => {
-            ("llvm.amdgcn.mfma.f32.16x16x16bf16.1k", "<4 x bfloat>")
+    let frag_lanes = match arch {
+        MatrixArch::CdnaMfma => 4u32,
+        MatrixArch::Gfx11Wmma => 16u32,
+        MatrixArch::Gfx12Wmma => 8u32,
+    };
+    let (intr, opty, has_mfma_imm) = match (arch, spec.mfma) {
+        (MatrixArch::CdnaMfma, MfmaKind::F16) => {
+            ("llvm.amdgcn.mfma.f32.16x16x16f16", "<4 x half>", true)
+        }
+        (MatrixArch::CdnaMfma, MfmaKind::Bf16(Bf16OperandAbi::I16)) => {
+            ("llvm.amdgcn.mfma.f32.16x16x16bf16.1k", "<4 x i16>", true)
+        }
+        (MatrixArch::CdnaMfma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat)) => (
+            "llvm.amdgcn.mfma.f32.16x16x16bf16.1k",
+            "<4 x bfloat>",
+            true,
+        ),
+        (MatrixArch::Gfx11Wmma, MfmaKind::F16) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.f16", "<16 x half>", false)
+        }
+        (MatrixArch::Gfx11Wmma, MfmaKind::Bf16(Bf16OperandAbi::I16)) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.bf16", "<16 x i16>", false)
+        }
+        (MatrixArch::Gfx11Wmma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat)) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.bf16", "<16 x bfloat>", false)
+        }
+        (MatrixArch::Gfx12Wmma, MfmaKind::F16) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.f16", "<8 x half>", false)
+        }
+        (MatrixArch::Gfx12Wmma, MfmaKind::Bf16(Bf16OperandAbi::I16)) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.bf16", "<8 x i16>", false)
+        }
+        (MatrixArch::Gfx12Wmma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat)) => {
+            ("llvm.amdgcn.wmma.f32.16x16x16.bf16", "<8 x bfloat>", false)
         }
     };
     let bfloat = matches!(spec.mfma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat));
-    let mut cur: Vec<String> = (0..sub_tiles)
-        .flat_map(|mi| (0..sub_tiles).map(move |ni| format!("%acc{mi}{ni}")))
+    let mut cur: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%acc{mi}{ni}")))
         .collect();
     for ks in [0u32, 16] {
-        for op in ["a", "b"] {
-            for idx in 0..sub_tiles {
+        for (op, count) in [("a", sub_m), ("b", sub_n)] {
+            for idx in 0..count {
                 let tag = format!("{op}{idx}");
                 let f = format!("{tag}k{ks}");
                 let _ = write!(
                     out,
                     "  %{f}_i0 = add i32 %{tag}_idx, %buf_off\n  %{f}_i = add i32 %{f}_i0, {ks}\n  \
                      %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i\n  \
-                     %{f}_f = load <4 x {st}>, ptr addrspace(3) %{f}_fp, align 8\n"
+                     %{f}_f = load <{frag_lanes} x {st}>, ptr addrspace(3) %{f}_fp, align 8\n"
                 );
                 if bfloat {
-                    let _ = writeln!(out, "  %{f}_fb = bitcast <4 x i16> %{f}_f to <4 x bfloat>");
+                    let _ = writeln!(
+                        out,
+                        "  %{f}_fb = bitcast <{frag_lanes} x i16> %{f}_f to <{frag_lanes} x bfloat>"
+                    );
                 }
             }
         }
@@ -939,21 +1124,31 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
                 format!("%{op}{idx}k{ks}_f")
             }
         };
-        for mi in 0..sub_tiles {
-            for ni in 0..sub_tiles {
-                let slot = (mi * sub_tiles + ni) as usize;
+        for mi in 0..sub_m {
+            for ni in 0..sub_n {
+                let slot = (mi * sub_n + ni) as usize;
                 let dst = if ks == 16 {
                     format!("%n{mi}{ni}")
                 } else {
                     format!("%m{mi}{ni}")
                 };
-                let _ = writeln!(
-                    out,
-                    "  {dst} = call <4 x float> @{intr}({opty} {}, {opty} {}, <4 x float> {}, i32 0, i32 0, i32 0)",
-                    frag("a", mi),
-                    frag("b", ni),
-                    cur[slot]
-                );
+                if has_mfma_imm {
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = call <{acc_lanes} x float> @{intr}({opty} {}, {opty} {}, <{acc_lanes} x float> {}, i32 0, i32 0, i32 0)",
+                        frag("a", mi),
+                        frag("b", ni),
+                        cur[slot]
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = call <{acc_lanes} x float> @{intr}({opty} {}, {opty} {}, <{acc_lanes} x float> {})",
+                        frag("a", mi),
+                        frag("b", ni),
+                        cur[slot]
+                    );
+                }
                 cur[slot] = dst;
             }
         }
@@ -963,19 +1158,25 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     emit_lds_store(out, "n", "%nbuf_off");
     out.push_str(barrier);
     out.push_str("  br label %kbody_end\nkbody_end:\n  br label %kloop\n\nepi:\n");
-    for mi in 0..sub_tiles {
-        for ni in 0..sub_tiles {
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
             let _ = writeln!(
                 out,
-                "  %f{mi}{ni} = phi <4 x float> [ zeroinitializer, %k_chk ], [ %acc{mi}{ni}, %kloop ]"
+                "  %f{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %k_chk ], [ %acc{mi}{ni}, %kloop ]"
             );
         }
     }
-    out.push_str(
+    let lane_row_shift = match arch {
+        MatrixArch::CdnaMfma => 2u32,
+        MatrixArch::Gfx11Wmma => 0u32,
+        MatrixArch::Gfx12Wmma => 3u32,
+    };
+    let _ = write!(
+        out,
         "  %beta_nz = fcmp une float %beta, 0.0\n\
          \x20 %row_w = add i32 %row_base, %wm\n\
          \x20 %col_w = add i32 %col_base, %wn\n\
-         \x20 %lg4 = shl i32 %lg, 2\n",
+         \x20 %lrow_off = shl i32 %lg, {lane_row_shift}\n"
     );
     if spec.is_lt {
         out.push_str(
@@ -1007,18 +1208,22 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
 
     let mut first = true;
     let mut prev_next = String::new();
-    for mi in 0..sub_tiles {
-        for ni in 0..sub_tiles {
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
             let acc = format!("{mi}{ni}");
             let tm = mi * 16;
             let tn = ni * 16;
-            for e in 0..4 {
+            for e in 0..acc_lanes {
                 let t = format!("{acc}_{e}");
                 if !first {
                     let _ = writeln!(out, "{prev_next}:");
                 }
                 first = false;
-                emit_epilogue_elem(out, &t, &acc, e, tm + e, tn, spec.is_lt);
+                let elem_row_off = match arch {
+                    MatrixArch::Gfx11Wmma => tm + 2 * e,
+                    MatrixArch::CdnaMfma | MatrixArch::Gfx12Wmma => tm + e,
+                };
+                emit_epilogue_elem(out, &t, &acc, acc_lanes, e, elem_row_off, tn, spec.is_lt);
                 prev_next = format!("nx{t}");
             }
         }
@@ -1026,10 +1231,12 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     let _ = writeln!(out, "{prev_next}:\n  ret void\n}}\n");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_epilogue_elem(
     out: &mut String,
     t: &str,
     acc: &str,
+    acc_lanes: u32,
     e: u32,
     roff: u32,
     tn: u32,
@@ -1037,11 +1244,11 @@ fn emit_epilogue_elem(
 ) {
     let _ = write!(
         out,
-        "  %r{t}a = add i32 %row_w, {roff}\n  %r{t} = add i32 %r{t}a, %lg4\n  \
+        "  %r{t}a = add i32 %row_w, {roff}\n  %r{t} = add i32 %r{t}a, %lrow_off\n  \
          %c{t}a = add i32 %col_w, {tn}\n  %c{t} = add i32 %c{t}a, %l16\n  \
          %rok{t} = icmp ult i32 %r{t}, %m\n  %cok{t} = icmp ult i32 %c{t}, %n\n  \
          %ok{t} = and i1 %rok{t}, %cok{t}\n  br i1 %ok{t}, label %st{t}, label %nx{t}\n\
-         st{t}:\n  %v{t}r = extractelement <4 x float> %f{acc}, i32 {e}\n  \
+         st{t}:\n  %v{t}r = extractelement <{acc_lanes} x float> %f{acc}, i32 {e}\n  \
          %v{t}0 = fmul float %v{t}r, %alpha\n  %r{t}64 = zext i32 %r{t} to i64\n  \
          %c{t}64 = zext i32 %c{t} to i64\n  %ci{t}a = mul i64 %c{t}64, %ldc64\n  \
          %ci{t}b = add i64 %ci{t}a, %r{t}64\n  %ci{t} = add i64 %ci{t}b, %c_off\n  \
@@ -1371,8 +1578,8 @@ mod tests {
     }
 
     #[test]
-    fn tile_module_emits_mfma_tile128_gemv_and_fp8_lt_kernels_only_on_cdna() {
-        assert!(emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx1100, None).is_none());
+    fn tile_module_emits_mfma_and_wmma_tile128_gemv_and_fp8_lt_kernels() {
+        assert!(emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx1030, None).is_none());
         let ir = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx942, Some(Bf16OperandAbi::I16))
             .expect("gfx942 module");
         assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x16f16"));
@@ -1390,6 +1597,24 @@ mod tests {
         assert!(ir.contains("define amdgpu_kernel void @amda_tile_gemm_lt_bf16_bf16("));
         assert!(ir.contains("define amdgpu_kernel void @amda_tile128_gemm_lt_bf16_bf16("));
         validate_llvm_ir(&ir).expect("tile module validates");
+
+        // RDNA3.5 Strix Halo (`gfx1151`) and RDNA4 (`gfx1201`) WMMA modules
+        for (rdna_target, frag_str) in [
+            (IsaTarget::Gfx1100, "<16 x half>"),
+            (IsaTarget::Gfx1151, "<16 x half>"),
+            (IsaTarget::Gfx1201, "<8 x half>"),
+        ] {
+            let w_ir = emit_tile_gemm_module_llvm_ir(rdna_target, Some(Bf16OperandAbi::I16))
+                .expect("rdna wmma module");
+            assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.f16"));
+            assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.bf16"));
+            assert!(w_ir.contains(frag_str));
+            assert!(w_ir.contains("+wavefrontsize32,-wavefrontsize64"));
+            validate_llvm_ir(&w_ir).expect("rdna wmma module validates");
+            let metas =
+                tile_module_kernel_metadata_list_for_target(rdna_target, Some(Bf16OperandAbi::I16));
+            assert!(metas.iter().all(|m| m.wavefront_size == 32));
+        }
 
         let ir908 = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx908, Some(Bf16OperandAbi::I16))
             .expect("gfx908 module");

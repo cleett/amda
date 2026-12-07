@@ -51,11 +51,16 @@ pub const EF_AMDGPU_MACH_MASK: u32 = 0x00ff;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX908: u32 = 0x030;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX90A: u32 = 0x03f;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX942: u32 = 0x04c;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX950: u32 = 0x04f;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX1030: u32 = 0x036;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX1100: u32 = 0x041;
-pub const EF_AMDGPU_MACH_AMDGCN_GFX1101: u32 = 0x042;
-pub const EF_AMDGPU_MACH_AMDGCN_GFX1102: u32 = 0x043;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1101: u32 = 0x046;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1102: u32 = 0x047;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX1103: u32 = 0x044;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1150: u32 = 0x043;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1151: u32 = 0x04a;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1152: u32 = 0x055;
+pub const EF_AMDGPU_MACH_AMDGCN_GFX1153: u32 = 0x058;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX1200: u32 = 0x048;
 pub const EF_AMDGPU_MACH_AMDGCN_GFX1201: u32 = 0x04e;
 
@@ -70,8 +75,10 @@ pub enum IsaTarget {
     Gfx908,
     /// CDNA2 (Instinct MI200 series)
     Gfx90a,
-    /// CDNA3 (Instinct MI300 series)
+    /// CDNA3 (Instinct MI300 / MI325 series)
     Gfx942,
+    /// CDNA4 (Instinct MI350 / MI355 series)
+    Gfx950,
     /// RDNA2 (Radeon RX 6800/6900)
     Gfx1030,
     /// RDNA3 (Radeon RX 7900 XT/XTX)
@@ -82,24 +89,50 @@ pub enum IsaTarget {
     Gfx1102,
     /// RDNA3 APU (Radeon 780M — Phoenix / Hawk Point)
     Gfx1103,
-    /// RDNA4 (Radeon RX 8000/9060 class)
+    /// RDNA3.5 APU (Radeon 880M/890M — Strix Point)
+    Gfx1150,
+    /// RDNA3.5 High-Memory APU (Radeon 8060S — 128 GB Strix Halo)
+    Gfx1151,
+    /// RDNA4 (Radeon RX 9060 XT)
     Gfx1200,
     /// RDNA4 (Radeon RX 9070 XT)
     Gfx1201,
 }
 
 impl IsaTarget {
+    /// Complete list of supported canonical [`IsaTarget`] variants.
+    pub const ALL: &'static [Self] = &[
+        Self::Gfx908,
+        Self::Gfx90a,
+        Self::Gfx942,
+        Self::Gfx950,
+        Self::Gfx1030,
+        Self::Gfx1100,
+        Self::Gfx1101,
+        Self::Gfx1102,
+        Self::Gfx1103,
+        Self::Gfx1150,
+        Self::Gfx1151,
+        Self::Gfx1200,
+        Self::Gfx1201,
+    ];
+
     /// Maps an `e_flags` machine code into an [`IsaTarget`].
     pub fn from_elf_flags(flags: u32) -> Result<Self, ElfError> {
         match flags & EF_AMDGPU_MACH_MASK {
             EF_AMDGPU_MACH_AMDGCN_GFX908 => Ok(Self::Gfx908),
             EF_AMDGPU_MACH_AMDGCN_GFX90A => Ok(Self::Gfx90a),
             EF_AMDGPU_MACH_AMDGCN_GFX942 => Ok(Self::Gfx942),
+            EF_AMDGPU_MACH_AMDGCN_GFX950 => Ok(Self::Gfx950),
             EF_AMDGPU_MACH_AMDGCN_GFX1030 => Ok(Self::Gfx1030),
             EF_AMDGPU_MACH_AMDGCN_GFX1100 => Ok(Self::Gfx1100),
             EF_AMDGPU_MACH_AMDGCN_GFX1101 => Ok(Self::Gfx1101),
             EF_AMDGPU_MACH_AMDGCN_GFX1102 => Ok(Self::Gfx1102),
             EF_AMDGPU_MACH_AMDGCN_GFX1103 => Ok(Self::Gfx1103),
+            EF_AMDGPU_MACH_AMDGCN_GFX1150 => Ok(Self::Gfx1150),
+            EF_AMDGPU_MACH_AMDGCN_GFX1151
+            | EF_AMDGPU_MACH_AMDGCN_GFX1152
+            | EF_AMDGPU_MACH_AMDGCN_GFX1153 => Ok(Self::Gfx1151),
             EF_AMDGPU_MACH_AMDGCN_GFX1200 => Ok(Self::Gfx1200),
             EF_AMDGPU_MACH_AMDGCN_GFX1201 => Ok(Self::Gfx1201),
             _ => Err(ElfError::UnsupportedIsa(flags)),
@@ -112,11 +145,14 @@ impl IsaTarget {
             Self::Gfx908 => EF_AMDGPU_MACH_AMDGCN_GFX908,
             Self::Gfx90a => EF_AMDGPU_MACH_AMDGCN_GFX90A,
             Self::Gfx942 => EF_AMDGPU_MACH_AMDGCN_GFX942,
+            Self::Gfx950 => EF_AMDGPU_MACH_AMDGCN_GFX950,
             Self::Gfx1030 => EF_AMDGPU_MACH_AMDGCN_GFX1030,
             Self::Gfx1100 => EF_AMDGPU_MACH_AMDGCN_GFX1100,
             Self::Gfx1101 => EF_AMDGPU_MACH_AMDGCN_GFX1101,
             Self::Gfx1102 => EF_AMDGPU_MACH_AMDGCN_GFX1102,
             Self::Gfx1103 => EF_AMDGPU_MACH_AMDGCN_GFX1103,
+            Self::Gfx1150 => EF_AMDGPU_MACH_AMDGCN_GFX1150,
+            Self::Gfx1151 => EF_AMDGPU_MACH_AMDGCN_GFX1151,
             Self::Gfx1200 => EF_AMDGPU_MACH_AMDGCN_GFX1200,
             Self::Gfx1201 => EF_AMDGPU_MACH_AMDGCN_GFX1201,
         }
@@ -128,11 +164,14 @@ impl IsaTarget {
             Self::Gfx908 => "gfx908",
             Self::Gfx90a => "gfx90a",
             Self::Gfx942 => "gfx942",
+            Self::Gfx950 => "gfx950",
             Self::Gfx1030 => "gfx1030",
             Self::Gfx1100 => "gfx1100",
             Self::Gfx1101 => "gfx1101",
             Self::Gfx1102 => "gfx1102",
             Self::Gfx1103 => "gfx1103",
+            Self::Gfx1150 => "gfx1150",
+            Self::Gfx1151 => "gfx1151",
             Self::Gfx1200 => "gfx1200",
             Self::Gfx1201 => "gfx1201",
         }
@@ -152,12 +191,17 @@ impl core::str::FromStr for IsaTarget {
         match s.trim().to_ascii_lowercase().as_str() {
             "gfx908" => Ok(Self::Gfx908),
             "gfx90a" => Ok(Self::Gfx90a),
-            "gfx942" => Ok(Self::Gfx942),
-            "gfx1030" => Ok(Self::Gfx1030),
+            "gfx940" | "gfx941" | "gfx942" => Ok(Self::Gfx942),
+            "gfx950" => Ok(Self::Gfx950),
+            "gfx1030" | "gfx1031" | "gfx1032" | "gfx1033" | "gfx1034" | "gfx1035" | "gfx1036" => {
+                Ok(Self::Gfx1030)
+            }
             "gfx1100" => Ok(Self::Gfx1100),
             "gfx1101" => Ok(Self::Gfx1101),
             "gfx1102" => Ok(Self::Gfx1102),
             "gfx1103" => Ok(Self::Gfx1103),
+            "gfx1150" => Ok(Self::Gfx1150),
+            "gfx1151" | "gfx1152" | "gfx1153" => Ok(Self::Gfx1151),
             "gfx1200" => Ok(Self::Gfx1200),
             "gfx1201" => Ok(Self::Gfx1201),
             _ => Err(ElfError::UnsupportedIsa(0)),
@@ -166,16 +210,17 @@ impl core::str::FromStr for IsaTarget {
 }
 
 impl IsaTarget {
-
     /// Default wavefront width: `32` on RDNA (`gfx10xx/11xx/12xx`), `64` on CDNA (`gfx9xx`).
     pub const fn native_wave_size(self) -> u32 {
         match self {
-            Self::Gfx908 | Self::Gfx90a | Self::Gfx942 => 64,
+            Self::Gfx908 | Self::Gfx90a | Self::Gfx942 | Self::Gfx950 => 64,
             Self::Gfx1030
             | Self::Gfx1100
             | Self::Gfx1101
             | Self::Gfx1102
             | Self::Gfx1103
+            | Self::Gfx1150
+            | Self::Gfx1151
             | Self::Gfx1200
             | Self::Gfx1201 => 32,
         }
@@ -183,12 +228,38 @@ impl IsaTarget {
 
     /// Returns `true` for CDNA datacenter targets (`gfx9xx`).
     pub const fn is_cdna(self) -> bool {
-        matches!(self, Self::Gfx908 | Self::Gfx90a | Self::Gfx942)
+        matches!(
+            self,
+            Self::Gfx908 | Self::Gfx90a | Self::Gfx942 | Self::Gfx950
+        )
     }
 
     /// Returns `true` for RDNA targets (`gfx10xx/11xx/12xx`).
     pub const fn is_rdna(self) -> bool {
         !self.is_cdna()
+    }
+
+    /// Returns `true` for integrated unified-memory RDNA3 / RDNA3.5 APU targets.
+    pub const fn is_apu(self) -> bool {
+        matches!(self, Self::Gfx1103 | Self::Gfx1150 | Self::Gfx1151)
+    }
+
+    /// Returns `true` for RDNA3 / RDNA3.5 (`GFX11`) targets.
+    pub const fn is_gfx11_family(self) -> bool {
+        matches!(
+            self,
+            Self::Gfx1100
+                | Self::Gfx1101
+                | Self::Gfx1102
+                | Self::Gfx1103
+                | Self::Gfx1150
+                | Self::Gfx1151
+        )
+    }
+
+    /// Returns `true` for RDNA4 (`GFX12`) targets.
+    pub const fn is_gfx12_family(self) -> bool {
+        matches!(self, Self::Gfx1200 | Self::Gfx1201)
     }
 }
 
@@ -425,17 +496,9 @@ pub fn build_hsaco_with_rodata(
 
     let text_offset = align_up(headers_end, 16);
     let text_vaddr: u64 = 0x1000;
-    // Only RDNA3/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
+    // Only RDNA3/RDNA3.5/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
     // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
-    let fallback_endpgm: [u8; 4] = if matches!(
-        isa,
-        IsaTarget::Gfx1100
-            | IsaTarget::Gfx1101
-            | IsaTarget::Gfx1102
-            | IsaTarget::Gfx1103
-            | IsaTarget::Gfx1200
-            | IsaTarget::Gfx1201
-    ) {
+    let fallback_endpgm: [u8; 4] = if isa.is_gfx11_family() || isa.is_gfx12_family() {
         0xBFB0_0000u32.to_le_bytes()
     } else {
         0xBF81_0000u32.to_le_bytes()

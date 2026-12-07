@@ -75,30 +75,32 @@ impl LoadedModule {
                 ExtractedInput::Hsaco(_) => None,
             };
             if let Some(ptx_src) = maybe_ptx {
-                let ptx_mod = parse_ptx(ptx_src)?;
-                if ptx_mod.kernels.len() > LAZY_PTX_KERNEL_THRESHOLD {
-                    let module_digest = sha256(ptx_src.as_bytes());
-                    let policy = TierPolicy::from_env();
-                    let tier = match policy {
-                        TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
-                        TierPolicy::ForceTier1 | TierPolicy::Auto => CompileTier::Tier1Optimizing,
-                    };
-                    return Ok(Self {
-                        code_object: CodeObjectId(0),
-                        tier,
-                        kernels: HashMap::new(),
-                        lazy: Some(LazyPtxModule {
-                            ptx_mod: Arc::new(ptx_mod),
-                            module_digest,
-                            backend: Arc::clone(backend),
-                            compiler: Arc::clone(compiler),
-                            device,
-                            isa,
-                            policy,
-                            compiled_kernels: Mutex::new(HashMap::new()),
-                            code_objects: Mutex::new(Vec::new()),
-                        }),
-                    });
+                if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
+                    let ptx_mod = parse_ptx(ptx_src)?;
+                    if ptx_mod.kernels.len() > LAZY_PTX_KERNEL_THRESHOLD {
+                        let module_digest = sha256(ptx_src.as_bytes());
+                        let policy = TierPolicy::from_env();
+                        let tier = match policy {
+                            TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
+                            TierPolicy::ForceTier1 | TierPolicy::Auto => CompileTier::Tier1Optimizing,
+                        };
+                        return Ok(Self {
+                            code_object: CodeObjectId(0),
+                            tier,
+                            kernels: HashMap::new(),
+                            lazy: Some(LazyPtxModule {
+                                ptx_mod: Arc::new(ptx_mod),
+                                module_digest,
+                                backend: Arc::clone(backend),
+                                compiler: Arc::clone(compiler),
+                                device,
+                                isa,
+                                policy,
+                                compiled_kernels: Mutex::new(HashMap::new()),
+                                code_objects: Mutex::new(Vec::new()),
+                            }),
+                        });
+                    }
                 }
             }
         }

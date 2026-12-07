@@ -94,17 +94,20 @@ if [[ -r /dev/kfd && -w /dev/kfd ]]; then
         [[ -z "${gfx_ver}" || "${gfx_ver}" == "0" || -z "${simd_cnt}" || "${simd_cnt}" == "0" ]] && continue
         # Map gfx_target_version to gfx string
         case "${gfx_ver}" in
-            90008)  g="gfx908"  ;;
-            90010)  g="gfx90a"  ;;
-            90402)  g="gfx942"  ;;
-            100300) g="gfx1030" ;;
-            110000) g="gfx1100" ;;
-            110001) g="gfx1101" ;;
-            110002) g="gfx1102" ;;
-            110003) g="gfx1103" ;;
-            120000) g="gfx1200" ;;
-            120100) g="gfx1201" ;;
-            *)      g="gfx${gfx_ver}" ;;
+            90008)   g="gfx908"  ;;
+            90010)   g="gfx90a"  ;;
+            904*)    g="gfx942"  ;;
+            905*)    g="gfx950"  ;;
+            1003*)   g="gfx1030" ;;
+            110000)  g="gfx1100" ;;
+            110001)  g="gfx1101" ;;
+            110002)  g="gfx1102" ;;
+            1100*)   g="gfx1103" ;;
+            110500)  g="gfx1150" ;;
+            1105*)   g="gfx1151" ;;
+            1200*)   g="gfx1200" ;;
+            1201*)   g="gfx1201" ;;
+            *)       g="gfx${gfx_ver}" ;;
         esac
         DETECTED_GFX="${g}"
         DETECTED_SIMD="${simd_cnt}"

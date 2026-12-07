@@ -3835,7 +3835,17 @@ mod tests {
             let art1 = compiler
                 .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)
                 .expect("Tier 1 GEMM compile");
-            let llvm = art1.llvm_ir.as_deref().expect("LLVM IR present");
+            assert!(!art1.hsaco.is_empty());
+
+            let ir = lower_ptx_to_ir(&ptx_mod, target).expect("GEMM IR lower");
+            let llvm_owned;
+            let llvm = match art1.llvm_ir.as_deref() {
+                Some(s) => s,
+                None => {
+                    llvm_owned = amda_compiler::emit_llvm_ir(&ir, target);
+                    &llvm_owned
+                }
+            };
             validate_llvm_ir(llvm).expect("GEMM LLVM IR must validate");
             if toolchain.has_codegen_tools() {
                 let hsaco = compile_llvm_ir_to_hsaco(llvm, target)
@@ -3843,7 +3853,6 @@ mod tests {
                 assert!(!hsaco.is_empty());
             }
 
-            let ir = lower_ptx_to_ir(&ptx_mod, target).expect("GEMM IR lower");
             let native = compile_tier0_native(&ir, target).expect("Tier 0 GEMM compile");
             assert_eq!(native.kernels.len(), 8);
             for nk in &native.kernels {
@@ -3874,7 +3883,16 @@ mod tests {
             let art = compiler
                 .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)
                 .expect("fast kernels Tier 1 compile");
-            let llvm = art.llvm_ir.as_deref().expect("LLVM IR present");
+            assert!(!art.hsaco.is_empty());
+            let ir = lower_ptx_to_ir(&ptx_mod, target).expect("fast PTX IR lower");
+            let llvm_owned;
+            let llvm = match art.llvm_ir.as_deref() {
+                Some(s) => s,
+                None => {
+                    llvm_owned = amda_compiler::emit_llvm_ir(&ir, target);
+                    &llvm_owned
+                }
+            };
             validate_llvm_ir(llvm).expect("fast kernel LLVM IR must validate");
             if toolchain.has_codegen_tools() {
                 let hsaco = compile_llvm_ir_to_hsaco(llvm, target).expect("llc fast kernels");

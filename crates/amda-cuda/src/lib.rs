@@ -309,4 +309,160 @@ mod tests {
 
         assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
     }
+
+    #[test]
+    fn m4_zero_copy_userptr_and_managed_unified_memory_end_to_end() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev: CUdevice = 0;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, dev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUresult::CUDA_SUCCESS);
+
+        let mut mod_saxpy: CUmodule = core::ptr::null_mut();
+        assert_eq!(
+            cuModuleLoadData(&mut mod_saxpy, SAXPY_PTX.as_ptr() as *const c_void),
+            CUresult::CUDA_SUCCESS
+        );
+        let saxpy_name = CString::new("saxpy").unwrap();
+        let mut fn_saxpy: CUfunction = core::ptr::null_mut();
+        assert_eq!(
+            cuModuleGetFunction(&mut fn_saxpy, mod_saxpy, saxpy_name.as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+
+        let n: u32 = 256;
+        let bytes = (n as usize) * core::mem::size_of::<f32>();
+
+        // 1. Mapped pinned host memory (`cudaHostAlloc` + `cudaHostGetDevicePointer`)
+        let mut h_x: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cudaHostAlloc(&mut h_x, bytes, 0x02), CudaErrorT::CudaSuccess);
+        let mut d_x: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cudaHostGetDevicePointer(&mut d_x, h_x, 0),
+            CudaErrorT::CudaSuccess
+        );
+        assert!(!d_x.is_null());
+
+        // 2. Registered caller heap buffer (`cudaHostRegister`)
+        let mut caller_vec = vec![0.0f32; n as usize];
+        for (i, slot) in caller_vec.iter_mut().enumerate() {
+            *slot = (i as f32) * 0.5;
+            unsafe {
+                *(h_x as *mut f32).add(i) = (i as f32) + 1.0;
+            }
+        }
+        assert_eq!(
+            cudaHostRegister(caller_vec.as_mut_ptr() as *mut c_void, bytes, 0x02),
+            CudaErrorT::CudaSuccess
+        );
+        let mut d_y_reg: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cudaHostGetDevicePointer(&mut d_y_reg, caller_vec.as_mut_ptr() as *mut c_void, 0),
+            CudaErrorT::CudaSuccess
+        );
+
+        // Launch GPU `saxpy(2.0, d_x, d_y_reg, n)` with ZERO cudaMemcpy calls!
+        let mut alpha: f32 = 2.0;
+        let mut d_x_arg = d_x as CUdeviceptr;
+        let mut d_y_arg = d_y_reg as CUdeviceptr;
+        let mut n_arg = n;
+        let mut params = [
+            (&mut alpha as *mut f32) as *mut c_void,
+            (&mut d_x_arg as *mut CUdeviceptr) as *mut c_void,
+            (&mut d_y_arg as *mut CUdeviceptr) as *mut c_void,
+            (&mut n_arg as *mut u32) as *mut c_void,
+        ];
+        assert_eq!(
+            cuLaunchKernel(
+                fn_saxpy,
+                4,
+                1,
+                1,
+                64,
+                1,
+                1,
+                0,
+                core::ptr::null_mut(),
+                params.as_mut_ptr(),
+                core::ptr::null_mut()
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+        for (i, &got) in caller_vec.iter().enumerate() {
+            let expected = 2.0 * ((i as f32) + 1.0) + (i as f32) * 0.5;
+            assert!((got - expected).abs() < 1e-5, "idx {i}: got {got}, expected {expected}");
+        }
+
+        // 3. True unified memory (`cudaMallocManaged`): direct CPU write -> GPU kernel -> direct CPU read!
+        let mut u_ptr: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cudaMallocManaged(&mut u_ptr, bytes, 1), CudaErrorT::CudaSuccess);
+        for i in 0..(n as usize) {
+            unsafe {
+                *(u_ptr as *mut f32).add(i) = 10.0;
+            }
+        }
+        let mut u_arg = u_ptr as CUdeviceptr;
+        let mut params_u = [
+            (&mut alpha as *mut f32) as *mut c_void,
+            (&mut d_x_arg as *mut CUdeviceptr) as *mut c_void,
+            (&mut u_arg as *mut CUdeviceptr) as *mut c_void,
+            (&mut n_arg as *mut u32) as *mut c_void,
+        ];
+        assert_eq!(
+            cuLaunchKernel(
+                fn_saxpy,
+                4,
+                1,
+                1,
+                64,
+                1,
+                1,
+                0,
+                core::ptr::null_mut(),
+                params_u.as_mut_ptr(),
+                core::ptr::null_mut()
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cudaDeviceSynchronize(), CudaErrorT::CudaSuccess);
+        for i in 0..(n as usize) {
+            let got = unsafe { *(u_ptr as *const f32).add(i) };
+            let expected = 10.0 + 2.0 * ((i as f32) + 1.0);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "managed idx {i}: got {got}, expected {expected}"
+            );
+        }
+
+        // 4. Driver API `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2` / `cuGetProcAddress_v2`
+        let sym = CString::new("cuMemAllocManaged").unwrap();
+        let mut pfn: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cuGetProcAddress_v2(sym.as_ptr(), &mut pfn, 12040, 0, core::ptr::null_mut()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!pfn.is_null());
+
+        let mut drv_host: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cuMemHostAlloc(&mut drv_host, 1024, 0x02), CUresult::CUDA_SUCCESS);
+        let mut drv_dptr: CUdeviceptr = 0;
+        assert_eq!(
+            cuMemHostGetDevicePointer_v2(&mut drv_dptr, drv_host, 0),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(drv_dptr != 0);
+        assert_eq!(cuMemFreeHost(drv_host), CUresult::CUDA_SUCCESS);
+
+        assert_eq!(cudaFree(u_ptr), CudaErrorT::CudaSuccess);
+        assert_eq!(
+            cudaHostUnregister(caller_vec.as_mut_ptr() as *mut c_void),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(cudaFreeHost(h_x), CudaErrorT::CudaSuccess);
+        assert_eq!(cuModuleUnload(mod_saxpy), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(dev), CUresult::CUDA_SUCCESS);
+    }
 }

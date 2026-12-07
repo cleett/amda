@@ -44,7 +44,7 @@ for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
         continue
     fi
     case "${gfx_ver}" in
-        90008|90010|90402|100300|110000|110001|110002|110003|120000|120100)
+        90008|90010|904*|905*|1003*|1100*|1105*|1200*|1201*)
             SUPPORTED_GPU_COUNT=$((SUPPORTED_GPU_COUNT + 1))
             if [[ -n "${render_minor}" && "${render_minor}" -ge 128 ]]; then
                 DISCOVERED_MINORS+=("${render_minor}")

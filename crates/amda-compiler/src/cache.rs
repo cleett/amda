@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.6.0-m3b";
+/// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
+pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.7.0-m4";
 
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
@@ -159,6 +160,15 @@ impl ArtifactCache {
         }
         buf.extend_from_slice(source);
         sha256(&buf)
+    }
+
+    /// Computes the LLVM-independent AOT bundle lookup key (`llvm = 1` for Tier 1).
+    pub fn compute_aot_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
+        crate::aot::compute_aot_key(COMPILER_CACHE_EPOCH, target, tier, source)
+    }
+
+    pub(crate) fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Speculatively probes memory and disk cache without incrementing `misses` when absent.

@@ -20,7 +20,7 @@ pub use kfd::{
     aql_ring_has_space, build_kfd_sdma_create_queue_args, compute_hsaco_load_layout,
     compute_kfd_ioc_alloc_size, compute_kfd_queue_buffer_sizes, decode_gfx_target_version,
     device_info_from_kfd, discover_kfd_topology_devices, discover_kfd_topology_nodes,
-    parse_kfd_mem_bank_properties, parse_kfd_topology_properties,
+    parse_kfd_mem_bank_properties, parse_kfd_mem_bank_sizes, parse_kfd_topology_properties,
     patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
     resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
     HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoctlCreateEventArgs,
@@ -153,6 +153,38 @@ local_mem_size 0
         assert!(apu_info.features.wave32);
         assert!(apu_info.features.wmma);
         assert!(apu_info.features.unified_memory);
+
+        // 128 GB Strix Halo (`gfx1151` = `110501`, 40 RDNA3.5 CUs = 80 SIMDs) with unified GTT capacity
+        let strix_halo_node = "\
+gpu_id 55151
+simd_count 80
+simd_per_cu 2
+max_waves_per_simd 16
+lds_size_in_kb 64
+gfx_target_version 110501
+local_mem_size 536870912
+marketing_name AMD Radeon 8060S Graphics
+";
+        let mut strix_props = parse_kfd_topology_properties(strix_halo_node)
+            .expect("Strix Halo gfx1151 node must parse");
+        let (sys_fb, sys_unified) =
+            parse_kfd_mem_bank_sizes("heap_type 0\nsize_in_bytes 137438953472\n");
+        assert_eq!(sys_fb, 0);
+        assert_eq!(sys_unified, 128 * 1024 * 1024 * 1024);
+        strix_props.unified_mem_bytes = sys_unified;
+        let strix_info = device_info_from_kfd(0, &strix_props).expect("Strix Halo device info");
+        assert_eq!(strix_info.isa, IsaTarget::Gfx1151);
+        assert_eq!(strix_info.features.compute_units, 40);
+        assert!(strix_info.features.wave32);
+        assert!(strix_info.features.wmma);
+        assert!(strix_info.features.unified_memory);
+        assert_eq!(strix_info.vram_bytes, 128 * 1024 * 1024 * 1024);
+
+        // Strix Point (`gfx1150` = `110500`) and CDNA4 MI350X (`gfx950` = `90500`)
+        assert_eq!(decode_gfx_target_version(110500).unwrap(), IsaTarget::Gfx1150);
+        assert_eq!(decode_gfx_target_version(110502).unwrap(), IsaTarget::Gfx1151);
+        assert_eq!(decode_gfx_target_version(90500).unwrap(), IsaTarget::Gfx950);
+        assert!(decode_gfx_target_version(100306).is_err());
     }
 
     #[test]
@@ -1100,5 +1132,106 @@ local_mem_size 0
             core::mem::size_of::<kfd::KfdIoctlSetScratchBackingVaArgs>(),
             16
         );
+    }
+
+    #[test]
+    fn mock_userptr_zero_copy_kernel_access_and_alias_elision() {
+        let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+        assert_eq!(backend.devices()[0].vram_bytes, 128 * 1024 * 1024 * 1024);
+        assert!(backend.devices()[0].features.unified_memory);
+
+        let mut host_buf = [10u32, 20, 30, 40];
+        let byte_len = core::mem::size_of_val(&host_buf);
+        let gpu_va = backend
+            .register_userptr(0, host_buf.as_mut_ptr() as *mut u8, byte_len)
+            .expect("register_userptr");
+        assert_eq!(gpu_va, host_buf.as_ptr() as u64);
+        assert_eq!(
+            backend.vram_host_ptr(0, gpu_va, byte_len),
+            Some(host_buf.as_mut_ptr() as *mut u8)
+        );
+
+        // Aliased HtoD / DtoH on the exact backing host slice must elide staging copies (0 bytes).
+        let host_bytes =
+            unsafe { core::slice::from_raw_parts(host_buf.as_ptr() as *const u8, byte_len) };
+        backend.copy_htod(0, gpu_va, host_bytes).expect("aliased htod");
+        let host_bytes_mut =
+            unsafe { core::slice::from_raw_parts_mut(host_buf.as_mut_ptr() as *mut u8, byte_len) };
+        backend
+            .copy_dtoh(0, host_bytes_mut, gpu_va)
+            .expect("aliased dtoh");
+        let st_before = backend.stats();
+        assert_eq!(st_before.bytes_copied_htod, 0);
+        assert_eq!(st_before.bytes_copied_dtoh, 0);
+
+        // Dispatch a PTX kernel that mutates `gpu_va` in place without any HtoD/DtoH copy!
+        let ptx = r#"
+            .version 8.0
+            .target sm_80
+            .address_size 64
+            .visible .entry inplace_scale(.param .u64 ptr) {
+                .reg .b32 %r<4>;
+                .reg .b64 %rd<4>;
+                ld.param.u64 %rd0, [ptr];
+                cvta.to.global.u64 %rd1, %rd0;
+                mov.u32 %r0, %tid.x;
+                mul.wide.u32 %rd2, %r0, 4;
+                add.u64 %rd3, %rd1, %rd2;
+                ld.global.u32 %r1, [%rd3];
+                mul.lo.u32 %r2, %r1, 3;
+                st.global.u32 [%rd3], %r2;
+                ret;
+            }
+        "#;
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler.compile_ptx(ptx, IsaTarget::Gfx1151).unwrap();
+        let obj = backend.load_code_object(0, &art.hsaco).unwrap();
+        let (khandle, _) = backend.get_kernel(obj, "inplace_scale").unwrap();
+
+        let mut kernarg = gpu_va.to_le_bytes();
+        let kernarg_va = backend
+            .register_userptr(0, kernarg.as_mut_ptr(), kernarg.len())
+            .expect("register kernarg userptr");
+
+        let queue = backend.create_queue(0, 16).unwrap();
+        let sig = backend.create_signal(1).unwrap();
+        let pkt = KernelDispatchPacket {
+            header: encode_aql_header(
+                AqlPacketType::KernelDispatch,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            setup: 1,
+            workgroup_size_x: 4,
+            workgroup_size_y: 1,
+            workgroup_size_z: 1,
+            reserved0: 0,
+            grid_size_x: 4,
+            grid_size_y: 1,
+            grid_size_z: 1,
+            private_segment_size: 0,
+            group_segment_size: 0,
+            kernel_object: khandle.0,
+            kernarg_address: kernarg_va,
+            reserved2: 0,
+            completion_signal: sig.0,
+        };
+        backend.submit_aql_packet(queue, &pkt.to_bytes()).unwrap();
+        backend.signal_wait(sig, 0).unwrap();
+
+        assert_eq!(host_buf, [30, 60, 90, 120]);
+        let st_after = backend.stats();
+        assert_eq!(st_after.bytes_copied_htod, 0);
+        assert_eq!(st_after.bytes_copied_dtoh, 0);
+
+        backend.unregister_userptr(0, kernarg_va).unwrap();
+        backend.unregister_userptr(0, gpu_va).unwrap();
+        assert!(backend.vram_host_ptr(0, gpu_va, byte_len).is_none());
+        let mut probe = [0u8; 4];
+        assert!(matches!(
+            backend.copy_dtoh(0, &mut probe, gpu_va),
+            Err(HalError::MemoryAccessFault { .. })
+        ));
     }
 }

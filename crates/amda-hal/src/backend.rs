@@ -31,6 +31,35 @@ pub trait DeviceBackend: Send + Sync {
     /// Frees a previously allocated VRAM buffer.
     fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError>;
 
+    /// Maps an existing host virtual range `[host_ptr .. host_ptr + size)` directly into GPU
+    /// virtual memory (`KFD_IOC_ALLOC_MEM_FLAGS_USERPTR` on `/dev/kfd`), returning the GPU virtual
+    /// address corresponding to `host_ptr`.
+    fn register_userptr(
+        &self,
+        _device: usize,
+        _host_ptr: *mut u8,
+        _size: usize,
+    ) -> Result<u64, HalError> {
+        Err(HalError::UnsupportedOnOs(
+            "USERPTR zero-copy mapping is not supported by this backend",
+        ))
+    }
+
+    /// Unmaps and releases a `USERPTR` GPU virtual mapping previously created by
+    /// [`DeviceBackend::register_userptr`].
+    fn unregister_userptr(&self, _device: usize, _gpu_ptr: u64) -> Result<(), HalError> {
+        Err(HalError::UnsupportedOnOs(
+            "USERPTR zero-copy unmapping is not supported by this backend",
+        ))
+    }
+
+    /// Returns a direct host-accessible pointer for `[gpu_ptr .. gpu_ptr + size)` when the GPU
+    /// allocation is backed by a coherent host mapping (e.g. KFD unified SVM `host_addr == gpu_va`
+    /// or `USERPTR` zero-copy region), or `None` when explicit `copy_htod`/`copy_dtoh` is required.
+    fn vram_host_ptr(&self, _device: usize, _gpu_ptr: u64, _size: usize) -> Option<*mut u8> {
+        None
+    }
+
     /// Copies bytes from host memory into device VRAM.
     fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError>;
 

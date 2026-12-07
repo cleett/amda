@@ -44,10 +44,9 @@ Examples:
 ## Priority GPUs
 
 We're especially interested in reports from:
-- **RDNA3**: `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` (RX 7000 series, 780M APU)
-- **RDNA4**: `gfx1200`, `gfx1201` (RX 9000 series)
-- **CDNA2**: `gfx90a` (MI210, MI250)
-- **CDNA3**: `gfx942` (MI300X, MI325X)
-- **Consumer cards with `/dev/kfd`**: RX 7600, RX 7800 XT, RX 9060 XT, RX 9070 XT
+- **RDNA3 & RDNA3.5**: `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151` (RX 7000 series, Radeon 780M/890M, **128 GB Strix Halo** Radeon 8060S)
+- **RDNA4**: `gfx1200`, `gfx1201` (RX 9060 XT, RX 9070 XT)
+- **CDNA1–4**: `gfx908`, `gfx90a`, `gfx942`, `gfx950` (Instinct MI100, MI210/MI250X, MI300X/MI325X, MI350X)
+- **Consumer & Unified-Memory Systems with `/dev/kfd`**: RX 7600, RX 7800 XT, RX 9060 XT, RX 9070 XT, Ryzen AI Max+ 395 (Strix Halo)
 
 See [HARDWARE_TESTING.md](../HARDWARE_TESTING.md) for hardware recommendations.

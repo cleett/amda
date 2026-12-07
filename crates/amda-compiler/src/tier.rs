@@ -194,10 +194,7 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
         return true;
     }
 
-    let is_gfx11 = matches!(
-        target,
-        IsaTarget::Gfx1100 | IsaTarget::Gfx1101 | IsaTarget::Gfx1102 | IsaTarget::Gfx1103
-    );
+    let is_gfx11 = target.is_gfx11_family();
 
     for inst in &kernel.insts {
         if inst_has_tier1_special(&inst.op) {

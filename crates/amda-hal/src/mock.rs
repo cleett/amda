@@ -39,6 +39,8 @@ pub struct MockStats {
 struct VirtualMmu {
     next_va: u64,
     regions: BTreeMap<u64, Vec<u8>>,
+    /// Zero-copy `USERPTR` mappings: `gpu_va -> (host_addr, len)`.
+    userptr_regions: BTreeMap<u64, (usize, usize)>,
 }
 
 impl VirtualMmu {
@@ -46,20 +48,44 @@ impl VirtualMmu {
         Self {
             next_va: VIRTUAL_VRAM_BASE,
             regions: BTreeMap::new(),
+            userptr_regions: BTreeMap::new(),
         }
+    }
+
+    fn overlaps_existing(&self, start: u64, len: usize) -> bool {
+        let Some(end) = start.checked_add(len as u64) else {
+            return true;
+        };
+        if let Some((&b, v)) = self.regions.range(..end).next_back() {
+            if b.saturating_add(v.len() as u64) > start {
+                return true;
+            }
+        }
+        if let Some((&b, &(_, ulen))) = self.userptr_regions.range(..end).next_back() {
+            if b.saturating_add(ulen as u64) > start {
+                return true;
+            }
+        }
+        false
     }
 
     fn alloc(&mut self, size: usize, align: usize) -> Result<u64, HalError> {
         let actual_size = size.max(1);
         let align = align.max(256).next_power_of_two() as u64;
-        let va = (self.next_va + align - 1) & !(align - 1);
-        let next = va
-            .checked_add(actual_size as u64)
-            .and_then(|v| v.checked_add(VIRTUAL_GUARD_GAP))
-            .ok_or_else(|| HalError::OutOfMemory("virtual address space exhausted".to_owned()))?;
-        self.regions.insert(va, vec![0u8; actual_size]);
-        self.next_va = next;
-        Ok(va)
+        loop {
+            let va = (self.next_va + align - 1) & !(align - 1);
+            let next = va
+                .checked_add(actual_size as u64)
+                .and_then(|v| v.checked_add(VIRTUAL_GUARD_GAP))
+                .ok_or_else(|| {
+                    HalError::OutOfMemory("virtual address space exhausted".to_owned())
+                })?;
+            self.next_va = next;
+            if !self.overlaps_existing(va, actual_size) {
+                self.regions.insert(va, vec![0u8; actual_size]);
+                return Ok(va);
+            }
+        }
     }
 
     fn free(&mut self, ptr: u64) -> Result<(), HalError> {
@@ -69,17 +95,97 @@ impl VirtualMmu {
         Ok(())
     }
 
+    fn register_userptr(&mut self, host_ptr: *mut u8, size: usize) -> Result<u64, HalError> {
+        if host_ptr.is_null() || size == 0 {
+            return Err(HalError::InvalidHandle("USERPTR host buffer"));
+        }
+        let host_addr = host_ptr as usize;
+        if host_addr.checked_add(size).is_none() {
+            return Err(HalError::InvalidHandle("USERPTR size overflow"));
+        }
+        let direct_va = host_addr as u64;
+        let gpu_va = if !self.overlaps_existing(direct_va, size) {
+            direct_va
+        } else {
+            loop {
+                let align = 4096u64;
+                let va = (self.next_va + align - 1) & !(align - 1);
+                let next = va
+                    .checked_add(size as u64)
+                    .and_then(|v| v.checked_add(VIRTUAL_GUARD_GAP))
+                    .ok_or_else(|| {
+                        HalError::OutOfMemory("virtual address space exhausted".to_owned())
+                    })?;
+                self.next_va = next;
+                if !self.overlaps_existing(va, size) {
+                    break va;
+                }
+            }
+        };
+        self.userptr_regions.insert(gpu_va, (host_addr, size));
+        Ok(gpu_va)
+    }
+
+    fn unregister_userptr(&mut self, gpu_ptr: u64) -> Result<(), HalError> {
+        if self.userptr_regions.remove(&gpu_ptr).is_none() {
+            return Err(HalError::InvalidHandle("USERPTR mapping"));
+        }
+        Ok(())
+    }
+
+    fn vram_host_ptr(&self, addr: u64, len: usize) -> Option<*mut u8> {
+        let (&base, &(host_addr, ulen)) = self.userptr_regions.range(..=addr).next_back()?;
+        let off = usize::try_from(addr - base).ok()?;
+        if off.checked_add(len.max(1))? > ulen {
+            return None;
+        }
+        Some((host_addr + off) as *mut u8)
+    }
+
     fn lookup_slice(&self, addr: u64, len: usize) -> Result<&[u8], HalError> {
-        let (&base, buf) = self
-            .regions
-            .range(..=addr)
-            .next_back()
-            .ok_or_else(|| HalError::MemoryAccessFault {
+        let vram_cand = self.regions.range(..=addr).next_back();
+        let uptr_cand = self.userptr_regions.range(..=addr).next_back();
+
+        let use_userptr = match (vram_cand, uptr_cand) {
+            (Some((&vb, _)), Some((&ub, _))) => ub > vb,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => {
+                return Err(HalError::MemoryAccessFault {
+                    addr,
+                    size: len,
+                    reason: "unmapped virtual GPU address".to_owned(),
+                });
+            }
+        };
+
+        if use_userptr {
+            let (&base, &(host_addr, region_len)) = uptr_cand.expect("checked Some");
+            let offset = (addr - base) as usize;
+            let end = offset.checked_add(len).ok_or_else(|| HalError::MemoryAccessFault {
                 addr,
                 size: len,
-                reason: "unmapped virtual GPU address".to_owned(),
+                reason: "address offset overflow".to_owned(),
             })?;
+            if end > region_len {
+                return Err(HalError::MemoryAccessFault {
+                    addr,
+                    size: len,
+                    reason: format!(
+                        "read exceeds USERPTR mapping [0x{base:016x}..0x{:016x})",
+                        base + region_len as u64
+                    ),
+                });
+            }
+            // SAFETY: Caller registered `[host_addr .. host_addr + region_len)` via `register_userptr`
+            // and has not yet unregistered it.
+            let slice = unsafe {
+                std::slice::from_raw_parts((host_addr + offset) as *const u8, len)
+            };
+            return Ok(slice);
+        }
 
+        let (&base, buf) = vram_cand.expect("checked Some");
         let offset = (addr - base) as usize;
         let end = offset.checked_add(len).ok_or_else(|| HalError::MemoryAccessFault {
             addr,
@@ -100,16 +206,57 @@ impl VirtualMmu {
     }
 
     fn lookup_slice_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], HalError> {
+        let vram_base = self.regions.range(..=addr).next_back().map(|(&b, _)| b);
+        let uptr_cand = self
+            .userptr_regions
+            .range(..=addr)
+            .next_back()
+            .map(|(&b, &v)| (b, v));
+
+        let use_userptr = match (vram_base, uptr_cand) {
+            (Some(vb), Some((ub, _))) => ub > vb,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => {
+                return Err(HalError::MemoryAccessFault {
+                    addr,
+                    size: len,
+                    reason: "unmapped virtual GPU address".to_owned(),
+                });
+            }
+        };
+
+        if use_userptr {
+            let (base, (host_addr, region_len)) = uptr_cand.expect("checked Some");
+            let offset = (addr - base) as usize;
+            let end = offset.checked_add(len).ok_or_else(|| HalError::MemoryAccessFault {
+                addr,
+                size: len,
+                reason: "address offset overflow".to_owned(),
+            })?;
+            if end > region_len {
+                return Err(HalError::MemoryAccessFault {
+                    addr,
+                    size: len,
+                    reason: format!(
+                        "write exceeds USERPTR mapping [0x{base:016x}..0x{:016x})",
+                        base + region_len as u64
+                    ),
+                });
+            }
+            // SAFETY: Caller registered `[host_addr .. host_addr + region_len)` via `register_userptr`
+            // and `VirtualMmu` is held under exclusive write lock.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut((host_addr + offset) as *mut u8, len)
+            };
+            return Ok(slice);
+        }
+
         let (&base, buf) = self
             .regions
             .range_mut(..=addr)
             .next_back()
-            .ok_or_else(|| HalError::MemoryAccessFault {
-                addr,
-                size: len,
-                reason: "unmapped virtual GPU address".to_owned(),
-            })?;
-
+            .expect("checked Some");
         let offset = (addr - base) as usize;
         let end = offset.checked_add(len).ok_or_else(|| HalError::MemoryAccessFault {
             addr,
@@ -130,16 +277,48 @@ impl VirtualMmu {
         Ok(&mut buf[offset..end])
     }
 
-    fn copy_htod(&mut self, dst: u64, src: &[u8]) -> Result<(), HalError> {
+    fn copy_htod(&mut self, dst: u64, src: &[u8]) -> Result<usize, HalError> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        if let Some(hptr) = self.vram_host_ptr(dst, src.len()) {
+            if core::ptr::eq(hptr as *const u8, src.as_ptr()) {
+                return Ok(0);
+            }
+            let dst_addr = hptr as usize;
+            let src_addr = src.as_ptr() as usize;
+            if dst_addr.abs_diff(src_addr) < src.len() {
+                unsafe {
+                    core::ptr::copy(src.as_ptr(), hptr, src.len());
+                }
+                return Ok(src.len());
+            }
+        }
         let slice = self.lookup_slice_mut(dst, src.len())?;
         slice.copy_from_slice(src);
-        Ok(())
+        Ok(src.len())
     }
 
-    fn copy_dtoh(&self, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+    fn copy_dtoh(&self, dst: &mut [u8], src: u64) -> Result<usize, HalError> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if let Some(hptr) = self.vram_host_ptr(src, dst.len()) {
+            if core::ptr::eq(hptr as *const u8, dst.as_ptr()) {
+                return Ok(0);
+            }
+            let src_addr = hptr as usize;
+            let dst_addr = dst.as_mut_ptr() as usize;
+            if src_addr.abs_diff(dst_addr) < dst.len() {
+                unsafe {
+                    core::ptr::copy(hptr as *const u8, dst.as_mut_ptr(), dst.len());
+                }
+                return Ok(dst.len());
+            }
+        }
         let slice = self.lookup_slice(src, dst.len())?;
         dst.copy_from_slice(slice);
-        Ok(())
+        Ok(dst.len())
     }
 
     fn copy_dtod(&mut self, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
@@ -197,11 +376,24 @@ impl MockBackend {
     /// Instantiates a Virtual AMD GPU modeling a specific AMDGPU ISA generation.
     pub fn with_isa(isa: IsaTarget) -> Self {
         let (name, cus, vram_gb, unified) = match isa {
+            IsaTarget::Gfx950 => ("AMD Instinct MI350X (Virtual AMDA GPU)", 288, 288, false),
             IsaTarget::Gfx942 => ("AMD Instinct MI300X (Virtual AMDA GPU)", 304, 192, false),
             IsaTarget::Gfx90a => ("AMD Instinct MI250X (Virtual AMDA GPU)", 110, 64, false),
             IsaTarget::Gfx908 => ("AMD Instinct MI100 (Virtual AMDA GPU)", 120, 32, false),
             IsaTarget::Gfx1201 => ("AMD Radeon RX 9070 XT (Virtual AMDA GPU)", 64, 16, false),
-            IsaTarget::Gfx1200 => ("AMD Radeon RDNA4 (Virtual AMDA GPU)", 56, 16, false),
+            IsaTarget::Gfx1200 => ("AMD Radeon RX 9060 XT (Virtual AMDA GPU)", 32, 16, false),
+            IsaTarget::Gfx1151 => (
+                "AMD Radeon 8060S Strix Halo APU (Virtual AMDA GPU)",
+                40,
+                128,
+                true,
+            ),
+            IsaTarget::Gfx1150 => (
+                "AMD Radeon 890M Strix Point APU (Virtual AMDA GPU)",
+                16,
+                32,
+                true,
+            ),
             IsaTarget::Gfx1100 => ("AMD Radeon RX 7900 XTX (Virtual AMDA GPU)", 96, 24, false),
             IsaTarget::Gfx1101 => ("AMD Radeon RX 7800 XT (Virtual AMDA GPU)", 60, 16, false),
             IsaTarget::Gfx1102 => ("AMD Radeon RX 7600 (Virtual AMDA GPU)", 32, 8, false),
@@ -1681,26 +1873,57 @@ impl DeviceBackend for MockBackend {
         self.mmu.write().expect("mmu write lock").free(ptr)
     }
 
-    fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+    fn register_userptr(
+        &self,
+        device: usize,
+        host_ptr: *mut u8,
+        size: usize,
+    ) -> Result<u64, HalError> {
         self.check_device(device)?;
         self.mmu
             .write()
             .expect("mmu write lock")
+            .register_userptr(host_ptr, size)
+    }
+
+    fn unregister_userptr(&self, device: usize, gpu_ptr: u64) -> Result<(), HalError> {
+        self.check_device(device)?;
+        self.mmu
+            .write()
+            .expect("mmu write lock")
+            .unregister_userptr(gpu_ptr)
+    }
+
+    fn vram_host_ptr(&self, device: usize, gpu_ptr: u64, size: usize) -> Option<*mut u8> {
+        self.check_device(device).ok()?;
+        self.mmu
+            .read()
+            .expect("mmu read lock")
+            .vram_host_ptr(gpu_ptr, size)
+    }
+
+    fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+        self.check_device(device)?;
+        let copied = self
+            .mmu
+            .write()
+            .expect("mmu write lock")
             .copy_htod(dst, src)?;
         if let Ok(mut st) = self.stats.lock() {
-            st.bytes_copied_htod += src.len() as u64;
+            st.bytes_copied_htod += copied as u64;
         }
         Ok(())
     }
 
     fn copy_dtoh(&self, device: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
         self.check_device(device)?;
-        self.mmu
+        let copied = self
+            .mmu
             .read()
             .expect("mmu read lock")
             .copy_dtoh(dst, src)?;
         if let Ok(mut st) = self.stats.lock() {
-            st.bytes_copied_dtoh += dst.len() as u64;
+            st.bytes_copied_dtoh += copied as u64;
         }
         Ok(())
     }

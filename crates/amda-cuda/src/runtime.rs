@@ -9,7 +9,7 @@ use crate::driver::{
     cuDeviceGetAttribute, cuDeviceGetCount, cuDriverGetVersion, cuEventCreate, cuEventDestroy_v2,
     cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize, cuGraphCreate,
     cuGraphDestroy, cuGraphExecDestroy, cuGraphExecUpdate_v2, cuGraphInstantiateWithFlags,
-    cuGraphLaunch, cuInit, cuLaunchKernel, cuMemAllocAsync,
+    cuGraphLaunch, cuInit, cuLaunchKernel, cuMemAllocAsync, cuMemAllocManaged,
     cuMemAlloc_v2, cuMemFreeAsync, cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2,
     cuMemcpyDtoD_v2, cuMemcpyDtoHAsync_v2, cuMemcpyDtoH_v2, cuMemcpyHtoDAsync_v2, cuMemcpyHtoD_v2,
     cuMemcpyHtoHAsync_internal, cuMemsetD8Async, cuModuleGetFunction, cuModuleUnload,
@@ -44,20 +44,39 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 const PINNED_HOST_ALIGN: usize = 4096;
 const CUDA_RUNTIME_VERSION: c_int = 12040;
 
-static PINNED_HOST_ALLOCS: OnceLock<Mutex<HashMap<usize, (usize, usize)>>> = OnceLock::new();
-static REGISTERED_HOST_RANGES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
-static MANAGED_DEVICE_RANGES: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+pub(crate) struct PinnedHostEntry {
+    pub req_size: usize,
+    pub alloc_size: usize,
+    pub mappings: Vec<(Weak<Context>, u64)>,
+}
+
+pub(crate) struct RegisteredHostEntry {
+    pub size: usize,
+    pub mappings: Vec<(Weak<Context>, u64)>,
+}
+
+pub(crate) struct ManagedAllocEntry {
+    pub req_size: usize,
+    pub host_alloc_size: usize,
+    pub device_index: usize,
+    pub ctx_weak: Weak<Context>,
+}
+
+static PINNED_HOST_ALLOCS: OnceLock<Mutex<HashMap<usize, PinnedHostEntry>>> = OnceLock::new();
+static REGISTERED_HOST_RANGES: OnceLock<Mutex<HashMap<usize, RegisteredHostEntry>>> =
+    OnceLock::new();
+static MANAGED_DEVICE_RANGES: OnceLock<Mutex<HashMap<u64, ManagedAllocEntry>>> = OnceLock::new();
 static DEVICE_FLAGS: OnceLock<Mutex<HashMap<usize, c_uint>>> = OnceLock::new();
 
-fn pinned_host_allocs() -> &'static Mutex<HashMap<usize, (usize, usize)>> {
+fn pinned_host_allocs() -> &'static Mutex<HashMap<usize, PinnedHostEntry>> {
     PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registered_host_ranges() -> &'static Mutex<HashMap<usize, usize>> {
+fn registered_host_ranges() -> &'static Mutex<HashMap<usize, RegisteredHostEntry>> {
     REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn managed_device_ranges() -> &'static Mutex<HashMap<u64, usize>> {
+fn managed_device_ranges() -> &'static Mutex<HashMap<u64, ManagedAllocEntry>> {
     MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -71,8 +90,8 @@ pub(crate) fn is_pinned_host_ptr(addr: usize) -> bool {
     }
     if let Some(lock) = PINNED_HOST_ALLOCS.get() {
         if let Ok(map) = lock.lock() {
-            for (&base, &(size, _)) in &*map {
-                if addr >= base && addr < base.saturating_add(size) {
+            for (&base, entry) in &*map {
+                if addr >= base && addr < base.saturating_add(entry.req_size) {
                     return true;
                 }
             }
@@ -80,8 +99,8 @@ pub(crate) fn is_pinned_host_ptr(addr: usize) -> bool {
     }
     if let Some(lock) = REGISTERED_HOST_RANGES.get() {
         if let Ok(map) = lock.lock() {
-            for (&base, &size) in &*map {
-                if addr >= base && addr < base.saturating_add(size) {
+            for (&base, entry) in &*map {
+                if addr >= base && addr < base.saturating_add(entry.size) {
                     return true;
                 }
             }
@@ -90,22 +109,384 @@ pub(crate) fn is_pinned_host_ptr(addr: usize) -> bool {
     false
 }
 
+/// Resolves an aliased `USERPTR` device pointer (`gpu_va != host_addr`) back to `(host_ptr, gpu_ptr)`.
+fn resolve_pinned_host_attributes(
+    ctx: Option<&Arc<Context>>,
+    addr: usize,
+) -> Option<(*mut c_void, *mut c_void)> {
+    if addr == 0 {
+        return None;
+    }
+    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
+        if let Ok(mut map) = lock.lock() {
+            for (&base, entry) in map.iter_mut() {
+                if addr >= base && addr < base.saturating_add(entry.req_size) {
+                    let off = addr - base;
+                    let gpu_base = find_or_map_userptr(ctx, base, entry.alloc_size, &mut entry.mappings)
+                        .unwrap_or(base as u64);
+                    return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
+                }
+                for (w, gpu_base) in &entry.mappings {
+                    if w.strong_count() > 0 {
+                        let u = addr as u64;
+                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.req_size as u64) {
+                            let off = (u - *gpu_base) as usize;
+                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
+        if let Ok(mut map) = lock.lock() {
+            for (&base, entry) in map.iter_mut() {
+                if addr >= base && addr < base.saturating_add(entry.size) {
+                    let off = addr - base;
+                    let gpu_base = find_or_map_userptr(ctx, base, entry.size, &mut entry.mappings)
+                        .unwrap_or(base as u64);
+                    return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
+                }
+                for (w, gpu_base) in &entry.mappings {
+                    if w.strong_count() > 0 {
+                        let u = addr as u64;
+                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.size as u64) {
+                            let off = (u - *gpu_base) as usize;
+                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_or_map_userptr(
+    ctx: Option<&Arc<Context>>,
+    host_base: usize,
+    map_size: usize,
+    mappings: &mut Vec<(Weak<Context>, u64)>,
+) -> Option<u64> {
+    mappings.retain(|(w, _)| w.strong_count() > 0);
+    if let Some(c) = ctx {
+        for (w, gpu_va) in mappings.iter() {
+            if let Some(up) = w.upgrade() {
+                if Arc::ptr_eq(&up, c) {
+                    return Some(*gpu_va);
+                }
+            }
+        }
+        if let Ok(gpu_va) = c.register_userptr(host_base as *mut u8, map_size) {
+            mappings.push((Arc::downgrade(c), gpu_va));
+            return Some(gpu_va);
+        }
+    } else if let Some((_, gpu_va)) = mappings.first() {
+        return Some(*gpu_va);
+    }
+    None
+}
+
+pub(crate) fn lookup_managed_device_ptr(ptr: u64) -> Option<usize> {
+    if ptr == 0 {
+        return None;
+    }
+    let lock = MANAGED_DEVICE_RANGES.get()?;
+    let map = lock.lock().ok()?;
+    for (&base, entry) in &*map {
+        if ptr >= base && ptr < base.saturating_add(entry.req_size as u64) {
+            return Some(entry.device_index);
+        }
+    }
+    None
+}
+
 fn is_managed_device_ptr(ptr: u64) -> bool {
+    lookup_managed_device_ptr(ptr).is_some()
+}
+
+pub(crate) fn is_userptr_device_only_alias(ptr: u64) -> bool {
     if ptr == 0 {
         return false;
     }
-    let Some(lock) = MANAGED_DEVICE_RANGES.get() else {
-        return false;
-    };
-    let Ok(map) = lock.lock() else {
-        return false;
-    };
-    for (&base, &size) in &*map {
-        if ptr >= base && ptr < base.saturating_add(size as u64) {
-            return true;
+    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
+        if let Ok(map) = lock.lock() {
+            for (&base, entry) in &*map {
+                for (w, gpu_base) in &entry.mappings {
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && ptr >= *gpu_base
+                        && ptr < gpu_base.saturating_add(entry.req_size as u64)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
+        if let Ok(map) = lock.lock() {
+            for (&base, entry) in &*map {
+                for (w, gpu_base) in &entry.mappings {
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && ptr >= *gpu_base
+                        && ptr < gpu_base.saturating_add(entry.size as u64)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
+}
+
+pub(crate) fn host_alloc_zero_copy(
+    ctx: Option<&Arc<Context>>,
+    size: usize,
+    flags: c_uint,
+) -> Result<*mut c_void, CUresult> {
+    if (flags & !0x07) != 0 {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let req_bytes = size.max(1);
+    let alloc_size = req_bytes
+        .checked_add(PINNED_HOST_ALIGN - 1)
+        .map(|n| n & !(PINNED_HOST_ALIGN - 1))
+        .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+    let layout = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN)
+        .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+    }
+    let mut mappings = Vec::new();
+    if let Some(c) = ctx {
+        if let Ok(gpu_va) = c.register_userptr(ptr, alloc_size) {
+            mappings.push((Arc::downgrade(c), gpu_va));
+        }
+    }
+    pinned_host_allocs()
+        .lock()
+        .expect("pinned host alloc lock")
+        .insert(
+            ptr as usize,
+            PinnedHostEntry {
+                req_size: req_bytes,
+                alloc_size,
+                mappings,
+            },
+        );
+    Ok(ptr as *mut c_void)
+}
+
+pub(crate) fn host_free_zero_copy(ptr: *mut c_void) -> Result<(), CUresult> {
+    let addr = ptr as usize;
+    let entry = pinned_host_allocs()
+        .lock()
+        .expect("pinned host alloc lock")
+        .remove(&addr)
+        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+    for (w, gpu_va) in entry.mappings {
+        if let Some(c) = w.upgrade() {
+            let _ = c.unregister_userptr(gpu_va);
+        }
+    }
+    let layout = Layout::from_size_align(entry.alloc_size, PINNED_HOST_ALIGN)
+        .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+    unsafe {
+        dealloc(ptr as *mut u8, layout);
+    }
+    Ok(())
+}
+
+pub(crate) fn host_register_zero_copy(
+    ctx: &Arc<Context>,
+    ptr: *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> Result<(), CUresult> {
+    if ptr.is_null() || size == 0 || (flags & !0x0F) != 0 {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let addr = ptr as usize;
+    if addr.checked_add(size).is_none() {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let gpu_va = ctx
+        .register_userptr(ptr as *mut u8, size)
+        .map_err(map_runtime_err)?;
+    let prev = registered_host_ranges()
+        .lock()
+        .expect("registered host ranges lock")
+        .insert(
+            addr,
+            RegisteredHostEntry {
+                size,
+                mappings: vec![(Arc::downgrade(ctx), gpu_va)],
+            },
+        );
+    if let Some(old) = prev {
+        for (w, old_va) in old.mappings {
+            if let Some(c) = w.upgrade() {
+                let _ = c.unregister_userptr(old_va);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn host_unregister_zero_copy(ptr: *mut c_void) -> Result<(), CUresult> {
+    if ptr.is_null() {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let entry = registered_host_ranges()
+        .lock()
+        .expect("registered host ranges lock")
+        .remove(&(ptr as usize))
+        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+    for (w, gpu_va) in entry.mappings {
+        if let Some(c) = w.upgrade() {
+            let _ = c.unregister_userptr(gpu_va);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn host_get_device_pointer_zero_copy(
+    ctx: &Arc<Context>,
+    p_host: *mut c_void,
+    flags: c_uint,
+) -> Result<CUdeviceptr, CUresult> {
+    if p_host.is_null() || flags != 0 {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let addr = p_host as usize;
+    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
+        let mut map = lock.lock().expect("pinned host alloc lock");
+        for (&base, entry) in map.iter_mut() {
+            if addr >= base && addr < base.saturating_add(entry.req_size) {
+                let off = addr - base;
+                let gpu_base =
+                    find_or_map_userptr(Some(ctx), base, entry.alloc_size, &mut entry.mappings)
+                        .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+                return Ok(gpu_base + off as u64);
+            }
+        }
+    }
+    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
+        let mut map = lock.lock().expect("registered host ranges lock");
+        for (&base, entry) in map.iter_mut() {
+            if addr >= base && addr < base.saturating_add(entry.size) {
+                let off = addr - base;
+                let gpu_base =
+                    find_or_map_userptr(Some(ctx), base, entry.size, &mut entry.mappings)
+                        .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+                return Ok(gpu_base + off as u64);
+            }
+        }
+    }
+    if is_managed_device_ptr(addr as u64) {
+        return Ok(addr as CUdeviceptr);
+    }
+    Err(CUresult::CUDA_ERROR_INVALID_VALUE)
+}
+
+pub(crate) fn alloc_managed_zero_copy(
+    ctx: &Arc<Context>,
+    size: usize,
+    flags: c_uint,
+) -> Result<CUdeviceptr, CUresult> {
+    if size == 0 || (flags != 0 && flags != 1 && flags != 2) {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    if ctx.device_info().backend_name == "kfd" {
+        let dptr = ctx.alloc(size).map_err(map_runtime_err)?;
+        if let Some(hptr) = ctx.vram_host_ptr(dptr, size) {
+            if hptr as u64 == dptr {
+                unsafe {
+                    core::ptr::write_bytes(hptr, 0, size);
+                }
+                managed_device_ranges()
+                    .lock()
+                    .expect("managed device alloc lock")
+                    .insert(
+                        dptr,
+                        ManagedAllocEntry {
+                            req_size: size,
+                            host_alloc_size: 0,
+                            device_index: ctx.device_index(),
+                            ctx_weak: Arc::downgrade(ctx),
+                        },
+                    );
+                return Ok(dptr);
+            }
+        }
+        let _ = ctx.free(dptr);
+    }
+
+    let alloc_size = size
+        .checked_add(PINNED_HOST_ALIGN - 1)
+        .map(|n| n & !(PINNED_HOST_ALIGN - 1))
+        .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+    let layout = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN)
+        .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+    }
+    let gpu_va = match ctx.register_userptr(ptr, alloc_size) {
+        Ok(va) => va,
+        Err(e) => {
+            unsafe {
+                dealloc(ptr, layout);
+            }
+            return Err(map_runtime_err(e));
+        }
+    };
+    managed_device_ranges()
+        .lock()
+        .expect("managed device alloc lock")
+        .insert(
+            gpu_va,
+            ManagedAllocEntry {
+                req_size: size,
+                host_alloc_size: alloc_size,
+                device_index: ctx.device_index(),
+                ctx_weak: Arc::downgrade(ctx),
+            },
+        );
+    Ok(gpu_va)
+}
+
+pub(crate) fn try_free_managed_zero_copy(
+    ctx: &Context,
+    dptr: CUdeviceptr,
+) -> Option<Result<(), CUresult>> {
+    let entry = managed_device_ranges()
+        .lock()
+        .expect("managed device alloc lock")
+        .remove(&dptr)?;
+    if entry.host_alloc_size > 0 {
+        let host_ptr = if let Some(owner) = entry.ctx_weak.upgrade() {
+            let h = owner.vram_host_ptr(dptr, 1).unwrap_or(dptr as *mut u8);
+            let _ = owner.unregister_userptr(dptr);
+            h
+        } else {
+            let h = ctx.vram_host_ptr(dptr, 1).unwrap_or(dptr as *mut u8);
+            let _ = ctx.unregister_userptr(dptr);
+            h
+        };
+        if let Ok(layout) = Layout::from_size_align(entry.host_alloc_size, PINNED_HOST_ALIGN) {
+            unsafe {
+                dealloc(host_ptr, layout);
+            }
+        }
+        Some(Ok(()))
+    } else {
+        Some(ctx.free(dptr).map_err(map_runtime_err))
+    }
 }
 
 #[derive(Default)]
@@ -202,8 +583,10 @@ fn ensure_runtime_ctx() -> Result<(), CudaErrorT> {
 fn infer_memcpy_kind(dst: *const c_void, src: *const c_void, kind: CudaMemcpyKind) -> CudaMemcpyKind {
     match kind {
         CudaMemcpyKind::Default => {
-            let dst_dev = is_device_ptr(dst as u64).is_some();
-            let src_dev = is_device_ptr(src as u64).is_some();
+            let dst_dev =
+                is_device_ptr(dst as u64).is_some() || is_userptr_device_only_alias(dst as u64);
+            let src_dev =
+                is_device_ptr(src as u64).is_some() || is_userptr_device_only_alias(src as u64);
             match (dst_dev, src_dev) {
                 (true, true) => CudaMemcpyKind::DeviceToDevice,
                 (true, false) => CudaMemcpyKind::HostToDevice,
@@ -552,11 +935,6 @@ pub extern "C" fn cudaFree(devPtr: *mut c_void) -> CudaErrorT {
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
-        if let Some(lock) = MANAGED_DEVICE_RANGES.get() {
-            if let Ok(mut map) = lock.lock() {
-                map.remove(&(devPtr as u64));
-            }
-        }
         map_cu_result(cuMemFree_v2(devPtr as CUdeviceptr))
     })
 }
@@ -568,21 +946,17 @@ pub extern "C" fn cudaMallocManaged(
     flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if devPtr.is_null() || size == 0 || (flags != 0 && flags != 1 && flags != 2) {
+        if devPtr.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
         let mut dptr: CUdeviceptr = 0;
-        let rc = cuMemAlloc_v2(&mut dptr, size);
+        let rc = cuMemAllocManaged(&mut dptr, size, flags);
         if rc != CUresult::CUDA_SUCCESS {
             return map_cu_result(rc);
         }
-        managed_device_ranges()
-            .lock()
-            .expect("managed device alloc lock")
-            .insert(dptr, size);
         unsafe {
             *devPtr = dptr as *mut c_void;
         }
@@ -629,36 +1003,22 @@ pub extern "C" fn cudaFreeAsync(devPtr: *mut c_void, hStream: CudaStreamT) -> Cu
 pub extern "C" fn cudaHostAlloc(
     pHost: *mut *mut c_void,
     size: usize,
-    _flags: c_uint,
+    flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
         if pHost.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let req_bytes = size.max(1);
-        let alloc_size = req_bytes
-            .checked_add(PINNED_HOST_ALIGN - 1)
-            .map(|n| n & !(PINNED_HOST_ALIGN - 1))
-            .ok_or(CudaErrorT::CudaErrorMemoryAllocation);
-        let alloc_size = match alloc_size {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        let Ok(layout) = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN) else {
-            return CudaErrorT::CudaErrorMemoryAllocation;
-        };
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return CudaErrorT::CudaErrorMemoryAllocation;
+        let ctx_opt = ensure_runtime_ctx_arc().ok();
+        match host_alloc_zero_copy(ctx_opt.as_ref(), size, flags) {
+            Ok(ptr) => {
+                unsafe {
+                    *pHost = ptr;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(e),
         }
-        pinned_host_allocs()
-            .lock()
-            .expect("pinned host alloc lock")
-            .insert(ptr as usize, (req_bytes, alloc_size));
-        unsafe {
-            *pHost = ptr as *mut c_void;
-        }
-        CudaErrorT::CudaSuccess
     })
 }
 
@@ -673,21 +1033,10 @@ pub extern "C" fn cudaFreeHost(ptr: *mut c_void) -> CudaErrorT {
         if ptr.is_null() {
             return CudaErrorT::CudaSuccess;
         }
-        let addr = ptr as usize;
-        let entry = pinned_host_allocs()
-            .lock()
-            .expect("pinned host alloc lock")
-            .remove(&addr);
-        let Some((_, alloc_size)) = entry else {
-            return CudaErrorT::CudaErrorInvalidValue;
-        };
-        let Ok(layout) = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN) else {
-            return CudaErrorT::CudaErrorInvalidValue;
-        };
-        unsafe {
-            dealloc(ptr as *mut u8, layout);
-        }
-        CudaErrorT::CudaSuccess
+        map_cu_result(match host_free_zero_copy(ptr) {
+            Ok(()) => CUresult::CUDA_SUCCESS,
+            Err(e) => e,
+        })
     })
 }
 
@@ -698,38 +1047,22 @@ pub extern "C" fn cudaHostRegister(
     flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if ptr.is_null() || size == 0 || (flags & !0x0F) != 0 {
-            return CudaErrorT::CudaErrorInvalidValue;
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        match host_register_zero_copy(&ctx, ptr, size, flags) {
+            Ok(()) => CudaErrorT::CudaSuccess,
+            Err(e) => map_cu_result(e),
         }
-        let addr = ptr as usize;
-        if addr.checked_add(size).is_none() {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
-        }
-        registered_host_ranges()
-            .lock()
-            .expect("registered host ranges lock")
-            .insert(addr, size);
-        CudaErrorT::CudaSuccess
     })
 }
 
 #[no_mangle]
 pub extern "C" fn cudaHostUnregister(ptr: *mut c_void) -> CudaErrorT {
-    rt_try(|| {
-        if ptr.is_null() {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        let removed = registered_host_ranges()
-            .lock()
-            .expect("registered host ranges lock")
-            .remove(&(ptr as usize));
-        if removed.is_none() {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        CudaErrorT::CudaSuccess
+    rt_try(|| match host_unregister_zero_copy(ptr) {
+        Ok(()) => CudaErrorT::CudaSuccess,
+        Err(e) => map_cu_result(e),
     })
 }
 
@@ -740,19 +1073,22 @@ pub extern "C" fn cudaHostGetDevicePointer(
     flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if pDevice.is_null() || pHost.is_null() || flags != 0 {
+        if pDevice.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        match host_get_device_pointer_zero_copy(&ctx, pHost, flags) {
+            Ok(dptr) => {
+                unsafe {
+                    *pDevice = dptr as *mut c_void;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(e),
         }
-        if !is_pinned_host_ptr(pHost as usize) {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        unsafe {
-            *pDevice = pHost;
-        }
-        CudaErrorT::CudaSuccess
     })
 }
 
@@ -765,9 +1101,10 @@ pub extern "C" fn cudaPointerGetAttributes(
         if attributes.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
-        }
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         if ptr.is_null() {
             unsafe {
                 *attributes = CudaPointerAttributes {
@@ -780,28 +1117,28 @@ pub extern "C" fn cudaPointerGetAttributes(
             return CudaErrorT::CudaSuccess;
         }
 
-        let out = if let Some((_, dev)) = is_device_ptr(ptr as u64) {
-            if is_managed_device_ptr(ptr as u64) {
-                CudaPointerAttributes {
-                    type_: CudaMemoryType::cudaMemoryTypeManaged,
-                    device: dev as c_int,
-                    devicePointer: ptr as *mut c_void,
-                    hostPointer: ptr as *mut c_void,
-                }
-            } else {
-                CudaPointerAttributes {
-                    type_: CudaMemoryType::cudaMemoryTypeDevice,
-                    device: dev as c_int,
-                    devicePointer: ptr as *mut c_void,
-                    hostPointer: core::ptr::null_mut(),
-                }
+        let out = if let Some(dev) = lookup_managed_device_ptr(ptr as u64) {
+            CudaPointerAttributes {
+                type_: CudaMemoryType::cudaMemoryTypeManaged,
+                device: dev as c_int,
+                devicePointer: ptr as *mut c_void,
+                hostPointer: ptr as *mut c_void,
             }
-        } else if is_pinned_host_ptr(ptr as usize) {
+        } else if let Some((_, dev)) = is_device_ptr(ptr as u64) {
+            CudaPointerAttributes {
+                type_: CudaMemoryType::cudaMemoryTypeDevice,
+                device: dev as c_int,
+                devicePointer: ptr as *mut c_void,
+                hostPointer: core::ptr::null_mut(),
+            }
+        } else if let Some((h_ptr, d_ptr)) =
+            resolve_pinned_host_attributes(Some(&ctx), ptr as usize)
+        {
             CudaPointerAttributes {
                 type_: CudaMemoryType::cudaMemoryTypeHost,
                 device: CURRENT_DEVICE.get().max(0),
-                devicePointer: ptr as *mut c_void,
-                hostPointer: ptr as *mut c_void,
+                devicePointer: d_ptr,
+                hostPointer: h_ptr,
             }
         } else {
             CudaPointerAttributes {

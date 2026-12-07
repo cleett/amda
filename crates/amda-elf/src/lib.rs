@@ -178,6 +178,21 @@ mod tests {
         let parsed = parse_hsaco(&hsaco).expect("gfx1103 HSACO should parse");
         assert_eq!(parsed.isa, IsaTarget::Gfx1103);
         assert_eq!(parsed.kernel_descriptors, vec![desc]);
+
+        // Verify exact LLVM ELF e_flags round-trip across all 13 canonical ISA targets (including
+        // corrected gfx1101=0x046, gfx1102=0x047, gfx1150=0x043, gfx1151=0x04a Strix Halo, gfx950=0x04f).
+        for &target in IsaTarget::ALL {
+            let flags = target.to_elf_flags();
+            assert_eq!(IsaTarget::from_elf_flags(flags), Ok(target));
+            assert_eq!(IsaTarget::from_str(target.as_str()), Ok(target));
+        }
+        assert_eq!(IsaTarget::Gfx1101.to_elf_flags(), 0x046);
+        assert_eq!(IsaTarget::Gfx1102.to_elf_flags(), 0x047);
+        assert_eq!(IsaTarget::Gfx1150.to_elf_flags(), 0x043);
+        assert_eq!(IsaTarget::Gfx1151.to_elf_flags(), 0x04a);
+        assert_eq!(IsaTarget::Gfx950.to_elf_flags(), 0x04f);
+        assert!(IsaTarget::Gfx1151.is_apu());
+        assert!(!IsaTarget::Gfx1100.is_apu());
     }
 
     #[test]
