@@ -2,8 +2,8 @@
 
 use crate::error::RuntimeError;
 use amda_compiler::{
-    inspect_module_bytes, parse_ptx, sha256, CompileTier, Compiler, ExtractedInput, IrKernel,
-    IrModule, PtxModule, RegAllocSummary, TierPolicy,
+    inspect_module_bytes_for_target, parse_ptx, sha256, CompileTier, Compiler, ExtractedInput,
+    IrKernel, IrModule, PtxModule, RegAllocSummary, TierPolicy, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -17,6 +17,7 @@ const LAZY_PTX_KERNEL_THRESHOLD: usize = 8;
 pub struct KernelFunction {
     pub name: String,
     pub handle: KernelHandle,
+    pub warp_packed_handle: Option<KernelHandle>,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -66,13 +67,18 @@ impl LoadedModule {
     ) -> Result<Self, RuntimeError> {
         let eager_forced = std::env::var("AMDA_EAGER_MODULE_COMPILE").as_deref() == Ok("1")
             || amda_compiler::is_tile_gemm_module_request(data)
-            || amda_compiler::is_flash_attn_module_request(data);
+            || amda_compiler::is_flash_attn_module_request(data)
+            || amda_compiler::is_q4_gemv_module_request(data);
+        let prefer_native_hsaco = backend
+            .devices()
+            .get(device)
+            .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
         if !eager_forced {
-            let extracted = inspect_module_bytes(data)?;
+            let extracted = inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco)?;
             let maybe_ptx = match &extracted {
                 ExtractedInput::RawPtx(s) => Some(*s),
                 ExtractedInput::FatbinPtx(s) => Some(s.as_str()),
-                ExtractedInput::Hsaco(_) => None,
+                ExtractedInput::Hsaco(_) | ExtractedInput::FatbinHsaco(_) => None,
             };
             if let Some(ptx_src) = maybe_ptx {
                 if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
@@ -114,7 +120,12 @@ impl LoadedModule {
         isa: IsaTarget,
         data: &[u8],
     ) -> Result<Self, RuntimeError> {
-        let artifact = compiler.compile_module_artifact(data, isa)?;
+        let prefer_native_hsaco = backend
+            .devices()
+            .get(device)
+            .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
+        let artifact =
+            compiler.compile_module_artifact_with_mode(data, isa, prefer_native_hsaco)?;
         let image = parse_hsaco(&artifact.hsaco)?;
         let ir_mod = image
             .amda_ir_payload
@@ -122,10 +133,24 @@ impl LoadedModule {
             .and_then(|bytes| IrModule::from_bytes(bytes).ok());
 
         let code_object = backend.load_code_object(device, &artifact.hsaco)?;
-        let mut kernels = HashMap::with_capacity(image.kernels.len());
-
+        let mut raw_handles = HashMap::with_capacity(image.kernels.len());
+        let mut non_wp_metas = Vec::with_capacity(image.kernels.len());
         for meta in image.kernels {
-            let (handle, resolved_meta) = backend.get_kernel(code_object, &meta.name)?;
+            if meta.name.ends_with(WARP_PACK64_SUFFIX) {
+                if let Ok((handle, resolved_meta)) = backend.get_kernel(code_object, &meta.name) {
+                    raw_handles.insert(resolved_meta.name, handle);
+                }
+            } else {
+                let (handle, resolved_meta) = backend.get_kernel(code_object, &meta.name)?;
+                raw_handles.insert(resolved_meta.name.clone(), handle);
+                non_wp_metas.push((handle, resolved_meta));
+            }
+        }
+
+        let mut kernels = HashMap::with_capacity(non_wp_metas.len());
+        for (handle, resolved_meta) in non_wp_metas {
+            let wp_name = format!("{}{WARP_PACK64_SUFFIX}", resolved_meta.name);
+            let warp_packed_handle = raw_handles.get(&wp_name).copied();
             let ir_kernel = ir_mod.as_ref().and_then(|m| {
                 m.kernels
                     .iter()
@@ -143,6 +168,7 @@ impl LoadedModule {
                 KernelFunction {
                     name: resolved_meta.name.clone(),
                     handle,
+                    warp_packed_handle,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -220,9 +246,16 @@ impl LoadedModule {
             .iter()
             .find(|r| r.kernel_name == resolved_meta.name)
             .cloned();
+        let wp_name = format!("{name}{WARP_PACK64_SUFFIX}");
+        let warp_packed_handle = lazy
+            .backend
+            .get_kernel(code_object, &wp_name)
+            .ok()
+            .map(|(h, _)| h);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
+            warp_packed_handle,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,

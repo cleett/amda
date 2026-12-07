@@ -34,6 +34,7 @@ link_shim() {
 if [[ "${UNAME_S}" == "Darwin" ]]; then
     CUDA_LIB="${BUILD_DIR}/libamda_cuda.dylib"
     CUBLAS_LIB="${BUILD_DIR}/libamda_cublas.dylib"
+    NCCL_LIB="${BUILD_DIR}/libamda_nccl.dylib"
     NVML_LIB="${BUILD_DIR}/libamda_nvml.dylib"
 
     if [[ -f "${CUDA_LIB}" ]]; then
@@ -54,6 +55,11 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
         link_shim "${CUBLAS_LIB}" "libcublasLt.11.dylib"
         link_shim "${CUBLAS_LIB}" "libcublasLt.12.dylib"
     fi
+    if [[ -f "${NCCL_LIB}" ]]; then
+        link_shim "${NCCL_LIB}" "libamda_nccl.dylib"
+        link_shim "${NCCL_LIB}" "libnccl.dylib"
+        link_shim "${NCCL_LIB}" "libnccl.2.dylib"
+    fi
     if [[ -f "${NVML_LIB}" ]]; then
         link_shim "${NVML_LIB}" "libamda_nvml.dylib"
         link_shim "${NVML_LIB}" "libnvidia-ml.dylib"
@@ -62,6 +68,7 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
 else
     CUDA_LIB="${BUILD_DIR}/libamda_cuda.so"
     CUBLAS_LIB="${BUILD_DIR}/libamda_cublas.so"
+    NCCL_LIB="${BUILD_DIR}/libamda_nccl.so"
     NVML_LIB="${BUILD_DIR}/libamda_nvml.so"
 
     if [[ -f "${CUDA_LIB}" ]]; then
@@ -81,6 +88,11 @@ else
         link_shim "${CUBLAS_LIB}" "libcublasLt.so"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.11"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.12"
+    fi
+    if [[ -f "${NCCL_LIB}" ]]; then
+        link_shim "${NCCL_LIB}" "libamda_nccl.so"
+        link_shim "${NCCL_LIB}" "libnccl.so"
+        link_shim "${NCCL_LIB}" "libnccl.so.2"
     fi
     if [[ -f "${NVML_LIB}" ]]; then
         link_shim "${NVML_LIB}" "libamda_nvml.so"

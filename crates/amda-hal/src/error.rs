@@ -25,6 +25,10 @@ pub enum HalError {
     UnsupportedOnOs(&'static str),
     /// Linux `/dev/kfd` ioctl or topology error.
     KfdError(String),
+    /// Peer-to-peer memory access is already enabled between these devices.
+    PeerAccessAlreadyEnabled,
+    /// Peer-to-peer memory access has not been enabled between these devices.
+    PeerAccessNotEnabled,
 }
 
 impl fmt::Display for HalError {
@@ -42,6 +46,8 @@ impl fmt::Display for HalError {
             Self::ExecutionError(msg) => write!(f, "GPU execution error: {msg}"),
             Self::UnsupportedOnOs(msg) => write!(f, "unsupported on host OS: {msg}"),
             Self::KfdError(msg) => write!(f, "Linux KFD error: {msg}"),
+            Self::PeerAccessAlreadyEnabled => write!(f, "peer-to-peer access is already enabled"),
+            Self::PeerAccessNotEnabled => write!(f, "peer-to-peer access is not enabled"),
         }
     }
 }

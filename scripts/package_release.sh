@@ -56,6 +56,8 @@ strip_bin() {
 cp "${REPO_ROOT}/target/release/amda" "${CORE_STAGE}/bin/amda"
 chmod +x "${CORE_STAGE}/bin/amda"
 strip_bin "${CORE_STAGE}/bin/amda"
+cp "${REPO_ROOT}/scripts/amda-nvcc" "${CORE_STAGE}/bin/amda-nvcc"
+chmod +x "${CORE_STAGE}/bin/amda-nvcc"
 
 if [[ "${OS_NAME}" == "darwin" ]]; then
     LIB_EXT="dylib"
@@ -63,12 +65,12 @@ else
     LIB_EXT="so"
 fi
 
-for crate_lib in libamda_cuda libamda_cublas libamda_nvml; do
+for crate_lib in libamda_cuda libamda_cublas libamda_nccl libamda_nvml; do
     cp "${REPO_ROOT}/target/release/${crate_lib}.${LIB_EXT}" "${CORE_STAGE}/lib/${crate_lib}.${LIB_EXT}"
     strip_bin "${CORE_STAGE}/lib/${crate_lib}.${LIB_EXT}"
 done
 
-# Drop-in NVIDIA CUDA 12 SONAME symlinks
+# Drop-in NVIDIA CUDA 12 & NCCL 2 SONAME symlinks
 (
     cd "${CORE_STAGE}/lib"
     if [[ "${OS_NAME}" == "darwin" ]]; then
@@ -76,6 +78,8 @@ done
         ln -sf libamda_cuda.dylib libcudart.dylib
         ln -sf libamda_cublas.dylib libcublas.dylib
         ln -sf libamda_cublas.dylib libcublasLt.dylib
+        ln -sf libamda_nccl.dylib libnccl.dylib
+        ln -sf libamda_nccl.dylib libnccl.2.dylib
         ln -sf libamda_nvml.dylib libnvidia-ml.dylib
     else
         ln -sf libamda_cuda.so libcuda.so.1
@@ -86,21 +90,27 @@ done
         ln -sf libcublas.so.12 libcublas.so
         ln -sf libamda_cublas.so libcublasLt.so.12
         ln -sf libcublasLt.so.12 libcublasLt.so
+        ln -sf libamda_nccl.so libnccl.so.2
+        ln -sf libnccl.so.2 libnccl.so
         ln -sf libamda_nvml.so libnvidia-ml.so.1
         ln -sf libnvidia-ml.so.1 libnvidia-ml.so
     fi
 )
 
-# Public & drop-in C headers
+# Public & drop-in C/C++ headers
 cp "${REPO_ROOT}/crates/amda-cuda/include/amda_cuda.h" "${CORE_STAGE}/include/amda_cuda.h"
+cp "${REPO_ROOT}/crates/amda-cuda/include/amda_cuda_device.h" "${CORE_STAGE}/include/amda_cuda_device.h"
 cp "${REPO_ROOT}/crates/amda-cublas/include/amda_cublas.h" "${CORE_STAGE}/include/amda_cublas.h"
+cp "${REPO_ROOT}/crates/amda-nccl/include/amda_nccl.h" "${CORE_STAGE}/include/amda_nccl.h"
 cp "${REPO_ROOT}/crates/amda-nvml/include/amda_nvml.h" "${CORE_STAGE}/include/amda_nvml.h"
 (
     cd "${CORE_STAGE}/include"
     ln -sf amda_cuda.h cuda.h
-    ln -sf amda_cuda.h cuda_runtime.h
+    ln -sf amda_cuda_device.h cuda_runtime.h
+    ln -sf amda_cuda_device.h cuda_fp16.h
     ln -sf amda_cublas.h cublas_v2.h
     ln -sf amda_cublas.h cublasLt.h
+    ln -sf amda_nccl.h nccl.h
     ln -sf amda_nvml.h nvml.h
 )
 
@@ -149,6 +159,7 @@ find_tool() {
 LLC_BIN="${AMDA_LLC:-$(find_tool llc llc-22 llc-21 llc-20 llc-19 llc-18 || true)}"
 OPT_BIN="${AMDA_OPT:-$(find_tool opt opt-22 opt-21 opt-20 opt-19 opt-18 || true)}"
 LLD_BIN="${AMDA_LLD:-$(find_tool ld.lld ld.lld-22 ld.lld-21 ld.lld-20 ld.lld-19 ld.lld-18 || true)}"
+CLANG_BIN="${AMDA_CLANG:-$(find_tool clang++-22 clang++-21 clang++-20 clang++-19 clang++-18 clang++ || true)}"
 if [[ -z "${LLD_BIN}" ]] && command -v rustc >/dev/null 2>&1; then
     RS_SYS="$(rustc --print sysroot)"
     RS_HOST="$(rustc -vV | sed -n 's/^host: //p')"
@@ -210,6 +221,15 @@ echo "==> Staging Layer 2 Optional Tier 1 LLVM Sidecar..."
 stage_sidecar_tool "${LLC_BIN}" "llc"
 stage_sidecar_tool "${OPT_BIN}" "opt"
 stage_sidecar_tool "${LLD_BIN}" "ld.lld"
+stage_sidecar_tool "${CLANG_BIN}" "clang++"
+if [[ -n "${CLANG_BIN}" && -x "${CLANG_BIN}" ]]; then
+    CLANG_RES_DIR="$("${CLANG_BIN}" -print-resource-dir 2>/dev/null || true)"
+    if [[ -n "${CLANG_RES_DIR}" && -d "${CLANG_RES_DIR}/include" ]]; then
+        CLANG_VER_DIR="$(basename "${CLANG_RES_DIR}")"
+        mkdir -p "${SIDECAR_STAGE}/sidecar/lib/clang/${CLANG_VER_DIR}"
+        cp -RL "${CLANG_RES_DIR}/include" "${SIDECAR_STAGE}/sidecar/lib/clang/${CLANG_VER_DIR}/include"
+    fi
+fi
 
 SIDECAR_TAR="${DIST_DIR}/${SIDECAR_NAME}.tar.gz"
 tar -C "${DIST_DIR}" -czf "${SIDECAR_TAR}" "${SIDECAR_NAME}"

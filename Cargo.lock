@@ -53,6 +53,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "amda-nccl"
+version = "0.1.0"
+dependencies = [
+ "amda-cuda",
+ "amda-elf",
+ "amda-hal",
+ "amda-runtime",
+]
+
+[[package]]
 name = "amda-nvml"
 version = "0.1.0"
 dependencies = [

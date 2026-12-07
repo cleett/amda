@@ -445,6 +445,16 @@ cublasStatus_t amdaFlashAttentionF16(
     int causal
 );
 
+/* AMDA Native Wave64/Wave32 Quantized Q4_0 x F32 -> F32 GEMV (18-byte 32-weight Q4_0 blocks). */
+cublasStatus_t amdaGemvQ4_0F32(
+    cublasHandle_t handle,
+    int rows,
+    int cols,
+    const void *W_q4_0,
+    const float *x_f32,
+    float *y_f32
+);
+
 #ifdef __cplusplus
 }
 #endif

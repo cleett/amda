@@ -3,6 +3,7 @@
 use crate::deflate;
 use crate::error::CompileError;
 use crate::zstd_dec;
+use amda_elf::IsaTarget;
 
 /// Magic number for an NVIDIA fatbin container (`0xBA55ED50`).
 pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
@@ -10,6 +11,9 @@ pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 pub const FATBIN_WRAPPER_MAGIC: u32 = 0x4662_43B1;
 
 const FATBIN_KIND_PTX: u16 = 1;
+/// AMDA extension entry kind (`"AM"` = `0x414D`) storing native `EM_AMDGPU` ELF64 HSACOs
+/// inside a `0xBA55ED50` fatbin without colliding with NVIDIA SASS cubin (`kind = 2`).
+pub const FATBIN_KIND_AMDGPU_ELF: u16 = 0x414D;
 /// Primary NVIDIA `fatbinary.h` compression flag (`0x1000`).
 pub const FATBIN_FLAG_COMPRESS: u64 = 0x1000;
 const FATBIN_FLAG_ZLIB: u64 = 0x1000;
@@ -18,19 +22,31 @@ const FATBIN_FLAG_ZSTD: u64 = 0x8000;
 const FATBIN_FLAG_COMPRESSED_MASK: u64 =
     FATBIN_FLAG_ZLIB | FATBIN_FLAG_LZ4 | FATBIN_FLAG_ZSTD | 0x4000;
 
-/// Extracted payload from an NVIDIA fatbin image or raw module buffer.
+/// Extracted payload from an NVIDIA/AMDA fatbin image or raw module buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractedInput<'a> {
     /// Raw UTF-8 PTX text directly passed to `cuModuleLoadData`.
     RawPtx(&'a str),
     /// PTX source unpacked from an uncompressed or compressed (LZ4/Zlib/Gzip/Zstd) fatbin container.
     FatbinPtx(String),
-    /// Native AMDGPU HSACO ELF64 binary (`\x7FELF`).
+    /// Native AMDGPU HSACO ELF64 binary (`\x7FELF`) unpacked from a hybrid/AMDGPU fatbin container.
+    FatbinHsaco(Vec<u8>),
+    /// Native AMDGPU HSACO ELF64 binary (`\x7FELF`) passed directly.
     Hsaco(&'a [u8]),
 }
 
 /// Inspects raw module bytes passed to `cuModuleLoadData` and identifies/unpacks them.
 pub fn inspect_module_bytes(data: &[u8]) -> Result<ExtractedInput<'_>, CompileError> {
+    inspect_module_bytes_for_target(data, None, true)
+}
+
+/// Inspects module bytes with target-aware selection on hybrid (`EM_AMDGPU` HSACO + fallback PTX)
+/// fatbins produced by `amda cc` (`prefer_native_hsaco = false` selects PTX on `MockBackend`).
+pub fn inspect_module_bytes_for_target(
+    data: &[u8],
+    target: Option<IsaTarget>,
+    prefer_native_hsaco: bool,
+) -> Result<ExtractedInput<'_>, CompileError> {
     if data.len() >= 4 && data[0..4] == [0x7F, b'E', b'L', b'F'] {
         return Ok(ExtractedInput::Hsaco(data));
     }
@@ -38,13 +54,11 @@ pub fn inspect_module_bytes(data: &[u8]) -> Result<ExtractedInput<'_>, CompileEr
     if data.len() >= 4 {
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if magic == FATBIN_MAGIC {
-            let ptx = extract_ptx_from_fatbin(data)?;
-            return Ok(ExtractedInput::FatbinPtx(ptx));
+            return extract_module_from_fatbin(data, target, prefer_native_hsaco);
         }
         if magic == FATBIN_WRAPPER_MAGIC {
             if let Some(pos) = find_fatbin_magic(data) {
-                let ptx = extract_ptx_from_fatbin(&data[pos..])?;
-                return Ok(ExtractedInput::FatbinPtx(ptx));
+                return extract_module_from_fatbin(&data[pos..], target, prefer_native_hsaco);
             }
             return Err(CompileError::InvalidFatbin(
                 "fatbin wrapper does not contain an inline fatbin container".to_owned(),
@@ -292,8 +306,11 @@ fn decompress_fatbin_payload(
     lz4_decompress_block(compressed, expected)
 }
 
-/// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
-pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
+fn extract_module_from_fatbin<'a>(
+    data: &'a [u8],
+    target: Option<IsaTarget>,
+    prefer_native_hsaco: bool,
+) -> Result<ExtractedInput<'a>, CompileError> {
     if data.len() < 16 {
         return Err(CompileError::InvalidFatbin("truncated fatbin header".to_owned()));
     }
@@ -315,12 +332,17 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
         ));
     }
 
+    let mut matched_hsaco: Option<Vec<u8>> = None;
+    let mut first_hsaco: Option<Vec<u8>> = None;
+    let mut found_ptx: Option<String> = None;
+
     let mut pos = header_size;
     while pos + 48 <= end {
         let kind = read_u16_le(data, pos)?;
         let entry_hdr_size = read_u32_le(data, pos + 4)? as usize;
         let padded_payload_size = read_u64_le(data, pos + 8)? as usize;
         let payload_size = read_u32_le(data, pos + 16)? as usize;
+        let arch_code = read_u32_le(data, pos + 28)?;
         let flags = read_u64_le(data, pos + 40)?;
         let uncompressed_size = if entry_hdr_size >= 64 && pos + 64 <= end {
             read_u64_le(data, pos + 56)? as usize
@@ -346,26 +368,66 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
             ));
         }
 
-        if kind == FATBIN_KIND_PTX {
-            let actual_len = if payload_size > 0 {
-                payload_size.min(padded_payload_size)
-            } else {
-                padded_payload_size
-            };
-            let raw = &data[payload_start..payload_start + actual_len];
+        let actual_len = if payload_size > 0 {
+            payload_size.min(padded_payload_size)
+        } else {
+            padded_payload_size
+        };
+        let raw = &data[payload_start..payload_start + actual_len];
 
-            if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
-                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
-                return decode_utf8_ptx(&decompressed);
+        if kind == FATBIN_KIND_AMDGPU_ELF {
+            let bytes = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                decompress_fatbin_payload(raw, uncompressed_size)?
             } else {
-                return decode_utf8_ptx(raw);
+                raw.to_vec()
+            };
+            if let Some(req) = target {
+                if arch_code == req.to_elf_flags() && matched_hsaco.is_none() {
+                    matched_hsaco = Some(bytes.clone());
+                }
             }
+            if first_hsaco.is_none() {
+                first_hsaco = Some(bytes);
+            }
+        } else if kind == FATBIN_KIND_PTX && found_ptx.is_none() {
+            let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
+                decode_utf8_ptx(&decompressed)?
+            } else {
+                decode_utf8_ptx(raw)?
+            };
+            found_ptx = Some(ptx);
         }
 
         pos = payload_end;
     }
 
+    if prefer_native_hsaco {
+        if let Some(h) = matched_hsaco {
+            return Ok(ExtractedInput::FatbinHsaco(h));
+        }
+        if target.is_none() {
+            if let Some(h) = first_hsaco {
+                return Ok(ExtractedInput::FatbinHsaco(h));
+            }
+        }
+    }
+    if let Some(ptx) = found_ptx {
+        return Ok(ExtractedInput::FatbinPtx(ptx));
+    }
+    if let Some(h) = matched_hsaco.or(first_hsaco) {
+        return Ok(ExtractedInput::FatbinHsaco(h));
+    }
+
     Err(CompileError::MissingPtxInFatbin)
+}
+
+/// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
+pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
+    match extract_module_from_fatbin(data, None, false)? {
+        ExtractedInput::FatbinPtx(ptx) => Ok(ptx),
+        _ => Err(CompileError::MissingPtxInFatbin),
+    }
 }
 
 fn decode_utf8_ptx(raw: &[u8]) -> Result<String, CompileError> {
@@ -418,6 +480,69 @@ pub fn build_compressed_ptx_fatbin_from_payload(
     uncompressed_size: usize,
 ) -> Vec<u8> {
     build_ptx_fatbin_entry(compressed_payload, flags, uncompressed_size)
+}
+
+/// Builds a multi-entry `0xBA55ED50` LZ4 fatbin holding zero or more native `EM_AMDGPU` HSACOs
+/// (`FATBIN_KIND_AMDGPU_ELF = 0x414D`) plus an optional portable fallback PTX entry (`kind = 1`).
+pub fn build_hybrid_fatbin(
+    amdgpu_hsacos: &[(IsaTarget, Vec<u8>)],
+    fallback_ptx: Option<&str>,
+) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for (target, hsaco) in amdgpu_hsacos {
+        let comp = lz4_compress_block(hsaco);
+        append_fatbin_entry(
+            &mut entries,
+            FATBIN_KIND_AMDGPU_ELF,
+            target.to_elf_flags(),
+            &comp,
+            FATBIN_FLAG_LZ4,
+            hsaco.len(),
+        );
+    }
+    if let Some(ptx) = fallback_ptx {
+        let mut raw = ptx.as_bytes().to_vec();
+        raw.push(0);
+        let comp = lz4_compress_block(&raw);
+        append_fatbin_entry(&mut entries, FATBIN_KIND_PTX, 80, &comp, FATBIN_FLAG_LZ4, raw.len());
+    }
+    let mut out = Vec::with_capacity(16 + entries.len());
+    out.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    out.extend_from_slice(&entries);
+    out
+}
+
+fn append_fatbin_entry(
+    buf: &mut Vec<u8>,
+    kind: u16,
+    arch_code: u32,
+    payload_bytes: &[u8],
+    flags: u64,
+    uncompressed_size: usize,
+) {
+    let actual_len = payload_bytes.len();
+    let pad_len = (8 - (actual_len % 8)) % 8;
+    let padded_len = actual_len + pad_len;
+    let entry_hdr_size = 64usize;
+
+    let mut hdr = [0u8; 64];
+    hdr[0..2].copy_from_slice(&kind.to_le_bytes());
+    hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
+    hdr[4..8].copy_from_slice(&(entry_hdr_size as u32).to_le_bytes());
+    hdr[8..16].copy_from_slice(&(padded_len as u64).to_le_bytes());
+    hdr[16..20].copy_from_slice(&(actual_len as u32).to_le_bytes());
+    hdr[28..32].copy_from_slice(&arch_code.to_le_bytes());
+    hdr[40..48].copy_from_slice(&flags.to_le_bytes());
+    hdr[56..64].copy_from_slice(&(uncompressed_size as u64).to_le_bytes());
+
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(payload_bytes);
+    for _ in 0..pad_len {
+        buf.push(0);
+    }
 }
 
 fn build_ptx_fatbin_entry(payload_bytes: &[u8], flags: u64, uncompressed_size: usize) -> Vec<u8> {

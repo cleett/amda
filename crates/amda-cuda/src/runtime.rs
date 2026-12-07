@@ -16,10 +16,10 @@ use crate::driver::{
     cuStreamBeginCapture_v2, cuStreamCreate, cuStreamCreateWithPriority, cuStreamDestroy_v2,
     cuStreamEndCapture, cuStreamIsCapturing, cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
     cuda_warp_size, ensure_initialized_and_context, format_pci_bus_id, get_device_cache_config_for,
-    get_device_info, get_device_limit_for, graph_get_nodes_internal, graph_node_get_type_internal,
-    invalidate_device_captures, is_device_ptr, isa_hw_metrics, load_module_from_slice,
-    map_runtime_err, parse_pci_bus_id_ordinal, read_module_image_bytes, reset_device_contexts,
-    set_device_cache_config_for, set_device_limit_for, validate_stream,
+    get_device_info, get_device_limit_for, get_or_init_runtime, graph_get_nodes_internal,
+    graph_node_get_type_internal, invalidate_device_captures, is_device_ptr, isa_hw_metrics,
+    load_module_from_slice, map_runtime_err, parse_pci_bus_id_ordinal, read_module_image_bytes,
+    reset_device_contexts, set_device_cache_config_for, set_device_limit_for, validate_stream,
 };
 use crate::types::{
     cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
@@ -543,6 +543,10 @@ fn map_cu_result(res: CUresult) -> CudaErrorT {
         CUresult::CUDA_ERROR_NOT_INITIALIZED => CudaErrorT::CudaErrorInitializationError,
         CUresult::CUDA_ERROR_INVALID_HANDLE => CudaErrorT::CudaErrorInvalidResourceHandle,
         CUresult::CUDA_ERROR_NOT_READY => CudaErrorT::CudaErrorNotReady,
+        CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
+            CudaErrorT::CudaErrorPeerAccessAlreadyEnabled
+        }
+        CUresult::CUDA_ERROR_PEER_ACCESS_NOT_ENABLED => CudaErrorT::CudaErrorPeerAccessNotEnabled,
         CUresult::CUDA_ERROR_LAUNCH_FAILED => CudaErrorT::CudaErrorLaunchFailure,
         CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED => {
             CudaErrorT::CudaErrorStreamCaptureUnsupported
@@ -2182,6 +2186,8 @@ pub extern "C" fn cudaGetErrorName(error: CudaErrorT) -> *const c_char {
         CudaErrorT::CudaErrorInvalidDevice => b"cudaErrorInvalidDevice\0",
         CudaErrorT::CudaErrorInvalidResourceHandle => b"cudaErrorInvalidResourceHandle\0",
         CudaErrorT::CudaErrorNotReady => b"cudaErrorNotReady\0",
+        CudaErrorT::CudaErrorPeerAccessAlreadyEnabled => b"cudaErrorPeerAccessAlreadyEnabled\0",
+        CudaErrorT::CudaErrorPeerAccessNotEnabled => b"cudaErrorPeerAccessNotEnabled\0",
         CudaErrorT::CudaErrorLaunchFailure => b"cudaErrorLaunchFailure\0",
         CudaErrorT::CudaErrorStreamCaptureUnsupported => b"cudaErrorStreamCaptureUnsupported\0",
         CudaErrorT::CudaErrorStreamCaptureInvalidated => b"cudaErrorStreamCaptureInvalidated\0",
@@ -2213,6 +2219,8 @@ pub extern "C" fn cudaGetErrorString(error: CudaErrorT) -> *const c_char {
         CudaErrorT::CudaErrorInvalidDevice => b"invalid device ordinal\0",
         CudaErrorT::CudaErrorInvalidResourceHandle => b"invalid resource handle\0",
         CudaErrorT::CudaErrorNotReady => b"device not ready\0",
+        CudaErrorT::CudaErrorPeerAccessAlreadyEnabled => b"peer access is already enabled\0",
+        CudaErrorT::CudaErrorPeerAccessNotEnabled => b"peer access has not been enabled\0",
         CudaErrorT::CudaErrorLaunchFailure => b"unspecified launch failure\0",
         CudaErrorT::CudaErrorStreamCaptureUnsupported => {
             b"operation not permitted when stream is capturing\0"
@@ -2960,18 +2968,23 @@ pub extern "C" fn cudaDeviceCanAccessPeer(
         if canAccessPeer.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let mut count: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut count);
-        if rc != CudaErrorT::CudaSuccess {
-            return rc;
-        }
+        let rt = match get_or_init_runtime() {
+            Ok(r) => r,
+            Err(e) => return map_cu_result(e),
+        };
+        let count = rt.devices().len() as c_int;
         if device < 0 || device >= count || peerDevice < 0 || peerDevice >= count {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
-        unsafe {
-            *canAccessPeer = 0;
+        match rt.can_access_peer(device as usize, peerDevice as usize) {
+            Ok(can) => {
+                unsafe {
+                    *canAccessPeer = c_int::from(can);
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(map_runtime_err(e)),
         }
-        CudaErrorT::CudaSuccess
     })
 }
 
@@ -2989,30 +3002,47 @@ pub extern "C" fn cudaDeviceEnablePeerAccess(
         if rc != CudaErrorT::CudaSuccess {
             return rc;
         }
-        let mut count: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut count);
-        if rc != CudaErrorT::CudaSuccess {
-            return rc;
-        }
+        let rt = match get_or_init_runtime() {
+            Ok(r) => r,
+            Err(e) => return map_cu_result(e),
+        };
+        let count = rt.devices().len() as c_int;
         if peerDevice < 0 || peerDevice >= count || peerDevice == cur_dev {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
-        CudaErrorT::CudaErrorInvalidValue
+        if let Err(e) = ensure_initialized_and_context(cur_dev as usize) {
+            return map_cu_result(e);
+        }
+        if let Err(e) = ensure_initialized_and_context(peerDevice as usize) {
+            return map_cu_result(e);
+        }
+        match rt.enable_peer_access(cur_dev as usize, peerDevice as usize) {
+            Ok(()) => CudaErrorT::CudaSuccess,
+            Err(e) => map_cu_result(map_runtime_err(e)),
+        }
     })
 }
 
 #[no_mangle]
 pub extern "C" fn cudaDeviceDisablePeerAccess(peerDevice: c_int) -> CudaErrorT {
     rt_try(|| {
-        let mut count: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut count);
+        let mut cur_dev: c_int = 0;
+        let rc = cudaGetDevice(&mut cur_dev);
         if rc != CudaErrorT::CudaSuccess {
             return rc;
         }
-        if peerDevice < 0 || peerDevice >= count {
+        let rt = match get_or_init_runtime() {
+            Ok(r) => r,
+            Err(e) => return map_cu_result(e),
+        };
+        let count = rt.devices().len() as c_int;
+        if peerDevice < 0 || peerDevice >= count || peerDevice == cur_dev {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
-        CudaErrorT::CudaErrorInvalidValue
+        match rt.disable_peer_access(cur_dev as usize, peerDevice as usize) {
+            Ok(()) => CudaErrorT::CudaSuccess,
+            Err(e) => map_cu_result(map_runtime_err(e)),
+        }
     })
 }
 
@@ -3024,17 +3054,7 @@ pub extern "C" fn cudaMemcpyPeer(
     srcDevice: c_int,
     count: usize,
 ) -> CudaErrorT {
-    rt_try(|| {
-        let mut num_devs: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut num_devs);
-        if rc != CudaErrorT::CudaSuccess {
-            return rc;
-        }
-        if dstDevice < 0 || dstDevice >= num_devs || srcDevice < 0 || srcDevice >= num_devs {
-            return CudaErrorT::CudaErrorInvalidDevice;
-        }
-        memcpy_impl(dst, src, count, CudaMemcpyKind::DeviceToDevice)
-    })
+    cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, core::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -3047,18 +3067,45 @@ pub extern "C" fn cudaMemcpyPeerAsync(
     stream: CudaStreamT,
 ) -> CudaErrorT {
     rt_try(|| {
-        let mut num_devs: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut num_devs);
-        if rc != CudaErrorT::CudaSuccess {
-            return rc;
-        }
+        let rt = match get_or_init_runtime() {
+            Ok(r) => r,
+            Err(e) => return map_cu_result(e),
+        };
+        let num_devs = rt.devices().len() as c_int;
         if dstDevice < 0 || dstDevice >= num_devs || srcDevice < 0 || srcDevice >= num_devs {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
         if let Err(e) = validate_stream(stream as CUstream) {
             return map_cu_result(e);
         }
-        memcpy_impl_with_stream(dst, src, count, CudaMemcpyKind::DeviceToDevice, Some(stream))
+        if count == 0 {
+            return CudaErrorT::CudaSuccess;
+        }
+        if dst.is_null() || src.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        let prev_dev = CURRENT_DEVICE.with(Cell::get);
+        let src_ctx = match ensure_initialized_and_context(srcDevice as usize) {
+            Ok(c) => c,
+            Err(e) => return map_cu_result(e),
+        };
+        let dst_ctx = match ensure_initialized_and_context(dstDevice as usize) {
+            Ok(c) => c,
+            Err(e) => return map_cu_result(e),
+        };
+        let _ = ensure_initialized_and_context(prev_dev as usize);
+        let _ = src_ctx.synchronize();
+        let _ = dst_ctx.synchronize();
+        match rt.copy_peer(
+            dstDevice as usize,
+            dst as u64,
+            srcDevice as usize,
+            src as u64,
+            count,
+        ) {
+            Ok(()) => CudaErrorT::CudaSuccess,
+            Err(e) => map_cu_result(map_runtime_err(e)),
+        }
     })
 }
 

@@ -9,6 +9,73 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+/// Symbol suffix appended to Wave64 `2×32 -> 64-lane` warp-packed companion kernels.
+pub const WARP_PACK64_SUFFIX: &str = "__amda_wp64";
+
+/// Returns `true` when `kernel` can safely pack two `block = [32, 1, 1]` CUDA warps into a
+/// single `64`-lane hardware Wave64 workgroup on `target` (`shared_bytes == 0`, no LDS ops,
+/// no workgroup barrier, `max_flat_workgroup_size >= 64`).
+pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
+    if target.native_wave_size() != 64
+        || kernel.shared_bytes != 0
+        || kernel.metadata.max_flat_workgroup_size < 64
+    {
+        return false;
+    }
+    let has_shared_op = |op: &IrOperand| matches!(op, IrOperand::SharedOffset(_));
+    for inst in &kernel.insts {
+        match &inst.op {
+            IrOp::Barrier | IrOp::CvtaToShared { .. } => return false,
+            IrOp::Load {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | IrOp::Store {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | IrOp::Atomic {
+                space: AddressSpace::Shared,
+                ..
+            } => return false,
+            IrOp::Mov { src, .. }
+            | IrOp::UnaryMath { src, .. }
+            | IrOp::Cvt { src, .. } => {
+                if has_shared_op(src) {
+                    return false;
+                }
+            }
+            IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
+                if has_shared_op(lhs) || has_shared_op(rhs) {
+                    return false;
+                }
+            }
+            IrOp::Mad { a, b, c, .. } => {
+                if has_shared_op(a) || has_shared_op(b) || has_shared_op(c) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_wg: u32) -> usize {
+    if min_wg == 1 && max_wg == 1024 {
+        return 0;
+    }
+    if let Some(pos) = custom_wg_sizes
+        .iter()
+        .position(|&(lo, hi)| lo == min_wg && hi == max_wg)
+    {
+        return 5 + pos;
+    }
+    let idx = 5 + custom_wg_sizes.len();
+    custom_wg_sizes.push((min_wg, max_wg));
+    idx
+}
+
 const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR03";
 
 /// Strongly typed scalar values in AMDA IR.
@@ -6091,19 +6158,17 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
     // Self-contained AMDA math & quantization bitcode helpers
     emit_llvm_math_helpers(&mut out);
 
-    let mut custom_wg_sizes: Vec<u32> = Vec::new();
+    let mut custom_wg_sizes: Vec<(u32, u32)> = Vec::new();
     for kernel in &module.kernels {
         let max_wg = kernel.metadata.max_flat_workgroup_size.clamp(1, 1024);
-        let attr_idx = if max_wg == 1024 {
-            0usize
-        } else if let Some(pos) = custom_wg_sizes.iter().position(|&w| w == max_wg) {
-            5 + pos
-        } else {
-            let idx = 5 + custom_wg_sizes.len();
-            custom_wg_sizes.push(max_wg);
-            idx
-        };
-        emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx);
+        let attr_idx = find_or_push_wg_attr(&mut custom_wg_sizes, 1, max_wg);
+        emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx, false);
+    }
+    for kernel in &module.kernels {
+        if is_wave64_warp_pack_eligible(kernel, target) {
+            let wp_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 64, 64);
+            emit_llvm_kernel_with_attr(&mut out, kernel, target, wp_attr, true);
+        }
     }
 
     let wave_feat = if target.native_wave_size() == 32 {
@@ -6125,11 +6190,11 @@ pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
         out,
         "attributes #4 = {{ convergent nocallback nofree nosync nounwind willreturn memory(none) }}"
     );
-    for (pos, max_wg) in custom_wg_sizes.iter().enumerate() {
+    for (pos, (min_wg, max_wg)) in custom_wg_sizes.iter().enumerate() {
         let attr_idx = 5 + pos;
         let _ = writeln!(
             out,
-            "attributes #{attr_idx} = {{ \"amdgpu-flat-work-group-size\"=\"1,{max_wg}\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+            "attributes #{attr_idx} = {{ \"amdgpu-flat-work-group-size\"=\"{min_wg},{max_wg}\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
             target.as_str(),
             wave_feat
         );
@@ -6142,20 +6207,30 @@ struct LlvmEmitter<'a> {
     out: &'a mut String,
     kernel: &'a IrKernel,
     target: IsaTarget,
+    warp_pack64: bool,
     tmp_id: usize,
     bb_id: usize,
     block_terminated: bool,
 }
 
 impl<'a> LlvmEmitter<'a> {
-    fn new(out: &'a mut String, kernel: &'a IrKernel, target: IsaTarget) -> Self {
+    fn new(out: &'a mut String, kernel: &'a IrKernel, target: IsaTarget, warp_pack64: bool) -> Self {
         Self {
             out,
             kernel,
             target,
+            warp_pack64,
             tmp_id: 0,
             bb_id: 0,
             block_terminated: false,
+        }
+    }
+
+    fn effective_wave_mode(&self) -> WaveMode {
+        if self.warp_pack64 {
+            WaveMode::EmulatedWave32OnWave64
+        } else {
+            self.kernel.wave_mode
         }
     }
 
@@ -6415,7 +6490,7 @@ impl<'a> LlvmEmitter<'a> {
             IrOperand::Special(sp) => {
                 let mut val_i32 = self.emit_special(*sp);
                 if *sp == SpecialReg::LaneId
-                    && self.kernel.wave_mode == WaveMode::EmulatedWave32OnWave64
+                    && self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64
                 {
                     let masked = self.next_tmp();
                     let _ = writeln!(self.out, "  {masked} = and i32 {val_i32}, 31");
@@ -6456,6 +6531,58 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn emit_special(&mut self, sp: SpecialReg) -> String {
+        if self.warp_pack64 {
+            match sp {
+                SpecialReg::TidX => {
+                    let hw = self.next_tmp();
+                    let tmp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {hw} = call i32 @llvm.amdgcn.workitem.id.x()");
+                    let _ = writeln!(self.out, "  {tmp} = and i32 {hw}, 31");
+                    return tmp;
+                }
+                SpecialReg::NtidX => return "32".to_owned(),
+                SpecialReg::CtaIdX => {
+                    let hw_wg = self.next_tmp();
+                    let hw_tid = self.next_tmp();
+                    let wg2 = self.next_tmp();
+                    let half = self.next_tmp();
+                    let tmp = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {hw_wg} = call i32 @llvm.amdgcn.workgroup.id.x()"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {hw_tid} = call i32 @llvm.amdgcn.workitem.id.x()"
+                    );
+                    let _ = writeln!(self.out, "  {wg2} = shl i32 {hw_wg}, 1");
+                    let _ = writeln!(self.out, "  {half} = lshr i32 {hw_tid}, 5");
+                    let _ = writeln!(self.out, "  {tmp} = or i32 {wg2}, {half}");
+                    return tmp;
+                }
+                SpecialReg::NctaIdX => {
+                    let dp = self.next_tmp();
+                    let g_gep = self.next_tmp();
+                    let grid_sz = self.next_tmp();
+                    let tmp = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {dp} = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {g_gep} = getelementptr inbounds i8, ptr addrspace(4) {dp}, i32 12"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {grid_sz} = load i32, ptr addrspace(4) {g_gep}, align 4"
+                    );
+                    let _ = writeln!(self.out, "  {tmp} = lshr i32 {grid_sz}, 5");
+                    return tmp;
+                }
+                _ => {}
+            }
+        }
         let tmp = self.next_tmp();
         match sp {
             SpecialReg::TidX => {
@@ -7541,7 +7668,7 @@ impl<'a> LlvmEmitter<'a> {
                         seg_chosen
                     }
                 };
-                let lane_addr = if self.kernel.wave_mode == WaveMode::EmulatedWave32OnWave64 {
+                let lane_addr = if self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64 {
                     let sub_base = self.next_tmp();
                     let v_lane = self.next_tmp();
                     let _ = writeln!(self.out, "  {sub_base} = and i32 {hw_lane}, -32");
@@ -7594,7 +7721,7 @@ impl<'a> LlvmEmitter<'a> {
                         self.out,
                         "  {mask64} = call i64 @llvm.amdgcn.ballot.i64(i1 {b_val})"
                     );
-                    if self.kernel.wave_mode == WaveMode::EmulatedWave32OnWave64 {
+                    if self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64 {
                         let hw_lane = self.emit_special(SpecialReg::LaneId);
                         let sh = self.next_tmp();
                         let sh64 = self.next_tmp();
@@ -8231,24 +8358,26 @@ fn emit_llvm_kernel_with_attr(
     kernel: &IrKernel,
     target: IsaTarget,
     attr_idx: usize,
+    warp_pack64: bool,
 ) {
     let lds_bytes = kernel.shared_bytes.max(1);
-    if kernel.shared_bytes > 0
-        || kernel.insts.iter().any(|i| {
-            matches!(
-                i.op,
-                IrOp::Load {
-                    space: AddressSpace::Shared,
-                    ..
-                } | IrOp::Store {
-                    space: AddressSpace::Shared,
-                    ..
-                } | IrOp::Atomic {
-                    space: AddressSpace::Shared,
-                    ..
-                }
-            )
-        })
+    if !warp_pack64
+        && (kernel.shared_bytes > 0
+            || kernel.insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    IrOp::Load {
+                        space: AddressSpace::Shared,
+                        ..
+                    } | IrOp::Store {
+                        space: AddressSpace::Shared,
+                        ..
+                    } | IrOp::Atomic {
+                        space: AddressSpace::Shared,
+                        ..
+                    }
+                )
+            }))
     {
         let _ = writeln!(
             out,
@@ -8257,7 +8386,7 @@ fn emit_llvm_kernel_with_attr(
         );
     }
 
-    if !kernel.const_data.is_empty() {
+    if !warp_pack64 && !kernel.const_data.is_empty() {
         let _ = write!(
             out,
             "@__amda_const_{} = internal addrspace(4) constant [{} x i8] [",
@@ -8273,7 +8402,12 @@ fn emit_llvm_kernel_with_attr(
         let _ = writeln!(out, "], align 16");
     }
 
-    let _ = write!(out, "define amdgpu_kernel void @{}(", kernel.name);
+    let emitted_name = if warp_pack64 {
+        format!("{}{WARP_PACK64_SUFFIX}", kernel.name)
+    } else {
+        kernel.name.clone()
+    };
+    let _ = write!(out, "define amdgpu_kernel void @{emitted_name}(");
     for (idx, p) in kernel.params.iter().enumerate() {
         if idx > 0 {
             let _ = write!(out, ", ");
@@ -8369,7 +8503,7 @@ fn emit_llvm_kernel_with_attr(
 
     let span_by_start: HashMap<u32, &LlvmSpan> =
         kernel.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
-    let mut emitter = LlvmEmitter::new(out, kernel, target);
+    let mut emitter = LlvmEmitter::new(out, kernel, target, warp_pack64);
     let mut pc = 0usize;
     while pc < kernel.insts.len() {
         if let Some(span) = span_by_start.get(&(pc as u32)) {

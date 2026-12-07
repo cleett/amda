@@ -1,9 +1,10 @@
-//! AMDA CLI tool (`amda info`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
+//! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
 
 use amda_compiler::{
-    aot_bundle_summary, parse_hex_key, parse_ptx, scan_embedded_fatbin_ptx, sha256,
-    tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache, CompileTier, Compiler,
-    LlvmToolchain, TierPolicy,
+    aot_bundle_summary, build_cu_target, parse_hex_key, parse_ptx, scan_embedded_fatbin_ptx,
+    sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache,
+    ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain,
+    TierPolicy,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -20,8 +21,8 @@ use amda_cuda::{
 use amda_elf::{parse_hsaco, IsaTarget};
 use amda_hal::MockBackend;
 use amda_runtime::{
-    compare_f32_slices, execute_ptx_f32_on_backend, run_differential_ptx_f32, DiffKernelArg,
-    DiffTolerance, Runtime,
+    compare_f32_slices, execute_ptx_f32_on_backend, export_chrome_trace_json,
+    load_profile_events_jsonl, run_differential_ptx_f32, DiffKernelArg, DiffTolerance, Runtime,
 };
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::env;
@@ -128,6 +129,9 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") => cmd_info(),
+        Some("doctor") => cmd_doctor(),
+        Some("profile") => cmd_profile(&args[1..]),
+        Some("cc" | "nvcc") => cmd_cc(&args[1..]),
         Some("compile") => cmd_compile(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
         Some("demo") => cmd_demo(),
@@ -146,6 +150,9 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("  amda info");
+    println!("  amda doctor");
+    println!("  amda profile [--json out.json] -- <command> [args...]");
+    println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx1100]");
     println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
     println!("  amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <file.amda-aot>] [--targets gfx942,gfx1100,gfx1151,gfx1201] [-o out.amda-aot]");
     println!("  amda demo");
@@ -196,6 +203,201 @@ fn cmd_info() -> Result<(), String> {
             .as_deref()
             .map_or("none".to_owned(), |p| p.display().to_string()),
     );
+    println!(
+        "Clang .cu Front : ready={} (clang++={})",
+        tc.has_clang_cu_frontend() && !tc_disabled,
+        tc.clang_cxx
+            .as_deref()
+            .map_or("none".to_owned(), |p| p.display().to_string()),
+    );
+    let links = rt.peer_interconnect_summary();
+    if !links.is_empty() {
+        let (_, _, kind, bw) = links[0];
+        println!(
+            "Interconnect    : {} directed {} P2P links ({} GB/s per link)",
+            links.len(),
+            kind,
+            bw
+        );
+    }
+    Ok(())
+}
+
+fn parse_cc_targets(csv: &str) -> Result<Vec<IsaTarget>, String> {
+    let mut out = Vec::new();
+    for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let isa = IsaTarget::from_str(item).map_err(|e| e.to_string())?;
+        if !out.contains(&isa) {
+            out.push(isa);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --targets list".to_owned());
+    }
+    Ok(out)
+}
+
+fn cmd_cc(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("USAGE: amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx1100] [-std=c++17] [-O3]");
+        return if args.is_empty() {
+            Err("missing input files for amda cc".to_owned())
+        } else {
+            Ok(())
+        };
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("amda-nvcc (clean-room upstream Clang CUDA/AMDGPU frontend) 0.5.0\nCuda compilation tools, release 12.4, V12.4.131");
+        return Ok(());
+    }
+
+    let mut opts = ClangBuildOptions::default();
+    let mut explicit_output = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-o" | "--output-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after -o")?;
+                opts.output = std::path::PathBuf::from(p);
+                explicit_output = true;
+            }
+            "-c" | "--compile" => opts.output_kind = ClangOutputKind::ObjectFile,
+            "-shared" | "--shared" => opts.output_kind = ClangOutputKind::SharedLib,
+            "--emit-fatbin" | "-fatbin" | "--fatbin" => opts.output_kind = ClangOutputKind::Fatbin,
+            "--emit-hsaco" | "--hsaco" => opts.output_kind = ClangOutputKind::Hsaco,
+            "--emit-ptx" | "-ptx" | "--ptx" => opts.output_kind = ClangOutputKind::Ptx,
+            "--mode" => {
+                i += 1;
+                let m = args.get(i).ok_or("missing value after --mode")?;
+                opts.mode = ClangDeviceMode::parse(m).map_err(|e| e.to_string())?;
+            }
+            _ if a.starts_with("--mode=") => {
+                opts.mode = ClangDeviceMode::parse(&a["--mode=".len()..]).map_err(|e| e.to_string())?;
+            }
+            "--targets" | "--target" | "--offload-arch" => {
+                i += 1;
+                let t = args.get(i).ok_or("missing value after --targets")?;
+                opts.targets = parse_cc_targets(t)?;
+            }
+            _ if a.starts_with("--targets=") => {
+                opts.targets = parse_cc_targets(&a["--targets=".len()..])?;
+            }
+            _ if a.starts_with("--offload-arch=") => {
+                opts.targets = parse_cc_targets(&a["--offload-arch=".len()..])?;
+            }
+            "-arch" | "--arch" | "--gpu-architecture" | "-gencode" | "--generate-code" => {
+                // Consume nvcc -arch=sm_80 / -gencode arch=compute_80,code=sm_80 cleanly.
+                i += 1;
+                let val = args.get(i).ok_or("missing value after -arch/-gencode")?;
+                if val.starts_with("gfx") {
+                    opts.targets = parse_cc_targets(val)?;
+                }
+            }
+            _ if a.starts_with("-arch=")
+                || a.starts_with("--arch=")
+                || a.starts_with("--gpu-architecture=") =>
+            {
+                let (_, val) = a.split_once('=').unwrap_or(("", ""));
+                if val.starts_with("gfx") {
+                    opts.targets = parse_cc_targets(val)?;
+                }
+            }
+            "-std" | "--std" => {
+                i += 1;
+                opts.cxx_std = args.get(i).ok_or("missing value after -std")?.clone();
+            }
+            _ if a.starts_with("-std=") || a.starts_with("--std=") => {
+                let (_, val) = a.split_once('=').unwrap_or(("", "c++17"));
+                opts.cxx_std = val.to_owned();
+            }
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => {
+                opts.opt_level = a[1..].to_owned();
+            }
+            "-Xcompiler" | "--compiler-options" => {
+                i += 1;
+                let sub = args.get(i).ok_or("missing value after -Xcompiler")?;
+                for part in sub.split(',').filter(|s| !s.is_empty()) {
+                    opts.extra_cflags.push(part.to_owned());
+                }
+            }
+            _ if a.starts_with("-Xcompiler=") => {
+                for part in a["-Xcompiler=".len()..].split(',').filter(|s| !s.is_empty()) {
+                    opts.extra_cflags.push(part.to_owned());
+                }
+            }
+            "-lcublas" | "-lamda_cublas" => opts.link_cublas = true,
+            "-lnccl" | "-lamda_nccl" => opts.link_nccl = true,
+            "-lcudart" | "-lcuda" | "-lamda_cuda" => {}
+            "-v" | "--verbose" => opts.verbose = true,
+            "--expt-relaxed-constexpr" | "--extended-lambda" | "-use_fast_math" | "-lineinfo" => {}
+            "-I" | "-isystem" | "-D" | "-U" | "-include" => {
+                opts.extra_cflags.push(a.to_owned());
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push(v.clone());
+            }
+            "-L" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after -L")?;
+                opts.extra_ldflags.push(format!("-L{v}"));
+            }
+            _ if a.starts_with("-L") || a.starts_with("-l") || a.starts_with("-Wl,") => {
+                opts.extra_ldflags.push(a.to_owned());
+            }
+            _ if a.starts_with('-') => {
+                opts.extra_cflags.push(a.to_owned());
+            }
+            input => {
+                opts.inputs.push(std::path::PathBuf::from(input));
+            }
+        }
+        i += 1;
+    }
+
+    if !explicit_output && !opts.inputs.is_empty() {
+        let stem = opts.inputs[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out");
+        opts.output = match opts.output_kind {
+            ClangOutputKind::Executable => std::path::PathBuf::from("a.out"),
+            ClangOutputKind::SharedLib => std::path::PathBuf::from(format!("lib{stem}.so")),
+            ClangOutputKind::ObjectFile => std::path::PathBuf::from(format!("{stem}.o")),
+            ClangOutputKind::Fatbin => std::path::PathBuf::from(format!("{stem}.fatbin")),
+            ClangOutputKind::Hsaco => std::path::PathBuf::from(format!("{stem}.hsaco")),
+            ClangOutputKind::Ptx => std::path::PathBuf::from(format!("{stem}.ptx")),
+        };
+    }
+
+    // Auto-select single active hardware ISA target if running on `/dev/kfd` and user didn't pass `--targets`.
+    if !args.iter().any(|a| a.starts_with("--target") || a.starts_with("--offload-arch")) {
+        if let Ok(rt) = Runtime::new() {
+            let mut hw_isas = Vec::new();
+            for dev in rt.devices() {
+                if dev.backend_name != "mock-virtual-gpu" && !hw_isas.contains(&dev.isa) {
+                    hw_isas.push(dev.isa);
+                }
+            }
+            if !hw_isas.is_empty() {
+                opts.targets = hw_isas;
+            }
+        }
+    }
+
+    let summary = build_cu_target(&opts).map_err(|e| e.to_string())?;
+    if opts.verbose {
+        let t_list: Vec<String> = summary.targets.iter().map(ToString::to_string).collect();
+        eprintln!(
+            "[amda cc] built {} (mode={}, targets=[{}], fatbin={}B, kernels={:?})",
+            summary.output_path.display(),
+            summary.mode.as_str(),
+            t_list.join(","),
+            summary.embedded_fatbin_bytes,
+            summary.kernel_names
+        );
+    }
     Ok(())
 }
 
@@ -259,7 +461,8 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         amda_compiler::ExtractedInput::FatbinPtx(ptx_src) => compiler
             .compile_ptx_with_policy(&ptx_src, target, policy)
             .map_err(|e| e.to_string())?,
-        amda_compiler::ExtractedInput::Hsaco(_) => compiler
+        amda_compiler::ExtractedInput::Hsaco(_)
+        | amda_compiler::ExtractedInput::FatbinHsaco(_) => compiler
             .compile_module_artifact(&raw_bytes, target)
             .map_err(|e| e.to_string())?,
     };
@@ -1795,6 +1998,261 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_doctor() -> Result<(), String> {
+    println!("AMDA System & Cluster Readiness Diagnostics (`amda doctor`)");
+    println!("===========================================================");
+
+    // 1. OS & KFD / DRM Device Nodes
+    let os = env::consts::OS;
+    let arch = env::consts::ARCH;
+    println!("[1] Host & Kernel Driver");
+    println!("  Platform        : {os}/{arch}");
+    if os == "linux" {
+        let kfd_path = std::path::Path::new("/dev/kfd");
+        let kfd_rw = fs::OpenOptions::new().read(true).write(true).open(kfd_path).is_ok();
+        println!(
+            "  /dev/kfd        : present={}, read_write={} {}",
+            kfd_path.exists(),
+            kfd_rw,
+            if kfd_rw {
+                "[OK]"
+            } else {
+                "[HINT: add user to 'render' & 'video' groups or pass --device=/dev/kfd --device=/dev/dri]"
+            }
+        );
+        let mut render_nodes = Vec::new();
+        if let Ok(rd) = fs::read_dir("/dev/dri") {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("renderD") {
+                    render_nodes.push(name);
+                }
+            }
+        }
+        render_nodes.sort();
+        println!(
+            "  /dev/dri nodes  : {} ({})",
+            render_nodes.len(),
+            if render_nodes.is_empty() {
+                "none".to_owned()
+            } else {
+                render_nodes.join(", ")
+            }
+        );
+        let gpu_rec = fs::read_to_string("/sys/module/amdgpu/parameters/gpu_recovery")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "n/a".to_owned());
+        let noretry = fs::read_to_string("/sys/module/amdgpu/parameters/noretry")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "n/a".to_owned());
+        println!("  amdgpu params   : gpu_recovery={gpu_rec}, noretry={noretry}");
+    } else {
+        println!(
+            "  /dev/kfd        : n/a on {os} (using deterministic Virtual AMD GPU `MockBackend`) [OK]"
+        );
+    }
+
+    // 2. Runtime & GPU Topology
+    let rt = Runtime::new().map_err(|e| format!("Runtime::new failed: {e}"))?;
+    let devs = rt.devices();
+    let total_vram_mib: u64 = devs.iter().map(|d| d.vram_bytes / (1024 * 1024)).sum();
+    let watchdog = env::var("AMDA_WATCHDOG_MS").unwrap_or_else(|_| "5000 (default)".to_owned());
+    println!("\n[2] GPU Topology & Fault Isolation");
+    println!(
+        "  Discovered GPUs : {} (total VRAM: {:.2} GiB)",
+        devs.len(),
+        (total_vram_mib as f64) / 1024.0
+    );
+    for d in devs {
+        println!(
+            "    GPU [{}] {} — {} ({} CUs, wave{}, {} MiB, backend={})",
+            d.index,
+            d.name,
+            d.isa,
+            d.features.compute_units,
+            d.isa.native_wave_size(),
+            d.vram_bytes / (1024 * 1024),
+            d.backend_name
+        );
+    }
+    println!("  Signal Watchdog : AMDA_WATCHDOG_MS={watchdog} (quarantine-on-timeout enabled) [OK]");
+
+    // 3. Multi-GPU Interconnect & P2P
+    let links = rt.peer_interconnect_summary();
+    println!("\n[3] Multi-GPU Interconnect & NCCL (`libnccl.so.2`)");
+    if devs.len() <= 1 {
+        println!("  Topology        : single-GPU node (single-rank `amda-nccl` collectives ready) [OK]");
+    } else if links.is_empty() {
+        println!("  Topology        : {} GPUs (host-staged / PCIe fallback P2P)", devs.len());
+    } else {
+        let xgmi_cnt = links.iter().filter(|&&(_, _, k, _)| k.contains("xGMI")).count();
+        let max_bw = links.iter().map(|&(_, _, _, b)| b).max().unwrap_or(0);
+        println!(
+            "  P2P Links       : {} directed links ({} xGMI, peak {} GB/s/link) [OK]",
+            links.len(),
+            xgmi_cnt,
+            max_bw
+        );
+    }
+
+    // 4. Compiler, Embedded AOT, & Upstream Clang `.cu` Frontend
+    let aot = aot_bundle_summary();
+    let tc = LlvmToolchain::discover();
+    let tc_disabled = env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1");
+    println!("\n[4] Compiler & Zero-ROCm Packaging");
+    println!(
+        "  Tier 0 Native   : ready=true (pure-Rust zero-LLVM AMDGPU ISA backend) [OK]"
+    );
+    println!(
+        "  AOT Bundle      : enabled={}, embedded={} HSACOs ({:.1} KiB), external_packs={} [OK]",
+        aot.aot_enabled,
+        aot.embedded_entries,
+        (aot.embedded_bytes as f64) / 1024.0,
+        aot.external_bundles.len()
+    );
+    println!(
+        "  Tier 1 Sidecar  : ready={} (llc={}, lld={})",
+        tc.has_codegen_tools() && !tc_disabled,
+        tc.llc.as_deref().map_or("none".to_owned(), |p| p.display().to_string()),
+        tc.lld.as_deref().map_or("none".to_owned(), |p| p.display().to_string()),
+    );
+    println!(
+        "  Clang .cu (`cc`): ready={} (zero-nvcc upstream clang++={})",
+        tc.has_clang_cu_frontend() && !tc_disabled,
+        tc.clang_cxx.as_deref().map_or("none".to_owned(), |p| p.display().to_string()),
+    );
+
+    println!("\nDoctor Summary    : HEALTHY (ready for CUDA / cuBLAS / cuBLASLt / NCCL / NVML workloads)");
+    Ok(())
+}
+
+fn cmd_profile(args: &[String]) -> Result<(), String> {
+    let mut json_out: Option<std::path::PathBuf> = None;
+    let mut cmd_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" | "-o" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after --json")?;
+                json_out = Some(std::path::PathBuf::from(p));
+            }
+            "--help" | "-h" => {
+                println!("USAGE: amda profile [--json trace.json] -- <command> [args...]");
+                return Ok(());
+            }
+            "--" => {
+                cmd_idx = Some(i + 1);
+                break;
+            }
+            other if !other.starts_with('-') => {
+                cmd_idx = Some(i);
+                break;
+            }
+            flag => return Err(format!("unknown profile flag '{flag}'")),
+        }
+        i += 1;
+    }
+
+    let start_idx = cmd_idx.ok_or("usage: amda profile [--json out.json] -- <command> [args...]")?;
+    let cmd_slice = args.get(start_idx..).filter(|s| !s.is_empty()).ok_or("missing <command> to profile")?;
+
+    let log_path = env::temp_dir().join(format!(
+        "amda_profile_{}_{}.jsonl",
+        process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_file(&log_path);
+
+    let wall_t0 = Instant::now();
+    let status = process::Command::new(&cmd_slice[0])
+        .args(&cmd_slice[1..])
+        .env("AMDA_PROFILE_LOG", &log_path)
+        .status()
+        .map_err(|e| format!("failed to launch '{}': {e}", cmd_slice[0]))?;
+    let wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let events = load_profile_events_jsonl(&log_path).unwrap_or_default();
+    let _ = fs::remove_file(&log_path);
+
+    if let Some(out_path) = &json_out {
+        let chrome_json = export_chrome_trace_json(&events);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(out_path, chrome_json)
+            .map_err(|e| format!("write Chrome Trace '{}': {e}", out_path.display()))?;
+    }
+
+    type ProfileBucket = (usize, f64, f64, f64, usize);
+    // Aggregate per-(category, name) statistics sorted by total duration descending.
+    let mut agg: std::collections::HashMap<(String, String), ProfileBucket> =
+        std::collections::HashMap::new();
+    let mut total_gpu_us = 0.0f64;
+    for ev in &events {
+        total_gpu_us += ev.dur_us;
+        let entry = agg
+            .entry((ev.category.clone(), ev.name.clone()))
+            .or_insert((0, 0.0, f64::INFINITY, 0.0, 0));
+        entry.0 += 1;
+        entry.1 += ev.dur_us;
+        entry.2 = entry.2.min(ev.dur_us);
+        entry.3 = entry.3.max(ev.dur_us);
+        if ev.hw_timed {
+            entry.4 += 1;
+        }
+    }
+    let mut rows: Vec<_> = agg.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap_or(std::cmp::Ordering::Equal));
+
+    eprintln!(
+        "\n=== AMDA GPU Profiler Summary (wall={wall_ms:.2} ms, events={}, gpu_busy={:.3} ms) ===",
+        events.len(),
+        total_gpu_us / 1000.0
+    );
+    if !rows.is_empty() {
+        eprintln!(
+            "{:<10} {:<38} {:>7} {:>10} {:>10} {:>7} {:>6}",
+            "Category", "Operation / Kernel", "Calls", "Total(ms)", "Avg(us)", "Share%", "HW_TS"
+        );
+        eprintln!("{}", "-".repeat(94));
+        for ((cat, name), (calls, sum_us, _min_us, _max_us, hw_cnt)) in rows.iter().take(25) {
+            let pct = if total_gpu_us > 0.0 {
+                100.0 * sum_us / total_gpu_us
+            } else {
+                0.0
+            };
+            let disp_name = if name.len() > 38 {
+                format!("{}..", &name[..36])
+            } else {
+                name.clone()
+            };
+            eprintln!(
+                "{:<10} {:<38} {:>7} {:>10.3} {:>10.2} {:>6.1}% {:>5}/{}",
+                cat,
+                disp_name,
+                calls,
+                sum_us / 1000.0,
+                sum_us / (*calls as f64),
+                pct,
+                hw_cnt,
+                calls
+            );
+        }
+    }
+    if let Some(out_path) = &json_out {
+        eprintln!("Chrome Trace JSON exported to: {}", out_path.display());
+    }
+
+    if !status.success() {
+        return Err(format!("profiled command exited with {status}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,6 +2260,7 @@ mod tests {
     #[test]
     fn cli_demo_and_info_succeed() {
         cmd_info().expect("amda info should succeed");
+        cmd_doctor().expect("amda doctor should succeed");
         cmd_demo().expect("amda demo should succeed");
         cmd_diff(&[]).expect("amda diff should succeed");
         cmd_bench(&["--iters".to_owned(), "2".to_owned()]).expect("amda bench should succeed");

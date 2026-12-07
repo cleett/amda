@@ -425,11 +425,17 @@ struct FastKernels {
     flash_module: usize,
     flash_mfma_f16: usize,
     flash_decode_f16: usize,
+    /// Native Wave64/Wave32 + portable PTX Q4_0 GEMV modules.
+    q4_native_module: usize,
+    q4_native_fn: usize,
+    q4_ptx_module: usize,
+    q4_ptx_fn: usize,
 }
 
 /// NUL-terminated request understood by the AMDA driver's module loader.
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v5\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v2\0";
+const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const TILE128_MN: u32 = 128;
 const TILE_GEMV_ROWS: u32 = 4;
 
@@ -495,6 +501,8 @@ impl FastKernels {
             ) => {
                 let tk = Self::load_tile(api);
                 let (flash_module, flash_mfma_f16, flash_decode_f16) = Self::load_flash_attn(api);
+                let (q4_native_module, q4_native_fn, q4_ptx_module, q4_ptx_fn) =
+                    Self::load_q4_gemv(api);
                 Self {
                     module: module as usize,
                     tiled_f32,
@@ -514,6 +522,10 @@ impl FastKernels {
                     flash_module,
                     flash_mfma_f16,
                     flash_decode_f16,
+                    q4_native_module,
+                    q4_native_fn,
+                    q4_ptx_module,
+                    q4_ptx_fn,
                 }
             }
             _ => {
@@ -588,6 +600,51 @@ impl FastKernels {
         (module as usize, mfma, dec)
     }
 
+    fn load_q4_gemv(api: &CudaDispatchTable) -> (usize, usize, usize, usize) {
+        let mut ptx_mod: CUmodule = core::ptr::null_mut();
+        let mut ptx_fn_addr = 0usize;
+        if (api.cu_module_load_data)(
+            &mut ptx_mod,
+            fast_kernels::Q4_GEMV_PTX_MODULE.as_ptr() as *const c_void,
+        ) == CUDA_SUCCESS
+        {
+            let mut f: CUfunction = core::ptr::null_mut();
+            if (api.cu_module_get_function)(&mut f, ptx_mod, c"amda_gemv_q4_0_f32_ptx".as_ptr())
+                == CUDA_SUCCESS
+            {
+                ptx_fn_addr = f as usize;
+            } else {
+                let _ = (api.cu_module_unload)(ptx_mod);
+                ptx_mod = core::ptr::null_mut();
+            }
+        }
+
+        let mut nat_mod: CUmodule = core::ptr::null_mut();
+        let mut nat_fn_addr = 0usize;
+        if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() != Ok("1")
+            && (api.cu_module_load_data)(
+                &mut nat_mod,
+                Q4_GEMV_MODULE_REQUEST.as_ptr() as *const c_void,
+            ) == CUDA_SUCCESS
+        {
+            let mut f: CUfunction = core::ptr::null_mut();
+            if (api.cu_module_get_function)(&mut f, nat_mod, c"amda_q4_gemv_f32".as_ptr())
+                == CUDA_SUCCESS
+            {
+                nat_fn_addr = f as usize;
+            } else {
+                let _ = (api.cu_module_unload)(nat_mod);
+                nat_mod = core::ptr::null_mut();
+            }
+        }
+        (
+            nat_mod as usize,
+            nat_fn_addr,
+            ptx_mod as usize,
+            ptx_fn_addr,
+        )
+    }
+
     fn unload(&self, api: &CudaDispatchTable) {
         if self.module != 0 {
             let _ = (api.cu_module_unload)(self.module as CUmodule);
@@ -597,6 +654,12 @@ impl FastKernels {
         }
         if self.flash_module != 0 {
             let _ = (api.cu_module_unload)(self.flash_module as CUmodule);
+        }
+        if self.q4_native_module != 0 {
+            let _ = (api.cu_module_unload)(self.q4_native_module as CUmodule);
+        }
+        if self.q4_ptx_module != 0 {
+            let _ = (api.cu_module_unload)(self.q4_ptx_module as CUmodule);
         }
     }
 }
@@ -3737,6 +3800,84 @@ pub extern "C" fn amdaFlashAttentionF16(
     })
 }
 
+/// Executes Quantized `Q4_0 × F32 -> F32` GEMV (`y[r] = sum_c dequant(W_q4_0[r, c]) * x_f32[c]`)
+/// where each `Q4_0` block packs `32` 4-bit weights into `18` bytes (`f16` scale + `16` nibble bytes).
+///
+/// Dispatches the native 64-lane Wave64 / Wave32 vectorized `amda_q4_gemv_f32` kernel on hardware
+/// (unless `AMDA_FORCE_PTX_Q4_GEMV=1` or `AMDA_CUBLAS_NO_MFMA=1`), and falls back to the 1-warp
+/// barrier-free `amda_gemv_q4_0_f32_ptx` PTX kernel on `MockBackend` and Tier 0 zero-LLVM hosts.
+#[no_mangle]
+pub extern "C" fn amdaGemvQ4_0F32(
+    handle: CublasHandleT,
+    rows: c_int,
+    cols: c_int,
+    W_q4_0: *const c_void,
+    x_f32: *const f32,
+    y_f32: *mut f32,
+) -> CublasStatusT {
+    blas_try(|| {
+        if handle.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        if rows < 0 || cols < 0 || (cols % 32) != 0 {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if y_f32.is_null() || (cols > 0 && (W_q4_0.is_null() || x_f32.is_null())) {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let force_ptx = std::env::var("AMDA_FORCE_PTX_Q4_GEMV").as_deref() == Ok("1");
+        let (func, gx, bx) = if !force_ptx && kernels.fast.q4_native_fn != 0 {
+            (
+                kernels.fast.q4_native_fn as CUfunction,
+                (rows as u32).div_ceil(4),
+                256u32,
+            )
+        } else if kernels.fast.q4_ptx_fn != 0 {
+            (kernels.fast.q4_ptx_fn as CUfunction, rows as u32, 32u32)
+        } else {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        };
+
+        let api = resolve_cuda_api()?;
+        let mut d_w = W_q4_0 as CUdeviceptr;
+        let mut d_x = x_f32 as CUdeviceptr;
+        let mut d_y = y_f32 as CUdeviceptr;
+        let mut r_u32 = rows as u32;
+        let mut c_u32 = cols as u32;
+        let mut params: [*mut c_void; 5] = [
+            (&mut d_w as *mut CUdeviceptr).cast(),
+            (&mut d_x as *mut CUdeviceptr).cast(),
+            (&mut d_y as *mut CUdeviceptr).cast(),
+            (&mut r_u32 as *mut u32).cast(),
+            (&mut c_u32 as *mut u32).cast(),
+        ];
+
+        let rc = (api.cu_launch_kernel)(
+            func,
+            gx,
+            1,
+            1,
+            bx,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6222,6 +6363,139 @@ mod tests {
             }
         }
 
+        assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn amda_q4_0_gemv_and_wave64_warp_packing_compile_and_execute() {
+        let q4_ptx = fast_kernels::Q4_GEMV_PTX_MODULE.trim_end_matches('\0');
+        let compiler = Compiler::with_cache_dir(None);
+        let tc = LlvmToolchain::discover();
+
+        // 1. Verify Wave64 `2×32 -> 64-lane` warp-packing emits `@amda_gemv_q4_0_f32_ptx__amda_wp64`
+        //    on CDNA3 `gfx942` (and omits it on Wave32 `gfx1100`), plus native `amda_q4_gemv_f32` HSACO!
+        let art_942 = compiler
+            .compile_ptx_with_policy(q4_ptx, IsaTarget::Gfx942, TierPolicy::ForceTier1)
+            .expect("compile Q4 PTX on gfx942");
+        assert!(
+            amda_compiler::is_wave64_warp_pack_eligible(&art_942.ir.kernels[0], IsaTarget::Gfx942),
+            "1-warp barrier-free Q4 PTX kernel must be Wave64 warp-pack eligible"
+        );
+        if let Some(llvm) = &art_942.llvm_ir {
+            assert!(llvm.contains("define amdgpu_kernel void @amda_gemv_q4_0_f32_ptx__amda_wp64("));
+            validate_llvm_ir(llvm).expect("warp-packed LLVM IR must validate");
+        }
+        if tc.has_codegen_tools() {
+            let parsed_wp = amda_elf::parse_hsaco(&art_942.hsaco).expect("parse gfx942 Q4 HSACO");
+            assert!(
+                parsed_wp
+                    .kernels
+                    .iter()
+                    .any(|k| k.name == "amda_gemv_q4_0_f32_ptx__amda_wp64"),
+                "gfx942 HSACO must carry warp-packed companion entry"
+            );
+            let nat_q4 = compiler
+                .compile_q4_gemv_module(IsaTarget::Gfx942)
+                .expect("native Wave64 Q4 GEMV HSACO");
+            let parsed_nat = amda_elf::parse_hsaco(&nat_q4.hsaco).expect("parse native Q4 HSACO");
+            assert_eq!(parsed_nat.kernels[0].name, "amda_q4_gemv_f32");
+        }
+
+        // 2. End-to-end execution of `amdaGemvQ4_0F32` against CPU reference across ragged row counts!
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
+        for (rows, cols) in [(17usize, 64usize), (32, 128)] {
+            let nblocks_per_row = cols / 32;
+            let total_blocks = rows * nblocks_per_row;
+            let mut h_w = vec![0u8; total_blocks * 18];
+            let mut h_x = vec![0.0f32; cols];
+            for (c, slot) in h_x.iter_mut().enumerate() {
+                *slot = ((c as i32 % 23) - 11) as f32 * 0.125;
+            }
+            let mut cpu_y = vec![0.0f32; rows];
+            for (r, slot) in cpu_y.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for b in 0..nblocks_per_row {
+                    let gblk = r * nblocks_per_row + b;
+                    let d_f32 = 0.05f32 * ((gblk % 7) as f32 + 1.0);
+                    let d_bits = f32_to_f16_bits(d_f32);
+                    let d_exact = f16_bits_to_f32(d_bits);
+                    let base = gblk * 18;
+                    h_w[base..base + 2].copy_from_slice(&d_bits.to_le_bytes());
+                    for j in 0..16 {
+                        let lo = ((gblk * 13 + j * 3) % 16) as u8;
+                        let hi = ((gblk * 7 + j * 5 + 3) % 16) as u8;
+                        h_w[base + 2 + j] = lo | (hi << 4);
+                        let w_lo = (lo as i32 - 8) as f32;
+                        let w_hi = (hi as i32 - 8) as f32;
+                        acc += d_exact * (w_lo * h_x[b * 32 + j] + w_hi * h_x[b * 32 + 16 + j]);
+                    }
+                }
+                *slot = acc;
+            }
+
+            let (mut d_w, mut d_x, mut d_y) = (
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            assert_eq!(cudaMalloc(&mut d_w, h_w.len()), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_x, cols * 4), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_y, rows * 4), CudaErrorT::CudaSuccess);
+            assert_eq!(
+                cudaMemcpy(d_w, h_w.as_ptr().cast(), h_w.len(), CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(d_x, h_x.as_ptr().cast(), cols * 4, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+
+            assert_eq!(
+                amdaGemvQ4_0F32(
+                    handle,
+                    rows as c_int,
+                    cols as c_int,
+                    d_w,
+                    d_x as *const f32,
+                    d_y as *mut f32,
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+
+            let mut gpu_y = vec![0.0f32; rows];
+            assert_eq!(
+                cudaMemcpy(
+                    gpu_y.as_mut_ptr().cast(),
+                    d_y,
+                    rows * 4,
+                    CudaMemcpyKind::DeviceToHost
+                ),
+                CudaErrorT::CudaSuccess
+            );
+            for r in 0..rows {
+                let err = (gpu_y[r] - cpu_y[r]).abs();
+                assert!(
+                    err < 1e-4,
+                    "amdaGemvQ4_0F32 mismatch at r={r} ({rows}x{cols}): gpu={} cpu={} err={err}",
+                    gpu_y[r],
+                    cpu_y[r]
+                );
+            }
+
+            for p in [d_w, d_x, d_y] {
+                assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
+            }
+        }
+
+        // Invalid dimensions must return CUBLAS_STATUS_INVALID_VALUE
+        assert_eq!(
+            amdaGemvQ4_0F32(handle, 8, 30, core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
+            CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
+        );
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 }

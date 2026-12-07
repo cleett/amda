@@ -1,0 +1,18 @@
+[package]
+name = "amda-nccl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Drop-in NCCL 2.x (libnccl.so.2) multi-GPU xGMI/P2P collective communication library backed by AMDA"
+
+[lib]
+name = "amda_nccl"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[dev-dependencies]
+amda-cuda = { path = "../amda-cuda" }
+amda-elf = { path = "../amda-elf" }
+amda-hal = { path = "../amda-hal" }
+amda-runtime = { path = "../amda-runtime" }

@@ -19,15 +19,17 @@ pub use error::HalError;
 pub use kfd::{
     aql_ring_has_space, build_kfd_sdma_create_queue_args, compute_hsaco_load_layout,
     compute_kfd_ioc_alloc_size, compute_kfd_queue_buffer_sizes, decode_gfx_target_version,
-    device_info_from_kfd, discover_kfd_topology_devices, discover_kfd_topology_nodes,
-    parse_kfd_mem_bank_properties, parse_kfd_mem_bank_sizes, parse_kfd_topology_properties,
+    device_info_from_kfd, discover_kfd_gpu_io_links, discover_kfd_topology_devices,
+    discover_kfd_topology_nodes, parse_kfd_io_link_properties, parse_kfd_mem_bank_properties,
+    parse_kfd_mem_bank_sizes, parse_kfd_topology_properties,
     patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
     resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
-    HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoctlCreateEventArgs,
-    KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
-    AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_OFFSET,
-    AMD_QUEUE_READ_DISPATCH_ID_OFFSET, AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
-    KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL, KFD_SDMA_RING_RPTR_OFFSET,
+    HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoLink,
+    KfdIoctlCreateEventArgs, KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
+    AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_IS_PTR64,
+    AMD_QUEUE_PROPERTIES_OFFSET, AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
+    AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET, KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL,
+    KFD_IOLINK_TYPE_PCIE, KFD_IOLINK_TYPE_XGMI, KFD_SDMA_RING_RPTR_OFFSET,
     KFD_SDMA_RING_WPTR_OFFSET, KFD_SIGNAL_EVENT_LIMIT,
 };
 pub use mock::{MockBackend, MockStats};
@@ -525,7 +527,8 @@ size_in_bytes 65536
         assert_eq!(AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET, 64);
         assert_eq!(AMD_QUEUE_READ_DISPATCH_ID_OFFSET, 128);
         assert_eq!(AMD_QUEUE_PROPERTIES_OFFSET, 180);
-        assert_eq!(AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, 1 << 1);
+        assert_eq!(AMD_QUEUE_PROPERTIES_IS_PTR64, 1 << 1);
+        assert_eq!(AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, 1 << 3);
 
         // 2. `KfdIoctlCreateEventArgs` exact `include/uapi/linux/kfd_ioctl.h` field offsets
         assert_eq!(core::mem::size_of::<KfdIoctlCreateEventArgs>(), 32);
@@ -1233,5 +1236,48 @@ local_mem_size 0
             backend.copy_dtoh(0, &mut probe, gpu_va),
             Err(HalError::MemoryAccessFault { .. })
         ));
+    }
+
+    #[test]
+    fn kfd_xgmi_and_pcie_io_links_and_8x_mock_p2p_topology() {
+        let xgmi_props = "\
+type 11
+version_major 0
+version_minor 0
+node_from 1
+node_to 2
+weight 15
+min_latency 0
+max_latency 0
+min_bandwidth 50000
+max_bandwidth 448000
+recommended_transfer_size 0
+flags 0
+";
+        let link = parse_kfd_io_link_properties(xgmi_props).expect("parse xGMI io_link");
+        assert!(link.is_xgmi());
+        assert_eq!(link.kind_str(), "xGMI");
+        assert_eq!((link.node_from, link.node_to, link.weight), (1, 2, 15));
+        assert_eq!(link.max_bandwidth_mbps, 448_000);
+
+        let pcie_props = "type 2\nnode_from 1\nnode_to 3\nweight 40\nmax_bandwidth 64000\n";
+        let plink = parse_kfd_io_link_properties(pcie_props).expect("parse PCIe io_link");
+        assert!(!plink.is_xgmi());
+        assert_eq!(plink.kind_str(), "PCIe");
+
+        let cluster = MockBackend::with_device_count(8, IsaTarget::Gfx942);
+        assert_eq!(cluster.devices().len(), 8);
+        assert!(cluster.can_access_peer(0, 7).unwrap());
+        assert!(!cluster.can_access_peer(0, 0).unwrap());
+        cluster.enable_peer_access(0, 7).unwrap();
+        assert_eq!(
+            cluster.enable_peer_access(0, 7),
+            Err(HalError::PeerAccessAlreadyEnabled)
+        );
+        cluster.disable_peer_access(0, 7).unwrap();
+        assert_eq!(
+            cluster.disable_peer_access(0, 7),
+            Err(HalError::PeerAccessNotEnabled)
+        );
     }
 }

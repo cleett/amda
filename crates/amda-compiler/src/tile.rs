@@ -1564,6 +1564,239 @@ fn emit_gemv_tn_kernel(out: &mut String, name: &str, elem: GlobalElem) {
     out.push_str("exit:\n  ret void\n}\n\n");
 }
 
+/// Declarative input element type for user-authored structured [`TileSpec`] programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileElemType {
+    /// IEEE FP16 (`half`).
+    F16,
+    /// Brain Float 16 (`bfloat16`).
+    Bf16,
+    /// OCP / NVIDIA `e4m3fn` 8-bit float (decoded in-register to `half`).
+    Fp8E4m3,
+    /// OCP / NVIDIA `e5m2` 8-bit float (decoded in-register to `half`).
+    Fp8E5m2,
+}
+
+impl TileElemType {
+    const fn to_global_elem(self) -> GlobalElem {
+        match self {
+            Self::F16 => GlobalElem::F16,
+            Self::Bf16 => GlobalElem::Bf16,
+            Self::Fp8E4m3 => GlobalElem::E4m3,
+            Self::Fp8E5m2 => GlobalElem::E5m2,
+        }
+    }
+}
+
+/// Declarative tile schedule / block shape for structured [`TileSpec`] lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileShape {
+    /// `64x64x32` double-buffered LDS Matrix-Core (`MFMA` / `WMMA`) tile GEMM (`18 KiB` LDS).
+    Gemm64x64x32,
+    /// `128x128x32` 4-quadrant double-buffered LDS Matrix-Core (`MFMA` / `WMMA`) tile GEMM (`36 KiB` LDS).
+    Gemm128x128x32,
+    /// Wave-cooperative vectorized `OP_T x OP_N` (`n <= 8`) GEMV (`128 B` LDS).
+    GemvWave,
+}
+
+/// Structured declarative Tile IR specification (Triton / CUDA Tile style) lowered directly to
+/// AMDGPU Matrix-Core (`MFMA` on CDNA, `WMMA` on RDNA3/3.5/4) LLVM IR without PTX round-tripping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSpec {
+    /// Exported kernel symbol name (e.g. `"my_fused_linear_f16"`).
+    pub name: String,
+    /// Workgroup tile shape and reduction schedule.
+    pub shape: TileShape,
+    /// LHS (`A`) matrix element format.
+    pub a_elem: TileElemType,
+    /// RHS (`B`) matrix element format.
+    pub b_elem: TileElemType,
+    /// Enable 21-arg `cublasLt` epilogue ABI (`bias`, `relu`/`gelu`, per-tensor FP8 scales).
+    pub with_epilogue: bool,
+}
+
+impl TileSpec {
+    /// Creates a declarative Matrix-Core Tile GEMM specification.
+    pub fn gemm(
+        name: impl Into<String>,
+        shape: TileShape,
+        a_elem: TileElemType,
+        b_elem: TileElemType,
+        with_epilogue: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            shape,
+            a_elem,
+            b_elem,
+            with_epilogue,
+        }
+    }
+}
+
+/// Computes baseline [`KernelMetadata`] for a declarative [`TileSpec`] on `target`.
+pub fn tile_spec_kernel_metadata(spec: &TileSpec, target: IsaTarget) -> KernelMetadata {
+    let uses_lt = spec.with_epilogue
+        || matches!(spec.a_elem, TileElemType::Fp8E4m3 | TileElemType::Fp8E5m2)
+        || matches!(spec.b_elem, TileElemType::Fp8E4m3 | TileElemType::Fp8E5m2);
+    let mut meta = match spec.shape {
+        TileShape::Gemm64x64x32 => {
+            if uses_lt {
+                tile_lt_gemm_kernel_metadata(&spec.name)
+            } else {
+                tile_gemm_kernel_metadata(&spec.name)
+            }
+        }
+        TileShape::Gemm128x128x32 => {
+            if uses_lt {
+                tile128_lt_gemm_kernel_metadata(&spec.name)
+            } else {
+                tile128_gemm_kernel_metadata(&spec.name)
+            }
+        }
+        TileShape::GemvWave => tile_gemv_kernel_metadata(&spec.name),
+    };
+    meta.wavefront_size = target.native_wave_size();
+    meta
+}
+
+/// Lowers a single declarative [`TileSpec`] directly into standalone `amdgcn-amd-amdhsa` LLVM IR
+/// targeting `MFMA` (CDNA) or `WMMA` (RDNA3/3.5/4) with zero PTX intermediate representation.
+pub fn emit_tile_spec_llvm_ir(
+    spec: &TileSpec,
+    target: IsaTarget,
+    bf16_abi: Option<Bf16OperandAbi>,
+) -> Option<String> {
+    let arch = MatrixArch::from_target(target)?;
+    let need_bf16 = spec.a_elem == TileElemType::Bf16 || spec.b_elem == TileElemType::Bf16;
+    if need_bf16 && (!tile_bf16_supported(target) || bf16_abi.is_none()) {
+        return None;
+    }
+    if spec.shape == TileShape::GemvWave
+        && (spec.a_elem != spec.b_elem
+            || matches!(spec.a_elem, TileElemType::Fp8E4m3 | TileElemType::Fp8E5m2))
+    {
+        return None;
+    }
+
+    let mut out = String::with_capacity(24 * 1024);
+    let _ = writeln!(out, "; AMDA Declarative TileSpec Module ({target})");
+    let _ = writeln!(out, "target datalayout = \"{TILE_DATALAYOUT}\"");
+    let _ = writeln!(out, "target triple = \"amdgcn-amd-amdhsa\"\n");
+    out.push_str(
+        "declare i32 @llvm.amdgcn.workitem.id.x() #1\n\
+         declare i32 @llvm.amdgcn.workgroup.id.x() #1\n\
+         declare i32 @llvm.amdgcn.workgroup.id.y() #1\n\
+         declare i32 @llvm.amdgcn.workgroup.id.z() #1\n\
+         declare void @llvm.amdgcn.s.barrier() #2\n\
+         declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #3\n\
+         declare float @llvm.fma.f32(float, float, float) #1\n\
+         declare float @llvm.fabs.f32(float) #1\n\
+         declare float @llvm.exp2.f32(float) #1\n\
+         declare float @llvm.maxnum.f32(float, float) #1\n",
+    );
+    match arch {
+        MatrixArch::CdnaMfma => {
+            out.push_str(
+                "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+            );
+            if let Some(abi) = bf16_abi.filter(|_| need_bf16) {
+                let op_ty = match abi {
+                    Bf16OperandAbi::I16 => "<4 x i16>",
+                    Bf16OperandAbi::Bfloat => "<4 x bfloat>",
+                };
+                let _ = writeln!(
+                    out,
+                    "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k({op_ty}, {op_ty}, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3"
+                );
+            }
+        }
+        MatrixArch::Gfx11Wmma => {
+            out.push_str(
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<16 x half>, <16 x half>, <8 x float>) #3\n",
+            );
+            if let Some(abi) = bf16_abi.filter(|_| need_bf16) {
+                let op_ty = match abi {
+                    Bf16OperandAbi::I16 => "<16 x i16>",
+                    Bf16OperandAbi::Bfloat => "<16 x bfloat>",
+                };
+                let _ = writeln!(
+                    out,
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16({op_ty}, {op_ty}, <8 x float>) #3"
+                );
+            }
+        }
+        MatrixArch::Gfx12Wmma => {
+            out.push_str(
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n",
+            );
+            if let Some(abi) = bf16_abi.filter(|_| need_bf16) {
+                let op_ty = match abi {
+                    Bf16OperandAbi::I16 => "<8 x i16>",
+                    Bf16OperandAbi::Bfloat => "<8 x bfloat>",
+                };
+                let _ = writeln!(
+                    out,
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16({op_ty}, {op_ty}, <8 x float>) #3"
+                );
+            }
+        }
+    }
+    out.push('\n');
+    emit_tile_helpers(&mut out);
+
+    let uses_lt = spec.with_epilogue
+        || matches!(spec.a_elem, TileElemType::Fp8E4m3 | TileElemType::Fp8E5m2)
+        || matches!(spec.b_elem, TileElemType::Fp8E4m3 | TileElemType::Fp8E5m2);
+    let mfma = if need_bf16 {
+        MfmaKind::Bf16(bf16_abi?)
+    } else {
+        MfmaKind::F16
+    };
+
+    match spec.shape {
+        TileShape::Gemm64x64x32 => emit_tile_kernel(
+            &mut out,
+            TileKernelSpec {
+                name: &spec.name,
+                arch,
+                a_elem: spec.a_elem.to_global_elem(),
+                b_elem: spec.b_elem.to_global_elem(),
+                mfma,
+                is_lt: uses_lt,
+            },
+            64,
+        ),
+        TileShape::Gemm128x128x32 => emit_tile_kernel(
+            &mut out,
+            TileKernelSpec {
+                name: &spec.name,
+                arch,
+                a_elem: spec.a_elem.to_global_elem(),
+                b_elem: spec.b_elem.to_global_elem(),
+                mfma,
+                is_lt: uses_lt,
+            },
+            128,
+        ),
+        TileShape::GemvWave => {
+            emit_gemv_tn_kernel(&mut out, &spec.name, spec.a_elem.to_global_elem());
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "attributes #0 = {{ \"amdgpu-flat-work-group-size\"=\"256,256\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        arch.target_features()
+    );
+    out.push_str("attributes #1 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n");
+    out.push_str("attributes #2 = { convergent nocallback nofree nounwind willreturn }\n");
+    out.push_str("attributes #3 = { convergent nocallback nofree nosync nounwind willreturn memory(none) }\n");
+    out.push_str("attributes #4 = { alwaysinline nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n");
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,5 +1893,32 @@ mod tests {
             tile128_lt_kernel_name("e4m3", "e5m2"),
             "amda_tile128_gemm_lt_e4m3_e5m2"
         );
+    }
+
+    #[test]
+    fn declarative_tile_spec_lowers_directly_to_mfma_and_wmma_without_ptx() {
+        let spec = TileSpec::gemm(
+            "custom_fp8_gelu_linear",
+            TileShape::Gemm128x128x32,
+            TileElemType::Fp8E4m3,
+            TileElemType::Fp8E4m3,
+            true,
+        );
+        let cdna_ir = emit_tile_spec_llvm_ir(&spec, IsaTarget::Gfx942, Some(Bf16OperandAbi::I16))
+            .expect("gfx942 TileSpec IR");
+        assert!(cdna_ir.contains("define amdgpu_kernel void @custom_fp8_gelu_linear("));
+        assert!(cdna_ir.contains("@llvm.amdgcn.mfma.f32.16x16x16f16"));
+        validate_llvm_ir(&cdna_ir).expect("cdna TileSpec validates");
+
+        let rdna_ir = emit_tile_spec_llvm_ir(&spec, IsaTarget::Gfx1151, Some(Bf16OperandAbi::I16))
+            .expect("gfx1151 TileSpec IR");
+        assert!(rdna_ir.contains("define amdgpu_kernel void @custom_fp8_gelu_linear("));
+        assert!(rdna_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.f16"));
+        validate_llvm_ir(&rdna_ir).expect("rdna TileSpec validates");
+
+        let meta = tile_spec_kernel_metadata(&spec, IsaTarget::Gfx1151);
+        assert_eq!(meta.name, "custom_fp8_gelu_linear");
+        assert_eq!(meta.wavefront_size, 32);
+        assert_eq!(meta.kernarg_segment_size, 128);
     }
 }

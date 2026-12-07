@@ -225,6 +225,12 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
         RuntimeError::Hal(HalError::InvalidHandle(_)) => CUresult::CUDA_ERROR_INVALID_HANDLE,
         RuntimeError::Hal(HalError::KernelNotFound(_)) => CUresult::CUDA_ERROR_NOT_FOUND,
         RuntimeError::Hal(HalError::InvalidCodeObject(_)) => CUresult::CUDA_ERROR_INVALID_IMAGE,
+        RuntimeError::Hal(HalError::PeerAccessAlreadyEnabled) => {
+            CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        }
+        RuntimeError::Hal(HalError::PeerAccessNotEnabled) => {
+            CUresult::CUDA_ERROR_PEER_ACCESS_NOT_ENABLED
+        }
         RuntimeError::Hal(HalError::ExecutionError(_))
         | RuntimeError::Hal(HalError::MemoryAccessFault { .. }) => CUresult::CUDA_ERROR_LAUNCH_FAILED,
         RuntimeError::Compile(_) | RuntimeError::Elf(_) => CUresult::CUDA_ERROR_INVALID_IMAGE,
@@ -234,6 +240,25 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
         RuntimeError::NotReady => CUresult::CUDA_ERROR_NOT_READY,
         RuntimeError::Hal(_) => CUresult::CUDA_ERROR_UNKNOWN,
     }
+}
+
+/// Replaces the active process-wide CUDA `Runtime` (clearing cached contexts/modules) for
+/// deterministic multi-GPU cluster tests (e.g. `8× Gfx942` virtual MI300X `amda-nccl` tests).
+pub fn install_cuda_runtime_override(custom_runtime: Option<Arc<Runtime>>) {
+    let mut g = global().lock().expect("global lock");
+    *g = GlobalState::new();
+    g.runtime = custom_runtime;
+    CTX_STACK.with(|st| st.borrow_mut().clear());
+}
+
+pub(crate) fn get_or_init_runtime() -> Result<Arc<Runtime>, CUresult> {
+    let mut g = global().lock().expect("global lock");
+    if let Some(rt) = &g.runtime {
+        return Ok(Arc::clone(rt));
+    }
+    let rt = Arc::new(Runtime::new().map_err(map_runtime_err)?);
+    g.runtime = Some(Arc::clone(&rt));
+    Ok(rt)
 }
 
 fn get_runtime() -> Result<Arc<Runtime>, CUresult> {
@@ -833,6 +858,12 @@ pub extern "C" fn cuGetErrorName(error: CUresult, pStr: *mut *const c_char) -> C
             CUresult::CUDA_ERROR_INVALID_HANDLE => b"CUDA_ERROR_INVALID_HANDLE\0",
             CUresult::CUDA_ERROR_NOT_FOUND => b"CUDA_ERROR_NOT_FOUND\0",
             CUresult::CUDA_ERROR_NOT_READY => b"CUDA_ERROR_NOT_READY\0",
+            CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
+                b"CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED\0"
+            }
+            CUresult::CUDA_ERROR_PEER_ACCESS_NOT_ENABLED => {
+                b"CUDA_ERROR_PEER_ACCESS_NOT_ENABLED\0"
+            }
             CUresult::CUDA_ERROR_LAUNCH_FAILED => b"CUDA_ERROR_LAUNCH_FAILED\0",
             CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED => {
                 b"CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED\0"
@@ -865,6 +896,12 @@ pub extern "C" fn cuGetErrorString(error: CUresult, pStr: *mut *const c_char) ->
             CUresult::CUDA_ERROR_INVALID_HANDLE => b"invalid resource handle\0",
             CUresult::CUDA_ERROR_NOT_FOUND => b"named symbol not found\0",
             CUresult::CUDA_ERROR_NOT_READY => b"device not ready\0",
+            CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
+                b"peer access is already enabled\0"
+            }
+            CUresult::CUDA_ERROR_PEER_ACCESS_NOT_ENABLED => {
+                b"peer access has not been enabled\0"
+            }
             CUresult::CUDA_ERROR_LAUNCH_FAILED => b"unspecified launch failure\0",
             CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED => {
                 b"operation not permitted when stream is capturing\0"
@@ -3744,6 +3781,11 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuCtxSetCacheConfig" => cuCtxSetCacheConfig as *const c_void,
         "cuCtxGetCacheConfig" => cuCtxGetCacheConfig as *const c_void,
         "cuCtxSynchronize" => cuCtxSynchronize as *const c_void,
+        "cuDeviceCanAccessPeer" => cuDeviceCanAccessPeer as *const c_void,
+        "cuCtxEnablePeerAccess" => cuCtxEnablePeerAccess as *const c_void,
+        "cuCtxDisablePeerAccess" => cuCtxDisablePeerAccess as *const c_void,
+        "cuMemcpyPeer" => cuMemcpyPeer as *const c_void,
+        "cuMemcpyPeerAsync" => cuMemcpyPeerAsync as *const c_void,
         "cuMemGetInfo" | "cuMemGetInfo_v2" => cuMemGetInfo_v2 as *const c_void,
         "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const c_void,
         "cuMemFree" | "cuMemFree_v2" => cuMemFree_v2 as *const c_void,
@@ -3826,6 +3868,165 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         _ => return None,
     };
     Some(ptr as *mut c_void)
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceCanAccessPeer(
+    canAccessPeer: *mut c_int,
+    dev: CUdevice,
+    peerDev: CUdevice,
+) -> CUresult {
+    ffi_try(|| {
+        if canAccessPeer.is_null() || dev < 0 || peerDev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rt = get_or_init_runtime()?;
+        let can = rt
+            .can_access_peer(dev as usize, peerDev as usize)
+            .map_err(map_runtime_err)?;
+        unsafe {
+            *canAccessPeer = c_int::from(can);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxEnablePeerAccess(peerContext: CUcontext, flags: c_uint) -> CUresult {
+    ffi_try(|| {
+        if flags != 0 || peerContext.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let cur_id = current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let (rt, cur_dev, peer_dev) = {
+            let g = global().lock().expect("global lock");
+            let rt = g
+                .runtime
+                .clone()
+                .ok_or(CUresult::CUDA_ERROR_NOT_INITIALIZED)?;
+            let cur_ctx = g
+                .contexts
+                .get(&cur_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            let peer_ctx = g
+                .contexts
+                .get(&(peerContext as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (rt, cur_ctx.device_index(), peer_ctx.device_index())
+        };
+        rt.enable_peer_access(cur_dev, peer_dev)
+            .map_err(map_runtime_err)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxDisablePeerAccess(peerContext: CUcontext) -> CUresult {
+    ffi_try(|| {
+        if peerContext.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let cur_id = current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let (rt, cur_dev, peer_dev) = {
+            let g = global().lock().expect("global lock");
+            let rt = g
+                .runtime
+                .clone()
+                .ok_or(CUresult::CUDA_ERROR_NOT_INITIALIZED)?;
+            let cur_ctx = g
+                .contexts
+                .get(&cur_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            let peer_ctx = g
+                .contexts
+                .get(&(peerContext as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (rt, cur_ctx.device_index(), peer_ctx.device_index())
+        };
+        rt.disable_peer_access(cur_dev, peer_dev)
+            .map_err(map_runtime_err)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemcpyPeer(
+    dstDevice: CUdeviceptr,
+    dstContext: CUcontext,
+    srcDevice: CUdeviceptr,
+    srcContext: CUcontext,
+    ByteCount: usize,
+) -> CUresult {
+    cuMemcpyPeerAsync(
+        dstDevice,
+        dstContext,
+        srcDevice,
+        srcContext,
+        ByteCount,
+        core::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemcpyPeerAsync(
+    dstDevice: CUdeviceptr,
+    dstContext: CUcontext,
+    srcDevice: CUdeviceptr,
+    srcContext: CUcontext,
+    ByteCount: usize,
+    hStream: CUstream,
+) -> CUresult {
+    ffi_try(|| {
+        if dstContext.is_null() || srcContext.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
+        if ByteCount == 0 {
+            return Ok(());
+        }
+        if dstDevice == 0 || srcDevice == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (rt, dst_ctx, src_ctx, stream_opt) = {
+            let g = global().lock().expect("global lock");
+            let rt = g
+                .runtime
+                .clone()
+                .ok_or(CUresult::CUDA_ERROR_NOT_INITIALIZED)?;
+            let d_ctx = g
+                .contexts
+                .get(&(dstContext as usize))
+                .cloned()
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            let s_ctx = g
+                .contexts
+                .get(&(srcContext as usize))
+                .cloned()
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            let st = if hStream.is_null() || (hStream as usize) <= 2 {
+                None
+            } else {
+                Some(
+                    g.streams
+                        .get(&(hStream as usize))
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+                        .stream,
+                )
+            };
+            (rt, d_ctx, s_ctx, st)
+        };
+        if let Some(st) = stream_opt {
+            src_ctx.synchronize_stream(st).map_err(map_runtime_err)?;
+        } else {
+            src_ctx.synchronize().map_err(map_runtime_err)?;
+        }
+        dst_ctx.synchronize().map_err(map_runtime_err)?;
+        rt.copy_peer(
+            dst_ctx.device_index(),
+            dstDevice,
+            src_ctx.device_index(),
+            srcDevice,
+            ByteCount,
+        )
+        .map_err(map_runtime_err)
+    })
 }
 
 #[no_mangle]

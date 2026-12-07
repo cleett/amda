@@ -9,8 +9,11 @@ use crate::launch::{
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{pack_kernargs, KernelFunction, LoadedModule};
 use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
-use crate::trace::{format_hex_preview, trace_enabled, trace_log};
-use amda_compiler::{promote_threshold_from_env, CompileTier, Compiler, IrModule};
+use crate::trace::{
+    format_hex_preview, profile_enabled, profile_now_us, record_profile_event, trace_enabled,
+    trace_log,
+};
+use amda_compiler::{promote_threshold_from_env, CompileTier, Compiler, IrModule, WARP_PACK64_SUFFIX};
 use amda_elf::KernelMetadata;
 use amda_hal::{
     encode_aql_header, try_open_kfd_backend, AqlPacketType, CodeObjectId, DeviceBackend,
@@ -28,17 +31,19 @@ const CONTEXT_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 struct PromotedKernel {
     handle: KernelHandle,
+    warp_packed_handle: Option<KernelHandle>,
     metadata: KernelMetadata,
     code_object: CodeObjectId,
 }
 
-/// Cumulative tiered JIT compilation and hot-promotion counters for a [`Context`].
+/// Cumulative tiered JIT compilation, hot-promotion, and Wave64 warp-packing counters for a [`Context`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TierStats {
     pub tier0_compiles: u64,
     pub tier1_compiles: u64,
     pub hot_promotions: u64,
     pub total_launches: u64,
+    pub warp_packed_launches: u64,
 }
 
 /// Top-level AMDA runtime owning the selected HAL backend and compiler driver.
@@ -90,6 +95,52 @@ impl Runtime {
     /// Returns a reference to the compiler driver.
     pub fn compiler(&self) -> &Arc<Compiler> {
         &self.compiler
+    }
+
+    /// Queries whether `device` can directly access peer VRAM on `peer_device`.
+    pub fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, RuntimeError> {
+        Ok(self.backend.can_access_peer(device, peer_device)?)
+    }
+
+    /// Enables direct peer GPUVM access from `device` to `peer_device`.
+    pub fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), RuntimeError> {
+        Ok(self.backend.enable_peer_access(device, peer_device)?)
+    }
+
+    /// Disables direct peer GPUVM access from `device` to `peer_device`.
+    pub fn disable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), RuntimeError> {
+        Ok(self.backend.disable_peer_access(device, peer_device)?)
+    }
+
+    /// Copies `len` bytes from `src` on `src_device` to `dst` on `dst_device`.
+    pub fn copy_peer(
+        &self,
+        dst_device: usize,
+        dst: u64,
+        src_device: usize,
+        src: u64,
+        len: usize,
+    ) -> Result<(), RuntimeError> {
+        let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
+        self.backend
+            .copy_peer(dst_device, dst, src_device, src, len)?;
+        if let Some((start_us, t0)) = prof_ts {
+            record_profile_event(
+                "p2p",
+                "cudaMemcpyPeer",
+                dst_device,
+                start_us,
+                t0.elapsed().as_nanos() as f64 / 1_000.0,
+                false,
+                &format!("src_dev={src_device} dst_dev={dst_device} bytes={len}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns `(from_dev, to_dev, link_kind, max_bandwidth_gbps)` interconnect edges discovered by the backend.
+    pub fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
+        self.backend.peer_interconnect_summary()
     }
 
     /// Creates an execution context bound to `device_index`.
@@ -553,14 +604,38 @@ impl Context {
     /// Copies bytes from host slice to GPU buffer after synchronizing any dirty graph queues.
     pub fn copy_htod(&self, dst: u64, src: &[u8]) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
+        let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
         self.backend.copy_htod(self.device_index, dst, src)?;
+        if let Some((start_us, t0)) = prof_ts {
+            record_profile_event(
+                "memcpy",
+                "cudaMemcpyHtoD",
+                self.device_index,
+                start_us,
+                t0.elapsed().as_nanos() as f64 / 1_000.0,
+                false,
+                &format!("bytes={}", src.len()),
+            );
+        }
         Ok(())
     }
 
     /// Copies bytes from GPU buffer into host slice after synchronizing any dirty graph queues.
     pub fn copy_dtoh(&self, dst: &mut [u8], src: u64) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
+        let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
         self.backend.copy_dtoh(self.device_index, dst, src)?;
+        if let Some((start_us, t0)) = prof_ts {
+            record_profile_event(
+                "memcpy",
+                "cudaMemcpyDtoH",
+                self.device_index,
+                start_us,
+                t0.elapsed().as_nanos() as f64 / 1_000.0,
+                false,
+                &format!("bytes={}", dst.len()),
+            );
+        }
         Ok(())
     }
 
@@ -730,7 +805,8 @@ impl Context {
     /// Compiles and loads a module from HSACO, fatbin, or PTX source bytes.
     pub fn load_module(&self, data: &[u8]) -> Result<LoadedModule, RuntimeError> {
         if (amda_compiler::is_tile_gemm_module_request(data)
-            || amda_compiler::is_flash_attn_module_request(data))
+            || amda_compiler::is_flash_attn_module_request(data)
+            || amda_compiler::is_q4_gemv_module_request(data))
             && self.device_info.backend_name != "kfd"
         {
             // Matrix-Core (MFMA/WMMA) modules are native LLVM machine code without an `.amda.ir`
@@ -942,10 +1018,34 @@ impl Context {
             .expect("promoted kernels lock")
             .get(&func.handle)
             .cloned();
-        let (active_handle, active_meta) = match &promoted {
-            Some(p) => (p.handle, &p.metadata),
-            None => (func.handle, &func.metadata),
+        let (base_handle, wp_candidate, active_meta) = match &promoted {
+            Some(p) => (p.handle, p.warp_packed_handle, &p.metadata),
+            None => (func.handle, func.warp_packed_handle, &func.metadata),
         };
+        let (active_handle, grid_dim, block_dim, was_warp_packed) =
+            if let Some(wp_handle) = wp_candidate.filter(|_| {
+                self.device_info.isa.native_wave_size() == 64
+                    && self.device_info.backend_name != "mock-virtual-gpu"
+                    && shared_mem == 0
+                    && block_dim == [32, 1, 1]
+                    && grid_dim[0] >= 2
+                    && grid_dim[0].is_multiple_of(2)
+                    && std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() != Ok("1")
+            }) {
+                (
+                    wp_handle,
+                    [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
+                    [64, 1, 1],
+                    true,
+                )
+            } else {
+                (base_handle, grid_dim, block_dim, false)
+            };
+        if was_warp_packed {
+            if let Ok(mut st) = self.tier_stats.lock() {
+                st.warp_packed_launches += 1;
+            }
+        }
 
         let kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
         let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
@@ -955,7 +1055,8 @@ impl Context {
         } else {
             1
         };
-        if !self.sync_launch.load(Ordering::Relaxed)
+        if !profile_enabled()
+            && !self.sync_launch.load(Ordering::Relaxed)
             && self.launch_kernel_async(
                 func,
                 active_handle,
@@ -1030,6 +1131,7 @@ impl Context {
             completion_signal: sig.0,
         };
 
+        let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
         let t0 = trace_enabled().then(Instant::now);
         if let Err(submit_err) = self
             .backend
@@ -1045,6 +1147,27 @@ impl Context {
         if let Err(wait_err) = self.backend.signal_wait(sig, 0) {
             // Quarantine/leak `sig` and `kernarg_ptr` while a hung GPU might still access them!
             return Err(wait_err.into());
+        }
+
+        if let Some((start_us, host_t0)) = prof_ts {
+            let (dur_us, hw_timed) = match self.backend.signal_timestamps_ns(sig) {
+                Ok(Some((s_ns, e_ns))) if e_ns >= s_ns => {
+                    ((e_ns - s_ns) as f64 / 1_000.0, true)
+                }
+                _ => (host_t0.elapsed().as_nanos() as f64 / 1_000.0, false),
+            };
+            record_profile_event(
+                "kernel",
+                &func.name,
+                self.device_index,
+                start_us,
+                dur_us,
+                hw_timed,
+                &format!(
+                    "grid={:?} block={:?} lds={}B warp_packed={}",
+                    grid_dim, block_dim, pkt.group_segment_size, was_warp_packed
+                ),
+            );
         }
 
         release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
@@ -1224,6 +1347,12 @@ impl Context {
                         return Err(e.into());
                     }
                 };
+                let wp_name = format!("{}{WARP_PACK64_SUFFIX}", func.name);
+                let new_wp_handle = self
+                    .backend
+                    .get_kernel(code_obj, &wp_name)
+                    .ok()
+                    .map(|(h, _)| h);
 
                 let inserted = {
                     let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
@@ -1232,6 +1361,7 @@ impl Context {
                         if let Entry::Vacant(slot) = pk.entry(func.handle) {
                             slot.insert(PromotedKernel {
                                 handle: new_handle,
+                                warp_packed_handle: new_wp_handle,
                                 metadata: new_meta,
                                 code_object: code_obj,
                             });

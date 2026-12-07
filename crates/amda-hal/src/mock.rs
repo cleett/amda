@@ -12,7 +12,7 @@ use amda_compiler::{
     ShuffleMode, SpecialReg, UnaryMathOp, VoteMode,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -349,6 +349,7 @@ pub struct MockBackend {
     created_at: Instant,
     devices: Vec<DeviceInfo>,
     mmu: RwLock<VirtualMmu>,
+    peer_enabled: RwLock<HashSet<(usize, usize)>>,
     signals: RwLock<HashMap<u64, Arc<MockSignal>>>,
     queues: RwLock<HashMap<u64, Arc<MockQueue>>>,
     code_objects: RwLock<HashMap<u64, Vec<u64>>>,
@@ -364,17 +365,29 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
-    /// Instantiates a Virtual AMD GPU honoring `AMDA_MOCK_ARCH` (`gfx1100`, `gfx942`, etc.).
+    /// Instantiates Virtual AMD GPU(s) honoring `AMDA_MOCK_ARCH` (`gfx1100`, `gfx942`, etc.)
+    /// and `AMDA_MOCK_DEVICES` (`1..=64`, default `1`).
     pub fn from_env() -> Self {
         let isa = std::env::var("AMDA_MOCK_ARCH")
             .ok()
             .and_then(|s| IsaTarget::from_str(&s).ok())
             .unwrap_or(IsaTarget::Gfx1100);
-        Self::with_isa(isa)
+        let count = std::env::var("AMDA_MOCK_DEVICES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or(1);
+        Self::with_device_count(count, isa)
     }
 
-    /// Instantiates a Virtual AMD GPU modeling a specific AMDGPU ISA generation.
+    /// Instantiates a single Virtual AMD GPU modeling `isa`.
     pub fn with_isa(isa: IsaTarget) -> Self {
+        Self::with_device_count(1, isa)
+    }
+
+    /// Instantiates a multi-GPU Virtual AMD cluster (`count` GPUs sharing a unified 64-bit SVM
+    /// `VirtualMmu` over simulated Infinity Fabric xGMI / PCIe P2P, e.g. `8× Gfx942 = 1.536 TiB`).
+    pub fn with_device_count(count: usize, isa: IsaTarget) -> Self {
         let (name, cus, vram_gb, unified) = match isa {
             IsaTarget::Gfx950 => ("AMD Instinct MI350X (Virtual AMDA GPU)", 288, 288, false),
             IsaTarget::Gfx942 => ("AMD Instinct MI300X (Virtual AMDA GPU)", 304, 192, false),
@@ -401,19 +414,23 @@ impl MockBackend {
             IsaTarget::Gfx1030 => ("AMD Radeon RX 6900 XT (Virtual AMDA GPU)", 80, 16, false),
         };
 
-        let info = DeviceInfo {
-            index: 0,
-            name: name.to_owned(),
-            isa,
-            vram_bytes: vram_gb * 1024 * 1024 * 1024,
-            features: HardwareFeatures::from_isa(isa, cus, unified),
-            backend_name: "mock-virtual-gpu",
-        };
+        let n = count.max(1);
+        let devices = (0..n)
+            .map(|index| DeviceInfo {
+                index,
+                name: name.to_owned(),
+                isa,
+                vram_bytes: vram_gb * 1024 * 1024 * 1024,
+                features: HardwareFeatures::from_isa(isa, cus, unified),
+                backend_name: "mock-virtual-gpu",
+            })
+            .collect();
 
         Self {
             created_at: Instant::now(),
-            devices: vec![info],
+            devices,
             mmu: RwLock::new(VirtualMmu::new()),
+            peer_enabled: RwLock::new(HashSet::new()),
             signals: RwLock::new(HashMap::new()),
             queues: RwLock::new(HashMap::new()),
             code_objects: RwLock::new(HashMap::new()),
@@ -2160,5 +2177,76 @@ impl DeviceBackend for MockBackend {
             self.ring_doorbell(&q)?;
         }
         Ok(())
+    }
+
+    fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
+        self.check_device(device)?;
+        self.check_device(peer_device)?;
+        Ok(device != peer_device)
+    }
+
+    fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+        self.check_device(device)?;
+        self.check_device(peer_device)?;
+        if device == peer_device {
+            return Err(HalError::InvalidHandle("self peer device"));
+        }
+        let mut guard = self.peer_enabled.write().expect("peer_enabled write lock");
+        if !guard.insert((device, peer_device)) {
+            return Err(HalError::PeerAccessAlreadyEnabled);
+        }
+        Ok(())
+    }
+
+    fn disable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+        self.check_device(device)?;
+        self.check_device(peer_device)?;
+        let mut guard = self.peer_enabled.write().expect("peer_enabled write lock");
+        if !guard.remove(&(device, peer_device)) {
+            return Err(HalError::PeerAccessNotEnabled);
+        }
+        Ok(())
+    }
+
+    fn copy_peer(
+        &self,
+        dst_device: usize,
+        dst: u64,
+        src_device: usize,
+        src: u64,
+        len: usize,
+    ) -> Result<(), HalError> {
+        self.check_device(dst_device)?;
+        self.check_device(src_device)?;
+        if len == 0 || dst == src {
+            return Ok(());
+        }
+        self.mmu
+            .write()
+            .expect("mmu write lock")
+            .copy_dtod(dst, src, len)
+    }
+
+    fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
+        let n = self.devices.len();
+        if n <= 1 {
+            return Vec::new();
+        }
+        let isa = self.devices[0].isa;
+        let (kind, bw_gbps) = match isa {
+            IsaTarget::Gfx942 | IsaTarget::Gfx950 => ("Virtual-xGMI4", 448),
+            IsaTarget::Gfx90a => ("Virtual-xGMI3", 200),
+            IsaTarget::Gfx908 => ("Virtual-xGMI2", 92),
+            _ => ("Virtual-PCIe5", 64),
+        };
+        let mut out = Vec::with_capacity(n * (n - 1));
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    out.push((i, j, kind, bw_gbps));
+                }
+            }
+        }
+        out
     }
 }

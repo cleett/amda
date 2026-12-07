@@ -135,4 +135,50 @@ pub trait DeviceBackend: Send + Sync {
         }
         Ok(())
     }
+
+    /// Queries whether `device` can directly access peer VRAM on `peer_device` over xGMI / PCIe P2P.
+    fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
+        let n = self.devices().len();
+        if device >= n {
+            return Err(HalError::DeviceNotFound(device));
+        }
+        if peer_device >= n {
+            return Err(HalError::DeviceNotFound(peer_device));
+        }
+        Ok(false)
+    }
+
+    /// Enables direct peer GPUVM access from `device` to `peer_device`.
+    fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+        let _ = self.can_access_peer(device, peer_device)?;
+        Err(HalError::UnsupportedOnOs("P2P peer access not supported"))
+    }
+
+    /// Disables direct peer GPUVM access from `device` to `peer_device`.
+    fn disable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+        let _ = self.can_access_peer(device, peer_device)?;
+        Err(HalError::PeerAccessNotEnabled)
+    }
+
+    /// Copies `len` bytes from `src` on `src_device` to `dst` on `dst_device`.
+    fn copy_peer(
+        &self,
+        dst_device: usize,
+        dst: u64,
+        src_device: usize,
+        src: u64,
+        len: usize,
+    ) -> Result<(), HalError> {
+        if dst_device == src_device {
+            return self.copy_dtod(dst_device, dst, src, len);
+        }
+        let mut staging = vec![0u8; len];
+        self.copy_dtoh(src_device, &mut staging, src)?;
+        self.copy_htod(dst_device, dst, &staging)
+    }
+
+    /// Returns `(from_dev, to_dev, link_kind, max_bandwidth_gbps)` interconnect edges discovered by the backend.
+    fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
+        Vec::new()
+    }
 }

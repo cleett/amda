@@ -6,6 +6,7 @@ pub mod aot;
 pub mod attention;
 pub mod backend;
 pub mod cache;
+pub mod clang;
 pub mod deflate;
 pub mod error;
 pub mod fatbin;
@@ -13,6 +14,7 @@ pub mod fusion;
 pub mod ir;
 pub mod llvm_toolchain;
 pub mod ptx;
+pub mod q4_gemv;
 pub mod tier;
 pub mod tile;
 pub mod zstd_dec;
@@ -20,6 +22,10 @@ pub mod zstd_dec;
 pub use aot::{
     aot_bundle_summary, aot_enabled, lookup_aot_hsaco, parse_hex_key, probe_aot_exists,
     scan_embedded_fatbin_ptx, AotBundleBuilder, AotIndex, AotSummary, CORE_BUILTIN_AOT_BYTES,
+};
+pub use clang::{
+    build_cu_target, compile_cu_to_fatbin, compile_cu_to_hsaco, compile_cu_to_ptx,
+    ClangBuildOptions, ClangBuildSummary, ClangDeviceMode, ClangOutputKind,
 };
 pub use attention::{
     emit_flash_attn_module_llvm_ir, flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
@@ -36,9 +42,10 @@ pub use backend::{
 pub use cache::{sha256, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH};
 pub use error::CompileError;
 pub use fatbin::{
-    build_compressed_ptx_fatbin_from_payload, build_lz4_ptx_fatbin, build_uncompressed_ptx_fatbin,
-    build_zlib_ptx_fatbin, build_zstd_ptx_fatbin, inspect_module_bytes, lz4_compress_block,
-    lz4_decompress_block, unpack_fatbin, ExtractedInput,
+    build_compressed_ptx_fatbin_from_payload, build_hybrid_fatbin, build_lz4_ptx_fatbin,
+    build_uncompressed_ptx_fatbin, build_zlib_ptx_fatbin, build_zstd_ptx_fatbin,
+    inspect_module_bytes, inspect_module_bytes_for_target, lz4_compress_block,
+    lz4_decompress_block, unpack_fatbin, ExtractedInput, FATBIN_KIND_AMDGPU_ELF,
 };
 pub use fusion::{
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
@@ -46,9 +53,15 @@ pub use fusion::{
     GemmEpilogueMatch,
 };
 pub use ir::{
-    analyze_kernel_fusion, emit_llvm_ir, lower_ptx_to_ir, validate_llvm_ir, AddressSpace,
-    AtomicOp, BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp, IrOperand,
-    IrParam, IrPredGuard, IrType, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
+    analyze_kernel_fusion, emit_llvm_ir, is_wave64_warp_pack_eligible, lower_ptx_to_ir,
+    validate_llvm_ir, AddressSpace, AtomicOp, BinOp, CmpOp, FusionCandidate, IrInst, IrKernel,
+    IrModule, IrOp, IrOperand, IrParam, IrPredGuard, IrType, ShuffleMode, SpecialReg, UnaryMathOp,
+    VoteMode, WaveMode, WARP_PACK64_SUFFIX,
+};
+pub use q4_gemv::{
+    emit_q4_gemv_module_llvm_ir, is_q4_gemv_module_request, q4_gemv_kernel_metadata,
+    Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL,
+    Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
     compile_llvm_ir_to_hsaco, disassemble_hsaco_with_objdump, LlvmToolchain,
@@ -56,13 +69,14 @@ pub use llvm_toolchain::{
 pub use ptx::{parse_ptx, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
 pub use tile::{
-    emit_tile_gemm_module_llvm_ir, is_tile_gemm_module_request, tile128_gemm_kernel_metadata,
-    tile128_lt_gemm_kernel_metadata, tile128_lt_kernel_name, tile_bf16_mfma_supported,
-    tile_bf16_supported, tile_gemm_kernel_args, tile_gemm_kernel_metadata,
-    tile_gemv_kernel_metadata, tile_lt_gemm_kernel_args, tile_lt_gemm_kernel_metadata,
-    tile_lt_kernel_name, tile_matrix_core_supported, tile_mfma_supported,
-    tile_module_kernel_metadata_list, tile_module_kernel_metadata_list_for_target,
-    tile_wmma_supported, Bf16OperandAbi, TILE128_GEMM_BF16, TILE128_GEMM_F16,
+    emit_tile_gemm_module_llvm_ir, emit_tile_spec_llvm_ir, is_tile_gemm_module_request,
+    tile128_gemm_kernel_metadata, tile128_lt_gemm_kernel_metadata, tile128_lt_kernel_name,
+    tile_bf16_mfma_supported, tile_bf16_supported, tile_gemm_kernel_args,
+    tile_gemm_kernel_metadata, tile_gemv_kernel_metadata, tile_lt_gemm_kernel_args,
+    tile_lt_gemm_kernel_metadata, tile_lt_kernel_name, tile_matrix_core_supported,
+    tile_mfma_supported, tile_module_kernel_metadata_list,
+    tile_module_kernel_metadata_list_for_target, tile_spec_kernel_metadata, tile_wmma_supported,
+    Bf16OperandAbi, TileElemType, TileShape, TileSpec, TILE128_GEMM_BF16, TILE128_GEMM_F16,
     TILE128_GEMM_LDS_BYTES, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
     TILE_GEMM_MODULE_SENTINEL, TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16,
     TILE_GEMV_TN_F16,
@@ -434,6 +448,15 @@ impl Compiler {
         }
 
         // Tier 1 Optimizing: emit LLVM IR first without running Tier 0 unconditionally up front.
+        for k in &ir.kernels {
+            if is_wave64_warp_pack_eligible(k, target) {
+                let mut wp_meta = k.metadata.clone();
+                wp_meta.name = format!("{}{WARP_PACK64_SUFFIX}", k.name);
+                wp_meta.symbol = format!("{}.kd", wp_meta.name);
+                wp_meta.max_flat_workgroup_size = 64;
+                metas.push(wp_meta);
+            }
+        }
         let llvm = emit_llvm_ir(&ir, target);
 
         if crate::cache::tier1_has_external_llvm() {
@@ -635,44 +658,205 @@ impl Compiler {
         data: &[u8],
         target: IsaTarget,
     ) -> Result<CompiledArtifact, CompileError> {
+        self.compile_module_artifact_with_mode(data, target, true)
+    }
+
+    /// Compiles module bytes (`HSACO`, hybrid/PTX fatbin, or raw PTX) for `target`.
+    ///
+    /// When `prefer_native_hsaco` is `true` (hardware `KfdBackend`), matching `FATBIN_KIND_AMDGPU_ELF`
+    /// entries inside hybrid fatbins are loaded directly with zero runtime PTX JIT. When `false`
+    /// (`MockBackend`), embedded PTX fallback entries are preferred so virtual execution succeeds.
+    pub fn compile_module_artifact_with_mode(
+        &self,
+        data: &[u8],
+        target: IsaTarget,
+        prefer_native_hsaco: bool,
+    ) -> Result<CompiledArtifact, CompileError> {
         if is_tile_gemm_module_request(data) {
             return self.compile_tile_gemm_module(target);
         }
         if is_flash_attn_module_request(data) {
             return self.compile_flash_attn_module(target);
         }
-        match inspect_module_bytes(data)? {
-            ExtractedInput::Hsaco(bytes) => {
-                let parsed = parse_hsaco(bytes)
-                    .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
-                if parsed.isa != target {
-                    return Err(CompileError::InvalidFatbin(format!(
-                        "HSACO target ISA mismatch: image is {}, expected {target}",
-                        parsed.isa
-                    )));
-                }
-                let ir = if let Some(payload) = &parsed.amda_ir_payload {
-                    IrModule::from_bytes(payload)?
-                } else {
-                    IrModule {
-                        target: parsed.isa,
-                        kernels: Vec::new(),
-                    }
-                };
-                let regalloc = synthesize_regalloc_from_hsaco(target, &parsed, &ir);
-                Ok(CompiledArtifact {
-                    tier: CompileTier::Tier1Optimizing,
-                    hsaco: bytes.to_vec(),
-                    llvm_ir: None,
-                    native_asm: None,
-                    regalloc,
-                    ir,
-                    cache_hit: false,
-                })
+        if is_q4_gemv_module_request(data) {
+            return self.compile_q4_gemv_module(target);
+        }
+        let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
+            let parsed = parse_hsaco(&bytes)
+                .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
+            if parsed.isa != target {
+                return Err(CompileError::InvalidFatbin(format!(
+                    "HSACO target ISA mismatch: image is {}, expected {target}",
+                    parsed.isa
+                )));
             }
+            let ir = if let Some(payload) = &parsed.amda_ir_payload {
+                IrModule::from_bytes(payload)?
+            } else {
+                IrModule {
+                    target: parsed.isa,
+                    kernels: Vec::new(),
+                }
+            };
+            let regalloc = synthesize_regalloc_from_hsaco(target, &parsed, &ir);
+            Ok(CompiledArtifact {
+                tier: CompileTier::Tier1Optimizing,
+                hsaco: bytes,
+                llvm_ir: None,
+                native_asm: None,
+                regalloc,
+                ir,
+                cache_hit: false,
+            })
+        };
+        match inspect_module_bytes_for_target(data, Some(target), prefer_native_hsaco)? {
+            ExtractedInput::Hsaco(bytes) => wrap_hsaco(bytes.to_vec()),
+            ExtractedInput::FatbinHsaco(bytes) => wrap_hsaco(bytes),
             ExtractedInput::RawPtx(src) => self.compile_ptx(src, target),
             ExtractedInput::FatbinPtx(src) => self.compile_ptx(&src, target),
         }
+    }
+
+    /// Compiles a declarative [`TileSpec`] directly into a native AMDGPU Matrix-Core HSACO
+    /// (`MFMA` on CDNA, `WMMA` on RDNA3/3.5/4) with zero PTX intermediate round-tripping.
+    pub fn compile_tile_spec(
+        &self,
+        spec: &TileSpec,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if !tile_matrix_core_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "TileSpec requires CDNA MFMA or RDNA3/4 WMMA matrix cores (target {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key_tag = format!(
+            "AMDA_TILE_SPEC_v1:{}:{:?}:{:?}:{:?}:{}",
+            spec.name, spec.shape, spec.a_elem, spec.b_elem, spec.with_epilogue
+        );
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, key_tag.as_bytes());
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "compile_tile_spec requires external LLVM (llc + ld.lld)".to_owned(),
+            ));
+        }
+        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
+            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
+        } else {
+            &[None]
+        };
+        let mut last_err = None;
+        for &bf16 in variants {
+            let Some(llvm) = emit_tile_spec_llvm_ir(spec, target, bf16) else {
+                continue;
+            };
+            let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                Ok(h) => h,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let mut metas = vec![tile_spec_kernel_metadata(spec, target)];
+            let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+            let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                .unwrap_or(llvm_hsaco);
+            let text_len = parse_hsaco(&hsaco)
+                .ok()
+                .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+                .unwrap_or(0);
+            let regalloc = synthesize_regalloc_from_descriptors(
+                target,
+                &descriptors,
+                text_len,
+                &empty_ir(),
+                Some(&metas),
+            );
+            self.cache.put(key, &hsaco)?;
+            return Ok(CompiledArtifact {
+                tier: CompileTier::Tier1Optimizing,
+                hsaco,
+                llvm_ir: Some(llvm),
+                native_asm: None,
+                regalloc,
+                ir: empty_ir(),
+                cache_hit: false,
+            });
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CompileError::LoweringError(format!("TileSpec '{}' emission failed", spec.name))
+        }))
+    }
+
+    /// Compiles the native AMDGPU Wave64/Wave32 Quantized `Q4_0 × F32` GEMV module (`amda_q4_gemv_f32`).
+    pub fn compile_q4_gemv_module(&self, target: IsaTarget) -> Result<CompiledArtifact, CompileError> {
+        let src_tag = b"; AMDA_Q4_GEMV_MODULE v1";
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "Q4_0 GEMV native module requires external LLVM (llc + ld.lld)".to_owned(),
+            ));
+        }
+        let llvm = emit_q4_gemv_module_llvm_ir(target);
+        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let mut metas = vec![q4_gemv_kernel_metadata(target)];
+        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+        let hsaco =
+            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
+        let text_len = parse_hsaco(&hsaco)
+            .ok()
+            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+            .unwrap_or(0);
+        let regalloc = synthesize_regalloc_from_descriptors(
+            target,
+            &descriptors,
+            text_len,
+            &empty_ir(),
+            Some(&metas),
+        );
+        self.cache.put(key, &hsaco)?;
+        Ok(CompiledArtifact {
+            tier: CompileTier::Tier1Optimizing,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: None,
+            regalloc,
+            ir: empty_ir(),
+            cache_hit: false,
+        })
     }
 }
 
@@ -1452,7 +1636,12 @@ mod tests {
             assert_eq!(cold_t1.regalloc[0].kernel_name, "high_sgpr");
 
             let parsed_elf = parse_hsaco(&cold_t1.hsaco).expect("Tier 1 HSACO must parse");
-            assert_eq!(parsed_elf.kernel_descriptors.len(), 1);
+            assert!(
+                (1..=2).contains(&parsed_elf.kernel_descriptors.len()),
+                "unexpected descriptor count: {}",
+                parsed_elf.kernel_descriptors.len()
+            );
+            assert!(parsed_elf.kernels.iter().any(|k| k.name == "high_sgpr"));
             assert!(parsed_elf.amda_ir_payload.is_some());
 
             // Warm cache hit on both Auto and ForceTier1 skips parse/lower/Tier0/LLVM emission;

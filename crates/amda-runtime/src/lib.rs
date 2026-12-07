@@ -28,7 +28,10 @@ pub use stream::{
     Event, Stream, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
     CU_EVENT_INTERPROCESS,
 };
-pub use trace::{format_hex_preview, parse_trace_flag, trace_enabled, trace_log};
+pub use trace::{
+    export_chrome_trace_json, format_hex_preview, load_profile_events_jsonl, parse_trace_flag,
+    profile_enabled, profile_now_us, record_profile_event, trace_enabled, trace_log, ProfileEvent,
+};
 
 #[cfg(test)]
 mod tests {

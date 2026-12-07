@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Discovered external LLVM binary paths (`opt`, `llc`, `ld.lld`, `llvm-objdump`, `llvm-mc`).
+/// Discovered external LLVM binary paths (`clang++`, `opt`, `llc`, `ld.lld`, `llvm-objdump`, `llvm-mc`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlvmToolchain {
+    pub clang_cxx: Option<PathBuf>,
     pub opt: Option<PathBuf>,
     pub llc: Option<PathBuf>,
     pub lld: Option<PathBuf>,
@@ -21,7 +22,7 @@ pub struct LlvmToolchain {
 }
 
 impl LlvmToolchain {
-    /// Probes `AMDA_OPT`, `AMDA_LLC`, `AMDA_LLD`, `AMDA_LLVM_OBJDUMP`, `AMDA_LLVM_MC`,
+    /// Probes `AMDA_CLANG`, `AMDA_OPT`, `AMDA_LLC`, `AMDA_LLD`, `AMDA_LLVM_OBJDUMP`, `AMDA_LLVM_MC`,
     /// `AMDA_SIDECAR_DIR`, `<prefix>/sidecar/bin`, `PATH`, and system LLVM directories.
     /// Returns an empty toolchain when `AMDA_DISABLE_EXTERNAL_LLVM=1` is set.
     pub fn discover() -> Self {
@@ -34,8 +35,10 @@ impl LlvmToolchain {
                 "llc", "llc-22", "llc-21", "llc-20", "llc-19", "llc-18", "llc-17",
             ],
         );
+        let clang_cxx = find_clang_tool(llc.as_deref());
         let opt = find_opt_tool(llc.as_deref());
         Self {
+            clang_cxx,
             opt,
             llc,
             lld: find_tool(
@@ -80,6 +83,11 @@ impl LlvmToolchain {
     /// Returns `true` when both `llc` and `ld.lld` are available to produce native ELF HSACOs.
     pub fn has_codegen_tools(&self) -> bool {
         self.llc.is_some() && self.lld.is_some()
+    }
+
+    /// Returns `true` when `clang++`, `llc`, and `ld.lld` are available for `.cu` -> AMDGPU compilation.
+    pub fn has_clang_cu_frontend(&self) -> bool {
+        self.clang_cxx.is_some() && self.llc.is_some() && self.lld.is_some()
     }
 }
 
@@ -222,6 +230,41 @@ pub fn disassemble_hsaco_with_objdump(
         )));
     }
     Ok(Some(text))
+}
+
+fn find_clang_tool(llc: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("AMDA_CLANG").filter(|v| !v.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(llc_path) = llc {
+        if let Some(fname) = llc_path.file_name().and_then(|s| s.to_str()) {
+            if let Some(suffix) = fname.strip_prefix("llc") {
+                let sibling_versioned = llc_path.with_file_name(format!("clang++{suffix}"));
+                if sibling_versioned.is_file() {
+                    return Some(sibling_versioned);
+                }
+            }
+        }
+        let sibling_clang = llc_path.with_file_name("clang++");
+        if sibling_clang.is_file() {
+            return Some(sibling_clang);
+        }
+    }
+    find_tool(
+        "AMDA_CLANG",
+        &[
+            "clang++-22",
+            "clang++-21",
+            "clang++-20",
+            "clang++-19",
+            "clang++-18",
+            "clang++-17",
+            "clang++",
+        ],
+    )
 }
 
 fn find_opt_tool(llc: Option<&std::path::Path>) -> Option<PathBuf> {

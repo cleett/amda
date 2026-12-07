@@ -81,7 +81,8 @@ pub const AMD_QUEUE_SCRATCH_BACKING_MEMORY_BYTE_SIZE_OFFSET: usize = 168;
 pub const AMD_QUEUE_SCRATCH_WAVE64_LANE_BYTE_SIZE_OFFSET: usize = 176;
 pub const AMD_QUEUE_PROPERTIES_OFFSET: usize = 180;
 pub const AMD_QUEUE_STRUCT_SIZE: usize = 192;
-pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 1;
+pub const AMD_QUEUE_PROPERTIES_IS_PTR64: u32 = 1 << 1;
+pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 3;
 
 // Default hardware scratch wave slots per XCC (`32` covers two full 1024-thread workgroups per XCC)
 pub const KFD_DEFAULT_SCRATCH_WAVES_PER_XCC: usize = 32;
@@ -753,6 +754,150 @@ pub fn parse_kfd_mem_bank_properties(text: &str) -> u64 {
     parse_kfd_mem_bank_sizes(text).0
 }
 
+/// HSA `io_links` interconnect type code for PCI Express P2P (`HSA_IOLINKTYPE_PCIEXPRESS`).
+pub const KFD_IOLINK_TYPE_PCIE: u32 = 2;
+/// HSA `io_links` interconnect type code for AMD Infinity Fabric xGMI (`HSA_IOLINKTYPE_XGMI`).
+pub const KFD_IOLINK_TYPE_XGMI: u32 = 11;
+
+/// Parsed KFD sysfs `/sys/class/kfd/kfd/topology/nodes/<n>/io_links/<k>/properties` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KfdIoLink {
+    pub link_type: u32,
+    pub node_from: u32,
+    pub node_to: u32,
+    pub weight: u32,
+    pub min_bandwidth_mbps: u32,
+    pub max_bandwidth_mbps: u32,
+}
+
+impl KfdIoLink {
+    /// Returns `true` when this link is a coherent Infinity Fabric xGMI interconnect (`type 11`).
+    pub const fn is_xgmi(&self) -> bool {
+        self.link_type == KFD_IOLINK_TYPE_XGMI
+    }
+
+    /// Human-readable interconnect family label.
+    pub const fn kind_str(&self) -> &'static str {
+        match self.link_type {
+            KFD_IOLINK_TYPE_XGMI => "xGMI",
+            KFD_IOLINK_TYPE_PCIE => "PCIe",
+            _ => "IO-Link",
+        }
+    }
+}
+
+/// Parses a KFD `io_links/<k>/properties` sysfs file.
+pub fn parse_kfd_io_link_properties(text: &str) -> Option<KfdIoLink> {
+    let mut link_type: Option<u32> = None;
+    let mut node_from: Option<u32> = None;
+    let mut node_to: Option<u32> = None;
+    let mut weight = 0u32;
+    let mut min_bw = 0u32;
+    let mut max_bw = 0u32;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(key) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let val = parts.next().unwrap_or("").trim();
+        match key {
+            "type" => link_type = val.parse().ok(),
+            "node_from" => node_from = val.parse().ok(),
+            "node_to" => node_to = val.parse().ok(),
+            "weight" => weight = val.parse().unwrap_or(0),
+            "min_bandwidth" => min_bw = val.parse().unwrap_or(0),
+            "max_bandwidth" => max_bw = val.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    Some(KfdIoLink {
+        link_type: link_type?,
+        node_from: node_from?,
+        node_to: node_to?,
+        weight,
+        min_bandwidth_mbps: min_bw,
+        max_bandwidth_mbps: max_bw,
+    })
+}
+
+/// Discovers GPU-to-GPU interconnect edges `(from_gpu_idx, to_gpu_idx, KfdIoLink)` from
+/// `/sys/class/kfd/kfd/topology/nodes/*/io_links/*/properties` without opening `/dev/kfd`.
+pub fn discover_kfd_gpu_io_links() -> Vec<(usize, usize, KfdIoLink)> {
+    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+    let Ok(entries) = std::fs::read_dir(topo_root) else {
+        return Vec::new();
+    };
+    let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    sorted_paths.sort_by(|a, b| {
+        let ka = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let kb = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        ka.cmp(&kb).then_with(|| a.cmp(b))
+    });
+
+    let mut node_to_gpu_idx = std::collections::HashMap::new();
+    let mut gpu_ord = 0usize;
+    for path in &sorted_paths {
+        let Some(node_id) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(path.join("properties")) {
+            if let Some(mut props) = parse_kfd_topology_properties(&text) {
+                if props.gpu_id == 0 {
+                    if let Ok(gid_text) = std::fs::read_to_string(path.join("gpu_id")) {
+                        props.gpu_id = gid_text.trim().parse().unwrap_or(0);
+                    }
+                }
+                if props.gpu_id != 0 && decode_gfx_target_version(props.gfx_target_version).is_ok()
+                {
+                    node_to_gpu_idx.insert(node_id, gpu_ord);
+                    gpu_ord += 1;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for path in &sorted_paths {
+        let Ok(links) = std::fs::read_dir(path.join("io_links")) else {
+            continue;
+        };
+        for link_entry in links.flatten() {
+            if let Ok(ltext) = std::fs::read_to_string(link_entry.path().join("properties")) {
+                if let Some(link) = parse_kfd_io_link_properties(&ltext) {
+                    if let (Some(&from_idx), Some(&to_idx)) = (
+                        node_to_gpu_idx.get(&link.node_from),
+                        node_to_gpu_idx.get(&link.node_to),
+                    ) {
+                        if from_idx != to_idx {
+                            out.push((from_idx, to_idx, link));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|&(f, t, _)| (f, t));
+    out
+}
+
 /// Hardware queue auxiliary buffer sizes required by KFD/MEC across `num_xcc` XCCs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KfdQueueBufferSizes {
@@ -1329,7 +1474,7 @@ pub mod linux {
     };
     use amda_elf::{parse_hsaco, KernelMetadata};
     use core::sync::atomic::{fence, AtomicU16, AtomicU64, Ordering};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -1505,6 +1650,8 @@ pub mod linux {
         signals: RwLock<HashMap<u64, KfdSignal>>,
         code_objects: RwLock<HashMap<u64, KfdCodeObject>>,
         kernels: RwLock<HashMap<u64, KfdKernelEntry>>,
+        peer_enabled: RwLock<HashSet<(usize, usize)>>,
+        interconnects: Vec<(usize, usize, &'static str, u32)>,
         next_id: AtomicU64,
         watchdog_ms: u64,
     }
@@ -1717,6 +1864,11 @@ pub mod linux {
                 .map(|_| Mutex::new(KfdSdmaInitState::Uninitialized))
                 .collect();
 
+            let interconnects: Vec<(usize, usize, &'static str, u32)> = discover_kfd_gpu_io_links()
+                .into_iter()
+                .map(|(f, t, l)| (f, t, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
+                .collect();
+
             Ok(Self {
                 kfd_fd: fd,
                 devices,
@@ -1730,6 +1882,8 @@ pub mod linux {
                 signals: RwLock::new(HashMap::new()),
                 code_objects: RwLock::new(HashMap::new()),
                 kernels: RwLock::new(HashMap::new()),
+                peer_enabled: RwLock::new(HashSet::new()),
+                interconnects,
                 next_id: AtomicU64::new(1),
                 watchdog_ms,
             })
@@ -2054,6 +2208,16 @@ pub mod linux {
                 for dev in &self.dev_rt {
                     if dev.gpu_id != rt.gpu_id {
                         target_gpu_ids.push(dev.gpu_id);
+                    }
+                }
+            } else if self.shared_va_alloc.is_some() {
+                let peers = self.peer_enabled.read().expect("peer_enabled read lock");
+                for (accessor_dev, owner_dev) in peers.iter().copied() {
+                    if owner_dev == device {
+                        let peer_gid = self.dev_rt[accessor_dev].gpu_id;
+                        if !target_gpu_ids.contains(&peer_gid) {
+                            target_gpu_ids.push(peer_gid);
+                        }
                     }
                 }
             }
@@ -3484,7 +3648,10 @@ pub mod linux {
                 );
                 let q_props_ptr =
                     (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
-                core::ptr::write_volatile(q_props_ptr, AMD_QUEUE_PROPERTIES_ENABLE_PROFILING);
+                core::ptr::write_volatile(
+                    q_props_ptr,
+                    AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING,
+                );
             }
 
             let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
@@ -4151,6 +4318,100 @@ pub mod linux {
             }
             Ok(())
         }
+
+        fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
+            self.check_device(device)?;
+            self.check_device(peer_device)?;
+            if device == peer_device {
+                return Ok(false);
+            }
+            if self
+                .interconnects
+                .iter()
+                .any(|&(f, t, _, _)| f == device && t == peer_device)
+            {
+                return Ok(true);
+            }
+            Ok(self.shared_va_alloc.is_some())
+        }
+
+        fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+            let accessor_rt = self.check_device(device)?.clone();
+            self.check_device(peer_device)?;
+            if device == peer_device {
+                return Err(HalError::InvalidHandle("self peer device"));
+            }
+            {
+                let mut peers = self.peer_enabled.write().expect("peer_enabled write lock");
+                if !peers.insert((device, peer_device)) {
+                    return Err(HalError::PeerAccessAlreadyEnabled);
+                }
+            }
+            if self.shared_va_alloc.is_some() {
+                let mut allocs = self.allocations.write().expect("allocations write lock");
+                for rec in allocs.values_mut() {
+                    if rec.device == peer_device && !rec.mapped_gpu_ids.contains(&accessor_rt.gpu_id)
+                    {
+                        let mut gids = [accessor_rt.gpu_id];
+                        let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                            handle: rec.kfd_handle,
+                            device_ids_array_ptr: gids.as_mut_ptr() as u64,
+                            n_devices: 1,
+                            n_success: 0,
+                        };
+                        let rc = unsafe {
+                            ioctl(
+                                self.kfd_fd,
+                                c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                                &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                            )
+                        };
+                        if rc == 0 && map_args.n_success >= 1 {
+                            rec.mapped_gpu_ids.push(accessor_rt.gpu_id);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn disable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+            self.check_device(device)?;
+            self.check_device(peer_device)?;
+            let mut peers = self.peer_enabled.write().expect("peer_enabled write lock");
+            if !peers.remove(&(device, peer_device)) {
+                return Err(HalError::PeerAccessNotEnabled);
+            }
+            Ok(())
+        }
+
+        fn copy_peer(
+            &self,
+            dst_device: usize,
+            dst: u64,
+            src_device: usize,
+            src: u64,
+            len: usize,
+        ) -> Result<(), HalError> {
+            self.check_device(dst_device)?;
+            self.check_device(src_device)?;
+            if len == 0 || (dst_device == src_device && dst == src) {
+                return Ok(());
+            }
+            if dst_device == src_device {
+                return self.copy_dtod(dst_device, dst, src, len);
+            }
+            if self.copy_dtod(dst_device, dst, src, len).is_ok() {
+                return Ok(());
+            }
+            let mut staging = vec![0u8; len];
+            self.copy_dtoh(src_device, &mut staging, src)?;
+            self.copy_htod(dst_device, dst, &staging)
+        }
+
+        fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
+            self.interconnects.clone()
+        }
     }
 
     static PROCESS_KFD_BACKEND: OnceLock<Mutex<Option<std::sync::Arc<KfdBackend>>>> =
@@ -4286,6 +4547,33 @@ pub mod linux {
 
         fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
             self.0.submit_aql_packets(queue, packets)
+        }
+
+        fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
+            self.0.can_access_peer(device, peer_device)
+        }
+
+        fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+            self.0.enable_peer_access(device, peer_device)
+        }
+
+        fn disable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
+            self.0.disable_peer_access(device, peer_device)
+        }
+
+        fn copy_peer(
+            &self,
+            dst_device: usize,
+            dst: u64,
+            src_device: usize,
+            src: u64,
+            len: usize,
+        ) -> Result<(), HalError> {
+            self.0.copy_peer(dst_device, dst, src_device, src, len)
+        }
+
+        fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
+            self.0.peer_interconnect_summary()
         }
     }
 }
