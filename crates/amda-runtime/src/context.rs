@@ -7,13 +7,16 @@ use crate::launch::{
     DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
-use crate::module::{pack_kernargs, KernelFunction, LoadedModule};
+use crate::module::{pack_kernargs, KernelFunction, LoadedModule, MmvqNativeTable};
 use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
 use crate::trace::{
     format_hex_preview, profile_enabled, profile_now_us, record_profile_event, trace_enabled,
     trace_log,
 };
-use amda_compiler::{promote_threshold_from_env, CompileTier, Compiler, IrModule, WARP_PACK64_SUFFIX};
+use amda_compiler::{
+    decode_ggml_mmvq_launch, promote_threshold_from_env, CompileTier, Compiler, IrModule,
+    WARP_PACK64_SUFFIX,
+};
 use amda_elf::KernelMetadata;
 use amda_hal::{
     encode_aql_header, try_open_kfd_backend, AqlPacketType, CodeObjectId, DeviceBackend,
@@ -32,6 +35,7 @@ const CONTEXT_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
 struct PromotedKernel {
     handle: KernelHandle,
     warp_packed_handle: Option<KernelHandle>,
+    warp_packed_lds_bytes: u32,
     metadata: KernelMetadata,
     code_object: CodeObjectId,
 }
@@ -68,9 +72,34 @@ impl Runtime {
             },
         };
 
+        let is_kfd = backend
+            .devices()
+            .first()
+            .is_some_and(|d| d.backend_name == "kfd");
+        let compiler = match std::env::var_os("AMDA_CACHE_DIR") {
+            Some(val) if val.is_empty() || val == "0" || val == "off" || val == "none" => {
+                Compiler::with_cache_dir(None)
+            }
+            Some(val) => Compiler::with_cache_dir(Some(std::path::PathBuf::from(val))),
+            None if is_kfd
+                && std::env::var("AMDA_DISABLE_DISK_CACHE").as_deref() != Ok("1") =>
+            {
+                let default_dir = std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| std::path::PathBuf::from(p).join("amda"))
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(|h| std::path::PathBuf::from(h).join(".cache").join("amda"))
+                    });
+                Compiler::with_cache_dir(default_dir)
+            }
+            None => Compiler::new(),
+        };
+
         Ok(Self {
             backend,
-            compiler: Arc::new(Compiler::new()),
+            compiler: Arc::new(compiler),
         })
     }
 
@@ -189,6 +218,8 @@ impl Runtime {
             tier_stats: Mutex::new(TierStats::default()),
             kernarg_ring: Mutex::new(initial_ring),
             internal_module: Mutex::new(None),
+            mmvq_table: Mutex::new(None),
+            force_mmvq_fastpath: AtomicBool::new(false),
             userptr_mappings: Mutex::new(HashMap::new()),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
         }))
@@ -215,6 +246,10 @@ pub struct Context {
     kernarg_ring: Mutex<Option<KernargRing>>,
     /// Lazily compiled internal kernels (vectorized device-to-device copy).
     internal_module: Mutex<Option<Arc<LoadedModule>>>,
+    /// Lazily loaded native Wave64/Wave32 `ggml` `mmvq` + `qkv3` table (`Some(None)` if unavailable).
+    mmvq_table: Mutex<Option<Option<Arc<MmvqNativeTable>>>>,
+    /// Enables native `mmvq` interception on custom test backends without mutating process env vars.
+    force_mmvq_fastpath: AtomicBool,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
     userptr_mappings: Mutex<HashMap<u64, (usize, usize)>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
@@ -310,6 +345,37 @@ impl Context {
     /// Selects blocking (`true`) or asynchronous (`false`, default) eager kernel launches.
     pub fn set_sync_launch(&self, sync: bool) {
         self.sync_launch.store(sync, Ordering::Relaxed);
+    }
+
+    /// Forces native `mul_mat_vec_q` interception table loading on custom non-KFD test backends.
+    pub fn set_force_mmvq_fastpath(&self, force: bool) {
+        self.force_mmvq_fastpath.store(force, Ordering::Relaxed);
+    }
+
+    fn mmvq_native_table(&self) -> Option<Arc<MmvqNativeTable>> {
+        if std::env::var("AMDA_DISABLE_MMVQ_FASTPATH").as_deref() == Ok("1") {
+            return None;
+        }
+        let enabled = self.device_info.backend_name == "kfd"
+            || self.force_mmvq_fastpath.load(Ordering::Relaxed)
+            || std::env::var("AMDA_FORCE_MMVQ_FASTPATH").as_deref() == Ok("1");
+        if !enabled {
+            return None;
+        }
+        let mut guard = self.mmvq_table.lock().expect("mmvq table lock");
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let loaded = MmvqNativeTable::load(
+            &*self.backend,
+            &self.compiler,
+            self.device_index,
+            self.device_info.isa,
+        )
+        .ok()
+        .map(Arc::new);
+        *guard = Some(loaded.clone());
+        loaded
     }
 
     /// Returns the number of queues currently marked dirty with in-flight async graph work.
@@ -1018,12 +1084,46 @@ impl Context {
             .expect("promoted kernels lock")
             .get(&func.handle)
             .cloned();
-        let (base_handle, wp_candidate, active_meta) = match &promoted {
-            Some(p) => (p.handle, p.warp_packed_handle, &p.metadata),
-            None => (func.handle, func.warp_packed_handle, &func.metadata),
+        let (base_handle, wp_candidate, wp_lds, active_meta) = match &promoted {
+            Some(p) => (
+                p.handle,
+                p.warp_packed_handle,
+                p.warp_packed_lds_bytes,
+                &p.metadata,
+            ),
+            None => (
+                func.handle,
+                func.warp_packed_handle,
+                func.warp_packed_lds_bytes,
+                &func.metadata,
+            ),
         };
-        let (active_handle, grid_dim, block_dim, was_warp_packed) =
-            if let Some(wp_handle) = wp_candidate.filter(|_| {
+        let raw_kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
+        let mmvq_override = func.mmvq_symbol.and_then(|parsed| {
+            let table = self.mmvq_native_table()?;
+            let dec = decode_ggml_mmvq_launch(
+                parsed,
+                active_meta,
+                grid_dim,
+                block_dim,
+                &raw_kernarg_bytes,
+            )?;
+            let entry = table.single.get(&(dec.width, dec.qtype))?.clone();
+            Some((entry, dec))
+        });
+
+        let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes) =
+            if let Some((ref entry, ref dec)) = mmvq_override {
+                (
+                    entry.handle,
+                    &entry.metadata,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    0,
+                    false,
+                    dec.kernarg.to_vec(),
+                )
+            } else if let Some(wp_handle) = wp_candidate.filter(|_| {
                 self.device_info.isa.native_wave_size() == 64
                     && self.device_info.backend_name != "mock-virtual-gpu"
                     && shared_mem == 0
@@ -1034,20 +1134,29 @@ impl Context {
             }) {
                 (
                     wp_handle,
+                    active_meta,
                     [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
                     [64, 1, 1],
+                    wp_lds,
                     true,
+                    raw_kernarg_bytes,
                 )
             } else {
-                (base_handle, grid_dim, block_dim, false)
+                (
+                    base_handle,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    shared_mem,
+                    false,
+                    raw_kernarg_bytes,
+                )
             };
         if was_warp_packed {
             if let Ok(mut st) = self.tier_stats.lock() {
                 st.warp_packed_launches += 1;
             }
         }
-
-        let kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
         let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
             3
         } else if grid_dim[1] > 1 || block_dim[1] > 1 {
@@ -1348,11 +1457,11 @@ impl Context {
                     }
                 };
                 let wp_name = format!("{}{WARP_PACK64_SUFFIX}", func.name);
-                let new_wp_handle = self
-                    .backend
-                    .get_kernel(code_obj, &wp_name)
-                    .ok()
-                    .map(|(h, _)| h);
+                let (new_wp_handle, new_wp_lds) = match self.backend.get_kernel(code_obj, &wp_name)
+                {
+                    Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
+                    Err(_) => (None, 0),
+                };
 
                 let inserted = {
                     let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
@@ -1362,6 +1471,7 @@ impl Context {
                             slot.insert(PromotedKernel {
                                 handle: new_handle,
                                 warp_packed_handle: new_wp_handle,
+                                warp_packed_lds_bytes: new_wp_lds,
                                 metadata: new_meta,
                                 code_object: code_obj,
                             });
@@ -1394,6 +1504,24 @@ impl Context {
         self.instantiate_graph_with_fusion(graph, enable_fusion)
     }
 
+    fn promoted_snapshot(&self) -> PromotedKernelMap {
+        self.promoted_kernels
+            .lock()
+            .expect("promoted kernels lock")
+            .iter()
+            .map(|(&k, v)| {
+                (
+                    k,
+                    (
+                        v.handle,
+                        v.warp_packed_handle.map(|h| (h, v.warp_packed_lds_bytes)),
+                        v.metadata.clone(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
     /// Instantiates an [`ExecutionGraph`] with explicit control over cross-kernel fusion.
     pub fn instantiate_graph_with_fusion(
         &self,
@@ -1403,13 +1531,75 @@ impl Context {
         if self.device_info.backend_name == "kfd" {
             self.flush_dirty_queues()?;
         }
-        let promoted_snapshot: PromotedKernelMap = self
-            .promoted_kernels
-            .lock()
-            .expect("promoted kernels lock")
-            .iter()
-            .map(|(&k, v)| (k, (v.handle, v.metadata.clone())))
-            .collect();
+        // For multi-kernel replay graphs (`>= 8` nodes, e.g. LLM token decode), pre-promote any
+        // remaining Tier 0 kernels to Tier 1 LLVM before baking AQL packets so steady-state replay
+        // reaches peak deterministic throughput from Repetition #1 without background JIT jitter.
+        if graph.node_count() >= 8
+            && amda_compiler::TierPolicy::from_env() != amda_compiler::TierPolicy::ForceTier0
+        {
+            for (orig_handle, kname, ir_k) in graph.tier0_promotion_candidates() {
+                let needs_promo = {
+                    let kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+                    let pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+                    !pk.contains_key(&orig_handle)
+                        && kt
+                            .get(&orig_handle)
+                            .is_some_and(|&(_, tier)| tier == CompileTier::Tier0Fast)
+                };
+                if !needs_promo {
+                    continue;
+                }
+                let single_mod = IrModule {
+                    target: self.device_info.isa,
+                    kernels: vec![(*ir_k).clone()],
+                };
+                let Ok(promoted) = self.compiler.compile_ir_at_tier(
+                    &single_mod,
+                    self.device_info.isa,
+                    CompileTier::Tier1Optimizing,
+                ) else {
+                    // External LLVM unavailable (Core-Only mode): keep Tier 0 handle seamlessly.
+                    break;
+                };
+                if let Ok(code_obj) = self
+                    .backend
+                    .load_code_object(self.device_index, &promoted.hsaco)
+                {
+                    if let Ok((new_handle, new_meta)) = self.backend.get_kernel(code_obj, &kname) {
+                        let wp_name = format!("{kname}{WARP_PACK64_SUFFIX}");
+                        let (new_wp_handle, new_wp_lds) =
+                            match self.backend.get_kernel(code_obj, &wp_name) {
+                                Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
+                                Err(_) => (None, 0),
+                            };
+                        let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+                        let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+                        if let Entry::Vacant(slot) = pk.entry(orig_handle) {
+                            slot.insert(PromotedKernel {
+                                handle: new_handle,
+                                warp_packed_handle: new_wp_handle,
+                                warp_packed_lds_bytes: new_wp_lds,
+                                metadata: new_meta,
+                                code_object: code_obj,
+                            });
+                            kt.entry(orig_handle)
+                                .and_modify(|e| e.1 = CompileTier::Tier1Optimizing)
+                                .or_insert((1, CompileTier::Tier1Optimizing));
+                            drop(kt);
+                            drop(pk);
+                            let mut st = self.tier_stats.lock().expect("tier stats lock");
+                            st.tier1_compiles += 1;
+                        } else {
+                            let _ = self.backend.unload_code_object(code_obj);
+                        }
+                    } else {
+                        let _ = self.backend.unload_code_object(code_obj);
+                    }
+                }
+            }
+        }
+        let promoted_snapshot = self.promoted_snapshot();
+        let mmvq_table = self.mmvq_native_table();
         let exec = graph.instantiate_from_context(
             Arc::clone(&self.backend),
             Arc::clone(&self.memory),
@@ -1418,6 +1608,7 @@ impl Context {
             self.device_index,
             enable_fusion,
             &promoted_snapshot,
+            mmvq_table,
             Arc::clone(&self.dirty_queues),
             Arc::clone(&self.signal_pool),
         )?;
@@ -1427,6 +1618,41 @@ impl Context {
             st.tier1_compiles += exec.fused_pairs() as u64;
         }
         Ok(exec)
+    }
+
+    /// Non-blocking in-place graph executable update probe (`Ok(None)` when ring-wrap sync or
+    /// non-USERPTR copy is needed so callers holding outer locks can retry unlocked).
+    pub fn try_update_graph_in_place_nonblocking(
+        &self,
+        exec: &ExecutableGraph,
+        new_graph: &ExecutionGraph,
+    ) -> Result<Option<bool>, RuntimeError> {
+        {
+            let pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+            if exec.try_fast_noop_update(new_graph, |kh| pk.get(&kh).map(|p| p.handle)) {
+                return Ok(Some(true));
+            }
+        }
+        let promoted = self.promoted_snapshot();
+        exec.try_update_in_place_with_promoted(new_graph, Some(&promoted), true)
+    }
+
+    /// Updates `exec` in place to match `new_graph` when topology and kernel handles match.
+    pub fn try_update_graph_in_place(
+        &self,
+        exec: &ExecutableGraph,
+        new_graph: &ExecutionGraph,
+    ) -> Result<bool, RuntimeError> {
+        {
+            let pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+            if exec.try_fast_noop_update(new_graph, |kh| pk.get(&kh).map(|p| p.handle)) {
+                return Ok(true);
+            }
+        }
+        let promoted = self.promoted_snapshot();
+        Ok(exec
+            .try_update_in_place_with_promoted(new_graph, Some(&promoted), false)?
+            .unwrap_or(false))
     }
 
     /// Replays an [`ExecutableGraph`] on `stream` (or the context's default stream).
@@ -1470,6 +1696,15 @@ impl Drop for Context {
                     }
                     if module.code_object.0 != 0 {
                         let _ = self.backend.unload_code_object(module.code_object);
+                    }
+                }
+            }
+        }
+        if let Ok(mut mt) = self.mmvq_table.lock() {
+            if let Some(Some(table)) = mt.take() {
+                if let Ok(unique) = Arc::try_unwrap(table) {
+                    if unique.code_object.0 != 0 {
+                        let _ = self.backend.unload_code_object(unique.code_object);
                     }
                 }
             }

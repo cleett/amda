@@ -3648,10 +3648,14 @@ pub mod linux {
                 );
                 let q_props_ptr =
                     (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
-                core::ptr::write_volatile(
-                    q_props_ptr,
-                    AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING,
-                );
+                let profiling_enabled = std::env::var_os("AMDA_PROFILE").is_some()
+                    || std::env::var_os("AMDA_PROFILE_JSON").is_some();
+                let q_props = if profiling_enabled {
+                    AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
+                } else {
+                    AMD_QUEUE_PROPERTIES_IS_PTR64
+                };
+                core::ptr::write_volatile(q_props_ptr, q_props);
             }
 
             let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
@@ -3948,7 +3952,7 @@ pub mod linux {
                 (*ptr).value.load(Ordering::Acquire)
             };
 
-            for _ in 0..64 {
+            for _ in 0..65_536 {
                 if load_val() == expected {
                     return Ok(());
                 }

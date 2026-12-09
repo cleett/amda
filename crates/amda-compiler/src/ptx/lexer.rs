@@ -192,9 +192,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             let start = i;
             i += 1;
             col += 1;
-            while i < bytes.len() && is_ident_continue(bytes[i]) {
-                i += 1;
-                col += 1;
+            while i < bytes.len() {
+                if is_ident_continue(bytes[i]) {
+                    i += 1;
+                    col += 1;
+                } else if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    col += 2;
+                } else {
+                    break;
+                }
             }
             let text = &src[start..i];
             if text.len() == 1 {
@@ -209,7 +216,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 look += 1;
             }
             let followed_by_colon = look < bytes.len() && bytes[look] == b':';
-            let kind = if text.starts_with(".L") || followed_by_colon {
+            let is_local_label = text.starts_with(".L") && !text.contains("::");
+            let kind = if is_local_label || followed_by_colon {
                 TokenKind::Ident(text.to_owned())
             } else {
                 TokenKind::Directive(text.to_owned())
@@ -223,9 +231,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             let start = i;
             i += 1;
             col += 1;
-            while i < bytes.len() && (is_ident_continue(bytes[i]) || bytes[i] == b'.') {
-                i += 1;
-                col += 1;
+            while i < bytes.len() {
+                if is_ident_continue(bytes[i]) || bytes[i] == b'.' {
+                    i += 1;
+                    col += 1;
+                } else if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    col += 2;
+                } else {
+                    break;
+                }
             }
             let text = &src[start..i];
             if text.len() == 1 {
@@ -388,9 +403,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             let start = i;
             i += 1;
             col += 1;
-            while i < bytes.len() && (is_ident_continue(bytes[i]) || bytes[i] == b'.') {
-                i += 1;
-                col += 1;
+            while i < bytes.len() {
+                if is_ident_continue(bytes[i]) || bytes[i] == b'.' {
+                    i += 1;
+                    col += 1;
+                } else if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    col += 2;
+                } else {
+                    break;
+                }
             }
             let ident = src[start..i].to_owned();
             tokens.push(Token {

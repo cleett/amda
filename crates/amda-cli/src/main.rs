@@ -1877,6 +1877,16 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     builder.insert(fa_key, target, CompileTier::Tier1Optimizing, fa_art.hsaco);
                 }
 
+                let q4_art = compiler
+                    .compile_q4_gemv_module(target)
+                    .map_err(|e| format!("Quantized GEMV/MMVQ AOT ({target}): {e}"))?;
+                let q4_key = ArtifactCache::compute_aot_key(
+                    target,
+                    CompileTier::Tier1Optimizing,
+                    amda_compiler::Q4_GEMV_AOT_TAG,
+                );
+                builder.insert(q4_key, target, CompileTier::Tier1Optimizing, q4_art.hsaco);
+
                 for ptx_src in [fast_ptx, base_ptx] {
                     let art = compiler
                         .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)

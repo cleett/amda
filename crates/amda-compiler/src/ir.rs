@@ -12,49 +12,62 @@ use std::fmt::Write as _;
 /// Symbol suffix appended to Wave64 `2×32 -> 64-lane` warp-packed companion kernels.
 pub const WARP_PACK64_SUFFIX: &str = "__amda_wp64";
 
+/// Maximum per-CTA static shared memory (bytes) eligible for `2×32 -> 64-lane` Wave64 CTA-pair packing.
+pub const MAX_WARP_PACK64_SHARED_BYTES: u32 = 16_384;
+
+/// Returns the per-subwarp LDS stride (16-byte aligned) when a Wave64 warp-packed companion kernel
+/// allocates partitioned shared memory, or `0` when the kernel does not touch shared memory.
+pub fn warp_pack64_subwarp_lds_stride(kernel: &IrKernel) -> u32 {
+    let touches_shared = kernel.shared_bytes > 0
+        || kernel.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                IrOp::Load {
+                    space: AddressSpace::Shared,
+                    ..
+                } | IrOp::Store {
+                    space: AddressSpace::Shared,
+                    ..
+                } | IrOp::Atomic {
+                    space: AddressSpace::Shared,
+                    ..
+                }
+            )
+        });
+    if touches_shared {
+        align_up_u32(kernel.shared_bytes.max(16), 16)
+    } else {
+        0
+    }
+}
+
 /// Returns `true` when `kernel` can safely pack two `block = [32, 1, 1]` CUDA warps into a
-/// single `64`-lane hardware Wave64 workgroup on `target` (`shared_bytes == 0`, no LDS ops,
-/// no workgroup barrier, `max_flat_workgroup_size >= 64`).
+/// single `64`-lane hardware Wave64 workgroup on `target` (`shared_bytes <= 16 KiB`, no generic
+/// `cvta.to.shared` pointer escaping, and `max_flat_workgroup_size` either `32` or `>= 64`).
 pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
+    let max_wg = kernel.metadata.max_flat_workgroup_size;
     if target.native_wave_size() != 64
-        || kernel.shared_bytes != 0
-        || kernel.metadata.max_flat_workgroup_size < 64
+        || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
+        || (max_wg != 32 && max_wg < 64)
     {
         return false;
     }
-    let has_shared_op = |op: &IrOperand| matches!(op, IrOperand::SharedOffset(_));
+    let uses_lds = warp_pack64_subwarp_lds_stride(kernel) > 0;
     for inst in &kernel.insts {
         match &inst.op {
-            IrOp::Barrier | IrOp::CvtaToShared { .. } => return false,
+            IrOp::CvtaToShared { .. } => return false,
             IrOp::Load {
-                space: AddressSpace::Shared,
+                space: AddressSpace::Generic,
                 ..
             }
             | IrOp::Store {
-                space: AddressSpace::Shared,
+                space: AddressSpace::Generic,
                 ..
             }
             | IrOp::Atomic {
-                space: AddressSpace::Shared,
+                space: AddressSpace::Generic,
                 ..
-            } => return false,
-            IrOp::Mov { src, .. }
-            | IrOp::UnaryMath { src, .. }
-            | IrOp::Cvt { src, .. } => {
-                if has_shared_op(src) {
-                    return false;
-                }
-            }
-            IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
-                if has_shared_op(lhs) || has_shared_op(rhs) {
-                    return false;
-                }
-            }
-            IrOp::Mad { a, b, c, .. } => {
-                if has_shared_op(a) || has_shared_op(b) || has_shared_op(c) {
-                    return false;
-                }
-            }
+            } if uses_lds => return false,
             _ => {}
         }
     }
@@ -7600,6 +7613,54 @@ impl<'a> LlvmEmitter<'a> {
                                 self.store_reg(*dst, &res, IrType::U32);
                                 return;
                             }
+                            ShuffleMode::Down if d == 0 => {
+                                self.store_reg(*dst, &val, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Down if d == 16 && eff_w == 32 => {
+                                let hw_lane = self.emit_special(SpecialReg::LaneId);
+                                let v_lane = self.next_tmp();
+                                let ok = self.next_tmp();
+                                let swz = self.next_tmp();
+                                let res = self.next_tmp();
+                                let swiz_imm: i32 = (16 << 10) | 31;
+                                let _ = writeln!(self.out, "  {v_lane} = and i32 {hw_lane}, 31");
+                                let _ = writeln!(self.out, "  {ok} = icmp ult i32 {v_lane}, 16");
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {swz} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 {swiz_imm})"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = select i1 {ok}, i32 {swz}, i32 {val}"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up if d == 0 => {
+                                self.store_reg(*dst, &val, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up if d == 16 && eff_w == 32 => {
+                                let hw_lane = self.emit_special(SpecialReg::LaneId);
+                                let v_lane = self.next_tmp();
+                                let ok = self.next_tmp();
+                                let swz = self.next_tmp();
+                                let res = self.next_tmp();
+                                let swiz_imm: i32 = (16 << 10) | 31;
+                                let _ = writeln!(self.out, "  {v_lane} = and i32 {hw_lane}, 31");
+                                let _ = writeln!(self.out, "  {ok} = icmp uge i32 {v_lane}, 16");
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {swz} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 {swiz_imm})"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = select i1 {ok}, i32 {swz}, i32 {val}"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
                             _ => {}
                         }
                     }
@@ -7791,18 +7852,37 @@ impl<'a> LlvmEmitter<'a> {
     ) -> (String, &'static str) {
         if space == AddressSpace::Shared {
             let base32 = self.eval_operand(base, IrType::U32);
-            let off32 = if offset != 0 {
+            let mut off32 = if offset != 0 {
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
                 t
             } else {
                 base32
             };
+            let lds_sym = if self.warp_pack64 {
+                let stride = warp_pack64_subwarp_lds_stride(self.kernel);
+                if stride > 0 {
+                    let hw_tid = self.next_tmp();
+                    let half = self.next_tmp();
+                    let sub_off = self.next_tmp();
+                    let shifted = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {hw_tid} = call i32 @llvm.amdgcn.workitem.id.x()"
+                    );
+                    let _ = writeln!(self.out, "  {half} = lshr i32 {hw_tid}, 5");
+                    let _ = writeln!(self.out, "  {sub_off} = mul nuw nsw i32 {half}, {stride}");
+                    let _ = writeln!(self.out, "  {shifted} = add i32 {off32}, {sub_off}");
+                    off32 = shifted;
+                }
+                format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
+            } else {
+                format!("@__amda_lds_{}", self.kernel.name)
+            };
             let ptr = self.next_tmp();
             let _ = writeln!(
                 self.out,
-                "  {ptr} = getelementptr i8, ptr addrspace(3) @__amda_lds_{}, i32 {off32}",
-                self.kernel.name
+                "  {ptr} = getelementptr i8, ptr addrspace(3) {lds_sym}, i32 {off32}"
             );
             (ptr, "ptr addrspace(3)")
         } else if space == AddressSpace::Constant && !self.kernel.const_data.is_empty() {
@@ -8353,6 +8433,115 @@ fn try_ptx_prmt_to_amd_perm(sel: &IrOperand) -> Option<u32> {
     Some(out)
 }
 
+/// Identifies 64-bit global pointer parameters on `kernel` that are provably never stored to,
+/// mutated via atomics, or escaped in memory.
+pub fn detect_readonly_global_ptr_params(kernel: &IrKernel) -> Vec<bool> {
+    const UNKNOWN_ORIGIN: u32 = u32::MAX;
+    let n_params = kernel.params.len();
+    if n_params == 0 {
+        return Vec::new();
+    }
+    let mut origins: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let op_origins = |op: &IrOperand, map: &HashMap<u32, HashSet<u32>>| -> HashSet<u32> {
+        let mut s = HashSet::new();
+        match op {
+            IrOperand::Param(idx) => {
+                s.insert(*idx);
+            }
+            IrOperand::Reg(r) => {
+                if let Some(existing) = map.get(r) {
+                    s.extend(existing.iter().copied());
+                }
+            }
+            _ => {}
+        }
+        s
+    };
+
+    for _ in 0..4 {
+        let mut changed = false;
+        for inst in &kernel.insts {
+            let (dst, merged) = match &inst.op {
+                IrOp::LoadParam { dst, param_idx, .. } => {
+                    let mut s = HashSet::new();
+                    s.insert(*param_idx);
+                    (*dst, s)
+                }
+                IrOp::Mov { dst, src, .. }
+                | IrOp::CvtaToGlobal { dst, src }
+                | IrOp::Cvt { dst, src, .. }
+                | IrOp::UnaryMath { dst, src, .. } => (*dst, op_origins(src, &origins)),
+                IrOp::Bin { dst, lhs, rhs, .. } => {
+                    let mut s = op_origins(lhs, &origins);
+                    s.extend(op_origins(rhs, &origins));
+                    (*dst, s)
+                }
+                IrOp::Mad { dst, a, b, c, .. } => {
+                    let mut s = op_origins(a, &origins);
+                    s.extend(op_origins(b, &origins));
+                    s.extend(op_origins(c, &origins));
+                    (*dst, s)
+                }
+                IrOp::Selp { dst, a, b, .. } => {
+                    let mut s = op_origins(a, &origins);
+                    s.extend(op_origins(b, &origins));
+                    (*dst, s)
+                }
+                IrOp::Load { dst, ty, .. } if ty.byte_size() >= 8 => {
+                    let mut s = HashSet::new();
+                    s.insert(UNKNOWN_ORIGIN);
+                    (*dst, s)
+                }
+                _ => continue,
+            };
+            if !merged.is_empty() {
+                let entry = origins.entry(dst).or_default();
+                let prev_len = entry.len();
+                entry.extend(merged);
+                if entry.len() != prev_len {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut written = vec![false; n_params];
+    for inst in &kernel.insts {
+        let base = match &inst.op {
+            IrOp::Store {
+                space: AddressSpace::Global | AddressSpace::Generic,
+                base,
+                ..
+            }
+            | IrOp::Atomic {
+                space: AddressSpace::Global | AddressSpace::Generic,
+                base,
+                ..
+            } => base,
+            _ => continue,
+        };
+        let src_set = op_origins(base, &origins);
+        if src_set.is_empty() || src_set.contains(&UNKNOWN_ORIGIN) {
+            return vec![false; n_params];
+        }
+        for idx in src_set {
+            if let Some(slot) = written.get_mut(idx as usize) {
+                *slot = true;
+            }
+        }
+    }
+
+    kernel
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.is_global_ptr && !written[i])
+        .collect()
+}
+
 fn emit_llvm_kernel_with_attr(
     out: &mut String,
     kernel: &IrKernel,
@@ -8360,30 +8549,23 @@ fn emit_llvm_kernel_with_attr(
     attr_idx: usize,
     warp_pack64: bool,
 ) {
-    let lds_bytes = kernel.shared_bytes.max(1);
-    if !warp_pack64
-        && (kernel.shared_bytes > 0
-            || kernel.insts.iter().any(|i| {
-                matches!(
-                    i.op,
-                    IrOp::Load {
-                        space: AddressSpace::Shared,
-                        ..
-                    } | IrOp::Store {
-                        space: AddressSpace::Shared,
-                        ..
-                    } | IrOp::Atomic {
-                        space: AddressSpace::Shared,
-                        ..
-                    }
-                )
-            }))
-    {
-        let _ = writeln!(
-            out,
-            "@__amda_lds_{} = internal addrspace(3) global [{} x i8] undef, align 16",
-            kernel.name, lds_bytes
-        );
+    let subwarp_stride = warp_pack64_subwarp_lds_stride(kernel);
+    if subwarp_stride > 0 {
+        if warp_pack64 {
+            let _ = writeln!(
+                out,
+                "@__amda_lds_{}{WARP_PACK64_SUFFIX} = internal addrspace(3) global [{} x i8] undef, align 16",
+                kernel.name,
+                subwarp_stride * 2
+            );
+        } else {
+            let lds_bytes = kernel.shared_bytes.max(1);
+            let _ = writeln!(
+                out,
+                "@__amda_lds_{} = internal addrspace(3) global [{} x i8] undef, align 16",
+                kernel.name, lds_bytes
+            );
+        }
     }
 
     if !warp_pack64 && !kernel.const_data.is_empty() {
@@ -8402,6 +8584,7 @@ fn emit_llvm_kernel_with_attr(
         let _ = writeln!(out, "], align 16");
     }
 
+    let readonly_params = detect_readonly_global_ptr_params(kernel);
     let emitted_name = if warp_pack64 {
         format!("{}{WARP_PACK64_SUFFIX}", kernel.name)
     } else {
@@ -8413,7 +8596,11 @@ fn emit_llvm_kernel_with_attr(
             let _ = write!(out, ", ");
         }
         if p.is_global_ptr {
-            let _ = write!(out, "ptr addrspace(1) %arg_{}", p.name);
+            if readonly_params.get(idx).copied().unwrap_or(false) {
+                let _ = write!(out, "ptr addrspace(1) readonly %arg_{}", p.name);
+            } else {
+                let _ = write!(out, "ptr addrspace(1) %arg_{}", p.name);
+            }
         } else if p.size > p.ty.byte_size() {
             let align = p.align.max(1);
             let _ = write!(

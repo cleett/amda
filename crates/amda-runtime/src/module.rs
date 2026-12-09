@@ -2,15 +2,96 @@
 
 use crate::error::RuntimeError;
 use amda_compiler::{
-    inspect_module_bytes_for_target, parse_ptx, sha256, CompileTier, Compiler, ExtractedInput,
-    IrKernel, IrModule, PtxModule, RegAllocSummary, TierPolicy, WARP_PACK64_SUFFIX,
+    ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target,
+    parse_ggml_mmvq_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput,
+    GgmlMmQuantType, IrKernel, IrModule, MmvqWaveWidth, ParsedGgmlMmvqSymbol, PtxModule,
+    RegAllocSummary, TierPolicy, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const LAZY_PTX_KERNEL_THRESHOLD: usize = 8;
+
+/// Pre-loaded native Wave64/Wave32 `ggml` `mmvq` kernel handle & metadata entry.
+#[derive(Debug, Clone)]
+pub struct MmvqNativeEntry {
+    pub handle: KernelHandle,
+    pub metadata: KernelMetadata,
+}
+
+/// Device-loaded native `Q4_GEMV_MODULE` lookup table shared across eager launches and graphs.
+#[derive(Debug)]
+pub struct MmvqNativeTable {
+    pub code_object: CodeObjectId,
+    pub single: HashMap<(MmvqWaveWidth, GgmlMmQuantType), MmvqNativeEntry>,
+    pub qkv3: HashMap<(MmvqWaveWidth, GgmlMmQuantType), MmvqNativeEntry>,
+    pub rms_norm_q8_1: MmvqNativeEntry,
+    pub fattn_combine_q8_1: MmvqNativeEntry,
+}
+
+impl MmvqNativeTable {
+    /// Compiles (or hits embedded AOT) and loads the native quantized `mmvq` module onto `device`.
+    pub fn load(
+        backend: &dyn DeviceBackend,
+        compiler: &Compiler,
+        device: usize,
+        isa: IsaTarget,
+    ) -> Result<Self, RuntimeError> {
+        let art = compiler.compile_q4_gemv_module(isa)?;
+        let code_object = backend.load_code_object(device, &art.hsaco)?;
+        let mut single = HashMap::with_capacity(8);
+        let mut qkv3 = HashMap::with_capacity(8);
+        for width in MmvqWaveWidth::ALL {
+            for qtype in GgmlMmQuantType::ALL {
+                let s_name = ggml_mmvq_kernel_name(width, qtype);
+                match backend.get_kernel(code_object, &s_name) {
+                    Ok((handle, metadata)) => {
+                        single.insert((width, qtype), MmvqNativeEntry { handle, metadata });
+                    }
+                    Err(e) => {
+                        let _ = backend.unload_code_object(code_object);
+                        return Err(e.into());
+                    }
+                }
+                let q_name = ggml_mmvq_qkv3_kernel_name(width, qtype);
+                match backend.get_kernel(code_object, &q_name) {
+                    Ok((handle, metadata)) => {
+                        qkv3.insert((width, qtype), MmvqNativeEntry { handle, metadata });
+                    }
+                    Err(e) => {
+                        let _ = backend.unload_code_object(code_object);
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        let rms_norm_q8_1 = match backend.get_kernel(code_object, GGML_RMS_NORM_Q8_1_KERNEL_NAME) {
+            Ok((handle, metadata)) => MmvqNativeEntry { handle, metadata },
+            Err(e) => {
+                let _ = backend.unload_code_object(code_object);
+                return Err(e.into());
+            }
+        };
+        let fattn_combine_q8_1 =
+            match backend.get_kernel(code_object, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME) {
+                Ok((handle, metadata)) => MmvqNativeEntry { handle, metadata },
+                Err(e) => {
+                    let _ = backend.unload_code_object(code_object);
+                    return Err(e.into());
+                }
+            };
+        Ok(Self {
+            code_object,
+            single,
+            qkv3,
+            rms_norm_q8_1,
+            fattn_combine_q8_1,
+        })
+    }
+}
 
 /// Resolved executable kernel inside a [`LoadedModule`].
 #[derive(Debug, Clone)]
@@ -18,6 +99,8 @@ pub struct KernelFunction {
     pub name: String,
     pub handle: KernelHandle,
     pub warp_packed_handle: Option<KernelHandle>,
+    pub warp_packed_lds_bytes: u32,
+    pub mmvq_symbol: Option<ParsedGgmlMmvqSymbol>,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -25,7 +108,9 @@ pub struct KernelFunction {
 }
 
 struct LazyPtxModule {
-    ptx_mod: Arc<PtxModule>,
+    ptx_src: Arc<str>,
+    entries: Arc<Vec<(String, usize, usize)>>,
+    fallback_ptx_mod: OnceLock<PtxModule>,
     module_digest: [u8; 32],
     backend: Arc<dyn DeviceBackend>,
     compiler: Arc<Compiler>,
@@ -82,8 +167,8 @@ impl LoadedModule {
             };
             if let Some(ptx_src) = maybe_ptx {
                 if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
-                    let ptx_mod = parse_ptx(ptx_src)?;
-                    if ptx_mod.kernels.len() > LAZY_PTX_KERNEL_THRESHOLD {
+                    let entries = scan_ptx_entries_fast(ptx_src);
+                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD {
                         let module_digest = sha256(ptx_src.as_bytes());
                         let policy = TierPolicy::from_env();
                         let tier = match policy {
@@ -95,7 +180,9 @@ impl LoadedModule {
                             tier,
                             kernels: HashMap::new(),
                             lazy: Some(LazyPtxModule {
-                                ptx_mod: Arc::new(ptx_mod),
+                                ptx_src: Arc::from(ptx_src),
+                                entries: Arc::new(entries),
+                                fallback_ptx_mod: OnceLock::new(),
                                 module_digest,
                                 backend: Arc::clone(backend),
                                 compiler: Arc::clone(compiler),
@@ -134,10 +221,15 @@ impl LoadedModule {
 
         let code_object = backend.load_code_object(device, &artifact.hsaco)?;
         let mut raw_handles = HashMap::with_capacity(image.kernels.len());
+        let mut wp_lds_map = HashMap::new();
         let mut non_wp_metas = Vec::with_capacity(image.kernels.len());
         for meta in image.kernels {
             if meta.name.ends_with(WARP_PACK64_SUFFIX) {
                 if let Ok((handle, resolved_meta)) = backend.get_kernel(code_object, &meta.name) {
+                    wp_lds_map.insert(
+                        resolved_meta.name.clone(),
+                        resolved_meta.group_segment_fixed_size,
+                    );
                     raw_handles.insert(resolved_meta.name, handle);
                 }
             } else {
@@ -151,6 +243,7 @@ impl LoadedModule {
         for (handle, resolved_meta) in non_wp_metas {
             let wp_name = format!("{}{WARP_PACK64_SUFFIX}", resolved_meta.name);
             let warp_packed_handle = raw_handles.get(&wp_name).copied();
+            let warp_packed_lds_bytes = wp_lds_map.get(&wp_name).copied().unwrap_or(0);
             let ir_kernel = ir_mod.as_ref().and_then(|m| {
                 m.kernels
                     .iter()
@@ -163,12 +256,15 @@ impl LoadedModule {
                 .iter()
                 .find(|r| r.kernel_name == resolved_meta.name)
                 .cloned();
+            let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
                     name: resolved_meta.name.clone(),
                     handle,
                     warp_packed_handle,
+                    warp_packed_lds_bytes,
+                    mmvq_symbol,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -215,12 +311,14 @@ impl LoadedModule {
         {
             return Ok(existing);
         }
-        if !lazy.ptx_mod.kernels.iter().any(|k| k.name == name) {
+        if !lazy.entries.iter().any(|(k, _, _)| k == name) {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
 
-        let artifact = lazy.compiler.compile_ptx_single_kernel(
-            &lazy.ptx_mod,
+        let artifact = lazy.compiler.compile_ptx_single_kernel_lazy(
+            &lazy.ptx_src,
+            &lazy.entries,
+            &lazy.fallback_ptx_mod,
             &lazy.module_digest,
             name,
             lazy.isa,
@@ -247,15 +345,20 @@ impl LoadedModule {
             .find(|r| r.kernel_name == resolved_meta.name)
             .cloned();
         let wp_name = format!("{name}{WARP_PACK64_SUFFIX}");
-        let warp_packed_handle = lazy
+        let (warp_packed_handle, warp_packed_lds_bytes) = match lazy
             .backend
             .get_kernel(code_object, &wp_name)
-            .ok()
-            .map(|(h, _)| h);
+        {
+            Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
+            Err(_) => (None, 0),
+        };
+        let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
             warp_packed_handle,
+            warp_packed_lds_bytes,
+            mmvq_symbol,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,
@@ -281,7 +384,7 @@ impl LoadedModule {
     }
 
     pub(crate) fn lazy_kernel_count(&self) -> Option<usize> {
-        self.lazy.as_ref().map(|l| l.ptx_mod.kernels.len())
+        self.lazy.as_ref().map(|l| l.entries.len())
     }
 
     pub(crate) fn drain_lazy_resources(&self) -> (Vec<KernelHandle>, Vec<CodeObjectId>) {

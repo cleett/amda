@@ -53,20 +53,28 @@ pub use fusion::{
     GemmEpilogueMatch,
 };
 pub use ir::{
-    analyze_kernel_fusion, emit_llvm_ir, is_wave64_warp_pack_eligible, lower_ptx_to_ir,
-    validate_llvm_ir, AddressSpace, AtomicOp, BinOp, CmpOp, FusionCandidate, IrInst, IrKernel,
-    IrModule, IrOp, IrOperand, IrParam, IrPredGuard, IrType, ShuffleMode, SpecialReg, UnaryMathOp,
-    VoteMode, WaveMode, WARP_PACK64_SUFFIX,
+    analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
+    is_wave64_warp_pack_eligible, lower_ptx_to_ir, validate_llvm_ir, AddressSpace, AtomicOp,
+    BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrParam,
+    IrPredGuard, IrType, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
+    WARP_PACK64_SUFFIX,
 };
 pub use q4_gemv::{
-    emit_q4_gemv_module_llvm_ir, is_q4_gemv_module_request, q4_gemv_kernel_metadata,
-    Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL,
-    Q4_GEMV_ROWS_PER_BLOCK,
+    decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_kernel_name,
+    ggml_mmvq_qkv3_kernel_name, is_q4_gemv_module_request, pack_ggml_fattn_combine_q8_1_kernargs,
+    pack_ggml_mmvq_fused_glu_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    pack_ggml_rms_norm_q8_1_kernargs, parse_ggml_mmvq_symbol, q4_gemv_kernel_metadata,
+    q4_gemv_module_kernel_metadata_list, DecodedGgmlMmvqLaunch, GgmlMmQuantType, GgmlMmvqAbi,
+    MmvqWaveWidth, ParsedGgmlMmvqSymbol, GGML_FATTN_COMBINE_Q8_1_KERNARG_BYTES,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_LDS_BYTES, GGML_MMVQ_KERNARG_BYTES,
+    GGML_MMVQ_QKV3_KERNARG_BYTES, GGML_RMS_NORM_Q8_1_KERNARG_BYTES, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_LDS_BYTES, Q4_GEMV_AOT_TAG, Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_NAME,
+    Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
     compile_llvm_ir_to_hsaco, disassemble_hsaco_with_objdump, LlvmToolchain,
 };
-pub use ptx::{parse_ptx, PtxModule};
+pub use ptx::{parse_ptx, scan_ptx_entries_fast, slice_ptx_for_single_entry, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
 pub use tile::{
     emit_tile_gemm_module_llvm_ir, emit_tile_spec_llvm_ir, is_tile_gemm_module_request,
@@ -373,6 +381,78 @@ impl Compiler {
         let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
         self.cache.put(key, &artifact.hsaco)?;
         Ok(artifact)
+    }
+
+    /// Compiles or loads from AOT/disk cache a single `.entry` kernel from raw `ptx_src` without
+    /// eagerly parsing all sibling template instantiations in the PTX module.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_ptx_single_kernel_lazy(
+        &self,
+        ptx_src: &str,
+        entries: &[(String, usize, usize)],
+        fallback_mod: &std::sync::OnceLock<PtxModule>,
+        module_digest: &[u8; 32],
+        kernel_name: &str,
+        target: IsaTarget,
+        policy: TierPolicy,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
+        key_payload.extend_from_slice(b"single-kernel\0");
+        key_payload.extend_from_slice(module_digest);
+        key_payload.push(0);
+        key_payload.extend_from_slice(kernel_name.as_bytes());
+
+        let tier_candidates: &[CompileTier] = match policy {
+            TierPolicy::ForceTier0 => &[CompileTier::Tier0Fast],
+            TierPolicy::ForceTier1 => &[CompileTier::Tier1Optimizing],
+            TierPolicy::Auto => &[CompileTier::Tier1Optimizing, CompileTier::Tier0Fast],
+        };
+        for &cand_tier in tier_candidates {
+            let aot_key = ArtifactCache::compute_aot_key(target, cand_tier, &key_payload);
+            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
+                if let Ok(art) =
+                    self.hydrate_cached_artifact(aot_hsaco, None, None, target, cand_tier)
+                {
+                    self.cache.record_hit();
+                    return Ok(art);
+                }
+            }
+        }
+        // Probe memory & disk cache before lexing/parsing a single byte of PTX.
+        for &cand_tier in tier_candidates {
+            let key = ArtifactCache::compute_key(target, cand_tier, &key_payload);
+            if let Some(cached_hsaco) = self.cache.probe_cached(&key) {
+                if let Ok(art) =
+                    self.hydrate_cached_artifact(cached_hsaco, None, None, target, cand_tier)
+                {
+                    return Ok(art);
+                }
+            }
+        }
+
+        if let Some(sliced) = slice_ptx_for_single_entry(ptx_src, entries, kernel_name) {
+            if let Ok(parsed_slice) = parse_ptx(&sliced) {
+                if parsed_slice.kernels.iter().any(|k| k.name == kernel_name) {
+                    return self.compile_ptx_single_kernel(
+                        &parsed_slice,
+                        module_digest,
+                        kernel_name,
+                        target,
+                        policy,
+                    );
+                }
+            }
+        }
+
+        let full_mod = match fallback_mod.get() {
+            Some(m) => m,
+            None => {
+                let parsed = parse_ptx(ptx_src)?;
+                let _ = fallback_mod.set(parsed);
+                fallback_mod.get().expect("fallback PtxModule initialized")
+            }
+        };
+        self.compile_ptx_single_kernel(full_mod, module_digest, kernel_name, target, policy)
     }
 
     fn hydrate_cached_artifact(
@@ -804,16 +884,32 @@ impl Compiler {
         }))
     }
 
-    /// Compiles the native AMDGPU Wave64/Wave32 Quantized `Q4_0 × F32` GEMV module (`amda_q4_gemv_f32`).
+    /// Compiles the native AMDGPU Wave64/Wave32 Quantized GEMV & `ggml` `mmvq` module
+    /// (`amda_q4_gemv_f32` + `amda_ggml_mmvq_*` + `amda_ggml_mmvq_qkv3_*`).
     pub fn compile_q4_gemv_module(&self, target: IsaTarget) -> Result<CompiledArtifact, CompileError> {
-        let src_tag = b"; AMDA_Q4_GEMV_MODULE v1";
+        let src_tag = Q4_GEMV_AOT_TAG;
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
         };
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17) {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
         if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
+            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17) {
                 return Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
@@ -827,12 +923,13 @@ impl Compiler {
         }
         if !crate::cache::tier1_has_external_llvm() {
             return Err(CompileError::LoweringError(
-                "Q4_0 GEMV native module requires external LLVM (llc + ld.lld)".to_owned(),
+                "Q4_0 GEMV native module requires external LLVM (llc + ld.lld) or AOT bundle"
+                    .to_owned(),
             ));
         }
         let llvm = emit_q4_gemv_module_llvm_ir(target);
         let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let mut metas = vec![q4_gemv_kernel_metadata(target)];
+        let mut metas = q4_gemv_module_kernel_metadata_list(target);
         let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
         let hsaco =
             amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);

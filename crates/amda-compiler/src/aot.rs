@@ -573,6 +573,14 @@ mod tests {
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
             assert_eq!(parsed_fa.kernels.len(), 2);
+
+            let q4_art = compiler
+                .compile_q4_gemv_module(target)
+                .unwrap_or_else(|e| panic!("embedded AOT Q4 GEMV/MMVQ failed for {target}: {e}"));
+            assert!(q4_art.cache_hit);
+            let parsed_q4 = amda_elf::parse_hsaco(&q4_art.hsaco).expect("parse Q4 HSACO");
+            assert_eq!(parsed_q4.isa, target);
+            assert_eq!(parsed_q4.kernels.len(), 19);
         }
 
         match prev_disable {

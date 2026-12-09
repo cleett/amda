@@ -27,7 +27,7 @@ use std::collections::HashMap;
 fn needs_legalization(inst: &PtxInstruction) -> bool {
     match inst.opcode.as_str() {
         "cp" => inst.modifiers.first().is_some_and(|m| m == "async"),
-        "ldmatrix" | "mma" => true,
+        "ldmatrix" | "mma" | "redux" => true,
         _ => false,
     }
 }
@@ -160,7 +160,8 @@ impl<'a> Builder<'a> {
                         "cp" => self.expand_cp_async(&inst)?,
                         "ldmatrix" => self.expand_ldmatrix(&inst)?,
                         "mma" => self.expand_mma(&inst)?,
-                        _ => unreachable!("needs_legalization covers only cp/ldmatrix/mma"),
+                        "redux" => self.expand_redux(&inst)?,
+                        _ => unreachable!("needs_legalization covers only cp/ldmatrix/mma/redux"),
                     }
                     self.pred = None;
                 }
@@ -424,18 +425,42 @@ impl<'a> Builder<'a> {
 
     fn expand_mma(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
         let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+        let k32 = mods.contains(&"m16n8k32");
         let k16 = mods.contains(&"m16n8k16");
         let k8 = mods.contains(&"m16n8k8");
-        if !(k16 || k8) || !mods.contains(&"row") || !mods.contains(&"col") {
+        if !(k32 || k16 || k8) || !mods.contains(&"row") || !mods.contains(&"col") {
             return Err(err(format!("unsupported mma shape/layout: {}", mods.join("."))));
+        }
+        let int_types: Vec<&str> = mods
+            .iter()
+            .copied()
+            .filter(|m| matches!(*m, "s32" | "s8" | "u8"))
+            .collect();
+        if int_types.len() == 4
+            && int_types[0] == "s32"
+            && int_types[3] == "s32"
+            && matches!(int_types[1], "s8" | "u8")
+            && matches!(int_types[2], "s8" | "u8")
+            && (k16 || k32)
+        {
+            return self.expand_mma_int8(inst, k32, int_types[1] == "s8", int_types[2] == "s8");
+        }
+        if k32 {
+            return Err(err(format!("unsupported mma shape/types: {}", mods.join("."))));
         }
         let types: Vec<&str> = mods
             .iter()
             .copied()
             .filter(|m| matches!(*m, "f32" | "f16" | "bf16"))
             .collect();
-        // Expect `.f32.{f16|bf16}.{f16|bf16}.f32`.
-        if types.len() != 4 || types[0] != "f32" || types[3] != "f32" || types[1] != types[2] {
+        // Expect `.f32.{f16|bf16}.{f16|bf16}.f32` or `.f16.f16.f16.f16`.
+        let f16_accum = types == ["f16", "f16", "f16", "f16"];
+        let f32_accum = types.len() == 4
+            && types[0] == "f32"
+            && types[3] == "f32"
+            && matches!(types[1], "f16" | "bf16")
+            && types[1] == types[2];
+        if !(f16_accum || f32_accum) {
             return Err(err(format!("unsupported mma types: {}", mods.join("."))));
         }
         let bf16 = types[1] == "bf16";
@@ -453,17 +478,25 @@ impl<'a> Builder<'a> {
         };
         let a_n = if k16 { 4 } else { 2 };
         let b_n = if k16 { 2 } else { 1 };
-        let d = regs_of(inst.operands.first(), 4, "D")?;
+        let cd_n = if f16_accum { 2 } else { 4 };
+        let d = regs_of(inst.operands.first(), cd_n, "D")?;
         let a = regs_of(inst.operands.get(1), a_n, "A")?;
         let b = regs_of(inst.operands.get(2), b_n, "B")?;
-        let c = regs_of(inst.operands.get(3), 4, "C")?;
+        let c = regs_of(inst.operands.get(3), cd_n, "C")?;
 
         let (lane, _g, t) = self.lane_parts();
-        // Accumulators start from C (copied so D may alias C).
-        let acc: Vec<String> = (0..4).map(|_| self.tmp(PtxType::F32)).collect();
-        for (dst, src) in acc.iter().zip(&c) {
-            self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
-        }
+        // Accumulators start from C (copied/unpacked so D may alias C).
+        let acc: Vec<String> = if f16_accum {
+            let (c00, c01) = self.unpack_pair(&c[0], false);
+            let (c10, c11) = self.unpack_pair(&c[1], false);
+            vec![c00, c01, c10, c11]
+        } else {
+            let v: Vec<String> = (0..4).map(|_| self.tmp(PtxType::F32)).collect();
+            for (dst, src) in v.iter().zip(&c) {
+                self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
+            }
+            v
+        };
         let row_base = self.tmp(PtxType::U32); // lane & ~3
         self.emit("and", &["b32"], vec![reg(&row_base), reg(&lane), imm(!3i128 & 0xffff_ffff)]);
         let col0 = self.tmp(PtxType::U32); // (2t) << 2
@@ -507,9 +540,224 @@ impl<'a> Builder<'a> {
                 self.emit("fma", &["rn", "f32"], vec![reg(&accr), reg(x1), reg(y1), reg(&accr)]);
             }
         }
-        for (dst, src) in d.iter().zip(&acc) {
-            self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
+        if f16_accum {
+            for (pair_idx, dst) in d.iter().enumerate() {
+                let lo16 = self.tmp(PtxType::B16);
+                let hi16 = self.tmp(PtxType::B16);
+                self.emit("cvt", &["rn", "f16", "f32"], vec![reg(&lo16), reg(&acc[2 * pair_idx])]);
+                self.emit(
+                    "cvt",
+                    &["rn", "f16", "f32"],
+                    vec![reg(&hi16), reg(&acc[2 * pair_idx + 1])],
+                );
+                self.emit(
+                    "mov",
+                    &["b32"],
+                    vec![reg(dst), PtxOperand::Tuple(vec![reg(&lo16), reg(&hi16)])],
+                );
+            }
+        } else {
+            for (dst, src) in d.iter().zip(&acc) {
+                self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
+            }
         }
+        Ok(())
+    }
+
+    /// Expands `mma.sync.aligned.{m16n8k16,m16n8k32}.row.col.s32.{s8,u8}.{s8,u8}.s32`
+    /// using packed 4-byte `shfl.sync.idx` + hardware `dp4a.{s32,u32}.{s32,u32}` (`v_dot4_i32_i8`).
+    fn expand_mma_int8(
+        &mut self,
+        inst: &PtxInstruction,
+        k32: bool,
+        a_signed: bool,
+        b_signed: bool,
+    ) -> Result<(), CompileError> {
+        let regs_of = |op: Option<&PtxOperand>, n: usize, what: &str| -> Result<Vec<String>, CompileError> {
+            match op {
+                Some(PtxOperand::Tuple(items)) if items.len() == n => items
+                    .iter()
+                    .map(|o| match o {
+                        PtxOperand::Reg(r) => Ok(r.clone()),
+                        _ => Err(err(format!("mma {what} fragment must be registers"))),
+                    })
+                    .collect(),
+                Some(PtxOperand::Reg(r)) if n == 1 => Ok(vec![r.clone()]),
+                _ => Err(err(format!("mma {what} fragment must have {n} registers"))),
+            }
+        };
+        let a_n = if k32 { 4 } else { 2 };
+        let b_n = if k32 { 2 } else { 1 };
+        let d = regs_of(inst.operands.first(), 4, "D")?;
+        let a = regs_of(inst.operands.get(1), a_n, "A")?;
+        let b = regs_of(inst.operands.get(2), b_n, "B")?;
+        let c = regs_of(inst.operands.get(3), 4, "C")?;
+
+        let (lane, _g, t) = self.lane_parts();
+        let acc: Vec<String> = (0..4).map(|_| self.tmp(PtxType::S32)).collect();
+        for (dst, src) in acc.iter().zip(&c) {
+            self.emit("mov", &["b32"], vec![reg(dst), reg(src)]);
+        }
+        let row_base = self.tmp(PtxType::U32);
+        self.emit("and", &["b32"], vec![reg(&row_base), reg(&lane), imm(!3i128 & 0xffff_ffff)]);
+        let col0 = self.tmp(PtxType::U32);
+        let col1 = self.tmp(PtxType::U32);
+        self.emit("shl", &["b32"], vec![reg(&col0), reg(&t), imm(3)]);
+        self.emit("add", &["u32"], vec![reg(&col1), reg(&col0), imm(4)]);
+
+        let ta = if a_signed { "s32" } else { "u32" };
+        let tb = if b_signed { "s32" } else { "u32" };
+        let kquads = if k32 { 8 } else { 4 };
+        for kq in 0..kquads {
+            let sub = i128::from(kq & 3);
+            let hi_k = kq >= 4;
+            let (a_g, a_g8) = if hi_k { (&a[2], &a[3]) } else { (&a[0], &a[1]) };
+            let b_reg = if hi_k { &b[1] } else { &b[0] };
+            let la = self.tmp(PtxType::U32);
+            let lb0 = self.tmp(PtxType::U32);
+            let lb1 = self.tmp(PtxType::U32);
+            self.emit("or", &["b32"], vec![reg(&la), reg(&row_base), imm(sub)]);
+            self.emit("or", &["b32"], vec![reg(&lb0), reg(&col0), imm(sub)]);
+            self.emit("or", &["b32"], vec![reg(&lb1), reg(&col1), imm(sub)]);
+            let va = self.tmp(PtxType::B32);
+            let va8 = self.tmp(PtxType::B32);
+            let vb0 = self.tmp(PtxType::B32);
+            let vb1 = self.tmp(PtxType::B32);
+            let (a_g, a_g8, b_reg) = (a_g.clone(), a_g8.clone(), b_reg.clone());
+            self.shfl_idx(&va, &a_g, &la);
+            self.shfl_idx(&va8, &a_g8, &la);
+            self.shfl_idx(&vb0, &b_reg, &lb0);
+            self.shfl_idx(&vb1, &b_reg, &lb1);
+            for (accr, x, y) in [
+                (&acc[0], &va, &vb0),
+                (&acc[1], &va, &vb1),
+                (&acc[2], &va8, &vb0),
+                (&acc[3], &va8, &vb1),
+            ] {
+                let accr = accr.clone();
+                self.emit("dp4a", &[ta, tb], vec![reg(&accr), reg(x), reg(y), reg(&accr)]);
+            }
+        }
+        for (dst, src) in d.iter().zip(&acc) {
+            self.emit("mov", &["b32"], vec![reg(dst), reg(src)]);
+        }
+        Ok(())
+    }
+
+    /// Expands `redux.sync.{add,min,max,and,or,xor}{.abs}{.NaN}.{s32,u32,b32,f32} dst, src, mask`
+    /// into a 5-stage `shfl.sync.bfly.b32` butterfly reduction (which lowers directly to AMDGPU
+    /// single-cycle DPP + `ds_swizzle_b32`).
+    fn expand_redux(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        let Some(PtxOperand::Reg(dst_name)) = inst.operands.first() else {
+            return Err(err("redux.sync: expected destination register"));
+        };
+        let Some(src_op) = inst.operands.get(1).cloned() else {
+            return Err(err("redux.sync: missing source operand"));
+        };
+        let mask_op = inst
+            .operands
+            .get(2)
+            .cloned()
+            .unwrap_or(PtxOperand::ImmInt(0xFFFF_FFFF));
+
+        let has_mod = |m: &str| inst.modifiers.iter().any(|x| x == m);
+        let (ptx_ty, ty_mod) = if has_mod("s32") {
+            (PtxType::S32, "s32")
+        } else if has_mod("u32") {
+            (PtxType::U32, "u32")
+        } else if has_mod("f32") {
+            (PtxType::F32, "f32")
+        } else {
+            (PtxType::B32, "b32")
+        };
+
+        let red_op = if has_mod("add") {
+            "add"
+        } else if has_mod("min") {
+            "min"
+        } else if has_mod("max") {
+            "max"
+        } else if has_mod("and") {
+            "and"
+        } else if has_mod("or") {
+            "or"
+        } else if has_mod("xor") {
+            "xor"
+        } else {
+            return Err(err(format!(
+                "unsupported redux.sync modifiers {:?}",
+                inst.modifiers
+            )));
+        };
+
+        let acc = self.tmp(ptx_ty);
+        let mov_ty = if ptx_ty == PtxType::F32 { "f32" } else { "b32" };
+        self.emit("mov", &[mov_ty], vec![reg(&acc), src_op]);
+        if ptx_ty == PtxType::F32 && has_mod("abs") {
+            self.emit("abs", &["f32"], vec![reg(&acc), reg(&acc)]);
+        }
+
+        let is_full_mask = matches!(
+            mask_op,
+            PtxOperand::ImmInt(v) if (v as u32) == 0xFFFF_FFFF
+        );
+        if !is_full_mask {
+            let lane = self.tmp(PtxType::U32);
+            let shifted = self.tmp(PtxType::U32);
+            let bit = self.tmp(PtxType::U32);
+            let active_p = self.tmp(PtxType::Pred);
+            self.emit("mov", &["u32"], vec![reg(&lane), reg("%laneid")]);
+            self.emit("shr", &["b32"], vec![reg(&shifted), mask_op.clone(), reg(&lane)]);
+            self.emit("and", &["b32"], vec![reg(&bit), reg(&shifted), imm(1)]);
+            self.emit("setp", &["ne", "u32"], vec![reg(&active_p), reg(&bit), imm(0)]);
+
+            let ident = match (red_op, ptx_ty) {
+                ("add" | "or" | "xor", PtxType::F32) => PtxOperand::ImmFloat(0.0),
+                ("add" | "or" | "xor", _) => imm(0),
+                ("and", _) => imm(0xFFFF_FFFF),
+                ("min", PtxType::S32) => imm(i32::MAX as i128),
+                ("min", PtxType::F32) => PtxOperand::ImmFloat(f64::INFINITY),
+                ("min", _) => imm(u32::MAX as i128),
+                ("max", PtxType::S32) => imm(i32::MIN as i128),
+                ("max", PtxType::F32) => PtxOperand::ImmFloat(f64::NEG_INFINITY),
+                ("max", _) => imm(0),
+                _ => imm(0),
+            };
+            self.emit(
+                "selp",
+                &[mov_ty],
+                vec![reg(&acc), reg(&acc), ident, reg(&active_p)],
+            );
+        }
+
+        let partner = self.tmp(ptx_ty);
+        for delta in [16i128, 8, 4, 2, 1] {
+            self.emit(
+                "shfl",
+                &["sync", "bfly", "b32"],
+                vec![
+                    reg(&partner),
+                    reg(&acc),
+                    imm(delta),
+                    imm(31),
+                    imm(0xFFFF_FFFF),
+                ],
+            );
+            if ptx_ty == PtxType::F32 && has_mod("NaN") && (red_op == "min" || red_op == "max") {
+                self.emit(
+                    red_op,
+                    &["NaN", ty_mod],
+                    vec![reg(&acc), reg(&acc), reg(&partner)],
+                );
+            } else {
+                self.emit(
+                    red_op,
+                    &[ty_mod],
+                    vec![reg(&acc), reg(&acc), reg(&partner)],
+                );
+            }
+        }
+        self.emit("mov", &[mov_ty], vec![reg(dst_name), reg(&acc)]);
         Ok(())
     }
 }
@@ -533,13 +781,17 @@ mod tests {
             .reg .b64 %rd<4>;
             ld.param.u64 %rd1, [p];
             mov.u32 %r1, smem;
-            cp.async.cg.shared.global [%r1], [%rd1], 16;
+            cp.async.cg.shared.global.L2::128B [%r1], [%rd1], 16;
             cp.async.ca.shared.global [%r1+16], [%rd1+16], 8, %r2;
             cp.async.commit_group;
             cp.async.wait_group 0;
             ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r3, %r4}, [%r1];
             ldmatrix.sync.aligned.m8n8.x1.trans.shared.b16 {%r5}, [%r1];
             mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%r3,%r4,%r5,%r6}, {%r7,%r8}, {%f4,%f5,%f6,%f7};
+            mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r1,%r2}, {%r3,%r4,%r5,%r6}, {%r7,%r8}, {%r1,%r2};
+            mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%r11,%r12,%r13,%r14}, {%r3,%r4}, {%r5}, {%r11,%r12,%r13,%r14};
+            redux.sync.add.s32 %r9, %r3, 0xffffffff;
+            redux.sync.max.u32 %r10, %r4, %r5;
             ret;
         }
         "#;

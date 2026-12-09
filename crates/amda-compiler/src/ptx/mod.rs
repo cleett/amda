@@ -9,4 +9,4 @@ pub use ast::{
     PtxConstDecl, PtxInstruction, PtxKernel, PtxModule, PtxOperand, PtxParam, PtxPredicate,
     PtxRegDecl, PtxSharedDecl, PtxStatement, PtxType,
 };
-pub use parser::parse_ptx;
+pub use parser::{parse_ptx, scan_ptx_entries_fast, slice_ptx_for_single_entry};

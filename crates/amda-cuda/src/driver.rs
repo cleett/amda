@@ -64,8 +64,9 @@ use amda_compiler::fatbin::FATBIN_MAGIC;
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{DeviceInfo, HalError};
 use amda_runtime::{
-    pack_kernargs, trace_log, AliasStats, Context, Event, ExecutableGraph, ExecutionGraph,
-    KernelFunction, LoadedModule, Runtime, RuntimeError, Stream, VmmAccessProt, VMM_GRANULARITY,
+    pack_kernargs, trace_enabled, trace_log, AliasStats, Context, Event, ExecutableGraph,
+    ExecutionGraph, KernelFunction, LoadedModule, Runtime, RuntimeError, Stream, VmmAccessProt,
+    VMM_GRANULARITY,
 };
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::cell::RefCell;
@@ -111,7 +112,7 @@ struct StoredEvent {
 
 struct StoredGraph {
     ctx_id: usize,
-    graph: ExecutionGraph,
+    graph: Arc<ExecutionGraph>,
 }
 
 struct StoredGraphExec {
@@ -530,33 +531,12 @@ pub(crate) unsafe fn read_module_image_bytes<'a>(image: *const c_void) -> Result
     Ok(cstr.to_bytes())
 }
 
-unsafe fn extract_kernel_param_slices(
-    meta: &KernelMetadata,
-    kernel_params: *mut *mut c_void,
-) -> Result<Vec<Vec<u8>>, CUresult> {
-    if meta.args.is_empty() {
-        return Ok(Vec::new());
-    }
-    if kernel_params.is_null() {
-        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
-    }
-    let mut out = Vec::with_capacity(meta.args.len());
-    for (idx, arg_meta) in meta.args.iter().enumerate() {
-        let ptr = *kernel_params.add(idx);
-        if ptr.is_null() {
-            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
-        }
-        let bytes = std::slice::from_raw_parts(ptr as *const u8, arg_meta.size as usize);
-        out.push(bytes.to_vec());
-    }
-    Ok(out)
-}
-
-unsafe fn extract_launch_args(
+unsafe fn with_borrowed_launch_arg_slices<R>(
     meta: &KernelMetadata,
     kernel_params: *mut *mut c_void,
     extra: *mut *mut c_void,
-) -> Result<(Vec<u8>, Vec<Vec<u8>>), CUresult> {
+    f: impl FnOnce(&[&[u8]]) -> Result<R, CUresult>,
+) -> Result<R, CUresult> {
     if !kernel_params.is_null() && !extra.is_null() {
         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
     }
@@ -572,12 +552,10 @@ unsafe fn extract_launch_args(
             match tag {
                 0 => break, // CU_LAUNCH_PARAM_END
                 1 => {
-                    // CU_LAUNCH_PARAM_BUFFER_POINTER
                     buf_ptr = Some((*extra.add(idx + 1)) as *const u8);
                     idx += 2;
                 }
                 2 => {
-                    // CU_LAUNCH_PARAM_BUFFER_SIZE
                     let sz_ptr = (*extra.add(idx + 1)) as *const usize;
                     if sz_ptr.is_null() {
                         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
@@ -589,7 +567,7 @@ unsafe fn extract_launch_args(
             }
         }
         if meta.args.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return f(&[]);
         }
         let Some(ptr) = buf_ptr.filter(|p| !p.is_null()) else {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
@@ -609,21 +587,63 @@ unsafe fn extract_launch_args(
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let raw_buf = std::slice::from_raw_parts(ptr, avail);
-        let mut raw_args = Vec::with_capacity(meta.args.len());
+        if meta.args.len() <= 32 {
+            let mut stack_refs: [&[u8]; 32] = [&[]; 32];
+            for (i, arg_meta) in meta.args.iter().enumerate() {
+                let s = arg_meta.offset as usize;
+                let e = s + arg_meta.size as usize;
+                stack_refs[i] = &raw_buf[s..e];
+            }
+            return f(&stack_refs[..meta.args.len()]);
+        }
+        let mut heap_refs = Vec::with_capacity(meta.args.len());
         for arg_meta in &meta.args {
             let s = arg_meta.offset as usize;
             let e = s + arg_meta.size as usize;
-            raw_args.push(raw_buf[s..e].to_vec());
+            heap_refs.push(&raw_buf[s..e]);
         }
-        let refs: Vec<&[u8]> = raw_args.iter().map(|v| v.as_slice()).collect();
-        let kernarg_bytes = pack_kernargs(meta, &refs).map_err(map_runtime_err)?;
-        return Ok((kernarg_bytes, raw_args));
+        return f(&heap_refs);
     }
 
-    let raw_args = extract_kernel_param_slices(meta, kernel_params)?;
-    let refs: Vec<&[u8]> = raw_args.iter().map(|v| v.as_slice()).collect();
-    let kernarg_bytes = pack_kernargs(meta, &refs).map_err(map_runtime_err)?;
-    Ok((kernarg_bytes, raw_args))
+    if meta.args.is_empty() {
+        return f(&[]);
+    }
+    if kernel_params.is_null() {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    if meta.args.len() <= 32 {
+        let mut stack_refs: [&[u8]; 32] = [&[]; 32];
+        for (i, arg_meta) in meta.args.iter().enumerate() {
+            let ptr = *kernel_params.add(i);
+            if ptr.is_null() {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            stack_refs[i] = std::slice::from_raw_parts(ptr as *const u8, arg_meta.size as usize);
+        }
+        return f(&stack_refs[..meta.args.len()]);
+    }
+    let mut heap_refs = Vec::with_capacity(meta.args.len());
+    for (i, arg_meta) in meta.args.iter().enumerate() {
+        let ptr = *kernel_params.add(i);
+        if ptr.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        heap_refs.push(std::slice::from_raw_parts(
+            ptr as *const u8,
+            arg_meta.size as usize,
+        ));
+    }
+    f(&heap_refs)
+}
+
+unsafe fn extract_packed_kernargs(
+    meta: &KernelMetadata,
+    kernel_params: *mut *mut c_void,
+    extra: *mut *mut c_void,
+) -> Result<Vec<u8>, CUresult> {
+    with_borrowed_launch_arg_slices(meta, kernel_params, extra, |refs| {
+        pack_kernargs(meta, refs).map_err(map_runtime_err)
+    })
 }
 
 #[no_mangle]
@@ -2492,15 +2512,17 @@ pub extern "C" fn cuLaunchKernel(
         };
 
         if capturing {
-            let (kernarg_bytes, raw_args) =
-                unsafe { extract_launch_args(&func.metadata, kernelParams, extra)? };
-            trace_log(
-                "cuda-driver",
-                &format!(
-                    "cuLaunchKernel [captured] func={} grid=({gridDimX},{gridDimY},{gridDimZ}) block=({blockDimX},{blockDimY},{blockDimZ}) shared={sharedMemBytes}",
-                    func.name
-                ),
-            );
+            let kernarg_bytes =
+                unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
+            if trace_enabled() {
+                trace_log(
+                    "cuda-driver",
+                    &format!(
+                        "cuLaunchKernel [captured] func={} grid=({gridDimX},{gridDimY},{gridDimZ}) block=({blockDimX},{blockDimY},{blockDimZ}) shared={sharedMemBytes}",
+                        func.name
+                    ),
+                );
+            }
             let mut g = global().lock().expect("global lock");
             let cap = if is_default_stream(hStream) {
                 g.default_stream_captures.get_mut(&ctx_id)
@@ -2513,41 +2535,51 @@ pub extern "C" fn cuLaunchKernel(
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps: [usize; 1];
+            let deps_slice: &[usize] = match cap.last_node {
+                Some(prev) => {
+                    deps = [prev];
+                    &deps
+                }
+                None => &[],
+            };
             let node_idx = cap
                 .graph
-                .add_kernel_node_with_args(
+                .add_kernel_node(
                     &func,
                     [gridDimX, gridDimY, gridDimZ],
                     [blockDimX, blockDimY, blockDimZ],
                     sharedMemBytes,
                     kernarg_bytes,
-                    raw_args,
-                    &deps,
+                    deps_slice,
                 )
                 .map_err(map_runtime_err)?;
             cap.last_node = Some(node_idx);
             return Ok(());
         }
 
-        let (_, owned_args) = unsafe { extract_launch_args(&func.metadata, kernelParams, extra)? };
-        trace_log(
-            "cuda-driver",
-            &format!(
-                "cuLaunchKernel func={} grid=({gridDimX},{gridDimY},{gridDimZ}) block=({blockDimX},{blockDimY},{blockDimZ}) shared={sharedMemBytes}",
-                func.name
-            ),
-        );
-        let refs: Vec<&[u8]> = owned_args.iter().map(|v| v.as_slice()).collect();
-        ctx.launch_kernel(
-            &func,
-            [gridDimX, gridDimY, gridDimZ],
-            [blockDimX, blockDimY, blockDimZ],
-            sharedMemBytes,
-            stream,
-            &refs,
-        )
-        .map_err(map_runtime_err)
+        if trace_enabled() {
+            trace_log(
+                "cuda-driver",
+                &format!(
+                    "cuLaunchKernel func={} grid=({gridDimX},{gridDimY},{gridDimZ}) block=({blockDimX},{blockDimY},{blockDimZ}) shared={sharedMemBytes}",
+                    func.name
+                ),
+            );
+        }
+        unsafe {
+            with_borrowed_launch_arg_slices(&func.metadata, kernelParams, extra, |refs| {
+                ctx.launch_kernel(
+                    &func,
+                    [gridDimX, gridDimY, gridDimZ],
+                    [blockDimX, blockDimY, blockDimZ],
+                    sharedMemBytes,
+                    stream,
+                    refs,
+                )
+                .map_err(map_runtime_err)
+            })
+        }
     })
 }
 
@@ -2703,7 +2735,7 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
             id,
             StoredGraph {
                 ctx_id,
-                graph: cap.graph,
+                graph: Arc::new(cap.graph),
             },
         );
         unsafe {
@@ -3048,7 +3080,7 @@ pub extern "C" fn cuGraphCreate(phGraph: *mut CUgraph, _flags: c_uint) -> CUresu
             id,
             StoredGraph {
                 ctx_id,
-                graph: ExecutionGraph::new(),
+                graph: Arc::new(ExecutionGraph::new()),
             },
         );
         unsafe {
@@ -3100,23 +3132,21 @@ pub extern "C" fn cuGraphAddKernelNode(
             .func
             .clone();
 
-        let (kernarg_bytes, raw_args) =
-            unsafe { extract_launch_args(&func.metadata, params.kernel_params, params.extra)? };
+        let kernarg_bytes =
+            unsafe { extract_packed_kernargs(&func.metadata, params.kernel_params, params.extra)? };
 
         let graph_id = hGraph as usize;
         let sg = g
             .graphs
             .get_mut(&graph_id)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let node_idx = sg
-            .graph
-            .add_kernel_node_with_args(
+        let node_idx = Arc::make_mut(&mut sg.graph)
+            .add_kernel_node(
                 &func,
                 [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z],
                 [params.block_dim_x, params.block_dim_y, params.block_dim_z],
                 params.shared_mem_bytes,
                 kernarg_bytes,
-                raw_args,
                 &deps,
             )
             .map_err(map_runtime_err)?;
@@ -3235,7 +3265,7 @@ pub extern "C" fn cuGraphInstantiate(
         if phGraphExec.is_null() || hGraph.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx_id, ctx, graph_clone) = {
+        let (ctx_id, ctx, graph_arc) = {
             let g = global().lock().expect("global lock");
             let sg = g
                 .graphs
@@ -3246,9 +3276,9 @@ pub extern "C" fn cuGraphInstantiate(
                 .get(&sg.ctx_id)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            (sg.ctx_id, ctx, sg.graph.clone())
+            (sg.ctx_id, ctx, Arc::clone(&sg.graph))
         };
-        let exec = Arc::new(ctx.instantiate_graph(&graph_clone).map_err(map_runtime_err)?);
+        let exec = Arc::new(ctx.instantiate_graph(&graph_arc).map_err(map_runtime_err)?);
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
         g.graph_execs.insert(id, StoredGraphExec { ctx_id, exec });
@@ -3368,7 +3398,7 @@ fn graph_exec_update_impl(
             Res::CU_GRAPH_EXEC_UPDATE_ERROR,
         ));
     }
-    let (ctx, sg_ctx_id, graph_clone) = {
+    let (ctx, sg_ctx_id, exec_arc, graph_clone, need_blocking_try) = {
         let g = global().lock().expect("global lock");
         let sge = g
             .graph_execs
@@ -3389,8 +3419,22 @@ fn graph_exec_update_impl(
             .get(&sg.ctx_id)
             .cloned()
             .ok_or((CUresult::CUDA_ERROR_INVALID_CONTEXT, Res::CU_GRAPH_EXEC_UPDATE_ERROR))?;
-        (ctx, sg.ctx_id, sg.graph.clone())
+        match ctx
+            .try_update_graph_in_place_nonblocking(&sge.exec, &sg.graph)
+            .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?
+        {
+            Some(true) => return Ok(()),
+            Some(false) => (ctx, sg.ctx_id, Arc::clone(&sge.exec), Arc::clone(&sg.graph), false),
+            None => (ctx, sg.ctx_id, Arc::clone(&sge.exec), Arc::clone(&sg.graph), true),
+        }
     };
+    if need_blocking_try
+        && ctx
+            .try_update_graph_in_place(&exec_arc, &graph_clone)
+            .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?
+    {
+        return Ok(());
+    }
     ctx.flush_dirty_queues()
         .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?;
     let new_exec = Arc::new(

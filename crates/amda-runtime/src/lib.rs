@@ -2073,4 +2073,1257 @@ mod tests {
         ctx.unload_module(mod_gemm).unwrap();
         ctx.unload_module(mod_epi).unwrap();
     }
+
+    #[test]
+    fn m6_userptr_ring_inplace_graph_update_concurrent_siblings_and_agent_fences() {
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let mod_vadd = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let fn_vadd = mod_vadd.get_function("vector_add").unwrap();
+        let mod_relu = ctx.load_module(RELU_SCALE_PTX.as_bytes()).unwrap();
+        let fn_relu = mod_relu.get_function("relu_scale").unwrap();
+
+        let n = 64u32;
+        let bytes = (n as usize) * 4;
+        let d_a = ctx.alloc(bytes).unwrap();
+        let d_b = ctx.alloc(bytes).unwrap();
+        let d_x = ctx.alloc(bytes).unwrap();
+        let d_s0 = ctx.alloc(bytes).unwrap();
+        let d_s1 = ctx.alloc(bytes).unwrap();
+        let d_s2 = ctx.alloc(bytes).unwrap();
+        let d_final = ctx.alloc(bytes).unwrap();
+
+        let ha: Vec<u8> = (0..n).flat_map(|i| ((i as f32) + 1.0).to_le_bytes()).collect();
+        let hb: Vec<u8> = (0..n).flat_map(|i| ((i as f32) * 0.5).to_le_bytes()).collect();
+        ctx.copy_htod(d_a, &ha).unwrap();
+        ctx.copy_htod(d_b, &hb).unwrap();
+
+        let build_dag = |scale0: f32, scale1: f32, scale2: f32, out1_ptr: u64| {
+            let mut g = ExecutionGraph::new();
+            let n_b = n.to_le_bytes();
+            // P: d_x = d_a + d_b
+            let ka_p = pack_kernargs(
+                &fn_vadd.metadata,
+                &[&d_a.to_le_bytes(), &d_b.to_le_bytes(), &d_x.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            let p_idx = g.add_kernel_node(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_p, &[]).unwrap();
+            // 3 independent siblings reading `d_x` (readonly) into `d_s0`, `out1_ptr`, `d_s2`
+            let ka_0 = pack_kernargs(
+                &fn_relu.metadata,
+                &[&d_x.to_le_bytes(), &d_s0.to_le_bytes(), &scale0.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            let s0_idx = g.add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_0, &[p_idx]).unwrap();
+            let ka_1 = pack_kernargs(
+                &fn_relu.metadata,
+                &[&d_x.to_le_bytes(), &out1_ptr.to_le_bytes(), &scale1.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            let s1_idx = g.add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_1, &[s0_idx]).unwrap();
+            let ka_2 = pack_kernargs(
+                &fn_relu.metadata,
+                &[&d_x.to_le_bytes(), &d_s2.to_le_bytes(), &scale2.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            let s2_idx = g.add_kernel_node(&fn_relu, [1, 1, 1], [64, 1, 1], 0, ka_2, &[s1_idx]).unwrap();
+            // Merger M: d_final = d_s0 + d_s2 (depends on S0 and S2 -> requires barrier = true!)
+            let ka_m = pack_kernargs(
+                &fn_vadd.metadata,
+                &[&d_s0.to_le_bytes(), &d_s2.to_le_bytes(), &d_final.to_le_bytes(), &n_b],
+            )
+            .unwrap();
+            g.add_kernel_node(&fn_vadd, [1, 1, 1], [64, 1, 1], 0, ka_m, &[s2_idx]).unwrap();
+            g
+        };
+
+        // Disable elementwise fusion so all 5 dispatches remain distinct packets for concurrency/ring verification.
+        // Opt into the unified-memory `USERPTR` kernarg ring (`AMDA_GRAPH_USERPTR_KERNARGS=1`) for this test.
+        let g0 = build_dag(1.0, 2.0, 3.0, d_s1);
+        let prev_userptr = std::env::var_os("AMDA_GRAPH_USERPTR_KERNARGS");
+        std::env::set_var("AMDA_GRAPH_USERPTR_KERNARGS", "1");
+        let exec_res = ctx.instantiate_graph_with_fusion(&g0, false);
+        match prev_userptr {
+            Some(v) => std::env::set_var("AMDA_GRAPH_USERPTR_KERNARGS", v),
+            None => std::env::remove_var("AMDA_GRAPH_USERPTR_KERNARGS"),
+        }
+        let exec = exec_res.unwrap();
+        assert_eq!(exec.step_count(), 5);
+        assert!(exec.is_userptr_kernarg_ring());
+        // S1 and S2 are independent of S0, so exactly 2 packets have `barrier = false`!
+        assert_eq!(exec.concurrent_packet_count(), 2);
+        // Internal GPU-to-GPU transitions use `FenceScope::Agent`!
+        assert!(exec.agent_fence_packet_count() >= 4);
+
+        let htod_before = mock.stats().bytes_copied_htod;
+        // Rotate across all 4 ring slots twice (including back-to-back async updates without sync).
+        for iter in 1..=7u32 {
+            let s0 = iter as f32;
+            let s2 = (iter as f32) * 2.5;
+            let g_next = build_dag(s0, 4.0, s2, d_s1);
+            assert!(ctx.try_update_graph_in_place(&exec, &g_next).unwrap());
+            ctx.launch_graph(&exec, None).unwrap();
+            if iter % 3 == 0 {
+                ctx.synchronize().unwrap();
+            }
+        }
+        ctx.synchronize().unwrap();
+        assert_eq!(exec.in_place_update_count(), 7);
+        assert_eq!(
+            mock.stats().bytes_copied_htod,
+            htod_before,
+            "USERPTR 4-slot ring updates must perform zero copy_htod transfers"
+        );
+
+        let mut out_final = vec![0u8; bytes];
+        ctx.copy_dtoh(&mut out_final, d_final).unwrap();
+        for i in 0..n as usize {
+            let x = (i as f32 + 1.0) + (i as f32 * 0.5);
+            let want = x * 7.0 + x * (7.0 * 2.5);
+            let got = f32::from_le_bytes(out_final[i * 4..i * 4 + 4].try_into().unwrap());
+            assert!((got - want).abs() < 1e-4, "idx {i}: got {got}, want {want}");
+        }
+
+        // Dynamically alias `out1_ptr = d_s0` (WAW conflict between S0 and S1!):
+        // `try_update_graph_in_place` must dynamically insert a barrier on S1 (`concurrent` drops 2 -> 1)!
+        let g_aliased = build_dag(2.0, 5.0, 3.0, d_s0);
+        assert!(ctx.try_update_graph_in_place(&exec, &g_aliased).unwrap());
+        assert_eq!(exec.in_place_update_count(), 8);
+        assert_eq!(
+            exec.concurrent_packet_count(),
+            1,
+            "WAW alias between S0 and S1 must dynamically restore barrier = true on S1"
+        );
+
+        drop(exec);
+        for p in [d_a, d_b, d_x, d_s0, d_s1, d_s2, d_final] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(mod_vadd).unwrap();
+        ctx.unload_module(mod_relu).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_mmvq_interception_and_qkv3_horizontal_graph_fusion() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        struct NativeAwareRecordingBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            dispatched: Mutex<Vec<(String, u32, u16)>>,
+        }
+
+        impl DeviceBackend for NativeAwareRecordingBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, sz, al)
+            }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, ptr)
+            }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> {
+                self.inner.register_userptr(d, p, sz)
+            }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> {
+                self.inner.unregister_userptr(d, gp)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, sz)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(init)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list {
+                        nk.remove(&kid);
+                    }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(&self, obj: CodeObjectId, name: &str) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name {
+                            return Ok((KernelHandle(*kid), km.clone()));
+                        }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, _, _) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched.lock().unwrap().push((
+                            km.name.clone(),
+                            pkt.grid_size_x,
+                            pkt.workgroup_size_x,
+                        ));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(NativeAwareRecordingBackend {
+            inner: mock,
+            next_id: AtomicU64::new(0x9000_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        // Minimal 19-arg `llama.cpp` master `mul_mat_vec_q<Q4_0, 1, true, false, false>` PTX stub
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb0ELb0EEvPKvS1_PKi31ggml_cuda_mm_fusion_args_devicePfjjjj";
+        let mmvq_ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\n\
+               .param .align 8 .b8 p3[80], .param .u64 p4, .param .u32 p5,\n\
+               .param .align 4 .b8 p6[12], .param .u32 p7, .param .u32 p8, .param .u32 p9,\n\
+               .param .align 4 .b8 p10[12], .param .u32 p11, .param .u32 p12, .param .u32 p13,\n\
+               .param .align 4 .b8 p14[12], .param .u32 p15, .param .u32 p16, .param .u32 p17,\n\
+               .param .u32 p18\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(mmvq_ptx.as_bytes()).unwrap();
+        let func = module.get_function(mmvq_name).unwrap();
+        assert!(func.mmvq_symbol.is_some());
+
+        let make_v2_ka = |vx: u64, vy: u64, dst: u64, bias: u64, gate: u64, ncols: u32, nrows: u32| {
+            let mut fus = [0u8; 80];
+            fus[0..8].copy_from_slice(&bias.to_le_bytes());
+            fus[8..16].copy_from_slice(&gate.to_le_bytes());
+            fus[40..44].copy_from_slice(&2u32.to_le_bytes()); // SWIGLU
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let srow = ncols / 32;
+            let zero = 0u32.to_le_bytes();
+            let zero64 = 0u64.to_le_bytes();
+            pack_kernargs(
+                &func.metadata,
+                &[
+                    &vx.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &zero64,
+                    &fus,
+                    &dst.to_le_bytes(),
+                    &ncols.to_le_bytes(),
+                    &u3_one,
+                    &srow.to_le_bytes(),
+                    &srow.to_le_bytes(),
+                    &nrows.to_le_bytes(),
+                    &u3_one,
+                    &zero,
+                    &zero,
+                    &zero,
+                    &u3_one,
+                    &zero,
+                    &zero,
+                    &zero,
+                    &zero,
+                ],
+            )
+            .unwrap()
+        };
+
+        // Qwen2.5-0.5B layer shape (`K = 896` -> `w64` zero-LDS Wave64 fastpath):
+        // Q (`896x896`) + K (`128x896`) + V (`128x896`) + FFN_Up_Gate_SwiGLU (`4864x896`)
+        let build_layer = |vy_addr: u64| {
+            let mut g = ExecutionGraph::new();
+            let ka_q = make_v2_ka(0x100_0000, vy_addr, 0x500_0000, 0x600_0000, 0, 896, 896);
+            let ka_k = make_v2_ka(0x200_0000, vy_addr, 0x510_0000, 0x610_0000, 0, 896, 128);
+            let ka_v = make_v2_ka(0x300_0000, vy_addr, 0x520_0000, 0x620_0000, 0, 896, 128);
+            let ka_ffn =
+                make_v2_ka(0x400_0000, 0x800_0000, 0x530_0000, 0, 0x480_0000, 896, 4864);
+            let n0 = g.add_kernel_node(&func, [896, 1, 1], [32, 4, 1], 0, ka_q, &[]).unwrap();
+            let n1 = g.add_kernel_node(&func, [128, 1, 1], [32, 4, 1], 0, ka_k, &[n0]).unwrap();
+            let n2 = g.add_kernel_node(&func, [128, 1, 1], [32, 4, 1], 0, ka_v, &[n1]).unwrap();
+            g.add_kernel_node(&func, [4864, 1, 1], [32, 4, 1], 0, ka_ffn, &[n2]).unwrap();
+            g
+        };
+
+        let g1 = build_layer(0x700_0000);
+        let exec = ctx.instantiate_graph(&g1).unwrap();
+        assert_eq!(exec.fused_pairs(), 2, "Q + K + V must fuse 3->1 (2 fused pairs)");
+        assert_eq!(exec.step_count(), 2, "4 layer projections must collapse to 2 native dispatches");
+
+        // Update in place with a new activation pointer and replay!
+        let g2 = build_layer(0x710_0000);
+        assert!(ctx.try_update_graph_in_place(&exec, &g2).unwrap());
+        assert_eq!(exec.in_place_update_count(), 1);
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(
+            dispatched,
+            vec![
+                ("amda_ggml_mmvq_qkv3_w64_q4_0".to_owned(), (896 + 128 + 128) * 64, 64),
+                ("amda_ggml_mmvq_w256_q4_0".to_owned(), (4864 / 4) * 128, 128),
+            ]
+        );
+
+        drop(exec);
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_quantize_q8_1_and_interleaved_rope_qkv3_layer_fusion() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        struct RecordingBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            dispatched: Mutex<Vec<(String, u64)>>,
+        }
+
+        impl DeviceBackend for RecordingBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, sz, al)
+            }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, ptr)
+            }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> {
+                self.inner.register_userptr(d, p, sz)
+            }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> {
+                self.inner.unregister_userptr(d, gp)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, sz)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(init)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed =
+                    parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list {
+                        nk.remove(&kid);
+                    }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(
+                &self,
+                obj: CodeObjectId,
+                name: &str,
+            ) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name {
+                            return Ok((KernelHandle(*kid), km.clone()));
+                        }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, _, _) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched
+                            .lock()
+                            .unwrap()
+                            .push((km.name.clone(), pkt.kernarg_address));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(RecordingBackend {
+            inner: Arc::clone(&mock),
+            next_id: AtomicU64::new(0x9100_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let rope_name = "_Z9rope_neoxILb1ELb0EffEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb0ELb0EEvPKvS1_PKi31ggml_cuda_mm_fusion_args_devicePfjjjj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {rope_name}(\n\
+               .param .u64 r0, .param .u64 r1, .param .u32 r2, .param .u32 r3,\n\
+               .param .u32 r4, .param .u32 r5, .param .u32 r6, .param .u32 r7,\n\
+               .param .u32 r8, .param .u32 r9, .param .u32 r10, .param .u32 r11,\n\
+               .param .u32 r12, .param .u64 r13, .param .f32 r14, .param .f32 r15,\n\
+               .param .f32 r16, .param .align 4 .b8 r17[8], .param .f32 r18,\n\
+               .param .u64 r19, .param .u64 r20, .param .u32 r21, .param .u8 r22\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\n\
+               .param .align 8 .b8 p3[80], .param .u64 p4, .param .u32 p5,\n\
+               .param .align 4 .b8 p6[12], .param .u32 p7, .param .u32 p8, .param .u32 p9,\n\
+               .param .align 4 .b8 p10[12], .param .u32 p11, .param .u32 p12, .param .u32 p13,\n\
+               .param .align 4 .b8 p14[12], .param .u32 p15, .param .u32 p16, .param .u32 p17,\n\
+               .param .u32 p18\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_rope = module.get_function(rope_name).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+
+        let make_quant_ka = |x: u64, vy: u64, ne00: u64, ne0: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let one32 = 1u32.to_le_bytes();
+            pack_kernargs(
+                &f_quant.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne0.to_le_bytes(),
+                    &one32,
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let make_rope_ka = |x: u64, dst: u64, pos: u64| {
+            let z32 = 0u32.to_le_bytes();
+            let z64 = 0u64.to_le_bytes();
+            let z8 = [0u8; 8];
+            let hd = 64u32.to_le_bytes();
+            let nh = 14u32.to_le_bytes();
+            let one = 1u32.to_le_bytes();
+            let one_b = [1u8];
+            pack_kernargs(
+                &f_rope.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &dst.to_le_bytes(),
+                    &hd,
+                    &nh,
+                    &one,
+                    &hd,
+                    &896u32.to_le_bytes(),
+                    &896u32.to_le_bytes(),
+                    &hd,
+                    &896u32.to_le_bytes(),
+                    &896u32.to_le_bytes(),
+                    &hd,
+                    &z32,
+                    &pos.to_le_bytes(),
+                    &1.0f32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &1.0f32.to_le_bytes(),
+                    &z8,
+                    &1.0f32.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &z32,
+                    &one_b,
+                ],
+            )
+            .unwrap()
+        };
+        let make_mmvq_ka = |vx: u64, vy: u64, dst: u64, ncols: u32, nrows: u32| {
+            let fus = [0u8; 80];
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let srow = ncols / 32;
+            let zero = 0u32.to_le_bytes();
+            let zero64 = 0u64.to_le_bytes();
+            pack_kernargs(
+                &f_mmvq.metadata,
+                &[
+                    &vx.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &zero64,
+                    &fus,
+                    &dst.to_le_bytes(),
+                    &ncols.to_le_bytes(),
+                    &u3_one,
+                    &srow.to_le_bytes(),
+                    &srow.to_le_bytes(),
+                    &nrows.to_le_bytes(),
+                    &u3_one,
+                    &zero,
+                    &zero,
+                    &zero,
+                    &u3_one,
+                    &zero,
+                    &zero,
+                    &zero,
+                    &zero,
+                ],
+            )
+            .unwrap()
+        };
+
+        let d_pos = ctx.alloc(16).unwrap();
+        // Exact 9-node `llama.cpp` layer sequence (`ne00 = 896`, padded `ne0 = 1024`, in-place `rope_neox(Q)`):
+        // [#2 quant, #3 Q, #4 rope_neox(Q->Q), #5 dup quant, #6 K, #7 dup quant, #8 V, #13 quant, #14 Wo]
+        let build = |norm_x: u64, attn_x: u64| {
+            let mut g = ExecutionGraph::new();
+            let vy = 0x700_0000u64;
+            let q_out = 0x500_0000u64;
+            let k_out = 0x510_0000u64;
+            let v_out = 0x520_0000u64;
+            let wo_out = 0x530_0000u64;
+            let n0 = g
+                .add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(norm_x, vy, 896, 1024), &[])
+                .unwrap();
+            let n1 = g
+                .add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x100_0000, vy, q_out, 896, 896), &[n0])
+                .unwrap();
+            let n2 = g
+                .add_kernel_node(&f_rope, [14, 1, 1], [1, 32, 1], 0, make_rope_ka(q_out, q_out, d_pos), &[n1])
+                .unwrap();
+            let n3 = g
+                .add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(norm_x, vy, 896, 1024), &[n2])
+                .unwrap();
+            let n4 = g
+                .add_kernel_node(&f_mmvq, [128, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x200_0000, vy, k_out, 896, 128), &[n3])
+                .unwrap();
+            let n5 = g
+                .add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(norm_x, vy, 896, 1024), &[n4])
+                .unwrap();
+            let n6 = g
+                .add_kernel_node(&f_mmvq, [128, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x300_0000, vy, v_out, 896, 128), &[n5])
+                .unwrap();
+            let n7 = g
+                .add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(attn_x, vy, 896, 1024), &[n6])
+                .unwrap();
+            g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x400_0000, vy, wo_out, 896, 896), &[n7])
+                .unwrap();
+            g
+        };
+
+        let g1 = build(0x600_0000, 0x610_0000);
+        let exec = ctx.instantiate_graph(&g1).unwrap();
+        assert_eq!(exec.fused_pairs(), 6, "9 nodes must eliminate 6 dispatches (5 in QKV+quant + 1 in Wo+quant)");
+        assert_eq!(exec.step_count(), 3, "9 nodes must collapse to [qkv3(flags=1), rope_neox(Q), mmvq_wo(flags=1)]");
+
+        let g2 = build(0x620_0000, 0x630_0000);
+        assert!(ctx.try_update_graph_in_place(&exec, &g2).unwrap());
+        assert_eq!(exec.in_place_update_count(), 1);
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2, "2 native mmvq kernels + 1 MockBackend PTX rope_neox");
+        assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q4_0");
+        assert_eq!(dispatched[1].0, "amda_ggml_mmvq_w64_q4_0");
+
+        // Verify updated kernargs in VRAM carry `x_f32` (`0x620_0000` / `0x630_0000`) and `flags == 1`!
+        let mut qkv_ka = [0u8; 112];
+        let mut wo_ka = [0u8; 112];
+        mock.copy_dtoh(0, &mut qkv_ka, dispatched[0].1).unwrap();
+        mock.copy_dtoh(0, &mut wo_ka, dispatched[1].1).unwrap();
+        assert_eq!(u64::from_le_bytes(qkv_ka[0..8].try_into().unwrap()), 0x620_0000);
+        assert_eq!(u32::from_le_bytes(qkv_ka[108..112].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(wo_ka[8..16].try_into().unwrap()), 0x630_0000);
+        assert_eq!(u32::from_le_bytes(wo_ka[108..112].try_into().unwrap()), 1);
+
+        drop(exec);
+        ctx.free(d_pos).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_graph_fast_noop_update_preserves_batch() {
+        use amda_hal::DeviceBackend;
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(Arc::clone(&mock) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+
+        let ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry noop_k(.param .u64 p0, .param .u32 p1) { ret; }\n";
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let func = module.get_function("noop_k").unwrap();
+
+        let build = |ptr: u64, val: u32| {
+            let mut g = ExecutionGraph::new();
+            let ka = pack_kernargs(&func.metadata, &[&ptr.to_le_bytes(), &val.to_le_bytes()]).unwrap();
+            g.add_kernel_node(&func, [1, 1, 1], [64, 1, 1], 0, ka, &[]).unwrap();
+            g
+        };
+
+        let g1 = build(0x100_0000, 7);
+        let exec = ctx.instantiate_graph(&g1).unwrap();
+        assert_eq!(exec.in_place_update_count(), 0);
+        // Byte-identical graph hits `try_fast_noop_update` cleanly.
+        assert!(ctx.try_update_graph_in_place(&exec, &g1).unwrap());
+        assert_eq!(exec.in_place_update_count(), 1);
+        // Changing an argument still updates cleanly via the in-place kernarg ring path.
+        let g2 = build(0x200_0000, 9);
+        assert!(ctx.try_update_graph_in_place(&exec, &g2).unwrap());
+        assert_eq!(exec.in_place_update_count(), 2);
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        drop(exec);
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_fattn_combine_wo_aliased_dst_uses_alt_vy_scratch() {
+        use amda_hal::DeviceBackend;
+        struct RecordingMmvqBackend {
+            inner: Arc<MockBackend>,
+            next_id: std::sync::atomic::AtomicU64,
+            native_objs: std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, amda_elf::KernelMetadata)>>>,
+            native_kernels: std::sync::Mutex<std::collections::HashMap<u64, amda_elf::KernelMetadata>>,
+            dispatched: std::sync::Mutex<Vec<(String, u64)>>,
+        }
+        impl RecordingMmvqBackend {
+            fn new(inner: Arc<MockBackend>, start_id: u64) -> Arc<Self> {
+                Arc::new(Self {
+                    inner,
+                    next_id: std::sync::atomic::AtomicU64::new(start_id),
+                    native_objs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    native_kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    dispatched: std::sync::Mutex::new(Vec::new()),
+                })
+            }
+        }
+        impl amda_hal::DeviceBackend for RecordingMmvqBackend {
+            fn devices(&self) -> &[amda_hal::DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, amda_hal::HalError> { self.inner.alloc_vram(d, sz, al) }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), amda_hal::HalError> { self.inner.free_vram(d, ptr) }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, amda_hal::HalError> { self.inner.register_userptr(d, p, sz) }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), amda_hal::HalError> { self.inner.unregister_userptr(d, gp) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), amda_hal::HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), amda_hal::HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), amda_hal::HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<amda_hal::QueueId, amda_hal::HalError> { self.inner.create_queue(d, sz) }
+            fn destroy_queue(&self, q: amda_hal::QueueId) -> Result<(), amda_hal::HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, init: i64) -> Result<amda_hal::SignalId, amda_hal::HalError> { self.inner.create_signal(init) }
+            fn destroy_signal(&self, s: amda_hal::SignalId) -> Result<(), amda_hal::HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: amda_hal::SignalId) -> Result<i64, amda_hal::HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: amda_hal::SignalId, v: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: amda_hal::SignalId, exp: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_wait(s, exp) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<amda_hal::CodeObjectId, amda_hal::HalError> {
+                let parsed = amda_elf::parse_hsaco(hsaco).map_err(|e| amda_hal::HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(amda_hal::CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: amda_hal::CodeObjectId) -> Result<(), amda_hal::HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list { nk.remove(&kid); }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(&self, obj: amda_hal::CodeObjectId, name: &str) -> Result<(amda_hal::KernelHandle, amda_elf::KernelMetadata), amda_hal::HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name { return Ok((amda_hal::KernelHandle(*kid), km.clone())); }
+                    }
+                    return Err(amda_hal::HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: amda_hal::QueueId, pkt_bytes: &[u8; 64]) -> Result<(), amda_hal::HalError> {
+                let (pt, _, _, _) = amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == amda_hal::AqlPacketType::KernelDispatch as u8 {
+                    let pkt = amda_hal::KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched.lock().unwrap().push((km.name.clone(), pkt.kernarg_address));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(amda_hal::SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = RecordingMmvqBackend::new(Arc::clone(&mock), 0x9200_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let fc_name = "_Z26flash_attn_combine_resultsILi64EEvPKfPK6float2Pfi";
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb0ELb0EEvPKvS1_PKi31ggml_cuda_mm_fusion_args_devicePfjjjj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {fc_name}(\n\
+               .param .u64 fc0, .param .u64 fc1, .param .u64 fc2, .param .u32 fc3\n\
+             ) {{ ret; }}\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\n\
+               .param .align 8 .b8 p3[80], .param .u64 p4, .param .u32 p5,\n\
+               .param .align 4 .b8 p6[12], .param .u32 p7, .param .u32 p8, .param .u32 p9,\n\
+               .param .align 4 .b8 p10[12], .param .u32 p11, .param .u32 p12, .param .u32 p13,\n\
+               .param .align 4 .b8 p14[12], .param .u32 p15, .param .u32 p16, .param .u32 p17,\n\
+               .param .u32 p18\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_fc = module.get_function(fc_name).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+
+        let vkq_parts = 0x700_0000u64;
+        let vkq_meta = 0x710_0000u64;
+        let fc_dst = 0x720_0000u64;
+        let wo_dst = vkq_parts; // Aliases both `vkq_parts` and `vy`!
+        let vy_alias = vkq_parts;
+
+        let fc_ka = pack_kernargs(
+            &f_fc.metadata,
+            &[
+                &vkq_parts.to_le_bytes(),
+                &vkq_meta.to_le_bytes(),
+                &fc_dst.to_le_bytes(),
+                &4u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let mut u3_one = [0u8; 12];
+        u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let q_ka = pack_kernargs(
+            &f_quant.metadata,
+            &[
+                &fc_dst.to_le_bytes(),
+                &vy_alias.to_le_bytes(),
+                &896u64.to_le_bytes(),
+                &896u64.to_le_bytes(),
+                &896u64.to_le_bytes(),
+                &896u64.to_le_bytes(),
+                &1024u64.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &u3_one,
+            ],
+        )
+        .unwrap();
+        let fus = [0u8; 80];
+        let srow = 896u32 / 32;
+        let z32 = 0u32.to_le_bytes();
+        let wo_ka = pack_kernargs(
+            &f_mmvq.metadata,
+            &[
+                &0x400_0000u64.to_le_bytes(),
+                &vy_alias.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &fus,
+                &wo_dst.to_le_bytes(),
+                &896u32.to_le_bytes(),
+                &u3_one,
+                &srow.to_le_bytes(),
+                &srow.to_le_bytes(),
+                &896u32.to_le_bytes(),
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+            ],
+        )
+        .unwrap();
+
+        let mut g = ExecutionGraph::new();
+        let n0 = g.add_kernel_node(&f_fc, [1, 14, 1], [64, 1, 1], 0, fc_ka, &[]).unwrap();
+        let n1 = g.add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, q_ka, &[n0]).unwrap();
+        g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, wo_ka, &[n1]).unwrap();
+
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 1, "fattn_combine + quantize_q8_1 should fuse");
+        assert_eq!(exec.step_count(), 2, "3 nodes should collapse into [amda_ggml_fattn_combine_q8_1, Wo]");
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2);
+        assert_eq!(dispatched[0].0, "amda_ggml_fattn_combine_q8_1");
+        assert_eq!(dispatched[1].0, "amda_ggml_mmvq_w64_q4_0");
+
+        let mut fc_live = [0u8; 48];
+        let mut wo_live = [0u8; 112];
+        mock.copy_dtoh(0, &mut fc_live, dispatched[0].1).unwrap();
+        mock.copy_dtoh(0, &mut wo_live, dispatched[1].1).unwrap();
+        let alt_vy_fc = u64::from_le_bytes(fc_live[24..32].try_into().unwrap());
+        let alt_vy_wo = u64::from_le_bytes(wo_live[8..16].try_into().unwrap());
+        assert_eq!(alt_vy_fc, alt_vy_wo, "fattn_combine_q8_1 and Wo must share redirected alt_vy_scratch");
+        assert_ne!(alt_vy_fc, vy_alias, "alt_vy_scratch must de-alias vy_alias == vkq_parts/wo_dst");
+        assert_ne!(alt_vy_fc, 0);
+
+        drop(exec);
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_qkv3_dealias_q_raw_and_concurrent_rope_set_rows() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        struct RecBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            dispatched: Mutex<Vec<(String, u64)>>,
+        }
+        impl DeviceBackend for RecBackend {
+            fn devices(&self) -> &[DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, sz, al) }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> { self.inner.free_vram(d, ptr) }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> { self.inner.register_userptr(d, p, sz) }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> { self.inner.unregister_userptr(d, gp) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, sz) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> { self.inner.create_signal(init) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list { nk.remove(&kid); }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(&self, obj: CodeObjectId, name: &str) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name { return Ok((KernelHandle(*kid), km.clone())); }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, _, _) = amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched.lock().unwrap().push((km.name.clone(), pkt.kernarg_address));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(RecBackend {
+            inner: Arc::clone(&mock),
+            next_id: AtomicU64::new(0x9300_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let rope_name = "_Z9rope_neoxILb1ELb0EffEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb0ELb0EEvPKvS1_PKi31ggml_cuda_mm_fusion_args_devicePfjjjj";
+        let set_rows_name = "_Z10k_set_rowsI6__halfllEvPKfPKlPcmmmmmmmmmmm";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {rope_name}(\n\
+               .param .u64 r0, .param .u64 r1, .param .u32 r2, .param .u32 r3,\n\
+               .param .u32 r4, .param .u32 r5, .param .u32 r6, .param .u32 r7,\n\
+               .param .u32 r8, .param .u32 r9, .param .u32 r10, .param .u32 r11,\n\
+               .param .u32 r12, .param .u64 r13, .param .f32 r14, .param .f32 r15,\n\
+               .param .f32 r16, .param .align 4 .b8 r17[8], .param .f32 r18,\n\
+               .param .u64 r19, .param .u64 r20, .param .u32 r21, .param .u8 r22\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\n\
+               .param .align 8 .b8 p3[80], .param .u64 p4, .param .u32 p5,\n\
+               .param .align 4 .b8 p6[12], .param .u32 p7, .param .u32 p8, .param .u32 p9,\n\
+               .param .align 4 .b8 p10[12], .param .u32 p11, .param .u32 p12, .param .u32 p13,\n\
+               .param .align 4 .b8 p14[12], .param .u32 p15, .param .u32 p16, .param .u32 p17,\n\
+               .param .u32 p18\n\
+             ) {{ ret; }}\n\
+             .visible .entry {set_rows_name}(\n\
+               .param .u64 s0, .param .u64 s1, .param .u64 s2, .param .u64 s3,\n\
+               .param .u64 s4, .param .u64 s5, .param .u64 s6, .param .u64 s7,\n\
+               .param .u64 s8, .param .u64 s9, .param .u64 s10, .param .u64 s11,\n\
+               .param .u64 s12, .param .u64 s13, .param .u64 s14, .param .u64 s15,\n\
+               .param .u64 s16, .param .u64 s17, .param .u64 s18, .param .u64 s19,\n\
+               .param .u64 s20, .param .u64 s21\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_rope = module.get_function(rope_name).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+        let f_set_rows = module.get_function(set_rows_name).unwrap();
+
+        let make_quant_ka = |x: u64, vy: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            pack_kernargs(
+                &f_quant.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &896u64.to_le_bytes(),
+                    &896u64.to_le_bytes(),
+                    &896u64.to_le_bytes(),
+                    &896u64.to_le_bytes(),
+                    &1024u64.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let make_rope_ka = |x: u64, dst: u64, pos: u64, nh: u32| {
+            let hd = 64u32.to_le_bytes();
+            let row_s = (nh * 64).to_le_bytes();
+            pack_kernargs(
+                &f_rope.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &dst.to_le_bytes(),
+                    &hd,
+                    &nh.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &hd,
+                    &row_s,
+                    &row_s,
+                    &hd,
+                    &row_s,
+                    &row_s,
+                    &hd,
+                    &0u32.to_le_bytes(),
+                    &pos.to_le_bytes(),
+                    &1.0f32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &1.0f32.to_le_bytes(),
+                    &[0u8; 8],
+                    &1.0f32.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &[1u8],
+                ],
+            )
+            .unwrap()
+        };
+        let make_mmvq_ka = |vx: u64, vy: u64, dst: u64, ncols: u32, nrows: u32| {
+            let fus = [0u8; 80];
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let srow = ncols / 32;
+            let z = 0u32.to_le_bytes();
+            pack_kernargs(
+                &f_mmvq.metadata,
+                &[
+                    &vx.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &fus,
+                    &dst.to_le_bytes(),
+                    &ncols.to_le_bytes(),
+                    &u3_one,
+                    &srow.to_le_bytes(),
+                    &srow.to_le_bytes(),
+                    &nrows.to_le_bytes(),
+                    &u3_one,
+                    &z,
+                    &z,
+                    &z,
+                    &u3_one,
+                    &z,
+                    &z,
+                    &z,
+                    &z,
+                ],
+            )
+            .unwrap()
+        };
+
+        let d_pos = ctx.alloc(16).unwrap();
+        let kv_v_dst = ctx.alloc(8192).unwrap();
+        let vy = 0x700_0000u64;
+        let norm_x = 0x600_0000u64;
+        // `Q` and `K` share `0x500_0000` (realistic `ggml_gallocr` reuse after out-of-place `rope_neox(Q)`).
+        let q_raw = 0x500_0000u64;
+        let q_rope_dst = 0x540_0000u64;
+        let k_rope_dst = 0x550_0000u64;
+        let v_raw = 0x520_0000u64;
+
+        let sr_ka = pack_kernargs(
+            &f_set_rows.metadata,
+            &[
+                &v_raw.to_le_bytes(),
+                &d_pos.to_le_bytes(),
+                &kv_v_dst.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &2u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let build = |x_src: u64, d_pos_p: u64| {
+            let mut g = ExecutionGraph::new();
+            let n0 = g.add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(x_src, vy), &[]).unwrap();
+            let n1 = g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x100_0000, vy, q_raw, 896, 896), &[n0]).unwrap();
+            let n2 = g.add_kernel_node(&f_rope, [14, 1, 1], [1, 32, 1], 0, make_rope_ka(q_raw, q_rope_dst, d_pos_p, 14), &[n1]).unwrap();
+            let n3 = g.add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(x_src, vy), &[n2]).unwrap();
+            let n4 = g.add_kernel_node(&f_mmvq, [128, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x200_0000, vy, q_raw, 896, 128), &[n3]).unwrap();
+            let n5 = g.add_kernel_node(&f_quant, [4, 1, 1], [256, 1, 1], 0, make_quant_ka(x_src, vy), &[n4]).unwrap();
+            let n6 = g.add_kernel_node(&f_mmvq, [128, 1, 1], [32, 4, 1], 0, make_mmvq_ka(0x300_0000, vy, v_raw, 896, 128), &[n5]).unwrap();
+            let n7 = g.add_kernel_node(&f_rope, [2, 1, 1], [1, 32, 1], 0, make_rope_ka(q_raw, k_rope_dst, d_pos_p, 2), &[n6]).unwrap();
+            g.add_kernel_node(&f_set_rows, [1, 1, 1], [256, 1, 1], 0, sr_ka.clone(), &[n7]).unwrap();
+            g
+        };
+
+        let g = build(norm_x, d_pos);
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 5, "all 3 quant+Q+K+V must fuse via alt_q_scratch de-aliasing");
+        assert_eq!(exec.step_count(), 4, "9 nodes collapse to [qkv3, rope(Q), rope(K), k_set_rows(V)]");
+        assert!(
+            exec.concurrent_packet_count() >= 2,
+            "rope(Q), rope(K), and k_set_rows(V) should issue concurrently without redundant barriers (got {})",
+            exec.concurrent_packet_count()
+        );
+
+        let g2 = build(0x620_0000, d_pos);
+        assert!(ctx.try_update_graph_in_place(&exec, &g2).unwrap(), "in-place update must preserve de-aliased qkv3");
+        assert_eq!(exec.in_place_update_count(), 1);
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q4_0");
+
+        let mut qkv_ka = [0u8; 112];
+        mock.copy_dtoh(0, &mut qkv_ka, dispatched[0].1).unwrap();
+        let actual_q_dst = u64::from_le_bytes(qkv_ka[16..24].try_into().unwrap());
+        let actual_k_dst = u64::from_le_bytes(qkv_ka[40..48].try_into().unwrap());
+        let actual_v_dst = u64::from_le_bytes(qkv_ka[64..72].try_into().unwrap());
+        assert_ne!(actual_q_dst, q_raw, "Q dst must be redirected to alt_q_scratch");
+        assert_eq!(actual_k_dst, q_raw, "K keeps original q_raw buffer");
+        assert_eq!(actual_v_dst, v_raw, "V keeps original v_raw buffer");
+        assert_eq!(u64::from_le_bytes(qkv_ka[0..8].try_into().unwrap()), 0x620_0000);
+
+        drop(exec);
+        ctx.free(kv_v_dst).unwrap();
+        ctx.free(d_pos).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
 }

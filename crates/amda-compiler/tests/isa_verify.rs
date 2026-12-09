@@ -1004,3 +1004,128 @@ fn m4_multi_sku_elf_flags_and_tier0_bfi_verification() {
         }
     }
 }
+
+#[test]
+fn m6_redux_sync_ds_swizzle_readonly_and_shared_warp_pack_compile_across_targets() {
+    let ptx = r#"
+        .version 8.0
+        .target sm_80
+        .address_size 64
+
+        .visible .entry m6_wp_smem_redux(
+            .param .u64 p_in_a,
+            .param .u64 p_in_b,
+            .param .u64 p_out
+        )
+        .maxntid 32, 1, 1
+        {
+            .shared .align 16 .b8 smem[128];
+            .reg .b32 %r<16>;
+            .reg .b64 %rd<10>;
+
+            ld.param.u64 %rd0, [p_in_a];
+            ld.param.u64 %rd1, [p_in_b];
+            ld.param.u64 %rd2, [p_out];
+            cvta.to.global.u64 %rd0, %rd0;
+            cvta.to.global.u64 %rd1, %rd1;
+            cvta.to.global.u64 %rd2, %rd2;
+
+            mov.u32 %r0, %tid.x;
+            mov.u32 %r1, %ctaid.x;
+            shl.b32 %r2, %r1, 5;
+            add.u32 %r3, %r2, %r0;
+            mul.wide.u32 %rd3, %r3, 4;
+
+            add.u64 %rd4, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            ld.global.s32 %r4, [%rd4];
+            ld.global.s32 %r5, [%rd5];
+            add.s32 %r6, %r4, %r5;
+
+            mov.u32 %r7, smem;
+            shl.b32 %r8, %r0, 2;
+            add.u32 %r9, %r7, %r8;
+            st.shared.s32 [%r9], %r6;
+            bar.sync 0;
+            ld.shared.s32 %r10, [%r9];
+
+            redux.sync.add.s32 %r11, %r10, 0xffffffff;
+            shfl.sync.down.b32 %r12, %r11, 16, 0x1f, 0xffffffff;
+            add.s32 %r13, %r11, %r12;
+
+            add.u64 %rd6, %rd2, %rd3;
+            st.global.s32 [%rd6], %r13;
+            ret;
+        }
+    "#;
+
+    let parsed = parse_ptx(ptx).expect("m6 sm_80 redux PTX must parse");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("m6 PTX must lower");
+    assert!(
+        amda_compiler::is_wave64_warp_pack_eligible(&ir.kernels[0], IsaTarget::Gfx942),
+        "1-warp kernel with .maxntid 32 and <= 16 KiB shared memory must be Wave64 warp-pack eligible"
+    );
+    let ro = amda_compiler::detect_readonly_global_ptr_params(&ir.kernels[0]);
+    assert_eq!(ro, vec![true, true, false]);
+
+    let llvm_ir = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
+    validate_llvm_ir(&llvm_ir).expect("m6 warp-packed LLVM IR must validate");
+    assert!(llvm_ir.contains("@m6_wp_smem_redux__amda_wp64("));
+    assert!(llvm_ir.contains("[256 x i8]"), "2x128B sub-warp LDS partition expected");
+    assert!(llvm_ir.contains("ptr addrspace(1) readonly %arg_p_in_a"));
+    assert!(llvm_ir.contains("ptr addrspace(1) readonly %arg_p_in_b"));
+    assert!(!llvm_ir.contains("ptr addrspace(1) readonly %arg_p_out"));
+    assert!(llvm_ir.contains("@llvm.amdgcn.ds.swizzle("));
+
+    let tc = LlvmToolchain::discover();
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") && tc.has_codegen_tools() {
+        let hsaco = compile_llvm_ir_to_hsaco(&llvm_ir, IsaTarget::Gfx942)
+            .expect("llc/ld.lld must compile m6 warp-packed shared-memory kernel on gfx942");
+        let parsed_elf = amda_elf::parse_hsaco(&hsaco).expect("HSACO must parse");
+        assert_eq!(parsed_elf.isa, IsaTarget::Gfx942);
+    }
+}
+
+#[test]
+fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        let art = compiler
+            .compile_q4_gemv_module(target)
+            .unwrap_or_else(|e| panic!("compile_q4_gemv_module failed for {target}: {e}"));
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmvq HSACO");
+        assert_eq!(parsed.isa, target);
+        assert_eq!(parsed.kernels.len(), 19);
+        for k in &parsed.kernels {
+            assert_eq!(
+                k.private_segment_fixed_size, 0,
+                "kernel '{}' on {target} spilled to scratch ({} bytes)",
+                k.name, k.private_segment_fixed_size
+            );
+            if target == IsaTarget::Gfx942 && k.name.contains("_w64_") {
+                assert_eq!(
+                    k.group_segment_fixed_size, 0,
+                    "Wave64 w64 kernel '{}' on gfx942 must use 0B fixed LDS (dynamic LDS only when flags=1) for full 16-WG/CU occupancy",
+                    k.name
+                );
+            }
+            if target == IsaTarget::Gfx942 && k.name.contains("_w256_") {
+                assert_eq!(
+                    k.group_segment_fixed_size, 0,
+                    "Wave64 w256 2-row/wave kernel '{}' on gfx942 must use 0B LDS & 0 barriers, got {}",
+                    k.name,
+                    k.group_segment_fixed_size
+                );
+            }
+        }
+        if target == IsaTarget::Gfx942 {
+            if let Some(dis) = disassemble_hsaco_with_objdump(&art.hsaco, target).expect("objdump")
+            {
+                assert!(
+                    !dis.contains("flat_load"),
+                    "native mmvq module on gfx942 must never emit generic flat_load instructions"
+                );
+            }
+        }
+    }
+}
