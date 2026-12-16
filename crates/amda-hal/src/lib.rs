@@ -186,6 +186,8 @@ marketing_name AMD Radeon 8060S Graphics
         assert_eq!(decode_gfx_target_version(110500).unwrap(), IsaTarget::Gfx1150);
         assert_eq!(decode_gfx_target_version(110502).unwrap(), IsaTarget::Gfx1151);
         assert_eq!(decode_gfx_target_version(90500).unwrap(), IsaTarget::Gfx950);
+        assert_eq!(decode_gfx_target_version(120000).unwrap(), IsaTarget::Gfx1200);
+        assert_eq!(decode_gfx_target_version(120001).unwrap(), IsaTarget::Gfx1201);
         assert!(decode_gfx_target_version(100306).is_err());
     }
 

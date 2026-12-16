@@ -5520,3 +5520,5 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
         ))
     }
 }
+
+const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
