@@ -144,7 +144,8 @@ cargo build --release --workspace
 9 `std`-only crates — [`amda-elf`](crates/amda-elf), [`amda-compiler`](crates/amda-compiler), [`amda-hal`](crates/amda-hal), [`amda-runtime`](crates/amda-runtime), [`amda-cuda`](crates/amda-cuda), [`amda-cublas`](crates/amda-cublas), [`amda-nccl`](crates/amda-nccl), [`amda-nvml`](crates/amda-nvml), and [`amda-cli`](crates/amda-cli):
 
 - [Architecture](docs/ARCHITECTURE.md) — 5-layer stack, Tier 0/1 JIT, cross-kernel IR fusion, and KFD AQL rings
-- [Roadmap](docs/ROADMAP.md) — Completed milestones `M0–M9` and quantitative exit gates
+- [Roadmap](docs/ROADMAP.md) — Completed milestones `M0–M9` + Post-M9, community-driven `M9.5`, and planned `M10`
+- [M10 Plan](docs/M10_PLAN.md) — Unmodified PyTorch, Triton, & vLLM / SGLang serving plan (`1×` & `8× MI300X`)
 - [Benchmarks](docs/BENCHMARKS.md) — Reproducible Tier 0/1, AQL Graph, `cublasLt`, `MMQ`, and `llama.cpp` data
 - [M9 8× MI300X Report](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) — Full bare-metal 8-GPU xGMI4 & LLM verification report
 - [Comparison](docs/COMPARISON.md) · [Open Core](docs/OPEN_CORE.md) · [Hardware Guide](docs/HARDWARE_TESTING.md) · [APT Repository](docs/APT_REPOSITORY.md)

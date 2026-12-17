@@ -28,10 +28,14 @@ Broadly beating the full NVIDIA CUDA ecosystem across every closed library (`cuD
 ```text
 M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B GGUF + SDMA) ──► M3a (Done: MFMA + FP8 + sm_80 + ROCm Baseline)
                                                                                              │
-M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
+M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
  │
  ▼  Phase II: Beat Stock ROCm 10.2 & CUDA 13.5 (TCO / Performance Regime)
-M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8–M8.8 (Done: 834 TF MI325X / 799 TF MI300X / 1,489 TF FP8 / 1,007 tok/s 0.5B / 0 dmesg faults) ──► M9 (Complete: 8× MI300X xGMI4 18.97 µs AR / 32.5 µs TP / 10.13 PF/s FP8 / 729.5 tok/s 8× 27B)
+M6 (Done: 967/365 tok/s decode) ──► M7 (Done: +13%–39% vs ROCm 10.2) ──► M8–M8.8 (Done: 834 TF BF16 / 1,489 TF FP8 / 1,007 tok/s 0.5B) ──► M9 + Post-M9 (Done: 8× MI300X 18.97 µs AR / 10.13 PF/s / MoE & Hybrid / APT)
+                                                                                                                                                 │
+                                                             ┌───────────────────────────────────────────────────────────────────────────────────┴──────────────────┐
+                                                             ▼                                                                                                      ▼
+                                             M9.5 (Community-Driven: Live RDNA2/3/3.5/4 HW PRs #3/#4/#13/#14)                                   M10 (Planned: PyTorch, Triton, & vLLM / SGLang Serving)
 ```
 
 ---
@@ -136,9 +140,9 @@ M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 
 
 ---
 
-## 4. Phase II — Beat Stock ROCm 10.2 & NVIDIA CUDA 13.5 (`M6`–`M9`)
+## 4. Phase II — Beat Stock ROCm 10.2 & NVIDIA CUDA 13.5 (`M6`–`M10`)
 
-With `M0`–`M8.8` complete, AMDA already beats **Stock ROCm 10.2** on quantized GGUF decode (`1,007.30 tok/s` `+28%` on `0.5B`, `337.33 tok/s` `+12%` on `7B` MI300X; up to `+36%–50%` on MI325X), `pp512`/`0.5B pp128` prefill (`1.19×–1.36×`), `4096³` BF16 (`834.11 TFLOP/s`, `1.01×` MI325X), `1024³` FP16 (`248.18 TFLOP/s`, `1.02×` MI300X), cold-start footprint (`10.04 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69–4.40 µs/node`), zero `dmesg` faults (`5/5` stress runs), and consumer/APU SKU coverage. **`M9`** implements direct xGMI4 collectives & TP fusion locally (`2e26da9`) and awaits `8× MI300X` cloud capacity to close multi-GPU collectives against **Stock ROCm 10.2** `RCCL` and **NVIDIA CUDA 13.5** `NCCL` while preserving `< 20 MiB` zero-ROCm packaging.
+With `M0`–`M9` and Post-M9 (`770d2c3`, `5de8056`) complete, AMDA beats **Stock ROCm 10.2** on quantized GGUF decode (`1,007.30 tok/s` `+28%` on `0.5B`, `337.33 tok/s` `+12%` on `7B`, and `99.95 tok/s` `+9%` on `Qwen3.8-27B` MI300X; up to `+36%–50%` on MI325X), `pp512`/`0.5B pp128` prefill (`1.19×–1.36×`), `4096³` BF16 (`834.11 TFLOP/s`, `1.01×` MI325X), `1024³` FP16 (`248.18 TFLOP/s`, `1.02×` MI300X), `8× MI300X` xGMI4 small AllReduce (`18.97 µs`, `7.1×–9.5×`), fused TP decode (`32.64 µs`, `6.0×`), `10.133 PFLOP/s` FP8 GEMM, cold-start footprint (`12.25–13.07 MiB` tarball / `7.02 MiB` `.deb` + signed APT repo vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69–4.40 µs/node`), and zero `dmesg` faults. **M9.5** consumer/APU live verification is community-driven (gated on real hardware reports before merge to protected `main`), while **M10** moves AMDA to unmodified **PyTorch, Triton, & vLLM / SGLang serving** on `1×` and `8× MI300X` (see [M10_PLAN.md](M10_PLAN.md)).
 
 ### Unified Drop-In-First + `amda-nvcc` Strategy
 - **Priority #1 — Zero-Recompile Binary Drop-In (`LD_LIBRARY_PATH` on unmodified `nvcc` builds)**: Prebuilt wheels/containers (`llama.cpp`, `vLLM`, `PyTorch`) are AMDA's primary adoption wedge—requiring users to recompile from source forfeits our UX advantage over `hipcc`. Every `M6`–`M9` optimization therefore lands first in (a) **universal PTX-to-Wave64 lowering**, (b) **ABI-verified symbol/PTX kernel interception** in `LoadedModule`, and (c) **cross-boundary `ExecutionGraph` fusion** (an optimization `HIP → ROCr` fundamentally cannot perform on opaque HSACO blobs), alongside CUDA 12/13.5 ABI parity.
@@ -214,12 +218,41 @@ With `M0`–`M8.8` complete, AMDA already beats **Stock ROCm 10.2** on quantized
 
 ---
 
+### Post-M9 — MoE / K-Quant / Hybrid Attention & APT Packaging *(Complete on DevCloud MI300X & CI)*
+- **Native Wave64 Hybrid-Attention, MoE, & K-Quant Kernels (`770d2c3`, [hybrid_ops.rs](../crates/amda-compiler/src/hybrid_ops.rs), [q4_gemv.rs](../crates/amda-compiler/src/q4_gemv.rs))**: Shipped `amda_ggml_gdn_f32_d128`, `amda_ggml_bf16_gemv_w64`, `amda_ggml_topk_moe_w64`, coalesced `concat_non_cont`, `unary_gated_q8_1`, vectorized `dequant_{q4_k,q5_k,iq4_xs}` / `cvt` helpers, multi-row `rms_norm_q8_1`, `d=256` FlashAttention-2, and rebuilt the `42`-HSACO embedded AOT bundle (`5,984.6 KiB` LZ4 in [`core_builtin.amda-aot`](../crates/amda-compiler/assets/core_builtin.amda-aot)) inside a `13.07 MiB` tarball. Verified live on DevCloud MI300X (`delta=0` `dmesg` faults): `Qwen3.8-27B Q4_0` hit **`3,092.01 tok/s` `pp512`** (`1.02×` ROCm 10.2) & **`99.95 tok/s` `tg128`** (**`1.09×` ROCm 10.2**), `Qwen3.8-27B UD-Q4_K_M` hit **`2,861.49 tok/s` `pp512`** (`1.00×`), and `Qwen4-35B-A3B Q8_0` ran fault-free (`0.81×–0.85×`, remaining gap tracked into M10c).
+- **Release, CI, & Signed APT Repository (`c317e67`, `5de8056`)**: Published CalVer release `261216.42`, added GitHub Actions CI (`Test (Linux)` + `Clippy`) + branch ruleset enforcement on `main`, and automated the signed GitHub Pages APT repository ([APT_REPOSITORY.md](APT_REPOSITORY.md)).
+
+---
+
+### M9.5 — Consumer / Workstation Multi-SKU Verification *(Community-Driven)*
+**Goal**: Bring non-`gfx942` SKUs (`gfx1030` RDNA2, `gfx1102`/`gfx1103` RDNA3/APU, `gfx1151` Strix Halo, `gfx1200`/`gfx1201` RDNA4) to verified live `/dev/kfd` status through community hardware testing and reports.
+
+- **Active Draft PRs Awaiting Hardware Verification Reports** *(kept off `main` until confirmed passing on physical silicon)*:
+  - **#1 / Draft PR #3 (`fix/issue-1-gfx1151`)**: `llvm-objdump --mattr=+real-true16` retry & `110_501` (`gfx1151`) CWSR fallback.
+  - **#2 / Draft PR #4 (`fix/issue-2-gfx1102-gfx1103`)**: `50 ms` APU VM acquire settle, `MADV_DONTFORK`, `--mattr=+real-true16` retry, & FP8 tail `!llvm.loop !0`.
+  - **#6 & #11 / Draft PR #13 (`fix/issue-6-gfx1201-scratch-decode`)**: Per-SE `COMPUTE_TMPRING_SIZE.WAVES` on GFX11/12, tight `120000`/`120001` decode, & `isa_verify` fixes.
+  - **#12 / Draft PR #14 (`fix/issue-12-gfx1030-cuda13`)**: Full `gfx1030` Tier 0 ISA encoder, per-target disassembly round-trip test, & versioned 1008-byte CUDA 13 `CudaDeviceProp13`.
+  - **#7**: Remaining prebuilt CUDA 12.8/13.5 `llama.cpp` parity & 64 KiB LDS debug on `gfx1201`.
+
+---
+
+### M10 — Unmodified PyTorch, Triton, & vLLM / SGLang Serving Ecosystem *(Planned — `1×` & `8× MI300X`)*
+**Goal**: Run unmodified upstream CUDA `PyTorch`, `Triton`, and `vLLM`/`SGLang` wheels over direct `/dev/kfd` on `1×` and `8× MI300X` (`gfx942`) with zero `/opt/rocm` dependencies, `< 25 MiB` runtime footprint, **`>= 1.15×`** faster TP=8 low-concurrency ITL vs. Stock ROCm 10.2, and zero regression on native benchmarks. **Full engineering specification: [M10_PLAN.md](M10_PLAN.md).**
+
+- **M10a — CUDA 13.5 ABI, Cross-Process DMA-BUF IPC, `libnvrtc`, & PyTorch Allocator**: Versioned 1008-byte `CudaDeviceProp13`, verified `__cudaGetKernel`/`__cudaLaunchKernel`/`cudaLibrary*`, KFD DMA-BUF `cudaIpc*`/`cuIpc*`, expandable-segment VMM (`cuMemGetAllocationGranularity`/`cuMemSetAccess`/`cuMemRetainAllocationHandle`), `CUDAGraph` nodes, and clean-room `libnvrtc.so.{12,13}`.
+- **M10b — PyTorch ATen BLAS/FP8, Companion Shims, & Triton PTX Pipeline**: Row-major/strided `cublasLt` & `torch._scaled_mm` FP8 into `834/1,489 TF/s` `.s` `SIA3` microkernels, clean-room Philox `libcurand.so.10`, SDPA-only `libcudnn.so.9` routing to `amdaFlashAttention*`, link-safe `libcusparse`/`libcusolver`/`libcufft` stubs, and hardened Triton `sm_80`/`sm_90` PTX → Wave64 lowering.
+- **M10c — Multi-Process `amda-nccl` & vLLM / SGLang Serving Fusion**: Cross-process `ncclGetUniqueId`/`ncclCommInitRank` Unix/TCP rendezvous + KFD DMA-BUF IPC peer VRAM mapping for `torchrun`/vLLM TP=2/4/8 workers using AMDA's M9 xGMI4 One/Two-Shot kernels, PagedAttention + TP graph decode fusion, and closing remaining `Qwen4-35B-A3B` / `UD-Q4_K_M` `llama.cpp` gaps to `>= 1.00×`.
+- **M10d — 8× MI300X Serving Verification, Soak, & `< 25 MiB` Release**: Head-to-head `vLLM` benchmarks vs. Stock ROCm 10.2 (`>= 1.15×` low-bs TP=8 ITL, `>= 0.98×` high-bs), 25-round multi-process zero-fault soak (`delta = 0` `dmesg`), and CalVer tarball/`.deb`/APT release.
+
+---
+
 ## 5. Constraint & Risk Mitigation Summary
 
 | Structural Constraint | Why Naive Clones Fail | AMDA Mitigation Milestone |
 | :--- | :--- | :--- |
 | **Closed SASS-only `cubin`s** | PTX translators cannot run precompiled `cubin` math kernels | **M2/M3/M5**: Intercept `cublas`/`cublasLt`/NVML ABI + upstream Clang `.cu` / Tile frontend |
-| **Wave32 (`NVIDIA`) vs. Wave64 (`CDNA`)** | Wave-32 ballot/shuffle emulation wastes 50% lanes or adds shifts | **M3a**: Native MFMA/Tile IR & native Wave64 library kernels for heavy math (keep Wave32 legalization for compatibility) |
-| **Hopper `WGMMA + TMA` vs. `MFMA + LDS`** | 1:1 PTX `mma` lowering stalls without hardware TMA; LLVM scheduler stalls MFMA chains | **M3a/M3b**: Explicit double-buffered LDS + AGPR in M3a, then warp-pipelining / `sched_group_barrier` or optional `hipBLASLt` prefill delegate in M3b |
-| **`/dev/kfd` Hangs & CWSR Complexity** | Missing CWSR traps, uncached/coherent domain bugs, ring overwrites, or CPU copies hang/starve silicon | **M1/M2**: Multi-XCC CWSR/EOP sizing, `GTT \| COHERENT \| UNCACHED` control rings, `read_dispatch_id` backpressure, `WAIT_EVENTS`, hardware SDMA engine |
-| **NVIDIA CUDA EULA Clause** | Prohibits translating `nvcc` output to non-NVIDIA platforms | **M0/M5**: Strict clean-room open-core stack today + upstream Clang `.cu` / Tile frontend so enterprise workloads bypass `nvcc` |
+| **Wave32 (`NVIDIA`) vs. Wave64 (`CDNA`)** | Wave-32 ballot/shuffle emulation wastes 50% lanes or adds shifts | **M3a/M5**: Native MFMA/Tile IR & native Wave64 library kernels + automatic `2×32→64` warp-packing |
+| **Hopper `WGMMA + TMA` vs. `MFMA + LDS`** | 1:1 PTX `mma` lowering stalls without hardware TMA; LLVM scheduler stalls MFMA chains | **M3a/M3b/M8.5/M10b**: Double-buffered LDS + 8-wave `.s` `SIA3` microkernels + `sm_80` capability routing for Triton |
+| **`/dev/kfd` Hangs, CWSR, & Multi-Process IPC** | Missing CWSR traps, uncached/coherent domain bugs, or broken cross-process DMA-BUF sharing stall workers | **M1/M2/M8.8/M10a/M10c**: Multi-XCC CWSR/EOP sizing, `2 MiB` PDE isolation, shared scratch, `AMDKFD_IOC_WAIT_EVENTS`, DMA-BUF `cudaIpc*`/cross-process `amda-nccl` |
+| **`PyTorch` `.so` Closure & `NVRTC`** | Unmodified wheels fail `dlopen` on missing `nvrtc`/`curand`/`cudnn` even when core compute works | **M10a/M10b**: Clean-room `libnvrtc.so.{12,13}`, Philox `libcurand.so.10`, SDPA-only `libcudnn.so.9`, & thin ELF stubs (`< 25 MiB` total) |
+| **NVIDIA CUDA EULA Clause** | Prohibits translating `nvcc` output to non-NVIDIA platforms | **M0/M5/M10**: Strict clean-room open-core stack + upstream Clang `.cu` / Tile / NVRTC frontends bypassing `nvcc` |
