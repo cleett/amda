@@ -24,7 +24,8 @@ use crate::driver::{
 use crate::types::{
     cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
     CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUgraphNode, CUmodule, CUresult,
-    CUstream, CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT,
+    CUstream, CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaDeviceProp13,
+    CudaErrorT, CudaEventT,
     CudaFuncAttribute, CudaFuncAttributes, CudaFuncCache, CudaGraphExecT,
     CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT, CudaGraphNodeType,
     CudaGraphT, CudaLaunchConfigT, CudaLimit, CudaMemcpyKind, CudaMemoryType,
@@ -824,84 +825,95 @@ pub extern "C" fn cudaGetDevice(device: *mut c_int) -> CudaErrorT {
     })
 }
 
+fn query_device_prop_info(
+    prop_is_null: bool,
+    device: c_int,
+) -> Result<amda_hal::DeviceInfo, CudaErrorT> {
+    if prop_is_null {
+        return Err(CudaErrorT::CudaErrorInvalidValue);
+    }
+    if device < 0 {
+        return Err(CudaErrorT::CudaErrorInvalidDevice);
+    }
+    ensure_runtime_ctx()?;
+    get_device_info(device as usize).map_err(|_| CudaErrorT::CudaErrorInvalidDevice)
+}
+
+macro_rules! fill_common_device_props {
+    ($out:expr, $device:expr, $info:expr, $bus_bits:expr, $l2_bytes:expr, $lds:expr) => {{
+        let name_bytes = $info.name.as_bytes();
+        let copy_len = name_bytes.len().min($out.name.len() - 1);
+        for (i, &b) in name_bytes[..copy_len].iter().enumerate() {
+            $out.name[i] = b as c_char;
+        }
+        let isa_bytes = $info.isa.to_string();
+        for (i, &b) in isa_bytes.as_bytes().iter().take(12).enumerate() {
+            $out.uuid[i] = b;
+        }
+        $out.uuid[15] = $device as u8;
+        $out.totalGlobalMem = $info.vram_bytes as usize;
+        $out.sharedMemPerBlock = $lds;
+        $out.regsPerBlock = 65_536;
+        $out.warpSize = cuda_warp_size(&$info);
+        $out.memPitch = 2_147_483_647;
+        $out.maxThreadsPerBlock = 1024;
+        $out.maxThreadsDim = [1024, 1024, 64];
+        $out.maxGridSize = [2_147_483_647, 65_535, 65_535];
+        $out.totalConstMem = 64 * 1024;
+        $out.major = 8;
+        $out.minor = 0;
+        $out.textureAlignment = 512;
+        $out.texturePitchAlignment = 32;
+        $out.multiProcessorCount = $info.features.compute_units as c_int;
+        $out.integrated = c_int::from($info.features.unified_memory);
+        $out.canMapHostMemory = 1;
+        $out.surfaceAlignment = 512;
+        $out.concurrentKernels = 1;
+        $out.pciDeviceID = $device;
+        $out.asyncEngineCount = 2;
+        $out.unifiedAddressing = 1;
+        $out.memoryBusWidth = $bus_bits;
+        $out.l2CacheSize = $l2_bytes;
+        $out.maxThreadsPerMultiProcessor = 2048;
+        $out.streamPrioritiesSupported = 1;
+        $out.globalL1CacheSupported = 1;
+        $out.localL1CacheSupported = 1;
+        $out.sharedMemPerMultiprocessor = $lds;
+        $out.regsPerMultiprocessor = 65_536;
+        $out.managedMemory = 1;
+        $out.hostNativeAtomicSupported = 1;
+        $out.pageableMemoryAccess = c_int::from($info.features.unified_memory);
+        $out.concurrentManagedAccess = 1;
+        $out.computePreemptionSupported = 1;
+        $out.canUseHostPointerForRegisteredMem = 1;
+        $out.cooperativeLaunch = 0;
+        $out.sharedMemPerBlockOptin = $lds;
+        $out.pageableMemoryAccessUsesHostPageTables = c_int::from($info.features.unified_memory);
+        $out.directManagedMemAccessFromHost = c_int::from($info.features.unified_memory);
+        $out.maxBlocksPerMultiProcessor = 32;
+        $out.hostRegisterSupported = 1;
+        $out.hostRegisterReadOnlySupported = 1;
+        $out.memoryPoolsSupported = 1;
+        $out.ipcEventSupported = 1;
+    }};
+}
+
 #[no_mangle]
 pub extern "C" fn cudaGetDeviceProperties(prop: *mut CudaDeviceProp, device: c_int) -> CudaErrorT {
     rt_try(|| {
-        if prop.is_null() {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        if device < 0 {
-            return CudaErrorT::CudaErrorInvalidDevice;
-        }
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
-        }
-        let info = match get_device_info(device as usize) {
+        let info = match query_device_prop_info(prop.is_null(), device) {
             Ok(i) => i,
-            Err(_) => return CudaErrorT::CudaErrorInvalidDevice,
+            Err(e) => return e,
         };
         let (core_khz, mem_khz, bus_bits, l2_bytes) = isa_hw_metrics(info.isa);
         let lds = info.features.lds_bytes_per_cu as usize;
         let mut out = CudaDeviceProp::default();
-        let name_bytes = info.name.as_bytes();
-        let copy_len = name_bytes.len().min(out.name.len() - 1);
-        for (i, &b) in name_bytes[..copy_len].iter().enumerate() {
-            out.name[i] = b as c_char;
-        }
-        let isa_bytes = info.isa.to_string();
-        for (i, &b) in isa_bytes.as_bytes().iter().take(12).enumerate() {
-            out.uuid[i] = b;
-        }
-        out.uuid[15] = device as u8;
-        out.totalGlobalMem = info.vram_bytes as usize;
-        out.sharedMemPerBlock = lds;
-        out.regsPerBlock = 65_536;
-        out.warpSize = cuda_warp_size(&info);
-        out.memPitch = 2_147_483_647;
-        out.maxThreadsPerBlock = 1024;
-        out.maxThreadsDim = [1024, 1024, 64];
-        out.maxGridSize = [2_147_483_647, 65_535, 65_535];
+        fill_common_device_props!(out, device, info, bus_bits, l2_bytes, lds);
         out.clockRate = core_khz;
-        out.totalConstMem = 64 * 1024;
-        out.major = 8;
-        out.minor = 0;
-        out.textureAlignment = 512;
-        out.texturePitchAlignment = 32;
         out.deviceOverlap = 1;
-        out.multiProcessorCount = info.features.compute_units as c_int;
-        out.integrated = c_int::from(info.features.unified_memory);
-        out.canMapHostMemory = 1;
         out.computeMode = 0;
-        out.surfaceAlignment = 512;
-        out.concurrentKernels = 1;
-        out.pciDeviceID = device;
-        out.asyncEngineCount = 2;
-        out.unifiedAddressing = 1;
         out.memoryClockRate = mem_khz;
-        out.memoryBusWidth = bus_bits;
-        out.l2CacheSize = l2_bytes;
-        out.maxThreadsPerMultiProcessor = 2048;
-        out.streamPrioritiesSupported = 1;
-        out.globalL1CacheSupported = 1;
-        out.localL1CacheSupported = 1;
-        out.sharedMemPerMultiprocessor = lds;
-        out.regsPerMultiprocessor = 65_536;
-        out.managedMemory = 1;
-        out.hostNativeAtomicSupported = 1;
         out.singleToDoublePrecisionPerfRatio = 2;
-        out.pageableMemoryAccess = c_int::from(info.features.unified_memory);
-        out.concurrentManagedAccess = 1;
-        out.computePreemptionSupported = 1;
-        out.canUseHostPointerForRegisteredMem = 1;
-        out.cooperativeLaunch = 0;
-        out.sharedMemPerBlockOptin = lds;
-        out.pageableMemoryAccessUsesHostPageTables = c_int::from(info.features.unified_memory);
-        out.directManagedMemAccessFromHost = c_int::from(info.features.unified_memory);
-        out.maxBlocksPerMultiProcessor = 32;
-        out.hostRegisterSupported = 1;
-        out.hostRegisterReadOnlySupported = 1;
-        out.memoryPoolsSupported = 1;
-        out.ipcEventSupported = 1;
         unsafe {
             *prop = out;
         }
@@ -915,6 +927,41 @@ pub extern "C" fn cudaGetDeviceProperties_v2(
     device: c_int,
 ) -> CudaErrorT {
     cudaGetDeviceProperties(prop, device)
+}
+
+fn get_device_properties_v13_impl(prop: *mut CudaDeviceProp13, device: c_int) -> CudaErrorT {
+    rt_try(|| {
+        let info = match query_device_prop_info(prop.is_null(), device) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let (_core_khz, _mem_khz, bus_bits, l2_bytes) = isa_hw_metrics(info.isa);
+        let lds = info.features.lds_bytes_per_cu as usize;
+        let mut out = CudaDeviceProp13::default();
+        fill_common_device_props!(out, device, info, bus_bits, l2_bytes, lds);
+        unsafe {
+            *prop = out;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+/// CUDA 13 ABI entrypoint exported as `cudaGetDeviceProperties@libcudart.so.13`.
+#[no_mangle]
+pub extern "C" fn cudaGetDeviceProperties_v13(
+    prop: *mut CudaDeviceProp13,
+    device: c_int,
+) -> CudaErrorT {
+    get_device_properties_v13_impl(prop, device)
+}
+
+/// CUDA 13 ABI entrypoint exported as `cudaGetDeviceProperties_v2@libcudart.so.13`.
+#[no_mangle]
+pub extern "C" fn cudaGetDeviceProperties_v2_v13(
+    prop: *mut CudaDeviceProp13,
+    device: c_int,
+) -> CudaErrorT {
+    get_device_properties_v13_impl(prop, device)
 }
 
 #[no_mangle]
@@ -3186,4 +3233,50 @@ pub extern "C" fn cudaMemcpyPeerAsync(
 
 #[cfg(all(target_os = "linux", not(test)))]
 include!(concat!(env!("OUT_DIR"), "/symver.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_get_device_properties_v13_does_not_overflow_canary() {
+        #[repr(C)]
+        struct GuardedProp13 {
+            prop: CudaDeviceProp13,
+            canary: [u8; 32],
+        }
+
+        let mut guard = GuardedProp13 {
+            prop: CudaDeviceProp13::default(),
+            canary: [0xA5; 32],
+        };
+
+        assert_eq!(
+            cudaGetDeviceProperties_v13(&mut guard.prop, 0),
+            CudaErrorT::CudaSuccess
+        );
+        assert!(guard.prop.totalGlobalMem > 0);
+        assert!(guard.prop.multiProcessorCount > 0);
+        assert!(guard.prop.warpSize > 0);
+        assert!(guard.prop.sharedMemPerBlock > 0);
+        assert_eq!(guard.prop.major, 8);
+        assert_eq!(guard.canary, [0xA5; 32]);
+
+        let mut prop_v2 = CudaDeviceProp13::default();
+        assert_eq!(
+            cudaGetDeviceProperties_v2_v13(&mut prop_v2, 0),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(prop_v2.totalGlobalMem, guard.prop.totalGlobalMem);
+        assert_eq!(prop_v2.multiProcessorCount, guard.prop.multiProcessorCount);
+        assert_eq!(
+            cudaGetDeviceProperties_v13(core::ptr::null_mut(), 0),
+            CudaErrorT::CudaErrorInvalidValue
+        );
+        assert_eq!(
+            cudaGetDeviceProperties_v13(&mut guard.prop, -1),
+            CudaErrorT::CudaErrorInvalidDevice
+        );
+    }
+}
 
