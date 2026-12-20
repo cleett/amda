@@ -4023,7 +4023,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         "  %acc_upd = call float @llvm.fma.f32(float %d_f, float {dot_cur}, float %acc)\n\
          \x20 br label %loop_latch\n\n\
          loop_latch:\n\
-         \x20 %acc_next = phi float [ %acc, %loop ], [ %acc_upd, %blk_body ]\n\
+         \x20 %acc_next = phi float [ %acc, %loop ], [ %acc_upd, %q_load_done ]\n\
          \x20 %b_next = add i32 %b_base, 16\n\
          \x20 %more = icmp ult i32 %b_next, %nblocks\n\
          \x20 br i1 %more, label %loop, label %reduce\n\n\
