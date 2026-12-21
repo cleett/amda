@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v9";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v10";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
@@ -586,15 +586,15 @@ pub fn decode_ggml_mmq_launch_for_target(
             && variant.bn() == 32
             && std::env::var("AMDA_MMQ_MOE_COALESCE").as_deref() != Ok("0")
         {
-            match channel_ratio.checked_mul(nchannels_y) {
-                Some(n_experts)
-                    if n_experts >= 2
-                        && ntj_arg > n_experts
-                        && (ntj_arg - n_experts) <= ncols_y.div_ceil(16) =>
-                {
-                    ntj_arg - n_experts
-                }
-                _ => 0,
+            let n_seams_est = ncols_y.div_ceil(16);
+            if n_seams_est >= 1
+                && ntj_arg > n_seams_est
+                && (ntj_arg - n_seams_est) >= 2
+                && (ntj_arg - n_seams_est) <= 4096
+            {
+                n_seams_est
+            } else {
+                0
             }
         } else {
             0
@@ -1029,7 +1029,8 @@ fn emit_mmq_kernel(
                  moe_seam_take_next:\n\
                  \x20 br label %moe_sub_calc\n\n\
                  moe_seam_merge_ex:\n\
-                 \x20 %n_exp_c = mul i32 %channel_ratio, %nchannels_y\n\
+                 \x20 %ntj_eff = lshr i32 %tile_mn_pack, 16\n\
+                 \x20 %n_exp_c = sub i32 %ntj_eff, %_moe_pad\n\
                  \x20 %sx_in = icmp ult i32 %expert, %n_exp_c\n\
                  \x20 br i1 %sx_in, label %moe_seam_ex_ld, label %moe_sub_calc\n\n\
                  moe_seam_ex_ld:\n\
@@ -4167,15 +4168,27 @@ mod tests {
             u32::from_le_bytes(dec_q4_noc.kernarg[124..128].try_into().unwrap()),
             0
         );
-        // Miscomputed `n_experts` (e.g. `1 * 8 = 8`, yielding `ns = 504 > 4096/16 = 256`) rejects safely to `0`.
+        // Real b13146 `mul_mat_id` ABI passes `channel_ratio = 1, nchannels_y = 1, ncols_y = n_slots = 4096, ntj = 512`.
+        // `n_seams = ncols_y.div_ceil(16) = 256` must STILL coalesce cleanly!
         std::env::remove_var("AMDA_MMQ_MOE_COALESCE");
-        let mut bad_ne_ka = q4_moe_ka.clone();
-        wr_u3(&mut bad_ne_ka, 18, 1);
-        let dec_bad_ne =
-            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &bad_ne_ka, 304, true)
-                .expect("decode bad ne moe");
+        let mut real_b13146_ka = q4_moe_ka.clone();
+        wr_u3(&mut real_b13146_ka, 18, 1);
+        wr_u3(&mut real_b13146_ka, 19, 1);
+        let dec_real =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &real_b13146_ka, 304, true)
+                .expect("decode real b13146 moe coalesce");
         assert_eq!(
-            u32::from_le_bytes(dec_bad_ne.kernarg[124..128].try_into().unwrap()),
+            u32::from_le_bytes(dec_real.kernarg[124..128].try_into().unwrap()),
+            256
+        );
+        // `ntj <= n_seams + 1` (insufficient expert entries) rejects safely to `0`.
+        let mut bad_ntj_ka = real_b13146_ka.clone();
+        wr_u3(&mut bad_ntj_ka, 28, 257);
+        let dec_bad_ntj =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &bad_ntj_ka, 304, true)
+                .expect("decode bad ntj moe");
+        assert_eq!(
+            u32::from_le_bytes(dec_bad_ntj.kernarg[124..128].try_into().unwrap()),
             0
         );
         match prev_coal {

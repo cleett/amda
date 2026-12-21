@@ -7894,7 +7894,7 @@ fn try_decode_simple_native_override(
         ));
     }
     if metadata.name.starts_with("_Z12rms_norm_f32I")
-        && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() != Ok("1")
+        && std::env::var("AMDA_ENABLE_RMS_NORM_2D").as_deref() == Ok("1")
     {
         if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
             let wave64 = entry.metadata.wavefront_size == 64;
