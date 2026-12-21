@@ -342,6 +342,7 @@ fn cuda_arch_override() -> Option<u32> {
     match std::env::var("AMDA_CUDA_ARCH").ok()?.trim().trim_start_matches("sm_") {
         "61" | "6.1" => Some(61),
         "80" | "8.0" | "8" => Some(80),
+        "89" | "8.9" => Some(89),
         "90" | "9.0" | "90a" | "9" => Some(90),
         _ => None,
     }
@@ -725,6 +726,12 @@ mod tests {
         assert!(select(&cu128, Some(61)).contains(".target sm_61"));
         assert!(select(&cu128, Some(80)).contains(".target sm_80"));
         assert!(select(&cu128, Some(90)).contains(".target sm_80"));
+        let no_80 = make_multi_ptx(&[
+            (75, ".version 9.5\n.target sm_75\n"),
+            (90, ".version 9.5\n.target sm_90\n"),
+        ]);
+        assert!(select(&no_80, Some(89)).contains(".target sm_75"));
+        assert!(select(&no_80, None).contains(".target sm_90"));
         // No entry is old enough: keep the default preference.
         assert!(select(&cu135, Some(61)).contains(".target sm_80"));
     }
