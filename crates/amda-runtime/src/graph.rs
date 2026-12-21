@@ -4336,7 +4336,8 @@ impl ExecutionGraph {
                                 decode_ggml_mmq_launch(parsed_mmq, metadata, kernarg_bytes)
                             };
                             if let Some(dec) = decoded_mmq {
-                                if let Some(entry) = table.kernels.get(&(dec.variant, dec.qtype)) {
+                                if let Some(entry) = table.get_with_fallback(dec.variant, dec.qtype)
+                                {
                                     let needs_clear = dec.split_k > 1 && dec.dst_clear_words > 0;
                                     if needs_clear {
                                         staged_steps.push(StagedStep::NativeMmqClear {

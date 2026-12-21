@@ -2031,8 +2031,7 @@ impl Context {
             )
             .and_then(|dec| {
                 table
-                    .kernels
-                    .get(&(dec.variant, dec.qtype))
+                    .get_with_fallback(dec.variant, dec.qtype)
                     .map(|entry| (entry, dec))
             }),
             _ => None,
