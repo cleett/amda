@@ -80,7 +80,15 @@ pub const GGML_CVT_V4_THREADS: u32 = 256;
 /// Kernarg byte size for native vec4 unary conversions (`2` ptrs + `1` u64 = `24` B).
 pub const GGML_CVT_V4_KERNARG_BYTES: u32 = 24;
 
-/// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
+/// Exported kernel symbol for Wave64/Wave32 `quantize_mmq_q8_1<float, D4, need_check>`.
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME: &str = "amda_ggml_quantize_mmq_q8_1_d4";
+/// Workgroup thread count for [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] (`128` threads = `4` `block_q8_1_mmq`/WG).
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS: u32 = 128;
+/// Kernarg byte size for [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] (`3` ptrs + `5` i64 + `4` i32 = `80` B).
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES: u32 = 80;
+
+/// Number of kernels appended by `hybrid_ops` into the embedded `v22` `Q4_GEMV_MODULE` AOT bundle.
+// TODO(aot-v23): bump to 12 when rebuilding `core_builtin.amda-aot` with `amda_ggml_quantize_mmq_q8_1_d4`.
 pub const HYBRID_OPS_KERNEL_COUNT: usize = 11;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
@@ -226,6 +234,33 @@ pub struct DecodedGgmlCvtV4Launch {
     pub grid_dim: [u32; 3],
     pub block_dim: [u32; 3],
     pub kernarg: [u8; GGML_CVT_V4_KERNARG_BYTES as usize],
+}
+
+/// Parsed upstream `quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, need_check>` symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedGgmlQuantizeMmqSymbol {
+    pub ds_layout: u32,
+    pub need_check: bool,
+}
+
+/// Decoded `quantize_mmq_q8_1<float, D4, need_check>` launch ready for
+/// [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlQuantizeMmqLaunch {
+    pub x_ptr: u64,
+    pub ids_ptr: u64,
+    pub vy_ptr: u64,
+    pub ne00: i64,
+    pub s01: i64,
+    pub s02: i64,
+    pub s03: i64,
+    pub ne0: i64,
+    pub ne1: u32,
+    pub ne2: u32,
+    pub ne3: u32,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES as usize],
 }
 
 fn read_le_i64(buf: &[u8], off: usize) -> Option<i64> {
@@ -1495,6 +1530,170 @@ pub fn decode_ggml_cvt_v4_launch(
     })
 }
 
+fn val64_arg(name: &str, offset: u32) -> KernelArgMetadata {
+    KernelArgMetadata {
+        name: name.to_owned(),
+        offset,
+        size: 8,
+        value_kind: ValueKind::ByValue,
+    }
+}
+
+/// Matches upstream `quantize_mmq_q8_1<float, mmq_q8_1_ds_layout(0) [D4], need_check>` (`10`-arg legacy or `11`-arg `b13146`).
+pub fn parse_ggml_quantize_mmq_symbol(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlQuantizeMmqSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "quantize_mmq_q8_1" || info.template_args.len() != 3 {
+        return None;
+    }
+    let is_f32 = matches!(
+        &info.template_args[0],
+        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+    );
+    let ds_layout = match &info.template_args[1] {
+        crate::ggml_fingerprint::ItaniumTemplateArg::EnumLiteral { enum_name, val }
+            if enum_name == "mmq_q8_1_ds_layout" && *val == 0 =>
+        {
+            0u32
+        }
+        _ => return None,
+    };
+    let need_check = info.template_args[2].as_bool()?;
+    let a = &meta.args;
+    if !is_f32
+        || !(a.len() == 10 || a.len() == 11)
+        || a[0..8].iter().any(|x| x.size != 8)
+        || a[8..].iter().any(|x| x.size != 4)
+    {
+        return None;
+    }
+    Some(ParsedGgmlQuantizeMmqSymbol {
+        ds_layout,
+        need_check,
+    })
+}
+
+/// Decodes an intercepted `quantize_mmq_q8_1<float, D4, need_check>` launch into [`DecodedGgmlQuantizeMmqLaunch`].
+pub fn decode_ggml_quantize_mmq_launch(
+    parsed: ParsedGgmlQuantizeMmqSymbol,
+    meta: &KernelMetadata,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlQuantizeMmqLaunch> {
+    let a = &meta.args;
+    if parsed.ds_layout != 0
+        || !(a.len() == 10 || a.len() == 11)
+        || a[0..8].iter().any(|x| x.size != 8)
+        || a[8..].iter().any(|x| x.size != 4)
+    {
+        return None;
+    }
+    if block_dim != [GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS, 1, 1] {
+        return None;
+    }
+    let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let ids_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let vy_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    let ne00 = read_le_i64(ptx_kernargs, a[3].offset as usize)?;
+    let s01 = read_le_i64(ptx_kernargs, a[4].offset as usize)?;
+    let s02 = read_le_i64(ptx_kernargs, a[5].offset as usize)?;
+    let s03 = read_le_i64(ptx_kernargs, a[6].offset as usize)?;
+    let ne0 = read_le_i64(ptx_kernargs, a[7].offset as usize)?;
+    let ne1_i32 = read_le_i32(ptx_kernargs, a[8].offset as usize)?;
+    let ne2_i32 = read_le_i32(ptx_kernargs, a[9].offset as usize)?;
+    let ne3_i32 = if a.len() == 11 {
+        read_le_i32(ptx_kernargs, a[10].offset as usize)?
+    } else {
+        1
+    };
+    if x_ptr == 0
+        || vy_ptr == 0
+        || x_ptr == vy_ptr
+        || ids_ptr == vy_ptr
+        || ne00 <= 0
+        || s01 < 0
+        || s02 < 0
+        || s03 < 0
+        || ne0 < 128
+        || (ne0 & 127) != 0
+        || ne1_i32 <= 0
+        || ne2_i32 <= 0
+        || ne3_i32 <= 0
+    {
+        return None;
+    }
+    let ne1 = ne1_i32 as u32;
+    let ne2 = ne2_i32 as u32;
+    let ne3 = ne3_i32 as u32;
+    // With non-null `ids_ptr`, restrict to single-batch (`ne2 == 1 && ne3 == 1`) where `ids[i1]`
+    // uniquely maps each output column `i1` to its source row without batch-stride ambiguity.
+    if ids_ptr != 0 && (ne2 != 1 || ne3 != 1) {
+        return None;
+    }
+    let expected_gy = u32::try_from((ne0 as u64).div_ceil(512)).ok()?;
+    let expected_gz = ne2.checked_mul(ne3)?;
+    if grid_dim != [ne1, expected_gy, expected_gz] {
+        return None;
+    }
+    let mut ka = [0u8; GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&ids_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&vy_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&ne00.to_le_bytes());
+    ka[32..40].copy_from_slice(&s01.to_le_bytes());
+    ka[40..48].copy_from_slice(&s02.to_le_bytes());
+    ka[48..56].copy_from_slice(&s03.to_le_bytes());
+    ka[56..64].copy_from_slice(&ne0.to_le_bytes());
+    ka[64..68].copy_from_slice(&ne1.to_le_bytes());
+    ka[68..72].copy_from_slice(&ne2.to_le_bytes());
+    ka[72..76].copy_from_slice(&ne3.to_le_bytes());
+    Some(DecodedGgmlQuantizeMmqLaunch {
+        x_ptr,
+        ids_ptr,
+        vy_ptr,
+        ne00,
+        s01,
+        s02,
+        s03,
+        ne0,
+        ne1,
+        ne2,
+        ne3,
+        grid_dim,
+        block_dim,
+        kernarg: ka,
+    })
+}
+
+pub(crate) fn quantize_mmq_q8_1_d4_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME}.kd"),
+        name: GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: if target.is_cdna() { 64 } else { 32 },
+        max_flat_workgroup_size: GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("ids_ptr", 8),
+            ptr_arg("vy_ptr", 16),
+            val64_arg("ne00", 24),
+            val64_arg("s01", 32),
+            val64_arg("s02", 40),
+            val64_arg("s03", 48),
+            val64_arg("ne0", 56),
+            val32_arg("ne1", 64),
+            val32_arg("ne2", 68),
+            val32_arg("ne3", 72),
+            val32_arg("_pad", 76),
+        ],
+    }
+}
+
 pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<KernelMetadata>) {
     metas.push(bf16_gemv_w64_kernel_metadata(target));
     metas.push(topk_moe_w64_kernel_metadata(target));
@@ -1519,6 +1718,7 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     ));
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME));
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME));
+    metas.push(quantize_mmq_q8_1_d4_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4078,6 +4278,177 @@ fn emit_cvt_v4_kernel(out: &mut String, attr_id: u32, f32_to_f16: bool) {
     out.push_str("exit:\n  ret void\n}\n\n");
 }
 
+fn emit_quantize_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
+    // Each 128-element `block_q8_1_mmq` (layout `D4`: 4 × f32 `d4[4]` + 128 × i8 `qs[128]` = 144 B = 36 i32)
+    // is handled by 32 consecutive lanes, with each 32-element sub-block owned by 8 lanes × `<4 x float>`.
+    // Sub-block amax reduction uses only 3 `ds_swizzle` XOR steps (4, 2, 1): 0 B LDS, 0 barriers,
+    // and identical lane behavior across Wave64 (CDNA) and Wave32 (RDNA).
+    const SW8: [(u32, u32); 3] = [(4, 4127), (2, 2079), (1, 1055)];
+    let kname = GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, ptr addrspace(1) readonly %ids_ptr, \
+         ptr addrspace(1) noalias writeonly %vy_ptr, \
+         i64 %ne00, i64 %s01, i64 %s02, i64 %s03, i64 %ne0, \
+         i32 %ne1, i32 %ne2, i32 %ne3, i32 %_pad) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_z = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %wg_y64 = zext i32 %wg_y to i64\n\
+         \x20 %tid64 = zext i32 %tid to i64\n\
+         \x20 %wg_y128 = shl i64 %wg_y64, 7\n\
+         \x20 %tidx = add i64 %wg_y128, %tid64\n\
+         \x20 %i0 = shl i64 %tidx, 2\n\
+         \x20 %i0_ok = icmp slt i64 %i0, %ne0\n\
+         \x20 %i1_ok = icmp ult i32 %wg_x, %ne1\n\
+         \x20 %n23 = mul i32 %ne2, %ne3\n\
+         \x20 %z_ok = icmp ult i32 %wg_z, %n23\n\
+         \x20 %ok01 = and i1 %i0_ok, %i1_ok\n\
+         \x20 %ok = and i1 %ok01, %z_ok\n\
+         \x20 br i1 %ok, label %active, label %exit\n\n\
+         active:\n\
+         \x20 %i1 = zext i32 %wg_x to i64\n\
+         \x20 %i2_u32 = urem i32 %wg_z, %ne2\n\
+         \x20 %i3_u32 = udiv i32 %wg_z, %ne2\n\
+         \x20 %i2 = zext i32 %i2_u32 to i64\n\
+         \x20 %i3 = zext i32 %i3_u32 to i64\n\
+         \x20 %has_ids = icmp ne ptr addrspace(1) %ids_ptr, null\n\
+         \x20 br i1 %has_ids, label %load_id, label %have_row\n\n\
+         load_id:\n\
+         \x20 %id_p = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %i1\n\
+         \x20 %id_raw = load i32, ptr addrspace(1) %id_p, align 4\n\
+         \x20 %id_neg = icmp slt i32 %id_raw, 0\n\
+         \x20 %id_64 = sext i32 %id_raw to i64\n\
+         \x20 br i1 %id_neg, label %zero_vals, label %have_row\n\n\
+         have_row:\n\
+         \x20 %i01 = phi i64 [ %i1, %active ], [ %id_64, %load_id ]\n\
+         \x20 %o1 = mul i64 %i01, %s01\n\
+         \x20 %o2 = mul i64 %i2, %s02\n\
+         \x20 %o3 = mul i64 %i3, %s03\n\
+         \x20 %o12 = add i64 %o1, %o2\n\
+         \x20 %o123 = add i64 %o12, %o3\n\
+         \x20 %x_off = add i64 %o123, %i0\n\
+         \x20 %i0_p3 = add i64 %i0, 3\n\
+         \x20 %full_vec = icmp slt i64 %i0_p3, %ne00\n\
+         \x20 br i1 %full_vec, label %load_vec4, label %check_tail\n\n\
+         load_vec4:\n\
+         \x20 %xvp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %xv4 = load <4 x float>, ptr addrspace(1) %xvp, align 4\n\
+         \x20 %vf0 = extractelement <4 x float> %xv4, i32 0\n\
+         \x20 %vf1 = extractelement <4 x float> %xv4, i32 1\n\
+         \x20 %vf2 = extractelement <4 x float> %xv4, i32 2\n\
+         \x20 %vf3 = extractelement <4 x float> %xv4, i32 3\n\
+         \x20 br label %quant\n\n\
+         check_tail:\n\
+         \x20 %any_tail = icmp slt i64 %i0, %ne00\n\
+         \x20 br i1 %any_tail, label %load_tail, label %zero_vals\n\n\
+         load_tail:\n\
+         \x20 %xp0 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %vt0 = load float, ptr addrspace(1) %xp0, align 4\n\
+         \x20 %i0_p1 = add i64 %i0, 1\n\
+         \x20 %ok1 = icmp slt i64 %i0_p1, %ne00\n\
+         \x20 br i1 %ok1, label %lt1, label %lt1_z\n\n\
+         lt1:\n\
+         \x20 %x_off1 = add i64 %x_off, 1\n\
+         \x20 %xp1 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off1\n\
+         \x20 %vt1_l = load float, ptr addrspace(1) %xp1, align 4\n\
+         \x20 br label %lt1_m\n\n\
+         lt1_z:\n\
+         \x20 br label %lt1_m\n\n\
+         lt1_m:\n\
+         \x20 %vt1 = phi float [ %vt1_l, %lt1 ], [ 0.0, %lt1_z ]\n\
+         \x20 %i0_p2 = add i64 %i0, 2\n\
+         \x20 %ok2 = icmp slt i64 %i0_p2, %ne00\n\
+         \x20 br i1 %ok2, label %lt2, label %lt2_z\n\n\
+         lt2:\n\
+         \x20 %x_off2 = add i64 %x_off, 2\n\
+         \x20 %xp2 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off2\n\
+         \x20 %vt2_l = load float, ptr addrspace(1) %xp2, align 4\n\
+         \x20 br label %lt2_m\n\n\
+         lt2_z:\n\
+         \x20 br label %lt2_m\n\n\
+         lt2_m:\n\
+         \x20 %vt2 = phi float [ %vt2_l, %lt2 ], [ 0.0, %lt2_z ]\n\
+         \x20 br label %quant\n\n\
+         zero_vals:\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %v0 = phi float [ %vf0, %load_vec4 ], [ %vt0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v1 = phi float [ %vf1, %load_vec4 ], [ %vt1, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v2 = phi float [ %vf2, %load_vec4 ], [ %vt2, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v3 = phi float [ %vf3, %load_vec4 ], [ 0.0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %a0 = call float @llvm.fabs.f32(float %v0)\n\
+         \x20 %a1 = call float @llvm.fabs.f32(float %v1)\n\
+         \x20 %a2 = call float @llvm.fabs.f32(float %v2)\n\
+         \x20 %a3 = call float @llvm.fabs.f32(float %v3)\n\
+         \x20 %m01 = call float @llvm.maxnum.f32(float %a0, float %a1)\n\
+         \x20 %m23 = call float @llvm.maxnum.f32(float %a2, float %a3)\n\
+         \x20 %am0 = call float @llvm.maxnum.f32(float %m01, float %m23)\n",
+    );
+    let amax = emit_swizzle_reduce_f32(out, "qm_mx", "%am0", &SW8, true);
+    let _ = write!(
+        out,
+        "  %qd = fdiv float {amax}, 127.0\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %qinv_r = fdiv float 127.0, {amax}\n\
+         \x20 %qinv = select i1 %qnz, float %qinv_r, float 0.0\n"
+    );
+    for c in 0..4 {
+        let _ = write!(
+            out,
+            "  %qsc{c} = fmul float %v{c}, %qinv\n\
+             \x20 %qrd{c} = call float @llvm.round.f32(float %qsc{c})\n\
+             \x20 %qcl_lo{c} = call float @llvm.maxnum.f32(float %qrd{c}, float -127.0)\n\
+             \x20 %qcl{c} = call float @llvm.minnum.f32(float %qcl_lo{c}, float 127.0)\n\
+             \x20 %qi{c} = fptosi float %qcl{c} to i32\n"
+        );
+    }
+    out.push_str(
+        "  %q0_u = and i32 %qi0, 255\n\
+         \x20 %q1_u = and i32 %qi1, 255\n\
+         \x20 %q1_s = shl i32 %q1_u, 8\n\
+         \x20 %q2_u = and i32 %qi2, 255\n\
+         \x20 %q2_s = shl i32 %q2_u, 16\n\
+         \x20 %q3_s = shl i32 %qi3, 24\n\
+         \x20 %q01 = or i32 %q0_u, %q1_s\n\
+         \x20 %q23 = or i32 %q2_s, %q3_s\n\
+         \x20 %qpak = or i32 %q01, %q23\n\
+         \x20 %n_blk_row = lshr i64 %ne0, 7\n\
+         \x20 %ib0 = lshr i64 %i0, 7\n\
+         \x20 %z64 = zext i32 %wg_z to i64\n\
+         \x20 %ne1_64 = zext i32 %ne1 to i64\n\
+         \x20 %z_blk = mul i64 %z64, %n_blk_row\n\
+         \x20 %blk_row = add i64 %z_blk, %ib0\n\
+         \x20 %blk_idx0 = mul i64 %blk_row, %ne1_64\n\
+         \x20 %blk_idx = add i64 %blk_idx0, %i1\n\
+         \x20 %blk_i32_off = mul i64 %blk_idx, 36\n\
+         \x20 %lane32 = and i32 %tid, 31\n\
+         \x20 %lane32_64 = zext i32 %lane32 to i64\n\
+         \x20 %q_w_off = add i64 %lane32_64, 4\n\
+         \x20 %q_i32_off = add i64 %blk_i32_off, %q_w_off\n\
+         \x20 %qp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %q_i32_off\n\
+         \x20 store i32 %qpak, ptr addrspace(1) %qp, align 4\n\
+         \x20 %lane8 = and i32 %tid, 7\n\
+         \x20 %is_s0 = icmp eq i32 %lane8, 0\n\
+         \x20 br i1 %is_s0, label %wr_d, label %exit\n\n\
+         wr_d:\n\
+         \x20 %s_idx = lshr i32 %lane32, 3\n\
+         \x20 %s_idx64 = zext i32 %s_idx to i64\n\
+         \x20 %d_i32_off = add i64 %blk_i32_off, %s_idx64\n\
+         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %d_i32_off\n\
+         \x20 store float %qd, ptr addrspace(1) %dp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }\n\n",
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -4090,6 +4461,7 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_dequant_iq4_xs_f16_kernel(out, 6);
     emit_cvt_v4_kernel(out, 6, true);
     emit_cvt_v4_kernel(out, 6, false);
+    emit_quantize_mmq_q8_1_d4_kernel(out, 5);
 }
 
 #[cfg(test)]
@@ -4643,6 +5015,550 @@ mod tests {
             if let Ok(dir) = std::env::var("AMDA_DUMP_GDN_IR_DIR") {
                 std::fs::create_dir_all(&dir).expect("create dump dir");
                 std::fs::write(format!("{dir}/q4_gemv_{target}.ll"), ir).expect("write ir");
+            }
+        }
+    }
+
+    fn make_quantize_mmq_meta(name: &str, args11: bool) -> KernelMetadata {
+        let mut args = vec![
+            ptr_arg("x", 0),
+            ptr_arg("ids", 8),
+            ptr_arg("vy", 16),
+            val64_arg("ne00", 24),
+            val64_arg("s01", 32),
+            val64_arg("s02", 40),
+            val64_arg("s03", 48),
+            val64_arg("ne0", 56),
+            val32_arg("ne1", 64),
+            val32_arg("ne2", 68),
+        ];
+        if args11 {
+            args.push(val32_arg("ne3", 72));
+        }
+        KernelMetadata {
+            symbol: format!("{name}.kd"),
+            name: name.to_owned(),
+            kernarg_segment_size: if args11 { 76 } else { 72 },
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 128,
+            args,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_ptx_qmmq_ka(
+        x_ptr: u64,
+        ids_ptr: u64,
+        vy_ptr: u64,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0: i64,
+        ne1: i32,
+        ne2: i32,
+        ne3: Option<i32>,
+    ) -> Vec<u8> {
+        let mut ka = Vec::with_capacity(76);
+        ka.extend_from_slice(&x_ptr.to_le_bytes());
+        ka.extend_from_slice(&ids_ptr.to_le_bytes());
+        ka.extend_from_slice(&vy_ptr.to_le_bytes());
+        ka.extend_from_slice(&ne00.to_le_bytes());
+        ka.extend_from_slice(&s01.to_le_bytes());
+        ka.extend_from_slice(&s02.to_le_bytes());
+        ka.extend_from_slice(&s03.to_le_bytes());
+        ka.extend_from_slice(&ne0.to_le_bytes());
+        ka.extend_from_slice(&ne1.to_le_bytes());
+        ka.extend_from_slice(&ne2.to_le_bytes());
+        if let Some(n3) = ne3 {
+            ka.extend_from_slice(&n3.to_le_bytes());
+        }
+        ka
+    }
+
+    /// Bit-exact CPU simulation of `amda_ggml_quantize_mmq_q8_1_d4` lane/swizzle/pack logic.
+    #[allow(clippy::too_many_arguments)]
+    fn sim_quantize_mmq_q8_1_d4(
+        x: &[f32],
+        ids: Option<&[i32]>,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0: i64,
+        ne1: u32,
+        ne2: u32,
+        ne3: u32,
+    ) -> Vec<u8> {
+        let grid_x = ne1;
+        let grid_y = (ne0 as u64).div_ceil(512) as u32;
+        let grid_z = ne2 * ne3;
+        let n_blk_row = (ne0 as usize) / 128;
+        let mut vy = vec![0u8; (grid_z as usize) * n_blk_row * (ne1 as usize) * 144];
+        for wg_z in 0..grid_z {
+            let i2 = (wg_z % ne2) as i64;
+            let i3 = (wg_z / ne2) as i64;
+            for wg_x in 0..grid_x {
+                let i1 = wg_x as i64;
+                for wg_y in 0..grid_y {
+                    // Load per-lane values + compute local amax across all 128 threads in WG.
+                    let mut vals = [[0.0f32; 4]; 128];
+                    let mut amax_lane = [0.0f32; 128];
+                    let mut active = [false; 128];
+                    for tid in 0..128usize {
+                        let i0 = ((i64::from(wg_y) << 7) + tid as i64) << 2;
+                        if i0 >= ne0 {
+                            continue;
+                        }
+                        active[tid] = true;
+                        let i01 = if let Some(ids_buf) = ids {
+                            let id = ids_buf[i1 as usize];
+                            if id < 0 {
+                                continue;
+                            }
+                            i64::from(id)
+                        } else {
+                            i1
+                        };
+                        let x_off = i01 * s01 + i2 * s02 + i3 * s03 + i0;
+                        for c in 0..4usize {
+                            if i0 + (c as i64) >= 0 && i0 + (c as i64) < ne00 {
+                                vals[tid][c] = x[(x_off + c as i64) as usize];
+                            }
+                        }
+                        let m01 = vals[tid][0].abs().max(vals[tid][1].abs());
+                        let m23 = vals[tid][2].abs().max(vals[tid][3].abs());
+                        amax_lane[tid] = m01.max(m23);
+                    }
+                    // Simulate exact 3-step `ds_swizzle` XOR (4, 2, 1) within each 8-lane sub-group.
+                    for step in [4usize, 2, 1] {
+                        let prev = amax_lane;
+                        for tid in 0..128usize {
+                            amax_lane[tid] = prev[tid].max(prev[tid ^ step]);
+                        }
+                    }
+                    for tid in 0..128usize {
+                        if !active[tid] {
+                            continue;
+                        }
+                        let i0 = ((i64::from(wg_y) << 7) + tid as i64) << 2;
+                        let amax = amax_lane[tid];
+                        let qd = amax / 127.0f32;
+                        let qinv = if amax != 0.0f32 && !amax.is_nan() {
+                            127.0f32 / amax
+                        } else {
+                            0.0f32
+                        };
+                        let mut q = [0i32; 4];
+                        for c in 0..4usize {
+                            q[c] = (vals[tid][c] * qinv).round().clamp(-127.0f32, 127.0f32) as i32;
+                        }
+                        let qpak = (q[0] & 255)
+                            | ((q[1] & 255) << 8)
+                            | ((q[2] & 255) << 16)
+                            | (q[3] << 24);
+                        let ib0 = (i0 as usize) >> 7;
+                        let blk_idx = ((wg_z as usize) * n_blk_row + ib0) * (ne1 as usize) + wg_x as usize;
+                        let blk_byte = blk_idx * 144;
+                        let lane32 = tid & 31;
+                        let q_byte = blk_byte + (lane32 + 4) * 4;
+                        vy[q_byte..q_byte + 4].copy_from_slice(&(qpak as u32).to_le_bytes());
+                        if (tid & 7) == 0 {
+                            let s_idx = lane32 >> 3;
+                            let d_byte = blk_byte + s_idx * 4;
+                            vy[d_byte..d_byte + 4].copy_from_slice(&qd.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        vy
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_quantize_mmq_q8_1_d4(
+        x: &[f32],
+        ids: Option<&[i32]>,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0: i64,
+        ne1: u32,
+        ne2: u32,
+        ne3: u32,
+    ) -> Vec<u8> {
+        let n_blk_row = (ne0 as usize) / 128;
+        let mut vy = vec![0u8; (ne2 as usize) * (ne3 as usize) * n_blk_row * (ne1 as usize) * 144];
+        for i3 in 0..ne3 as usize {
+            for i2 in 0..ne2 as usize {
+                let z = i3 * (ne2 as usize) + i2;
+                for i1 in 0..ne1 as usize {
+                    let row = if let Some(ids_buf) = ids {
+                        let id = ids_buf[i1];
+                        if id < 0 {
+                            None
+                        } else {
+                            Some(id as usize)
+                        }
+                    } else {
+                        Some(i1)
+                    };
+                    for ib0 in 0..n_blk_row {
+                        let blk_byte = ((z * n_blk_row + ib0) * (ne1 as usize) + i1) * 144;
+                        for s in 0..4usize {
+                            let mut vals = [0.0f32; 32];
+                            let mut amax = 0.0f32;
+                            if let Some(r) = row {
+                                for (k, dst) in vals.iter_mut().enumerate() {
+                                    let col = ib0 * 128 + s * 32 + k;
+                                    if (col as i64) < ne00 {
+                                        let v = x[r * (s01 as usize)
+                                            + i2 * (s02 as usize)
+                                            + i3 * (s03 as usize)
+                                            + col];
+                                        *dst = v;
+                                        amax = amax.max(v.abs());
+                                    }
+                                }
+                            }
+                            let d = amax / 127.0f32;
+                            let inv = if amax > 0.0f32 { 127.0f32 / amax } else { 0.0f32 };
+                            vy[blk_byte + s * 4..blk_byte + s * 4 + 4]
+                                .copy_from_slice(&d.to_le_bytes());
+                            for k in 0..32usize {
+                                let q = (vals[k] * inv).round().clamp(-127.0f32, 127.0f32) as i8;
+                                vy[blk_byte + 16 + s * 32 + k] = q as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vy
+    }
+
+    #[test]
+    fn quantize_mmq_q8_1_d4_parse_decode_and_reject() {
+        let sym_b0 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
+        let sym_b1 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb1EEvPKT_PKiPvllllliii";
+        let sym_legacy = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvlllllji";
+        let sym_ds4 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout1ELb0EEvPKT_PKiPvllllliii";
+        let sym_d2s6 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout2ELb0EEvPKT_PKiPvllllliii";
+        let sym_half = "_Z17quantize_mmq_q8_1I6__halfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
+
+        let meta11_b0 = make_quantize_mmq_meta(sym_b0, true);
+        let meta11_b1 = make_quantize_mmq_meta(sym_b1, true);
+        let meta10 = make_quantize_mmq_meta(sym_legacy, false);
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_b0, &meta11_b0),
+            Some(ParsedGgmlQuantizeMmqSymbol {
+                ds_layout: 0,
+                need_check: false,
+            })
+        );
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_b1, &meta11_b1),
+            Some(ParsedGgmlQuantizeMmqSymbol {
+                ds_layout: 0,
+                need_check: true,
+            })
+        );
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_legacy, &meta10),
+            Some(ParsedGgmlQuantizeMmqSymbol {
+                ds_layout: 0,
+                need_check: false,
+            })
+        );
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_ds4, &make_quantize_mmq_meta(sym_ds4, true)),
+            None
+        );
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_d2s6, &make_quantize_mmq_meta(sym_d2s6, true)),
+            None
+        );
+        assert_eq!(
+            parse_ggml_quantize_mmq_symbol(sym_half, &make_quantize_mmq_meta(sym_half, true)),
+            None
+        );
+        // Wrong arg count
+        let mut bad_meta = make_quantize_mmq_meta(sym_b0, true);
+        bad_meta.args.pop();
+        bad_meta.args.pop();
+        assert_eq!(parse_ggml_quantize_mmq_symbol(sym_b0, &bad_meta), None);
+
+        // Verify all 4 live Qwen4-35B-A3B Q8_0 pp512 shapes
+        let parsed = ParsedGgmlQuantizeMmqSymbol {
+            ds_layout: 0,
+            need_check: false,
+        };
+        for (ne1, gy, ne0) in [
+            (512i32, 4u32, 2048i64),
+            (512, 1, 512),
+            (512, 16, 8192),
+            (4096, 1, 512),
+        ] {
+            let ka = pack_ptx_qmmq_ka(
+                0x1000,
+                0,
+                0x8000,
+                ne0,
+                ne0,
+                ne0 * i64::from(ne1),
+                0,
+                ne0,
+                ne1,
+                1,
+                Some(1),
+            );
+            let dec = decode_ggml_quantize_mmq_launch(
+                parsed,
+                &meta11_b0,
+                [ne1 as u32, gy, 1],
+                [128, 1, 1],
+                &ka,
+            )
+            .expect("live pp512 shape must decode");
+            assert_eq!(dec.grid_dim, [ne1 as u32, gy, 1]);
+            assert_eq!(dec.block_dim, [128, 1, 1]);
+            assert_eq!(u64::from_le_bytes(dec.kernarg[0..8].try_into().unwrap()), 0x1000);
+            assert_eq!(u64::from_le_bytes(dec.kernarg[8..16].try_into().unwrap()), 0);
+            assert_eq!(u64::from_le_bytes(dec.kernarg[16..24].try_into().unwrap()), 0x8000);
+            assert_eq!(i64::from_le_bytes(dec.kernarg[24..32].try_into().unwrap()), ne0);
+            assert_eq!(i64::from_le_bytes(dec.kernarg[56..64].try_into().unwrap()), ne0);
+            assert_eq!(u32::from_le_bytes(dec.kernarg[64..68].try_into().unwrap()), ne1 as u32);
+            assert_eq!(u32::from_le_bytes(dec.kernarg[68..72].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(dec.kernarg[72..76].try_into().unwrap()), 1);
+        }
+
+        // Legacy 10-arg defaults ne3 = 1 and accepts multi-batch when ids == NULL
+        let ka10 = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 256, 256, 256 * 8, 0, 256, 8, 3, None);
+        let dec10 =
+            decode_ggml_quantize_mmq_launch(parsed, &meta10, [8, 1, 3], [128, 1, 1], &ka10)
+                .expect("10-arg legacy multi-batch");
+        assert_eq!(dec10.ne2, 3);
+        assert_eq!(dec10.ne3, 1);
+
+        // Multi-batch ne2=2, ne3=3 with ids==NULL
+        let ka_3d = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 4096, 512, 4, 2, Some(3));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 6],
+            [128, 1, 1],
+            &ka_3d
+        )
+        .is_some());
+
+        // Non-null ids: accepted when ne2==1 && ne3==1, rejected when ne2>1
+        let ka_ids_ok = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_ids_ok
+        )
+        .is_some());
+        let ka_ids_bad_batch =
+            pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 2048, 0, 512, 4, 2, Some(1));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 2],
+            [128, 1, 1],
+            &ka_ids_bad_batch
+        )
+        .is_none());
+
+        // Reject bad alignment/aliasing/grid/block
+        let ka_unaligned_ne0 =
+            pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 130, 130, 0, 0, 160, 4, 1, Some(1));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_unaligned_ne0
+        )
+        .is_none());
+        let ka_alias = pack_ptx_qmmq_ka(0x8000, 0, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_alias
+        )
+        .is_none());
+        let ka_ids_alias =
+            pack_ptx_qmmq_ka(0x1000, 0x8000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_ids_alias
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 1],
+            [256, 1, 1],
+            &ka_ids_ok
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 2, 1],
+            [128, 1, 1],
+            &ka_ids_ok
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn quantize_mmq_q8_1_d4_matches_ggml_reference_with_tails_and_ids() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 6.0
+        };
+
+        // Case 1: ids == NULL, ne00 == ne0 == 512, multi-batch (ne2=2, ne3=2)
+        let (ne00, ne0, ne1, ne2, ne3) = (512i64, 512i64, 5u32, 2u32, 2u32);
+        let s01 = ne00;
+        let s02 = s01 * i64::from(ne1);
+        let s03 = s02 * i64::from(ne2);
+        let mut x: Vec<f32> = (0..(s03 * i64::from(ne3)) as usize)
+            .map(|_| next_f32())
+            .collect();
+        // Force an all-zero sub-block to check amax == 0 handling.
+        for v in &mut x[32..64] {
+            *v = 0.0;
+        }
+        let sim = sim_quantize_mmq_q8_1_d4(&x, None, ne00, s01, s02, s03, ne0, ne1, ne2, ne3);
+        let r = ref_quantize_mmq_q8_1_d4(&x, None, ne00, s01, s02, s03, ne0, ne1, ne2, ne3);
+        assert_eq!(sim, r, "ids==NULL full-block D4 output must be bit-exact");
+
+        // Case 2: ids == NULL, tail padding (ne00 = 131, ne0 = 256, non-contiguous s01 = 140)
+        let (t_ne00, t_s01, t_ne0, t_ne1) = (131i64, 140i64, 256i64, 4u32);
+        let xt: Vec<f32> = (0..(t_s01 as usize * t_ne1 as usize))
+            .map(|_| next_f32())
+            .collect();
+        let sim_t = sim_quantize_mmq_q8_1_d4(&xt, None, t_ne00, t_s01, 0, 0, t_ne0, t_ne1, 1, 1);
+        let ref_t = ref_quantize_mmq_q8_1_d4(&xt, None, t_ne00, t_s01, 0, 0, t_ne0, t_ne1, 1, 1);
+        assert_eq!(sim_t, ref_t, "tail-padded D4 output must be bit-exact");
+
+        // Also test tail lengths 1, 2, 3 mod 4 explicitly.
+        for tail_ne00 in [129i64, 130, 131, 132, 640] {
+            let tail_ne0 = ((tail_ne00 + 127) / 128) * 128;
+            let xk: Vec<f32> = (0..(tail_ne00 as usize * 3)).map(|_| next_f32()).collect();
+            let s = sim_quantize_mmq_q8_1_d4(&xk, None, tail_ne00, tail_ne00, 0, 0, tail_ne0, 3, 1, 1);
+            let rf = ref_quantize_mmq_q8_1_d4(&xk, None, tail_ne00, tail_ne00, 0, 0, tail_ne0, 3, 1, 1);
+            assert_eq!(s, rf, "mismatch for ne00={tail_ne00}");
+        }
+
+        // Case 3: ids != NULL with permuted rows + sentinel -1 row
+        let ids = [3i32, 0, -1, 2, 3, 1];
+        let x_src: Vec<f32> = (0..(512 * 4)).map(|_| next_f32()).collect();
+        let sim_id =
+            sim_quantize_mmq_q8_1_d4(&x_src, Some(&ids), 512, 512, 0, 0, 512, 6, 1, 1);
+        let ref_id =
+            ref_quantize_mmq_q8_1_d4(&x_src, Some(&ids), 512, 512, 0, 0, 512, 6, 1, 1);
+        assert_eq!(sim_id, ref_id, "ids!=NULL D4 output must be bit-exact");
+        // Verify sentinel row (i1 = 2) is strictly zero across all 4 blocks.
+        for ib0 in 0..4usize {
+            let off = (ib0 * 6 + 2) * 144;
+            assert!(sim_id[off..off + 144].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v22");
+        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 11);
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = quantize_mmq_q8_1_d4_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 80);
+            assert_eq!(meta.group_segment_fixed_size, 0);
+            assert_eq!(meta.private_segment_fixed_size, 0);
+            assert_eq!(meta.max_flat_workgroup_size, 128);
+            assert_eq!(meta.wavefront_size, if target.is_cdna() { 64 } else { 32 });
+
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!("define amdgpu_kernel void @{GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME}(");
+            let start = ir.find(&marker).unwrap_or_else(|| {
+                panic!("missing {GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME} for {target}")
+            });
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("closing brace for kernel");
+            let fn_ir = &rest[..end + 2];
+
+            assert!(fn_ir.contains(") #5 {"), "expected flat-wg-size=128 attr #5");
+            assert!(
+                ir.contains("\"amdgpu-flat-work-group-size\"=\"128,128\""),
+                "attr #5 must declare 128,128 workgroup size"
+            );
+            assert!(!fn_ir.contains("addrspace(3)"), "must use 0 B LDS");
+            assert!(!fn_ir.contains("s.barrier"), "must use 0 barriers");
+            assert!(fn_ir.contains("load <4 x float>, ptr addrspace(1) %xvp, align 4"));
+            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_4, i32 4127)"));
+            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_2, i32 2079)"));
+            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_1, i32 1055)"));
+            assert!(fn_ir.contains("@llvm.round.f32("));
+            assert!(fn_ir.contains("float -127.0") && fn_ir.contains("float 127.0"));
+
+            // Basic structural IR verification: balanced braces, unique labels, all phi preds exist.
+            assert_eq!(fn_ir.matches('{').count(), fn_ir.matches('}').count());
+            let mut labels = std::collections::HashSet::new();
+            for line in fn_ir.lines() {
+                if let Some(lbl) = line.strip_suffix(':') {
+                    if !lbl.starts_with(' ') && !lbl.starts_with('\t') {
+                        assert!(labels.insert(lbl), "duplicate label {lbl} on {target}");
+                    }
+                }
+            }
+            for line in fn_ir.lines() {
+                let t = line.trim();
+                if t.contains("= phi ") {
+                    let mut rest = t;
+                    while let Some(pos) = rest.find(", %") {
+                        let after = &rest[pos + 3..];
+                        let end_lbl = after.find([' ', ']']).unwrap_or(after.len());
+                        let pred = &after[..end_lbl];
+                        assert!(labels.contains(pred), "missing phi pred %{pred} in `{t}`");
+                        rest = &after[end_lbl..];
+                    }
+                }
+            }
+            // Verify every `@llvm.*` intrinsic called inside `fn_ir` is declared in the module.
+            let mut scan = fn_ir;
+            while let Some(pos) = scan.find("@llvm.") {
+                let after = &scan[pos..];
+                let name_end = after.find('(').expect("intrinsic call paren");
+                let intr = &after[..name_end];
+                assert!(
+                    ir.contains(&format!(" {intr}(")),
+                    "undeclared intrinsic {intr} in module for {target}"
+                );
+                scan = &after[name_end..];
             }
         }
     }
