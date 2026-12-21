@@ -9189,17 +9189,10 @@ mod tests {
             for lane in 0..wave_size {
                 let s = base + lane * 4;
                 if s < n_slots {
-                    for c in 0..4 {
-                        vals[lane][c] = ids[s + c];
-                    }
+                    vals[lane].copy_from_slice(&ids[s..s + 4]);
                 }
                 if let Some(ref mut npl) = np_lanes.as_deref_mut() {
-                    let mut lt = 0i32;
-                    for c in 0..4 {
-                        if vals[lane][c] < expert {
-                            lt += 1;
-                        }
-                    }
+                    let lt = vals[lane].iter().filter(|&&v| v < expert).count() as i32;
                     npl[lane] += lt;
                 }
                 for c in 0..4 {
@@ -9230,15 +9223,15 @@ mod tests {
                 let tot = p0.count_ones() + (p1.count_ones() << 1) + (p2.count_ones() << 2);
                 let base_itc = *itc;
                 assert!(base_itc + tot as usize <= store_cap);
-                for lane in 0..wave_size {
+                for (lane, lane_eqs) in eqs.iter().enumerate().take(wave_size) {
                     let lt_mask = (1u64 << lane) - 1;
                     let off = (p0 & lt_mask).count_ones()
                         + ((p1 & lt_mask).count_ones() << 1)
                         + ((p2 & lt_mask).count_ones() << 2);
                     let mut idx = base_itc + off as usize;
                     let s = base + lane * 4;
-                    for c in 0..4 {
-                        if eqs[lane][c] {
+                    for (c, &eq) in lane_eqs.iter().enumerate() {
+                        if eq {
                             store[idx] = (s + c) as u32;
                             idx += 1;
                         }
@@ -9308,12 +9301,12 @@ mod tests {
             }
             let base_dumped = base;
             while base < n_slots {
-                for lane in 0..wave_size {
+                for (lane, np_l) in np_lanes.iter_mut().enumerate().take(wave_size) {
                     let s = base + lane * 4;
                     if s < n_slots {
                         for c in 0..4 {
                             if ids[s + c] < expert {
-                                np_lanes[lane] += 1;
+                                *np_l += 1;
                             }
                         }
                     }
