@@ -7428,7 +7428,11 @@ fn try_decode_simple_native_override(
         if std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1") {
             return None;
         }
-        let entry = table.quantize_mmq_q8_1_d4.as_ref()?;
+        let entry = if parsed.scatter {
+            table.quantize_mmq_q8_1_d4_fanout.as_ref()?
+        } else {
+            table.quantize_mmq_q8_1_d4.as_ref()?
+        };
         let dec = decode_ggml_quantize_mmq_launch(
             parsed,
             metadata,

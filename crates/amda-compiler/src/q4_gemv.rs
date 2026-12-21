@@ -3952,6 +3952,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          declare float @llvm.fabs.f32(float) #1\n\
          declare float @llvm.round.f32(float) #1\n\
          declare float @llvm.sqrt.f32(float) #1\n\
+         declare float @llvm.amdgcn.rcp.f32(float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
          declare float @llvm.log2.f32(float) #1\n\
          declare float @llvm.sin.f32(float) #1\n\

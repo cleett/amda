@@ -5994,10 +5994,17 @@ mod tests {
         ctx.set_force_mmvq_fastpath(true);
 
         let sym_d4 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
+        let sym_d4_fanout =
+            "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb1EEvPKT_PKiPvllllliii";
         let sym_ds4 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout1ELb0EEvPKT_PKiPvllllliii";
         let ptx = format!(
             ".version 8.0\n.target sm_80\n.address_size 64\n\
              .visible .entry {sym_d4}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9, .param .u32 q10\n\
+             ) {{ ret; }}\n\
+             .visible .entry {sym_d4_fanout}(\n\
                .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
                .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
                .param .u32 q8, .param .u32 q9, .param .u32 q10\n\
@@ -6010,19 +6017,28 @@ mod tests {
         );
         let module = ctx.load_module(ptx.as_bytes()).unwrap();
         let f_d4 = module.get_function(sym_d4).unwrap();
+        let f_d4_fanout = module.get_function(sym_d4_fanout).unwrap();
         let f_ds4 = module.get_function(sym_ds4).unwrap();
         assert_eq!(
             f_d4.quantize_mmq_symbol,
             Some(amda_compiler::ParsedGgmlQuantizeMmqSymbol {
                 ds_layout: 0,
-                need_check: false,
+                scatter: false,
+            })
+        );
+        assert_eq!(
+            f_d4_fanout.quantize_mmq_symbol,
+            Some(amda_compiler::ParsedGgmlQuantizeMmqSymbol {
+                ds_layout: 0,
+                scatter: true,
             })
         );
         assert_eq!(f_ds4.quantize_mmq_symbol, None);
 
         // Embedded v23 AOT includes `amda_ggml_quantize_mmq_q8_1_d4`: verify the table entry
-        // loads and the launch dispatches cleanly (b13146 arg[10] == 0, ids == NULL).
+        // loads and dispatches cleanly for both ids == NULL and ids != NULL (ELb0E, arg[10] == 0).
         let x = ctx.alloc(512 * 4 * 4).unwrap();
+        let ids = ctx.alloc(4 * 4).unwrap();
         let vy = ctx.alloc(4 * 4 * 144).unwrap();
         ctx.launch_kernel(
             &f_d4,
@@ -6045,21 +6061,69 @@ mod tests {
             ],
         )
         .unwrap();
+        // ELb0E with ids != NULL (live Qwen4 shape 2 pattern) dispatches through v23 `d4`.
+        ctx.launch_kernel(
+            &f_d4,
+            [4, 1, 1],
+            [128, 1, 1],
+            0,
+            None,
+            &[
+                &x.to_le_bytes(),
+                &ids.to_le_bytes(),
+                &vy.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &4096u64.to_le_bytes(),
+                &2_097_152u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &4u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        // ELb1E (scatter=true) falls back safely while embedded v23 lacks `d4_fanout`.
+        ctx.launch_kernel(
+            &f_d4_fanout,
+            [4, 1, 1],
+            [128, 1, 1],
+            0,
+            None,
+            &[
+                &x.to_le_bytes(),
+                &ids.to_le_bytes(),
+                &vy.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &32u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &8u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
         ctx.synchronize().unwrap();
         let table = ctx.mmvq_native_table().expect("v23 native table loads");
         let qmmq_entry = table
             .quantize_mmq_q8_1_d4
             .as_ref()
             .expect("v23 AOT must include quantize_mmq_q8_1_d4");
+        assert!(table.quantize_mmq_q8_1_d4_fanout.is_none());
         assert!(table.dsv4_hc_pre_w64.is_some());
         assert!(table.dsv4_hc_post_w64.is_some());
         assert!(table.concat_non_cont_u32_t0.is_some());
+        // `launched_handles` records only native AOT handles (0xB000_0000..0xC000_0000), so
+        // `ELb0E` (both ids==NULL and ids!=NULL) intercepted via `v23 d4`, while `ELb1E` fell back.
         assert_eq!(
             backend.launched_handles.lock().unwrap().as_slice(),
-            &[qmmq_entry.handle.0]
+            &[qmmq_entry.handle.0, qmmq_entry.handle.0]
         );
 
         ctx.free(x).unwrap();
+        ctx.free(ids).unwrap();
         ctx.free(vy).unwrap();
         ctx.unload_module(module).unwrap();
     }

@@ -23,7 +23,8 @@ use amda_compiler::{
     GGML_DEQUANT_Q5_K_F16_KERNEL_NAME, GGML_DSV4_HC_POST_W64_KERNEL_NAME,
     GGML_DSV4_HC_PRE_W64_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
     GGML_FATTN_MFMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
@@ -67,6 +68,8 @@ pub struct MmvqNativeTable {
     pub dsv4_hc_pre_w64: Option<MmvqNativeEntry>,
     pub dsv4_hc_post_w64: Option<MmvqNativeEntry>,
     pub quantize_mmq_q8_1_d4: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` v24 rebuild includes `amda_ggml_quantize_mmq_q8_1_d4_fanout`.
+    pub quantize_mmq_q8_1_d4_fanout: Option<MmvqNativeEntry>,
 }
 
 impl MmvqNativeTable {
@@ -137,6 +140,10 @@ impl MmvqNativeTable {
         let dsv4_hc_pre_w64 = Some(load_extra(GGML_DSV4_HC_PRE_W64_KERNEL_NAME)?);
         let dsv4_hc_post_w64 = Some(load_extra(GGML_DSV4_HC_POST_W64_KERNEL_NAME)?);
         let quantize_mmq_q8_1_d4 = Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME)?);
+        let quantize_mmq_q8_1_d4_fanout = backend
+            .get_kernel(code_object, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME)
+            .ok()
+            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
         Ok(Self {
             code_object,
             single,
@@ -160,6 +167,7 @@ impl MmvqNativeTable {
             dsv4_hc_pre_w64,
             dsv4_hc_post_w64,
             quantize_mmq_q8_1_d4,
+            quantize_mmq_q8_1_d4_fanout,
         })
     }
 }
