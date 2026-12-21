@@ -5891,13 +5891,14 @@ mod tests {
     }
 
     #[test]
-    fn quantize_mmq_q8_1_d4_parses_and_falls_back_cleanly_on_v22_aot() {
+    fn quantize_mmq_q8_1_d4_parses_and_intercepts_from_v23_aot() {
         use amda_hal::{
             CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelHandle, QueueId, SignalId,
         };
         struct HsacoMetaBackend {
             inner: MockBackend,
             objs: std::sync::Mutex<std::collections::HashMap<CodeObjectId, amda_elf::HsacoImage>>,
+            launched_handles: std::sync::Mutex<Vec<u64>>,
         }
         impl DeviceBackend for HsacoMetaBackend {
             fn devices(&self) -> &[DeviceInfo] {
@@ -5970,14 +5971,25 @@ mod tests {
                 self.inner.get_kernel(o, n)
             }
             fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                let handle = u64::from_le_bytes(p[32..40].try_into().unwrap());
+                if (0xB000_0000..0xC000_0000).contains(&handle) {
+                    self.launched_handles.lock().unwrap().push(handle);
+                    let sig = u64::from_le_bytes(p[56..64].try_into().unwrap());
+                    if sig != 0 {
+                        let _ = self.inner.signal_store(SignalId(sig), 0);
+                    }
+                    return Ok(());
+                }
                 self.inner.submit_aql_packet(q, p)
             }
         }
 
-        let rt = Runtime::with_backend(Arc::new(HsacoMetaBackend {
+        let backend = Arc::new(HsacoMetaBackend {
             inner: MockBackend::with_isa(IsaTarget::Gfx942),
             objs: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }));
+            launched_handles: std::sync::Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(backend.clone());
         let ctx = rt.create_context(0).unwrap();
         ctx.set_force_mmvq_fastpath(true);
 
@@ -6008,8 +6020,8 @@ mod tests {
         );
         assert_eq!(f_ds4.quantize_mmq_symbol, None);
 
-        // Embedded v22 AOT does not yet include `amda_ggml_quantize_mmq_q8_1_d4`:
-        // loading the table must succeed with `quantize_mmq_q8_1_d4 == None` and launch falls back.
+        // Embedded v23 AOT includes `amda_ggml_quantize_mmq_q8_1_d4`: verify the table entry
+        // loads and the launch dispatches cleanly (b13146 arg[10] == 0, ids == NULL).
         let x = ctx.alloc(512 * 4 * 4).unwrap();
         let vy = ctx.alloc(4 * 4 * 144).unwrap();
         ctx.launch_kernel(
@@ -6029,13 +6041,23 @@ mod tests {
                 &512u64.to_le_bytes(),
                 &4u32.to_le_bytes(),
                 &1u32.to_le_bytes(),
-                &1u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
             ],
         )
         .unwrap();
         ctx.synchronize().unwrap();
-        let table = ctx.mmvq_native_table().expect("v22 native table loads");
-        assert!(table.quantize_mmq_q8_1_d4.is_none());
+        let table = ctx.mmvq_native_table().expect("v23 native table loads");
+        let qmmq_entry = table
+            .quantize_mmq_q8_1_d4
+            .as_ref()
+            .expect("v23 AOT must include quantize_mmq_q8_1_d4");
+        assert!(table.dsv4_hc_pre_w64.is_some());
+        assert!(table.dsv4_hc_post_w64.is_some());
+        assert!(table.concat_non_cont_u32_t0.is_some());
+        assert_eq!(
+            backend.launched_handles.lock().unwrap().as_slice(),
+            &[qmmq_entry.handle.0]
+        );
 
         ctx.free(x).unwrap();
         ctx.free(vy).unwrap();

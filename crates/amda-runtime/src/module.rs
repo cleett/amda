@@ -127,29 +127,16 @@ impl MmvqNativeTable {
         let gdn_f32_d128 = load_extra(GGML_GDN_F32_D128_KERNEL_NAME)?;
         let gdn_mma_d128 = load_extra(GGML_GDN_MMA_D128_KERNEL_NAME)?;
         let concat_non_cont_u32 = load_extra(GGML_CONCAT_NON_CONT_U32_KERNEL_NAME)?;
-        let concat_non_cont_u32_t0 = backend
-            .get_kernel(code_object, GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
+        let concat_non_cont_u32_t0 = Some(load_extra(GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME)?);
         let unary_gated_q8_1 = load_extra(GGML_UNARY_GATED_Q8_1_KERNEL_NAME)?;
         let dequant_q4_k_f16 = load_extra(GGML_DEQUANT_Q4_K_F16_KERNEL_NAME)?;
         let dequant_q5_k_f16 = load_extra(GGML_DEQUANT_Q5_K_F16_KERNEL_NAME)?;
         let dequant_iq4_xs_f16 = load_extra(GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME)?;
         let cvt_f32_to_f16_v4 = load_extra(GGML_CVT_F32_TO_F16_V4_KERNEL_NAME)?;
         let cvt_f16_to_f32_v4 = load_extra(GGML_CVT_F16_TO_F32_V4_KERNEL_NAME)?;
-        // Optional until core_builtin.amda-aot is rebuilt to v23 (graceful fallback to PTX).
-        let dsv4_hc_pre_w64 = backend
-            .get_kernel(code_object, GGML_DSV4_HC_PRE_W64_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
-        let dsv4_hc_post_w64 = backend
-            .get_kernel(code_object, GGML_DSV4_HC_POST_W64_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
-        let quantize_mmq_q8_1_d4 = backend
-            .get_kernel(code_object, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
+        let dsv4_hc_pre_w64 = Some(load_extra(GGML_DSV4_HC_PRE_W64_KERNEL_NAME)?);
+        let dsv4_hc_post_w64 = Some(load_extra(GGML_DSV4_HC_POST_W64_KERNEL_NAME)?);
+        let quantize_mmq_q8_1_d4 = Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME)?);
         Ok(Self {
             code_object,
             single,

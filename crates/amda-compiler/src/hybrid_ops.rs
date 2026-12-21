@@ -1912,7 +1912,14 @@ pub fn decode_ggml_quantize_mmq_launch(
     let ne1_i32 = read_le_i32(ptx_kernargs, a[8].offset as usize)?;
     let ne2_i32 = read_le_i32(ptx_kernargs, a[9].offset as usize)?;
     let ne3_i32 = if a.len() == 11 {
-        read_le_i32(ptx_kernargs, a[10].offset as usize)?
+        // In llama-b13146, arg[10] is the row-fanout count (`n_ids_per_row`): 0 when `ids == NULL`
+        // (`ELb0E`, single output row) and >0 on `ELb1E` (`ids != NULL`, multi-expert fanout).
+        let arg10 = read_le_i32(ptx_kernargs, a[10].offset as usize)?;
+        if arg10 == 0 && ids_ptr == 0 && !parsed.need_check {
+            1
+        } else {
+            return None;
+        }
     } else {
         1
     };
@@ -7168,7 +7175,7 @@ mod tests {
         bad_meta.args.pop();
         assert_eq!(parse_ggml_quantize_mmq_symbol(sym_b0, &bad_meta), None);
 
-        // Verify all 4 live Qwen4-35B-A3B Q8_0 pp512 shapes
+        // Verify all 4 live llama-b13146 Qwen4-35B-A3B Q8_0 pp512 shapes (arg[10] == 0, ids == NULL).
         let parsed = ParsedGgmlQuantizeMmqSymbol {
             ds_layout: 0,
             need_check: false,
@@ -7177,7 +7184,7 @@ mod tests {
             (512i32, 4u32, 2048i64),
             (512, 1, 512),
             (512, 16, 8192),
-            (4096, 1, 512),
+            (512, 8, 4096),
         ] {
             let ka = pack_ptx_qmmq_ka(
                 0x1000,
@@ -7186,11 +7193,11 @@ mod tests {
                 ne0,
                 ne0,
                 ne0 * i64::from(ne1),
-                0,
+                ne0 * i64::from(ne1),
                 ne0,
                 ne1,
                 1,
-                Some(1),
+                Some(0),
             );
             let dec = decode_ggml_quantize_mmq_launch(
                 parsed,
@@ -7199,7 +7206,7 @@ mod tests {
                 [128, 1, 1],
                 &ka,
             )
-            .expect("live pp512 shape must decode");
+            .expect("live b13146 pp512 shape must decode");
             assert_eq!(dec.grid_dim, [ne1 as u32, gy, 1]);
             assert_eq!(dec.block_dim, [128, 1, 1]);
             assert_eq!(u64::from_le_bytes(dec.kernarg[0..8].try_into().unwrap()), 0x1000);
@@ -7220,32 +7227,54 @@ mod tests {
         assert_eq!(dec10.ne2, 3);
         assert_eq!(dec10.ne3, 1);
 
-        // Multi-batch ne2=2, ne3=3 with ids==NULL
-        let ka_3d = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 4096, 512, 4, 2, Some(3));
+        // 11-arg b13146 rejects non-zero arg[10] (expert fanout), non-null ids, or need_check=true
+        let ka_fanout = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 0, 512, 4, 1, Some(8));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
             &meta11_b0,
-            [4, 1, 6],
+            [4, 1, 1],
             [128, 1, 1],
-            &ka_3d
+            &ka_fanout
         )
-        .is_some());
-
-        // Non-null ids: accepted when ne2==1 && ne3==1, rejected when ne2>1
-        let ka_ids_ok = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+        .is_none());
+        let ka_ids11 = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(0));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
             &meta11_b0,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_ids11
+        )
+        .is_none());
+        let parsed_b1 = ParsedGgmlQuantizeMmqSymbol {
+            ds_layout: 0,
+            need_check: true,
+        };
+        let ka_b1_ok = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 0, 512, 4, 1, Some(0));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &make_quantize_mmq_meta(sym_b1, true),
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_b1_ok
+        )
+        .is_none());
+
+        // Legacy 10-arg non-null ids: accepted when ne2==1, rejected when ne2>1
+        let ka_ids_ok = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, None);
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta10,
             [4, 1, 1],
             [128, 1, 1],
             &ka_ids_ok
         )
         .is_some());
         let ka_ids_bad_batch =
-            pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 2048, 0, 512, 4, 2, Some(1));
+            pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 2048, 0, 512, 4, 2, None);
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
-            &meta11_b0,
+            &meta10,
             [4, 1, 2],
             [128, 1, 1],
             &ka_ids_bad_batch
@@ -7254,7 +7283,7 @@ mod tests {
 
         // Reject bad alignment/aliasing/grid/block
         let ka_unaligned_ne0 =
-            pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 130, 130, 0, 0, 160, 4, 1, Some(1));
+            pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 130, 130, 0, 0, 160, 4, 1, Some(0));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
             &meta11_b0,
@@ -7263,7 +7292,7 @@ mod tests {
             &ka_unaligned_ne0
         )
         .is_none());
-        let ka_alias = pack_ptx_qmmq_ka(0x8000, 0, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+        let ka_alias = pack_ptx_qmmq_ka(0x8000, 0, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(0));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
             &meta11_b0,
@@ -7273,10 +7302,10 @@ mod tests {
         )
         .is_none());
         let ka_ids_alias =
-            pack_ptx_qmmq_ka(0x1000, 0x8000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(1));
+            pack_ptx_qmmq_ka(0x1000, 0x8000, 0x8000, 512, 512, 0, 0, 512, 4, 1, None);
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
-            &meta11_b0,
+            &meta10,
             [4, 1, 1],
             [128, 1, 1],
             &ka_ids_alias
@@ -7284,7 +7313,7 @@ mod tests {
         .is_none());
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
-            &meta11_b0,
+            &meta10,
             [4, 1, 1],
             [256, 1, 1],
             &ka_ids_ok
@@ -7292,7 +7321,7 @@ mod tests {
         .is_none());
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
-            &meta11_b0,
+            &meta10,
             [4, 2, 1],
             [128, 1, 1],
             &ka_ids_ok
@@ -7362,7 +7391,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v22");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v23");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 15);
 
         for target in [

@@ -1289,13 +1289,7 @@ fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
             .unwrap_or_else(|e| panic!("compile_q4_gemv_module failed for {target}: {e}"));
         let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmvq HSACO");
         assert_eq!(parsed.isa, target);
-        // Embedded AOT is still v22 (55 kernels) until rebuilt to v23 (Q4_GEMV_KERNEL_COUNT = 57).
-        let expected_kernels = if art.cache_hit && parsed.kernels.len() == 55 {
-            55
-        } else {
-            amda_compiler::Q4_GEMV_KERNEL_COUNT
-        };
-        assert_eq!(parsed.kernels.len(), expected_kernels);
+        assert_eq!(parsed.kernels.len(), amda_compiler::Q4_GEMV_KERNEL_COUNT);
         for k in &parsed.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,
