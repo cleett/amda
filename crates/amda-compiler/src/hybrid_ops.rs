@@ -80,8 +80,22 @@ pub const GGML_CVT_V4_THREADS: u32 = 256;
 /// Kernarg byte size for native vec4 unary conversions (`2` ptrs + `1` u64 = `24` B).
 pub const GGML_CVT_V4_KERNARG_BYTES: u32 = 24;
 
+/// Exported kernel symbol for native Wave64/Wave32 `dsv4_hc_pre<true, float>`.
+pub const GGML_DSV4_HC_PRE_W64_KERNEL_NAME: &str = "amda_ggml_dsv4_hc_pre_w64";
+/// Workgroup thread count for [`GGML_DSV4_HC_PRE_W64_KERNEL_NAME`] (`64` threads).
+pub const GGML_DSV4_HC_PRE_W64_THREADS: u32 = 64;
+/// Kernarg byte size for [`GGML_DSV4_HC_PRE_W64_KERNEL_NAME`] (`3` ptrs + `5` i64 + `u32` + `f32` = `72` B).
+pub const GGML_DSV4_HC_PRE_W64_KERNARG_BYTES: u32 = 72;
+
+/// Exported kernel symbol for native Wave64/Wave32 `dsv4_hc_post<false, true, float>`.
+pub const GGML_DSV4_HC_POST_W64_KERNEL_NAME: &str = "amda_ggml_dsv4_hc_post_w64";
+/// Workgroup thread count for [`GGML_DSV4_HC_POST_W64_KERNEL_NAME`] (`64` threads).
+pub const GGML_DSV4_HC_POST_W64_THREADS: u32 = 64;
+/// Kernarg byte size for [`GGML_DSV4_HC_POST_W64_KERNEL_NAME`] (`4` ptrs + `7` i64 + `u32` + `2` f32 + `pad` = `104` B).
+pub const GGML_DSV4_HC_POST_W64_KERNARG_BYTES: u32 = 104;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 11;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 13;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -228,6 +242,58 @@ pub struct DecodedGgmlCvtV4Launch {
     pub kernarg: [u8; GGML_CVT_V4_KERNARG_BYTES as usize],
 }
 
+/// Parsed upstream `dsv4_hc_pre<gated, float>` symbol (`llama-b13146` 2-template-arg form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedGgmlDsv4HcPreSymbol {
+    pub gated: bool,
+}
+
+/// Decoded `dsv4_hc_pre<true, float>` launch ready for [`GGML_DSV4_HC_PRE_W64_KERNEL_NAME`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlDsv4HcPreLaunch {
+    pub x_ptr: u64,
+    pub weights_ptr: u64,
+    pub dst_ptr: u64,
+    pub n_vec4: u32,
+    pub n_tokens: u32,
+    pub sx1_b: i64,
+    pub sx2_b: i64,
+    pub sw1_b: i64,
+    pub sw2_b: i64,
+    pub sd1_b: i64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_DSV4_HC_PRE_W64_KERNARG_BYTES as usize],
+}
+
+/// Parsed upstream `dsv4_hc_post<has_comb, gated, float>` symbol (`llama-b13146` 3-template-arg form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedGgmlDsv4HcPostSymbol {
+    pub has_comb: bool,
+    pub gated: bool,
+}
+
+/// Decoded `dsv4_hc_post<false, true, float>` launch ready for [`GGML_DSV4_HC_POST_W64_KERNEL_NAME`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlDsv4HcPostLaunch {
+    pub x_ptr: u64,
+    pub residual_ptr: u64,
+    pub post_ptr: u64,
+    pub dst_ptr: u64,
+    pub n_vec4: u32,
+    pub n_tokens: u32,
+    pub sx1_b: i64,
+    pub sr1_b: i64,
+    pub sr2_b: i64,
+    pub sp0_b: i64,
+    pub sp1_b: i64,
+    pub sd1_b: i64,
+    pub sd2_b: i64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_DSV4_HC_POST_W64_KERNARG_BYTES as usize],
+}
+
 fn read_le_i64(buf: &[u8], off: usize) -> Option<i64> {
     read_le_u64(buf, off).map(|u| u as i64)
 }
@@ -262,6 +328,15 @@ fn val32_arg(name: &str, offset: u32) -> KernelArgMetadata {
         name: name.to_owned(),
         offset,
         size: 4,
+        value_kind: ValueKind::ByValue,
+    }
+}
+
+fn i64_arg(name: &str, offset: u32) -> KernelArgMetadata {
+    KernelArgMetadata {
+        name: name.to_owned(),
+        offset,
+        size: 8,
         value_kind: ValueKind::ByValue,
     }
 }
@@ -1495,6 +1570,300 @@ pub fn decode_ggml_cvt_v4_launch(
     })
 }
 
+/// Matches upstream `llama-b13146` `dsv4_hc_pre<gated=true, T=float>` (`15` args, `116` B kernarg).
+///
+/// Explicitly rejects `master`'s 3-template-arg variant via `template_args.len() == 2`.
+pub fn parse_ggml_dsv4_hc_pre_symbol(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlDsv4HcPreSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "dsv4_hc_pre" || info.template_args.len() != 2 {
+        return None;
+    }
+    let gated = info.template_args[0].as_bool()?;
+    let is_f32 = matches!(
+        &info.template_args[1],
+        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+    );
+    let a = &meta.args;
+    if !gated
+        || !is_f32
+        || a.len() != 15
+        || a[0..14].iter().any(|x| x.size != 8)
+        || a[14].size != 4
+    {
+        return None;
+    }
+    Some(ParsedGgmlDsv4HcPreSymbol { gated })
+}
+
+/// Decodes an intercepted `dsv4_hc_pre<true, float>` launch into [`DecodedGgmlDsv4HcPreLaunch`].
+pub fn decode_ggml_dsv4_hc_pre_launch(
+    parsed: ParsedGgmlDsv4HcPreSymbol,
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlDsv4HcPreLaunch> {
+    if !parsed.gated || meta.args.len() != 15 {
+        return None;
+    }
+    let a = &meta.args;
+    if a[0..14].iter().any(|x| x.size != 8) || a[14].size != 4 {
+        return None;
+    }
+    let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let weights_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    let n_embd = read_le_i64(ptx_kernargs, a[3].offset as usize)?;
+    let hc = read_le_i64(ptx_kernargs, a[4].offset as usize)?;
+    let n_tokens = read_le_i64(ptx_kernargs, a[5].offset as usize)?;
+    let sx0 = read_le_i64(ptx_kernargs, a[6].offset as usize)?;
+    let sx1 = read_le_i64(ptx_kernargs, a[7].offset as usize)?;
+    let sx2 = read_le_i64(ptx_kernargs, a[8].offset as usize)?;
+    let sw0 = read_le_i64(ptx_kernargs, a[9].offset as usize)?;
+    let sw1 = read_le_i64(ptx_kernargs, a[10].offset as usize)?;
+    let sw2 = read_le_i64(ptx_kernargs, a[11].offset as usize)?;
+    let sd0 = read_le_i64(ptx_kernargs, a[12].offset as usize)?;
+    let sd1 = read_le_i64(ptx_kernargs, a[13].offset as usize)?;
+    let scale_bits = read_le_u32(ptx_kernargs, a[14].offset as usize)?;
+
+    if x_ptr == 0
+        || weights_ptr == 0
+        || dst_ptr == 0
+        || hc != 4
+        || n_embd <= 0
+        || (n_embd & 3) != 0
+        || n_tokens < 1
+        || n_tokens > i64::from(u16::MAX)
+        || sx0 != 1
+        || sw0 != 1
+        || sd0 != 1
+        || ((x_ptr | weights_ptr | dst_ptr) & 15) != 0
+        || ((sx1 | sx2 | sw1 | sw2 | sd1) & 3) != 0
+    {
+        return None;
+    }
+    let n_vec4 = u32::try_from(n_embd / 4).ok()?;
+    let n_tokens_u32 = u32::try_from(n_tokens).ok()?;
+    let sx1_b = sx1.checked_mul(4)?;
+    let sx2_b = sx2.checked_mul(4)?;
+    let sw1_b = sw1.checked_mul(4)?;
+    let sw2_b = sw2.checked_mul(4)?;
+    let sd1_b = sd1.checked_mul(4)?;
+
+    let mut ka = [0u8; GGML_DSV4_HC_PRE_W64_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&weights_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&dst_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&sx1_b.to_le_bytes());
+    ka[32..40].copy_from_slice(&sx2_b.to_le_bytes());
+    ka[40..48].copy_from_slice(&sw1_b.to_le_bytes());
+    ka[48..56].copy_from_slice(&sw2_b.to_le_bytes());
+    ka[56..64].copy_from_slice(&sd1_b.to_le_bytes());
+    ka[64..68].copy_from_slice(&n_vec4.to_le_bytes());
+    ka[68..72].copy_from_slice(&scale_bits.to_le_bytes());
+
+    Some(DecodedGgmlDsv4HcPreLaunch {
+        x_ptr,
+        weights_ptr,
+        dst_ptr,
+        n_vec4,
+        n_tokens: n_tokens_u32,
+        sx1_b,
+        sx2_b,
+        sw1_b,
+        sw2_b,
+        sd1_b,
+        grid_dim: [n_vec4.div_ceil(GGML_DSV4_HC_PRE_W64_THREADS), n_tokens_u32, 1],
+        block_dim: [GGML_DSV4_HC_PRE_W64_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+/// Matches upstream `llama-b13146` `dsv4_hc_post<has_comb=false, gated=true, T=float>` (`23` args, `176` B kernarg).
+pub fn parse_ggml_dsv4_hc_post_symbol(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlDsv4HcPostSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "dsv4_hc_post" || info.template_args.len() != 3 {
+        return None;
+    }
+    let has_comb = info.template_args[0].as_bool()?;
+    let gated = info.template_args[1].as_bool()?;
+    let is_f32 = matches!(
+        &info.template_args[2],
+        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+    );
+    let a = &meta.args;
+    if has_comb
+        || !gated
+        || !is_f32
+        || a.len() != 23
+        || a[0..21].iter().any(|x| x.size != 8)
+        || a[21..23].iter().any(|x| x.size != 4)
+    {
+        return None;
+    }
+    Some(ParsedGgmlDsv4HcPostSymbol { has_comb, gated })
+}
+
+/// Decodes an intercepted `dsv4_hc_post<false, true, float>` launch into [`DecodedGgmlDsv4HcPostLaunch`].
+pub fn decode_ggml_dsv4_hc_post_launch(
+    parsed: ParsedGgmlDsv4HcPostSymbol,
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlDsv4HcPostLaunch> {
+    if parsed.has_comb || !parsed.gated || meta.args.len() != 23 {
+        return None;
+    }
+    let a = &meta.args;
+    if a[0..21].iter().any(|x| x.size != 8) || a[21..23].iter().any(|x| x.size != 4) {
+        return None;
+    }
+    let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let residual_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let post_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    // a[3] is comb (unused when has_comb == false).
+    let dst_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
+    let n_embd = read_le_i64(ptx_kernargs, a[5].offset as usize)?;
+    let hc = read_le_i64(ptx_kernargs, a[6].offset as usize)?;
+    let n_tokens = read_le_i64(ptx_kernargs, a[7].offset as usize)?;
+    let sx0 = read_le_i64(ptx_kernargs, a[8].offset as usize)?;
+    let sx1 = read_le_i64(ptx_kernargs, a[9].offset as usize)?;
+    let sr0 = read_le_i64(ptx_kernargs, a[10].offset as usize)?;
+    let sr1 = read_le_i64(ptx_kernargs, a[11].offset as usize)?;
+    let sr2 = read_le_i64(ptx_kernargs, a[12].offset as usize)?;
+    let sp0 = read_le_i64(ptx_kernargs, a[13].offset as usize)?;
+    let sp1 = read_le_i64(ptx_kernargs, a[14].offset as usize)?;
+    // a[15..18] are sc0..sc2 (unused when has_comb == false).
+    let sd0 = read_le_i64(ptx_kernargs, a[18].offset as usize)?;
+    let sd1 = read_le_i64(ptx_kernargs, a[19].offset as usize)?;
+    let sd2 = read_le_i64(ptx_kernargs, a[20].offset as usize)?;
+    let gate_scale_in_bits = read_le_u32(ptx_kernargs, a[21].offset as usize)?;
+    let gate_scale_out_bits = read_le_u32(ptx_kernargs, a[22].offset as usize)?;
+
+    if x_ptr == 0
+        || residual_ptr == 0
+        || post_ptr == 0
+        || dst_ptr == 0
+        || hc != 4
+        || n_embd <= 0
+        || (n_embd & 3) != 0
+        || n_tokens < 1
+        || n_tokens > i64::from(u16::MAX)
+        || sx0 != 1
+        || sr0 != 1
+        || sd0 != 1
+        || ((x_ptr | residual_ptr | dst_ptr) & 15) != 0
+        || (post_ptr & 3) != 0
+        || ((sx1 | sr1 | sr2 | sd1 | sd2) & 3) != 0
+    {
+        return None;
+    }
+    let n_vec4 = u32::try_from(n_embd / 4).ok()?;
+    let n_tokens_u32 = u32::try_from(n_tokens).ok()?;
+    let sx1_b = sx1.checked_mul(4)?;
+    let sr1_b = sr1.checked_mul(4)?;
+    let sr2_b = sr2.checked_mul(4)?;
+    let sp0_b = sp0.checked_mul(4)?;
+    let sp1_b = sp1.checked_mul(4)?;
+    let sd1_b = sd1.checked_mul(4)?;
+    let sd2_b = sd2.checked_mul(4)?;
+
+    let mut ka = [0u8; GGML_DSV4_HC_POST_W64_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&residual_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&post_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&dst_ptr.to_le_bytes());
+    ka[32..40].copy_from_slice(&sx1_b.to_le_bytes());
+    ka[40..48].copy_from_slice(&sr1_b.to_le_bytes());
+    ka[48..56].copy_from_slice(&sr2_b.to_le_bytes());
+    ka[56..64].copy_from_slice(&sp0_b.to_le_bytes());
+    ka[64..72].copy_from_slice(&sp1_b.to_le_bytes());
+    ka[72..80].copy_from_slice(&sd1_b.to_le_bytes());
+    ka[80..88].copy_from_slice(&sd2_b.to_le_bytes());
+    ka[88..92].copy_from_slice(&n_vec4.to_le_bytes());
+    ka[92..96].copy_from_slice(&gate_scale_in_bits.to_le_bytes());
+    ka[96..100].copy_from_slice(&gate_scale_out_bits.to_le_bytes());
+
+    Some(DecodedGgmlDsv4HcPostLaunch {
+        x_ptr,
+        residual_ptr,
+        post_ptr,
+        dst_ptr,
+        n_vec4,
+        n_tokens: n_tokens_u32,
+        sx1_b,
+        sr1_b,
+        sr2_b,
+        sp0_b,
+        sp1_b,
+        sd1_b,
+        sd2_b,
+        grid_dim: [
+            n_vec4.div_ceil(GGML_DSV4_HC_POST_W64_THREADS),
+            n_tokens_u32,
+            1,
+        ],
+        block_dim: [GGML_DSV4_HC_POST_W64_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+pub(crate) fn dsv4_hc_pre_w64_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_DSV4_HC_PRE_W64_KERNEL_NAME}.kd"),
+        name: GGML_DSV4_HC_PRE_W64_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_DSV4_HC_PRE_W64_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_DSV4_HC_PRE_W64_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("weights_ptr", 8),
+            ptr_arg("dst_ptr", 16),
+            i64_arg("sx1_b", 24),
+            i64_arg("sx2_b", 32),
+            i64_arg("sw1_b", 40),
+            i64_arg("sw2_b", 48),
+            i64_arg("sd1_b", 56),
+            val32_arg("n_vec4", 64),
+            val32_arg("scale", 68),
+        ],
+    }
+}
+
+pub(crate) fn dsv4_hc_post_w64_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_DSV4_HC_POST_W64_KERNEL_NAME}.kd"),
+        name: GGML_DSV4_HC_POST_W64_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_DSV4_HC_POST_W64_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_DSV4_HC_POST_W64_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("residual_ptr", 8),
+            ptr_arg("post_ptr", 16),
+            ptr_arg("dst_ptr", 24),
+            i64_arg("sx1_b", 32),
+            i64_arg("sr1_b", 40),
+            i64_arg("sr2_b", 48),
+            i64_arg("sp0_b", 56),
+            i64_arg("sp1_b", 64),
+            i64_arg("sd1_b", 72),
+            i64_arg("sd2_b", 80),
+            val32_arg("n_vec4", 88),
+            val32_arg("gate_scale_in", 92),
+            val32_arg("gate_scale_out", 96),
+            val32_arg("_pad", 100),
+        ],
+    }
+}
+
 pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<KernelMetadata>) {
     metas.push(bf16_gemv_w64_kernel_metadata(target));
     metas.push(topk_moe_w64_kernel_metadata(target));
@@ -1519,6 +1888,8 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     ));
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME));
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME));
+    metas.push(dsv4_hc_pre_w64_kernel_metadata(target));
+    metas.push(dsv4_hc_post_w64_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4078,6 +4449,176 @@ fn emit_cvt_v4_kernel(out: &mut String, attr_id: u32, f32_to_f16: bool) {
     out.push_str("exit:\n  ret void\n}\n\n");
 }
 
+fn emit_dsv4_hc_pre_w64_kernel(out: &mut String, attr_id: u32) {
+    let log2e_bits = core::f32::consts::LOG2_E.to_bits() as i32;
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{GGML_DSV4_HC_PRE_W64_KERNEL_NAME}(\
+         ptr addrspace(1) %x_ptr, \
+         ptr addrspace(1) %weights_ptr, \
+         ptr addrspace(1) %dst_ptr, \
+         i64 %sx1_b, i64 %sx2_b, i64 %sw1_b, i64 %sw2_b, i64 %sd1_b, \
+         i32 %n_vec4, float %scale) #{attr_id} {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_x64 = shl i32 %wg_x, 6\n\
+         \x20 %v = add i32 %wg_x64, %tid\n\
+         \x20 %in_bounds = icmp ult i32 %v, %n_vec4\n\
+         \x20 br i1 %in_bounds, label %body, label %exit\n\n\
+         body:\n\
+         \x20 %v64 = zext i32 %v to i64\n\
+         \x20 %v_bytes = shl i64 %v64, 4\n\
+         \x20 %tok64 = zext i32 %wg_y to i64\n\
+         \x20 %x_tok_off = mul i64 %tok64, %sx2_b\n\
+         \x20 %x_base_off = add i64 %x_tok_off, %v_bytes\n\
+         \x20 %xp0 = getelementptr inbounds i8, ptr addrspace(1) %x_ptr, i64 %x_base_off\n\
+         \x20 %xp1 = getelementptr inbounds i8, ptr addrspace(1) %xp0, i64 %sx1_b\n\
+         \x20 %xp2 = getelementptr inbounds i8, ptr addrspace(1) %xp1, i64 %sx1_b\n\
+         \x20 %xp3 = getelementptr inbounds i8, ptr addrspace(1) %xp2, i64 %sx1_b\n\
+         \x20 %w_tok_off = mul i64 %tok64, %sw2_b\n\
+         \x20 %w_base_off = add i64 %w_tok_off, %v_bytes\n\
+         \x20 %wp0 = getelementptr inbounds i8, ptr addrspace(1) %weights_ptr, i64 %w_base_off\n\
+         \x20 %wp1 = getelementptr inbounds i8, ptr addrspace(1) %wp0, i64 %sw1_b\n\
+         \x20 %wp2 = getelementptr inbounds i8, ptr addrspace(1) %wp1, i64 %sw1_b\n\
+         \x20 %wp3 = getelementptr inbounds i8, ptr addrspace(1) %wp2, i64 %sw1_b\n\
+         \x20 %x0 = load <4 x float>, ptr addrspace(1) %xp0, align 16\n\
+         \x20 %x1 = load <4 x float>, ptr addrspace(1) %xp1, align 16\n\
+         \x20 %x2 = load <4 x float>, ptr addrspace(1) %xp2, align 16\n\
+         \x20 %x3 = load <4 x float>, ptr addrspace(1) %xp3, align 16\n\
+         \x20 %w0 = load <4 x float>, ptr addrspace(1) %wp0, align 16\n\
+         \x20 %w1 = load <4 x float>, ptr addrspace(1) %wp1, align 16\n\
+         \x20 %w2 = load <4 x float>, ptr addrspace(1) %wp2, align 16\n\
+         \x20 %w3 = load <4 x float>, ptr addrspace(1) %wp3, align 16\n\
+         \x20 %log2e = bitcast i32 {log2e_bits} to float\n"
+    );
+    let mut prev = "poison".to_owned();
+    for c in 0..4u32 {
+        let mut acc = String::new();
+        for h in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %x{h}_{c} = extractelement <4 x float> %x{h}, i32 {c}\n\
+                 \x20 %w{h}_{c} = extractelement <4 x float> %w{h}, i32 {c}\n\
+                 \x20 %wn{h}_{c} = fneg float %w{h}_{c}\n\
+                 \x20 %we{h}_{c} = fmul float %wn{h}_{c}, %log2e\n\
+                 \x20 %wx{h}_{c} = call float @llvm.exp2.f32(float %we{h}_{c})\n\
+                 \x20 %wd{h}_{c} = fadd float 1.0, %wx{h}_{c}\n\
+                 \x20 %ws{h}_{c} = fdiv float 1.0, %wd{h}_{c}\n\
+                 \x20 %p{h}_{c} = fmul float %x{h}_{c}, %ws{h}_{c}\n"
+            );
+            if h == 0 {
+                acc = format!("%p0_{c}");
+            } else {
+                let next_acc = format!("%a{h}_{c}");
+                let _ = writeln!(out, "  {next_acc} = fadd float {acc}, %p{h}_{c}");
+                acc = next_acc;
+            }
+        }
+        let next_vec = format!("%out_{c}");
+        let _ = write!(
+            out,
+            "  %s_{c} = fmul float %scale, {acc}\n\
+             \x20 {next_vec} = insertelement <4 x float> {prev}, float %s_{c}, i32 {c}\n"
+        );
+        prev = next_vec;
+    }
+    let _ = write!(
+        out,
+        "  %d_tok_off = mul i64 %tok64, %sd1_b\n\
+         \x20 %d_base_off = add i64 %d_tok_off, %v_bytes\n\
+         \x20 %dp = getelementptr inbounds i8, ptr addrspace(1) %dst_ptr, i64 %d_base_off\n\
+         \x20 store <4 x float> {prev}, ptr addrspace(1) %dp, align 16\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
+fn emit_dsv4_hc_post_w64_kernel(out: &mut String, attr_id: u32) {
+    let log2e_bits = core::f32::consts::LOG2_E.to_bits() as i32;
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{GGML_DSV4_HC_POST_W64_KERNEL_NAME}(\
+         ptr addrspace(1) %x_ptr, \
+         ptr addrspace(1) %residual_ptr, \
+         ptr addrspace(1) %post_ptr, \
+         ptr addrspace(1) %dst_ptr, \
+         i64 %sx1_b, i64 %sr1_b, i64 %sr2_b, i64 %sp0_b, i64 %sp1_b, i64 %sd1_b, i64 %sd2_b, \
+         i32 %n_vec4, float %gate_scale_in, float %gate_scale_out, i32 %_pad) #{attr_id} {{\n\
+         entry:\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %tok64 = zext i32 %wg_y to i64\n\
+         \x20 %p_tok_off = mul i64 %tok64, %sp1_b\n\
+         \x20 %pp0 = getelementptr inbounds i8, ptr addrspace(1) %post_ptr, i64 %p_tok_off\n\
+         \x20 %pp1 = getelementptr inbounds i8, ptr addrspace(1) %pp0, i64 %sp0_b\n\
+         \x20 %pp2 = getelementptr inbounds i8, ptr addrspace(1) %pp1, i64 %sp0_b\n\
+         \x20 %pp3 = getelementptr inbounds i8, ptr addrspace(1) %pp2, i64 %sp0_b\n\
+         \x20 %pv0 = load float, ptr addrspace(1) %pp0, align 4\n\
+         \x20 %pv1 = load float, ptr addrspace(1) %pp1, align 4\n\
+         \x20 %pv2 = load float, ptr addrspace(1) %pp2, align 4\n\
+         \x20 %pv3 = load float, ptr addrspace(1) %pp3, align 4\n\
+         \x20 %log2e = bitcast i32 {log2e_bits} to float\n"
+    );
+    for h in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %gp{h} = fmul float %gate_scale_in, %pv{h}\n\
+             \x20 %gn{h} = fneg float %gp{h}\n\
+             \x20 %ge{h} = fmul float %gn{h}, %log2e\n\
+             \x20 %gx{h} = call float @llvm.exp2.f32(float %ge{h})\n\
+             \x20 %gd{h} = fadd float 1.0, %gx{h}\n\
+             \x20 %gs{h} = fdiv float 1.0, %gd{h}\n\
+             \x20 %g{h} = fmul float %gate_scale_out, %gs{h}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_x64 = shl i32 %wg_x, 6\n\
+         \x20 %v = add i32 %wg_x64, %tid\n\
+         \x20 %in_bounds = icmp ult i32 %v, %n_vec4\n\
+         \x20 br i1 %in_bounds, label %body, label %exit\n\n\
+         body:\n\
+         \x20 %v64 = zext i32 %v to i64\n\
+         \x20 %v_bytes = shl i64 %v64, 4\n\
+         \x20 %x_tok_off = mul i64 %tok64, %sx1_b\n\
+         \x20 %x_off = add i64 %x_tok_off, %v_bytes\n\
+         \x20 %xp = getelementptr inbounds i8, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %r_tok_off = mul i64 %tok64, %sr2_b\n\
+         \x20 %r_off = add i64 %r_tok_off, %v_bytes\n\
+         \x20 %rp0 = getelementptr inbounds i8, ptr addrspace(1) %residual_ptr, i64 %r_off\n\
+         \x20 %rp1 = getelementptr inbounds i8, ptr addrspace(1) %rp0, i64 %sr1_b\n\
+         \x20 %rp2 = getelementptr inbounds i8, ptr addrspace(1) %rp1, i64 %sr1_b\n\
+         \x20 %rp3 = getelementptr inbounds i8, ptr addrspace(1) %rp2, i64 %sr1_b\n\
+         \x20 %xv = load <4 x float>, ptr addrspace(1) %xp, align 16\n\
+         \x20 %r0 = load <4 x float>, ptr addrspace(1) %rp0, align 16\n\
+         \x20 %r1 = load <4 x float>, ptr addrspace(1) %rp1, align 16\n\
+         \x20 %r2 = load <4 x float>, ptr addrspace(1) %rp2, align 16\n\
+         \x20 %r3 = load <4 x float>, ptr addrspace(1) %rp3, align 16\n\
+         \x20 %d_tok_off = mul i64 %tok64, %sd2_b\n\
+         \x20 %d_off = add i64 %d_tok_off, %v_bytes\n\
+         \x20 %dp0 = getelementptr inbounds i8, ptr addrspace(1) %dst_ptr, i64 %d_off\n\
+         \x20 %dp1 = getelementptr inbounds i8, ptr addrspace(1) %dp0, i64 %sd1_b\n\
+         \x20 %dp2 = getelementptr inbounds i8, ptr addrspace(1) %dp1, i64 %sd1_b\n\
+         \x20 %dp3 = getelementptr inbounds i8, ptr addrspace(1) %dp2, i64 %sd1_b\n"
+    );
+    for h in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %gv_ins{h} = insertelement <4 x float> poison, float %g{h}, i32 0\n\
+             \x20 %gv{h} = shufflevector <4 x float> %gv_ins{h}, <4 x float> poison, <4 x i32> zeroinitializer\n\
+             \x20 %xs{h} = fmul <4 x float> %xv, %gv{h}\n\
+             \x20 %out{h} = fadd <4 x float> %xs{h}, %r{h}\n\
+             \x20 store <4 x float> %out{h}, ptr addrspace(1) %dp{h}, align 16\n"
+        );
+    }
+    out.push_str("  br label %exit\n\nexit:\n  ret void\n}\n\n");
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -4090,6 +4631,8 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_dequant_iq4_xs_f16_kernel(out, 6);
     emit_cvt_v4_kernel(out, 6, true);
     emit_cvt_v4_kernel(out, 6, false);
+    emit_dsv4_hc_pre_w64_kernel(out, 4);
+    emit_dsv4_hc_post_w64_kernel(out, 4);
 }
 
 #[cfg(test)]
@@ -4641,6 +5184,444 @@ mod tests {
                 );
             }
             if let Ok(dir) = std::env::var("AMDA_DUMP_GDN_IR_DIR") {
+                std::fs::create_dir_all(&dir).expect("create dump dir");
+                std::fs::write(format!("{dir}/q4_gemv_{target}.ll"), ir).expect("write ir");
+            }
+        }
+    }
+
+    #[test]
+    fn dsv4_hc_pre_and_post_symbol_guards_numerical_and_ir_emit() {
+        let pre_sym = "_Z11dsv4_hc_preILb1EfEvPKT0_S2_PS0_lllllllllllf";
+        let pre_args: Vec<KernelArgMetadata> = (0..14)
+            .map(|i| KernelArgMetadata {
+                name: format!("p{i}"),
+                offset: i * 8,
+                size: 8,
+                value_kind: if i < 3 {
+                    ValueKind::GlobalBuffer
+                } else {
+                    ValueKind::ByValue
+                },
+            })
+            .chain(std::iter::once(val32_arg("scale", 112)))
+            .collect();
+        let pre_meta = KernelMetadata {
+            symbol: format!("{pre_sym}.kd"),
+            name: pre_sym.to_owned(),
+            kernarg_segment_size: 116,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 64,
+            args: pre_args,
+        };
+        let p_pre = parse_ggml_dsv4_hc_pre_symbol(pre_sym, &pre_meta).expect("parse pre");
+        assert!(p_pre.gated);
+
+        // Reject master's 3-template-arg variant, ungated, non-float, and wrong arity/sizes.
+        let pre_master_sym = "_Z11dsv4_hc_preILb0ELb1EfEvPKT0_S2_PS0_lllllllllllf";
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_master_sym, &pre_meta).is_none());
+        let pre_ungated_sym = "_Z11dsv4_hc_preILb0EfEvPKT0_S2_PS0_lllllllllllf";
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_ungated_sym, &pre_meta).is_none());
+        let pre_half_sym = "_Z11dsv4_hc_preILb1E6__halfEvPKT0_S2_PS0_lllllllllllf";
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_half_sym, &pre_meta).is_none());
+        let mut bad_pre_meta = pre_meta.clone();
+        bad_pre_meta.args[14].size = 8;
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_sym, &bad_pre_meta).is_none());
+        bad_pre_meta = pre_meta.clone();
+        bad_pre_meta.args.pop();
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_sym, &bad_pre_meta).is_none());
+
+        let pack_pre = |x: u64,
+                        w: u64,
+                        d: u64,
+                        n_embd: i64,
+                        hc: i64,
+                        n_tokens: i64,
+                        sx: [i64; 3],
+                        sw: [i64; 3],
+                        sd: [i64; 2],
+                        scale: f32| {
+            let mut ka = [0u8; 116];
+            ka[0..8].copy_from_slice(&x.to_le_bytes());
+            ka[8..16].copy_from_slice(&w.to_le_bytes());
+            ka[16..24].copy_from_slice(&d.to_le_bytes());
+            let vals = [
+                n_embd, hc, n_tokens, sx[0], sx[1], sx[2], sw[0], sw[1], sw[2], sd[0], sd[1],
+            ];
+            for (i, v) in vals.iter().enumerate() {
+                ka[24 + i * 8..32 + i * 8].copy_from_slice(&v.to_le_bytes());
+            }
+            ka[112..116].copy_from_slice(&scale.to_le_bytes());
+            ka
+        };
+        let n_embd = 260i64; // 65 vec4 -> 2 WGs on X
+        let n_tokens = 3i64;
+        let pre_ka = pack_pre(
+            0x1000,
+            0x2000,
+            0x3000,
+            n_embd,
+            4,
+            n_tokens,
+            [1, n_embd, n_embd * 4],
+            [1, n_embd, n_embd * 4],
+            [1, n_embd],
+            0.25,
+        );
+        let d_pre = decode_ggml_dsv4_hc_pre_launch(p_pre, &pre_meta, &pre_ka).expect("decode pre");
+        assert_eq!(d_pre.grid_dim, [2, 3, 1]);
+        assert_eq!(d_pre.block_dim, [64, 1, 1]);
+        assert_eq!(d_pre.n_vec4, 65);
+        assert_eq!(d_pre.sx1_b, n_embd * 4);
+        assert_eq!(d_pre.sx2_b, n_embd * 16);
+        assert_eq!(d_pre.sd1_b, n_embd * 4);
+        assert_eq!(u32::from_le_bytes(d_pre.kernarg[64..68].try_into().unwrap()), 65);
+        assert_eq!(
+            f32::from_le_bytes(d_pre.kernarg[68..72].try_into().unwrap()),
+            0.25
+        );
+
+        // Pre guard rejections.
+        let bad_pre_cases = [
+            pack_pre(0, 0x2000, 0x3000, 16, 4, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2004, 0x3000, 16, 4, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3008, 16, 4, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 2, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 14, 4, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 0, 4, 1, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 4, 0, [1, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(
+                0x1000,
+                0x2000,
+                0x3000,
+                16,
+                4,
+                i64::from(u16::MAX) + 1,
+                [1, 16, 64],
+                [1, 16, 64],
+                [1, 16],
+                1.0,
+            ),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 4, 1, [2, 16, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 4, 1, [1, 18, 64], [1, 16, 64], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 4, 1, [1, 16, 64], [1, 16, 66], [1, 16], 1.0),
+            pack_pre(0x1000, 0x2000, 0x3000, 16, 4, 1, [1, 16, 64], [1, 16, 64], [1, 17], 1.0),
+        ];
+        for (idx, bad) in bad_pre_cases.iter().enumerate() {
+            assert!(
+                decode_ggml_dsv4_hc_pre_launch(p_pre, &pre_meta, bad).is_none(),
+                "pre bad case {idx} should be rejected"
+            );
+        }
+
+        // Post symbol parse & reject.
+        let post_sym = "_Z12dsv4_hc_postILb0ELb1EfEvPKT1_S2_S2_S2_PS0_llllllllllllllllff";
+        let post_args: Vec<KernelArgMetadata> = (0..21)
+            .map(|i| KernelArgMetadata {
+                name: format!("q{i}"),
+                offset: i * 8,
+                size: 8,
+                value_kind: if i < 5 {
+                    ValueKind::GlobalBuffer
+                } else {
+                    ValueKind::ByValue
+                },
+            })
+            .chain([
+                val32_arg("gate_scale_in", 168),
+                val32_arg("gate_scale_out", 172),
+            ])
+            .collect();
+        let post_meta = KernelMetadata {
+            symbol: format!("{post_sym}.kd"),
+            name: post_sym.to_owned(),
+            kernarg_segment_size: 176,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 64,
+            args: post_args,
+        };
+        let p_post = parse_ggml_dsv4_hc_post_symbol(post_sym, &post_meta).expect("parse post");
+        assert!(!p_post.has_comb && p_post.gated);
+        assert!(parse_ggml_dsv4_hc_post_symbol(
+            "_Z12dsv4_hc_postILb1ELb1EfEvPKT1_S2_S2_S2_PS0_llllllllllllllllff",
+            &post_meta
+        )
+        .is_none());
+        assert!(parse_ggml_dsv4_hc_post_symbol(
+            "_Z12dsv4_hc_postILb0ELb0EfEvPKT1_S2_S2_S2_PS0_llllllllllllllllff",
+            &post_meta
+        )
+        .is_none());
+        assert!(parse_ggml_dsv4_hc_post_symbol(
+            "_Z12dsv4_hc_postILb1EfEvPKT1_S2_S2_S2_PS0_llllllllllllllllff",
+            &post_meta
+        )
+        .is_none());
+
+        #[allow(clippy::too_many_arguments)]
+        let pack_post = |x: u64,
+                         res: u64,
+                         post: u64,
+                         comb: u64,
+                         dst: u64,
+                         n_embd: i64,
+                         hc: i64,
+                         n_tokens: i64,
+                         sx: [i64; 2],
+                         sr: [i64; 3],
+                         sp: [i64; 2],
+                         sd: [i64; 3],
+                         g_in: f32,
+                         g_out: f32| {
+            let mut ka = [0u8; 176];
+            for (i, p) in [x, res, post, comb, dst].iter().enumerate() {
+                ka[i * 8..(i + 1) * 8].copy_from_slice(&p.to_le_bytes());
+            }
+            let vals = [
+                n_embd, hc, n_tokens, sx[0], sx[1], sr[0], sr[1], sr[2], sp[0], sp[1], 0, 0, 0,
+                sd[0], sd[1], sd[2],
+            ];
+            for (i, v) in vals.iter().enumerate() {
+                ka[40 + i * 8..48 + i * 8].copy_from_slice(&v.to_le_bytes());
+            }
+            ka[168..172].copy_from_slice(&g_in.to_le_bytes());
+            ka[172..176].copy_from_slice(&g_out.to_le_bytes());
+            ka
+        };
+        // Crucial: post_ptr at +4 alignment and sp0 = 2 must be ACCEPTED!
+        let post_ka = pack_post(
+            0x1000,
+            0x2000,
+            0x3004,
+            0,
+            0x4000,
+            n_embd,
+            4,
+            n_tokens,
+            [1, n_embd],
+            [1, n_embd, n_embd * 4],
+            [2, 9],
+            [1, n_embd, n_embd * 4],
+            0.5,
+            2.0,
+        );
+        let d_post =
+            decode_ggml_dsv4_hc_post_launch(p_post, &post_meta, &post_ka).expect("decode post");
+        assert_eq!(d_post.grid_dim, [2, 3, 1]);
+        assert_eq!(d_post.block_dim, [64, 1, 1]);
+        assert_eq!(d_post.sp0_b, 8);
+        assert_eq!(d_post.sp1_b, 36);
+        assert_eq!(
+            f32::from_le_bytes(d_post.kernarg[92..96].try_into().unwrap()),
+            0.5
+        );
+        assert_eq!(
+            f32::from_le_bytes(d_post.kernarg[96..100].try_into().unwrap()),
+            2.0
+        );
+
+        // Post guard rejections (including 2-byte misaligned post_ptr, null ptrs, 16B misaligned x/res/dst, bad strides).
+        let bad_post_cases = [
+            pack_post(0x1000, 0x2000, 0x3002, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1004, 0x2000, 0x3004, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2008, 0x3004, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4004, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4000, 16, 4, 1, [1, 18], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 66], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 65], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4000, 16, 8, 1, [1, 16], [1, 16, 64], [1, 4], [1, 16, 64], 1.0, 1.0),
+            pack_post(0x1000, 0x2000, 0x3004, 0, 0x4000, 16, 4, 1, [1, 16], [1, 16, 64], [1, 4], [2, 16, 64], 1.0, 1.0),
+        ];
+        for (idx, bad) in bad_post_cases.iter().enumerate() {
+            assert!(
+                decode_ggml_dsv4_hc_post_launch(p_post, &post_meta, bad).is_none(),
+                "post bad case {idx} should be rejected"
+            );
+        }
+
+        // Numerical CPU reference check incl. ±100.0 logits and in-place aliasing.
+        let sig_f32 = |w: f32| -> f32 { 1.0f32 / (1.0f32 + (-w * core::f32::consts::LOG2_E).exp2()) };
+        let sig_f64 = |w: f32| -> f64 { 1.0f64 / (1.0f64 + (-(w as f64)).exp()) };
+        let logits = [-100.0f32, -10.0, -0.5, 0.0, 0.5, 10.0, 100.0, 12.34];
+        for &w in &logits {
+            let s32 = sig_f32(w);
+            let s64 = sig_f64(w) as f32;
+            assert!(s32.is_finite(), "sigmoid({w}) must be finite, got {s32}");
+            assert!((s32 - s64).abs() < 1e-6, "sigmoid({w}): {s32} vs {s64}");
+        }
+        assert_eq!(sig_f32(-100.0), 0.0);
+        assert_eq!(sig_f32(100.0), 1.0);
+
+        // In-place aliasing simulation for pre (dst == x[0..n_embd]) and post (dst == residual, sp0=2).
+        let ne = 8usize;
+        let nt = 2usize;
+        let mut x_pre = vec![0.0f32; nt * 4 * ne];
+        let mut w_pre = vec![0.0f32; nt * 4 * ne];
+        for t in 0..nt {
+            for h in 0..4 {
+                for i in 0..ne {
+                    let idx = t * 4 * ne + h * ne + i;
+                    x_pre[idx] = ((t * 31 + h * 7 + i) as f32) * 0.1 - 1.5;
+                    w_pre[idx] = match i {
+                        0 => -100.0,
+                        1 => 100.0,
+                        _ => ((t * 13 + h * 5 + i) as f32) * 0.3 - 2.0,
+                    };
+                }
+            }
+        }
+        let scale = 1.75f32;
+        let mut expected_pre = vec![0.0f32; nt * ne];
+        for t in 0..nt {
+            for i in 0..ne {
+                let mut sum = 0.0f64;
+                for h in 0..4 {
+                    let idx = t * 4 * ne + h * ne + i;
+                    sum += (x_pre[idx] as f64) * sig_f64(w_pre[idx]);
+                }
+                expected_pre[t * ne + i] = (scale as f64 * sum) as f32;
+            }
+        }
+        // Simulate kernel reading all 8 vec4 up front before writing to aliased x_pre.
+        let mut x_alias = x_pre.clone();
+        for t in 0..nt {
+            for v in 0..(ne / 4) {
+                let mut xs = [[0.0f32; 4]; 4];
+                let mut ws = [[0.0f32; 4]; 4];
+                for h in 0..4 {
+                    for c in 0..4 {
+                        let idx = t * 4 * ne + h * ne + v * 4 + c;
+                        xs[h][c] = x_alias[idx];
+                        ws[h][c] = w_pre[idx];
+                    }
+                }
+                for c in 0..4 {
+                    let mut sum = 0.0f32;
+                    for h in 0..4 {
+                        sum += xs[h][c] * sig_f32(ws[h][c]);
+                    }
+                    x_alias[t * ne + v * 4 + c] = scale * sum;
+                }
+            }
+        }
+        for i in 0..(nt * ne) {
+            assert!(
+                (x_alias[i] - expected_pre[i]).abs() < 1e-5,
+                "pre mismatch at {i}: {} vs {}",
+                x_alias[i],
+                expected_pre[i]
+            );
+        }
+
+        // Post simulation with sp0 = 2, sp1 = 9, dst aliasing residual, ±100.0 logits.
+        let sp0 = 2usize;
+        let sp1 = 9usize;
+        let mut post_buf = vec![999.0f32; nt * sp1];
+        for t in 0..nt {
+            let vals = if t == 0 {
+                [-100.0f32, 0.0, 1.5, 100.0]
+            } else {
+                [-3.0f32, 2.5, 100.0, -100.0]
+            };
+            for h in 0..4 {
+                post_buf[t * sp1 + h * sp0] = vals[h];
+            }
+        }
+        let x_post: Vec<f32> = (0..(nt * ne)).map(|i| (i as f32) * 0.25 - 1.0).collect();
+        let mut res_alias: Vec<f32> = (0..(nt * 4 * ne)).map(|i| (i as f32) * 0.05 + 0.5).collect();
+        let res_orig = res_alias.clone();
+        let (g_in, g_out) = (1.5f32, 2.0f32);
+        for t in 0..nt {
+            let gs: [f32; 4] =
+                core::array::from_fn(|h| g_out * sig_f32(g_in * post_buf[t * sp1 + h * sp0]));
+            for v in 0..(ne / 4) {
+                let mut xv = [0.0f32; 4];
+                let mut rs = [[0.0f32; 4]; 4];
+                for c in 0..4 {
+                    xv[c] = x_post[t * ne + v * 4 + c];
+                }
+                for h in 0..4 {
+                    for c in 0..4 {
+                        rs[h][c] = res_alias[t * 4 * ne + h * ne + v * 4 + c];
+                    }
+                }
+                for h in 0..4 {
+                    for c in 0..4 {
+                        res_alias[t * 4 * ne + h * ne + v * 4 + c] = xv[c] * gs[h] + rs[h][c];
+                    }
+                }
+            }
+        }
+        for t in 0..nt {
+            for h in 0..4 {
+                let g64 = (g_out as f64) * sig_f64(g_in * post_buf[t * sp1 + h * sp0]);
+                for i in 0..ne {
+                    let idx = t * 4 * ne + h * ne + i;
+                    let exp = (x_post[t * ne + i] as f64) * g64 + (res_orig[idx] as f64);
+                    assert!(
+                        ((res_alias[idx] as f64) - exp).abs() < 1e-5,
+                        "post mismatch at {idx}: {} vs {exp}",
+                        res_alias[idx]
+                    );
+                }
+            }
+        }
+
+        // LLVM IR emit verification across CDNA3/CDNA4/RDNA3/RDNA4.
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let pre_hdr = format!("define amdgpu_kernel void @{GGML_DSV4_HC_PRE_W64_KERNEL_NAME}(");
+            let post_hdr = format!("define amdgpu_kernel void @{GGML_DSV4_HC_POST_W64_KERNEL_NAME}(");
+            let pre_start = ir
+                .find(&pre_hdr)
+                .unwrap_or_else(|| panic!("missing dsv4_hc_pre kernel for {target}"));
+            let pre_end = ir[pre_start..].find("\n}\n").unwrap() + pre_start;
+            let pre_fn = &ir[pre_start..pre_end];
+            assert!(
+                !pre_fn.contains("noalias"),
+                "dsv4_hc_pre must not use noalias for {target}"
+            );
+            assert!(pre_fn.contains(") #4 {"), "dsv4_hc_pre must use attr #4");
+            assert_eq!(
+                pre_fn.matches("load <4 x float>").count(),
+                8,
+                "dsv4_hc_pre must issue 8 vec4 loads up front"
+            );
+            assert!(pre_fn.find("store <4 x float>").unwrap() > pre_fn.rfind("load <4 x float>").unwrap());
+
+            let post_start = ir
+                .find(&post_hdr)
+                .unwrap_or_else(|| panic!("missing dsv4_hc_post kernel for {target}"));
+            let post_end = ir[post_start..].find("\n}\n").unwrap() + post_start;
+            let post_fn = &ir[post_start..post_end];
+            assert!(
+                !post_fn.contains("noalias"),
+                "dsv4_hc_post must not use noalias for {target}"
+            );
+            assert!(post_fn.contains(") #4 {"), "dsv4_hc_post must use attr #4");
+            assert_eq!(
+                post_fn.matches("load float,").count(),
+                4,
+                "dsv4_hc_post must issue 4 uniform scalar post loads"
+            );
+            assert_eq!(
+                post_fn.matches("load <4 x float>").count(),
+                5,
+                "dsv4_hc_post must issue 5 vec4 loads up front"
+            );
+            assert!(post_fn.find("store <4 x float>").unwrap() > post_fn.rfind("load <4 x float>").unwrap());
+            assert!(post_fn.contains("i32 %_pad) #4"));
+            if let Ok(dir) = std::env::var("AMDA_DUMP_DSV4_IR_DIR") {
                 std::fs::create_dir_all(&dir).expect("create dump dir");
                 std::fs::write(format!("{dir}/q4_gemv_{target}.ll"), ir).expect("write ir");
             }
