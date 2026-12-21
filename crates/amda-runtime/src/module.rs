@@ -25,8 +25,9 @@ use amda_compiler::{
     GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256,
     GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
     GGML_MM_IDS_HELPER_8_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
-    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_RMS_NORM_F32_W64_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
@@ -73,6 +74,10 @@ pub struct MmvqNativeTable {
     pub quantize_mmq_q8_1_d4_fanout: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild (`v24`) includes `amda_ggml_mm_ids_helper_8`.
     pub mm_ids_helper_8: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_unary_gated_mmq_q8_1_d4`.
+    pub unary_gated_mmq_d4: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_rms_norm_f32_w64`.
+    pub rms_norm_f32_w64: Option<MmvqNativeEntry>,
 }
 
 impl MmvqNativeTable {
@@ -146,6 +151,14 @@ impl MmvqNativeTable {
         let quantize_mmq_q8_1_d4_fanout =
             Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME)?);
         let mm_ids_helper_8 = Some(load_extra(GGML_MM_IDS_HELPER_8_KERNEL_NAME)?);
+        let load_optional = |name: &str| -> Option<MmvqNativeEntry> {
+            backend
+                .get_kernel(code_object, name)
+                .ok()
+                .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata })
+        };
+        let unary_gated_mmq_d4 = load_optional(GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME);
+        let rms_norm_f32_w64 = load_optional(GGML_RMS_NORM_F32_W64_KERNEL_NAME);
         Ok(Self {
             code_object,
             single,
@@ -171,6 +184,8 @@ impl MmvqNativeTable {
             quantize_mmq_q8_1_d4,
             quantize_mmq_q8_1_d4_fanout,
             mm_ids_helper_8,
+            unary_gated_mmq_d4,
+            rms_norm_f32_w64,
         })
     }
 }
