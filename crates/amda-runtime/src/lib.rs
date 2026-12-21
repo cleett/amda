@@ -6367,47 +6367,64 @@ mod tests {
         let dst = 0x1600_0000u64;
         let dst2 = 0x1610_0000u64;
 
-        // 1) `ncols = 8192` fuses into `amda_ggml_mmvq_w64_q8_0` with `9232 B` dynamic LDS.
+        // 1) Default `MAX_FUSED_QUANTIZE_NCOLS = 5120`: `ncols = 8192` is rejected.
         let g_8192 = build_single(x1, vy, vx, dst, 8192, 256);
-        let exec = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
-        assert_eq!(exec.fused_pairs(), 1, "ncols=8192 must fuse into W64 mmvq");
-        assert_eq!(exec.step_count(), 1);
-        ctx.launch_graph(&exec, None).unwrap();
-        ctx.synchronize().unwrap();
-        {
-            let dispatched = rec.dispatched.lock().unwrap();
-            assert_eq!(dispatched.len(), 1);
-            let (ref name, grid, block, smem, ref ka) = dispatched[0];
-            assert_eq!(name, "amda_ggml_mmvq_w64_q8_0");
-            assert_eq!(grid, [256 * 64, 1, 1]);
-            assert_eq!(block, [64, 1, 1]);
-            assert_eq!(smem, 16 + 256 * 36);
-            assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x1);
-            assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
-        }
+        let exec_def_8192 = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
+        assert_eq!(exec_def_8192.fused_pairs(), 0, "ncols=8192 must reject under default cap 5120");
+        assert_eq!(exec_def_8192.step_count(), 2);
 
-        // 2) Fast in-place update patches `x_ptr` and keeps `flags == 1` and `9232 B` LDS.
-        rec.dispatched.lock().unwrap().clear();
-        let g_8192_upd = build_single(x2, vy, vx, dst, 8192, 256);
-        assert!(ctx.try_update_graph_in_place(&exec, &g_8192_upd).unwrap());
-        ctx.launch_graph(&exec, None).unwrap();
-        ctx.synchronize().unwrap();
-        {
-            let dispatched = rec.dispatched.lock().unwrap();
-            assert_eq!(dispatched.len(), 1);
-            let (_, _, _, smem, ref ka) = dispatched[0];
-            assert_eq!(smem, 16 + 256 * 36);
-            assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x2);
-            assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
-        }
+        // 2) Env override `AMDA_MAX_FUSED_QUANTIZE_NCOLS=8192` enables `ncols = 8192` fusion
+        //    with `9232 B` dynamic LDS, fast in-place update, and rejects `8224`.
+        let exec = {
+            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            let exec = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
+            assert_eq!(exec.fused_pairs(), 1, "ncols=8192 must fuse into W64 mmvq under env cap 8192");
+            assert_eq!(exec.step_count(), 1);
+            ctx.launch_graph(&exec, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched.len(), 1);
+                let (ref name, grid, block, smem, ref ka) = dispatched[0];
+                assert_eq!(name, "amda_ggml_mmvq_w64_q8_0");
+                assert_eq!(grid, [256 * 64, 1, 1]);
+                assert_eq!(block, [64, 1, 1]);
+                assert_eq!(smem, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x1);
+                assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
+            }
 
-        // 3) `ncols = 8192 + 32` is rejected by default cap `8192`.
-        let g_8224 = build_single(x1, vy, vx, dst, 8224, 256);
-        let exec_8224 = ctx.instantiate_graph_with_fusion(&g_8224, true).unwrap();
-        assert_eq!(exec_8224.fused_pairs(), 0, "ncols=8224 must be rejected at default cap 8192");
-        assert_eq!(exec_8224.step_count(), 2);
+            // Fast in-place update patches `x_ptr` and keeps `flags == 1` and `9232 B` LDS.
+            rec.dispatched.lock().unwrap().clear();
+            let g_8192_upd = build_single(x2, vy, vx, dst, 8192, 256);
+            assert!(ctx.try_update_graph_in_place(&exec, &g_8192_upd).unwrap());
+            ctx.launch_graph(&exec, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched.len(), 1);
+                let (_, _, _, smem, ref ka) = dispatched[0];
+                assert_eq!(smem, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x2);
+                assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
+            }
 
-        // 4) QKV2 (`512 + 512 = 1024 <= 1216`) fuses at `ncols = 8192` and rejects at `8224`.
+            // `ncols = 8192 + 32` is rejected by env cap `8192`.
+            let g_8224 = build_single(x1, vy, vx, dst, 8224, 256);
+            let exec_8224 = ctx.instantiate_graph_with_fusion(&g_8224, true).unwrap();
+            assert_eq!(exec_8224.fused_pairs(), 0, "ncols=8224 must be rejected at env cap 8192");
+            assert_eq!(exec_8224.step_count(), 2);
+            exec
+        };
+
+        // 3) Back at default `5120`, fast-update rejects the `ncols=8192` fused graph.
+        assert!(
+            !ctx.try_update_graph_in_place(&exec, &g_8192).unwrap(),
+            "fast-update must reject fused ncols=8192 under default cap 5120"
+        );
+
+        // 4) QKV2 (`512 + 512 = 1024 <= 1216`) rejects at default `5120`, fuses at env `8192`,
+        //    and rejects at `8224`.
         let build_qkv2 = |ncols: u32| {
             let mut g = ExecutionGraph::new();
             let n_q = g
@@ -6441,41 +6458,36 @@ mod tests {
             .unwrap();
             g
         };
-        rec.dispatched.lock().unwrap().clear();
-        let exec_qkv_ok = ctx.instantiate_graph_with_fusion(&build_qkv2(8192), true).unwrap();
-        assert_eq!(exec_qkv_ok.fused_pairs(), 2, "qkv2 must absorb quantize_q8_1 at ncols=8192");
-        assert_eq!(exec_qkv_ok.step_count(), 1);
-        ctx.launch_graph(&exec_qkv_ok, None).unwrap();
-        ctx.synchronize().unwrap();
+        let exec_qkv_def = ctx.instantiate_graph_with_fusion(&build_qkv2(8192), true).unwrap();
+        assert_eq!(exec_qkv_def.fused_pairs(), 1, "qkv2 must NOT absorb quantize_q8_1 at ncols=8192 under default cap 5120");
+        assert_eq!(exec_qkv_def.step_count(), 2);
         {
-            let dispatched = rec.dispatched.lock().unwrap();
-            assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q8_0");
-            assert_eq!(dispatched[0].3, 16 + 256 * 36);
-            assert_eq!(u64::from_le_bytes(dispatched[0].4[0..8].try_into().unwrap()), x1);
-            assert_eq!(u32::from_le_bytes(dispatched[0].4[108..112].try_into().unwrap()), 1);
-        }
-        let exec_qkv_rej = ctx.instantiate_graph_with_fusion(&build_qkv2(8224), true).unwrap();
-        assert_eq!(exec_qkv_rej.fused_pairs(), 1, "qkv2 must NOT absorb quantize_q8_1 at ncols=8224");
-        assert_eq!(exec_qkv_rej.step_count(), 2);
-
-        // 5) Env override `AMDA_MAX_FUSED_QUANTIZE_NCOLS=5120` reverts `8192` fusion and fails fast-update.
-        {
-            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "5120");
-            assert!(
-                !ctx.try_update_graph_in_place(&exec, &g_8192).unwrap(),
-                "fast-update must reject fused ncols=8192 when env cap lowered to 5120"
-            );
-            let exec_cap = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
-            assert_eq!(exec_cap.fused_pairs(), 0, "ncols=8192 must reject under env cap 5120");
-            assert_eq!(exec_cap.step_count(), 2);
+            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            rec.dispatched.lock().unwrap().clear();
+            let exec_qkv_ok = ctx.instantiate_graph_with_fusion(&build_qkv2(8192), true).unwrap();
+            assert_eq!(exec_qkv_ok.fused_pairs(), 2, "qkv2 must absorb quantize_q8_1 at ncols=8192");
+            assert_eq!(exec_qkv_ok.step_count(), 1);
+            ctx.launch_graph(&exec_qkv_ok, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q8_0");
+                assert_eq!(dispatched[0].3, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(dispatched[0].4[0..8].try_into().unwrap()), x1);
+                assert_eq!(u32::from_le_bytes(dispatched[0].4[108..112].try_into().unwrap()), 1);
+            }
+            let exec_qkv_rej = ctx.instantiate_graph_with_fusion(&build_qkv2(8224), true).unwrap();
+            assert_eq!(exec_qkv_rej.fused_pairs(), 1, "qkv2 must NOT absorb quantize_q8_1 at ncols=8224");
+            assert_eq!(exec_qkv_rej.step_count(), 2);
         }
 
-        // 6) `nrows = 2048` rejects under default `MAX_FUSED_QUANTIZE_ROWS = 1216`, fuses under env override.
+        // 5) `nrows = 2048` rejects under default `MAX_FUSED_QUANTIZE_ROWS = 1216`, fuses under env overrides.
         let g_r2048 = build_single(x1, vy, vx, dst, 8192, 2048);
         let exec_r_def = ctx.instantiate_graph_with_fusion(&g_r2048, true).unwrap();
         assert_eq!(exec_r_def.fused_pairs(), 0);
         {
-            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_ROWS", "2048");
+            let _g_n = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            let _g_r = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_ROWS", "2048");
             let exec_r_ovr = ctx.instantiate_graph_with_fusion(&g_r2048, true).unwrap();
             assert_eq!(exec_r_ovr.fused_pairs(), 1, "nrows=2048 must fuse with AMDA_MAX_FUSED_QUANTIZE_ROWS=2048");
             assert_eq!(exec_r_ovr.step_count(), 1);

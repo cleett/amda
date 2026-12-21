@@ -5975,7 +5975,7 @@ fn repack_kernargs_if_needed(
 }
 
 const MAX_FUSED_QUANTIZE_ROWS: u32 = 1_216;
-const MAX_FUSED_QUANTIZE_NCOLS: u32 = 8_192;
+const MAX_FUSED_QUANTIZE_NCOLS: u32 = 5_120;
 const ALT_VY_SCRATCH_BYTES: usize = 32_768;
 const ALT_Q_SCRATCH_BYTES: usize = 32_768;
 
