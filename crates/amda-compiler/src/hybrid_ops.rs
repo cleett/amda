@@ -43,6 +43,15 @@ pub const GGML_CONCAT_NON_CONT_U32_THREADS: u32 = 256;
 /// Kernarg byte size for [`GGML_CONCAT_NON_CONT_U32_KERNEL_NAME`] (`3` ptrs + `9` i64 + `12` i32 = `144` B).
 pub const GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES: u32 = 144;
 
+/// Exported kernel symbol for LDS-tiled `32×33` transposed-`src1` `concat_non_cont<uint32_t, 0>`.
+pub const GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME: &str = "amda_ggml_concat_non_cont_u32_t0";
+/// Workgroup thread count for [`GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME`] (`256` threads = `32×8`).
+pub const GGML_CONCAT_NON_CONT_U32_T0_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME`] (`3` ptrs + `9` i64 + `6` i32 = `120` B).
+pub const GGML_CONCAT_NON_CONT_U32_T0_KERNARG_BYTES: u32 = 120;
+/// Static LDS bytes for bank-conflict-free `32×33` `u32` transpose tile (`4224` B).
+pub const GGML_CONCAT_NON_CONT_U32_T0_LDS_BYTES: u32 = 32 * 33 * 4;
+
 /// Exported kernel symbol for fused `unary_gated_op_kernel<op_silu, float>` + `quantize_q8_1`.
 pub const GGML_UNARY_GATED_Q8_1_KERNEL_NAME: &str = "amda_ggml_unary_gated_q8_1";
 /// Workgroup thread count for [`GGML_UNARY_GATED_Q8_1_KERNEL_NAME`] (`256` threads = `8` Q8_1 blocks).
@@ -80,7 +89,11 @@ pub const GGML_CVT_V4_THREADS: u32 = 256;
 /// Kernarg byte size for native vec4 unary conversions (`2` ptrs + `1` u64 = `24` B).
 pub const GGML_CVT_V4_KERNARG_BYTES: u32 = 24;
 
-/// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
+/// Number of kernels appended by `hybrid_ops` into the embedded `v22` `Q4_GEMV_MODULE` AOT bundle.
+///
+/// Note: `amda_ggml_concat_non_cont_u32_t0` is additionally emitted by
+/// [`append_hybrid_ops_llvm_ir`] / [`append_hybrid_ops_metadata`] and loaded optionally until
+/// the next `Q4_GEMV_AOT_TAG` rebuild bumps this count to `12`.
 pub const HYBRID_OPS_KERNEL_COUNT: usize = 11;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
@@ -201,6 +214,21 @@ pub struct DecodedGgmlConcatU32Launch {
     pub grid_dim: [u32; 3],
     pub block_dim: [u32; 3],
     pub kernarg: [u8; GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES as usize],
+}
+
+/// Decoded transposed-`src1` `concat_non_cont<uint32_t, 0>` launch ready for
+/// [`GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlConcatU32T0Launch {
+    pub src0_ptr: u64,
+    pub src1_ptr: u64,
+    pub dst_ptr: u64,
+    pub src0_bytes: u64,
+    pub src1_bytes: u64,
+    pub dst_bytes: u64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_CONCAT_NON_CONT_U32_T0_KERNARG_BYTES as usize],
 }
 
 /// Decoded `dequantize_block_q4_K/q5_K/iq4_xs<half>` launch (`16` blocks per `256`-thread WG).
@@ -725,6 +753,39 @@ pub(crate) fn concat_non_cont_u32_kernel_metadata(target: IsaTarget) -> KernelMe
     }
 }
 
+pub(crate) fn concat_non_cont_u32_t0_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    let mut args = vec![
+        ptr_arg("src0_ptr", 0),
+        ptr_arg("src1_ptr", 8),
+        ptr_arg("dst_ptr", 16),
+    ];
+    let stride_names = [
+        "nb01", "nb02", "nb03", "nb10", "nb12", "nb13", "nb1", "nb2", "nb3",
+    ];
+    for (idx, name) in stride_names.iter().enumerate() {
+        args.push(KernelArgMetadata {
+            name: (*name).to_owned(),
+            offset: 24 + (idx as u32) * 8,
+            size: 8,
+            value_kind: ValueKind::ByValue,
+        });
+    }
+    let u32_names = ["ne00", "ne10", "ne0", "ne1", "ne2", "ne3"];
+    for (idx, name) in u32_names.iter().enumerate() {
+        args.push(val32_arg(name, 96 + (idx as u32) * 4));
+    }
+    KernelMetadata {
+        symbol: format!("{GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME}.kd"),
+        name: GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_CONCAT_NON_CONT_U32_T0_KERNARG_BYTES,
+        group_segment_fixed_size: GGML_CONCAT_NON_CONT_U32_T0_LDS_BYTES,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_CONCAT_NON_CONT_U32_T0_THREADS,
+        args,
+    }
+}
+
 pub(crate) fn unary_gated_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
     KernelMetadata {
         symbol: format!("{GGML_UNARY_GATED_Q8_1_KERNEL_NAME}.kd"),
@@ -1233,12 +1294,16 @@ pub fn decode_ggml_concat_non_cont_u32_launch(
     let rows_per_wg = GGML_CONCAT_NON_CONT_U32_THREADS / lanes_per_row;
     let grid_x = n_rows_u32.div_ceil(rows_per_wg);
 
-    let span_bytes = |elems0: u32, b1: u64, b2: u64, b3: u64| -> u64 {
+    let span_bytes = |elems0: u32, b0: u64, b1: u64, b2: u64, b3: u64| -> u64 {
+        if elems0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0 {
+            return 0;
+        }
         u64::from(ne3.saturating_sub(1))
             .saturating_mul(b3)
             .saturating_add(u64::from(ne2.saturating_sub(1)).saturating_mul(b2))
             .saturating_add(u64::from(ne1.saturating_sub(1)).saturating_mul(b1))
-            .saturating_add(u64::from(elems0).saturating_mul(4))
+            .saturating_add(u64::from(elems0.saturating_sub(1)).saturating_mul(b0))
+            .saturating_add(4)
     };
 
     let mut ka = [0u8; GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES as usize];
@@ -1274,11 +1339,183 @@ pub fn decode_ggml_concat_non_cont_u32_launch(
         src0_ptr,
         src1_ptr,
         dst_ptr,
-        src0_bytes: span_bytes(ne00, nb01, nb02, nb03),
-        src1_bytes: span_bytes(ne10, nb11, nb12, nb13),
-        dst_bytes: span_bytes(ne0, nb1, nb2, nb3),
+        src0_bytes: span_bytes(ne00, nb00, nb01, nb02, nb03),
+        src1_bytes: span_bytes(ne10, nb10, nb11, nb12, nb13),
+        dst_bytes: span_bytes(ne0, nb0, nb1, nb2, nb3),
         grid_dim: [grid_x, 1, 1],
         block_dim: [GGML_CONCAT_NON_CONT_U32_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked_concat_span_bytes(
+    elems0: u32,
+    b0: u64,
+    ne1: u32,
+    b1: u64,
+    ne2: u32,
+    b2: u64,
+    ne3: u32,
+    b3: u64,
+) -> Option<u64> {
+    if elems0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0 {
+        return Some(0);
+    }
+    u64::from(ne3 - 1)
+        .checked_mul(b3)?
+        .checked_add(u64::from(ne2 - 1).checked_mul(b2)?)?
+        .checked_add(u64::from(ne1 - 1).checked_mul(b1)?)?
+        .checked_add(u64::from(elems0 - 1).checked_mul(b0)?)?
+        .checked_add(4)
+}
+
+/// Decodes an intercepted transposed-`src1` `concat_non_cont<uint32_t, 0>` launch into
+/// [`DecodedGgmlConcatU32T0Launch`] for the `32×33` LDS-tiled transpose + prefix kernel.
+pub fn decode_ggml_concat_non_cont_u32_t0_launch(
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlConcatU32T0Launch> {
+    let a = &meta.args;
+    if a.len() != 27 {
+        return None;
+    }
+    let src0_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let src1_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    if src0_ptr == 0 || src1_ptr == 0 || dst_ptr == 0 {
+        return None;
+    }
+    let ne00 = u32::try_from(read_le_i64(ptx_kernargs, a[3].offset as usize)?).ok()?;
+    let ne01 = u64::try_from(read_le_i64(ptx_kernargs, a[4].offset as usize)?).ok()?;
+    let ne02 = u64::try_from(read_le_i64(ptx_kernargs, a[5].offset as usize)?).ok()?;
+    let ne03 = u64::try_from(read_le_i64(ptx_kernargs, a[6].offset as usize)?).ok()?;
+    let nb00 = read_le_u64(ptx_kernargs, a[7].offset as usize)?;
+    let nb01 = read_le_u64(ptx_kernargs, a[8].offset as usize)?;
+    let nb02 = read_le_u64(ptx_kernargs, a[9].offset as usize)?;
+    let nb03 = read_le_u64(ptx_kernargs, a[10].offset as usize)?;
+
+    let ne10 = u32::try_from(read_le_i64(ptx_kernargs, a[11].offset as usize)?).ok()?;
+    let ne11 = u64::try_from(read_le_i64(ptx_kernargs, a[12].offset as usize)?).ok()?;
+    let ne12 = u64::try_from(read_le_i64(ptx_kernargs, a[13].offset as usize)?).ok()?;
+    let ne13 = u64::try_from(read_le_i64(ptx_kernargs, a[14].offset as usize)?).ok()?;
+    let nb10 = read_le_u64(ptx_kernargs, a[15].offset as usize)?;
+    let nb11 = read_le_u64(ptx_kernargs, a[16].offset as usize)?;
+    let nb12 = read_le_u64(ptx_kernargs, a[17].offset as usize)?;
+    let nb13 = read_le_u64(ptx_kernargs, a[18].offset as usize)?;
+
+    let ne0 = u32::try_from(read_le_i64(ptx_kernargs, a[19].offset as usize)?).ok()?;
+    let ne1 = u32::try_from(read_le_i64(ptx_kernargs, a[20].offset as usize)?).ok()?;
+    let ne2 = u32::try_from(read_le_i64(ptx_kernargs, a[21].offset as usize)?).ok()?;
+    let ne3 = u32::try_from(read_le_i64(ptx_kernargs, a[22].offset as usize)?).ok()?;
+    let nb0 = read_le_u64(ptx_kernargs, a[23].offset as usize)?;
+    let nb1 = read_le_u64(ptx_kernargs, a[24].offset as usize)?;
+    let nb2 = read_le_u64(ptx_kernargs, a[25].offset as usize)?;
+    let nb3 = read_le_u64(ptx_kernargs, a[26].offset as usize)?;
+
+    // Reject wrapped negative strides (size_t parameters that exceed i64::MAX).
+    let max_stride = i64::MAX as u64;
+    if [nb01, nb02, nb03, nb10, nb12, nb13, nb1, nb2, nb3]
+        .iter()
+        .any(|&s| s > max_stride)
+    {
+        return None;
+    }
+
+    if nb00 != 4
+        || nb11 != 4
+        || nb0 != 4
+        || nb10 == 4
+        || nb10 == 0
+        || !nb10.is_multiple_of(4)
+        || ne0 == 0
+        || ne1 == 0
+        || ne10 == 0
+        || ne2 == 0
+        || ne3 == 0
+        || ne00.checked_add(ne10) != Some(ne0)
+        || ne00.checked_add(32).is_none()
+        || ne10.checked_add(31).is_none()
+        || ne1.checked_add(31).is_none()
+        || ne01 < u64::from(ne1)
+        || ne02 < u64::from(ne2)
+        || ne03 < u64::from(ne3)
+        || ne11 < u64::from(ne1)
+        || ne12 < u64::from(ne2)
+        || ne13 < u64::from(ne3)
+    {
+        return None;
+    }
+
+    // Ensure 4-byte alignment for all scalar `i32` loads/stores actually exercised.
+    if !src1_ptr.is_multiple_of(4)
+        || !dst_ptr.is_multiple_of(4)
+        || (ne00 > 0 && !src0_ptr.is_multiple_of(4))
+        || (ne1 > 1 && (!nb1.is_multiple_of(4) || (ne00 > 0 && !nb01.is_multiple_of(4))))
+        || (ne2 > 1
+            && (!nb12.is_multiple_of(4)
+                || !nb2.is_multiple_of(4)
+                || (ne00 > 0 && !nb02.is_multiple_of(4))))
+        || (ne3 > 1
+            && (!nb13.is_multiple_of(4)
+                || !nb3.is_multiple_of(4)
+                || (ne00 > 0 && !nb03.is_multiple_of(4))))
+    {
+        return None;
+    }
+
+    let grid_x = ne10.div_ceil(32);
+    let grid_y = ne1.div_ceil(32);
+    let grid_z = ne2.checked_mul(ne3)?;
+    if grid_y > u32::from(u16::MAX) || grid_z > u32::from(u16::MAX) {
+        return None;
+    }
+
+    let src0_bytes = checked_concat_span_bytes(ne00, nb00, ne1, nb01, ne2, nb02, ne3, nb03)?;
+    let src1_bytes = checked_concat_span_bytes(ne10, nb10, ne1, nb11, ne2, nb12, ne3, nb13)?;
+    let dst_bytes = checked_concat_span_bytes(ne0, nb0, ne1, nb1, ne2, nb2, ne3, nb3)?;
+
+    // Reject in-place aliasing and pointer arithmetic overflow.
+    let ranges_overlap = |a_ptr: u64, a_len: u64, b_ptr: u64, b_len: u64| -> bool {
+        if a_len == 0 || b_len == 0 {
+            return false;
+        }
+        let Some(a_end) = a_ptr.checked_add(a_len) else {
+            return true;
+        };
+        let Some(b_end) = b_ptr.checked_add(b_len) else {
+            return true;
+        };
+        a_ptr < b_end && b_ptr < a_end
+    };
+    if ranges_overlap(dst_ptr, dst_bytes, src0_ptr, src0_bytes)
+        || ranges_overlap(dst_ptr, dst_bytes, src1_ptr, src1_bytes)
+    {
+        return None;
+    }
+
+    let mut ka = [0u8; GGML_CONCAT_NON_CONT_U32_T0_KERNARG_BYTES as usize];
+    for (idx, v) in [
+        src0_ptr, src1_ptr, dst_ptr, nb01, nb02, nb03, nb10, nb12, nb13, nb1, nb2, nb3,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ka[idx * 8..(idx + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (idx, v) in [ne00, ne10, ne0, ne1, ne2, ne3].iter().enumerate() {
+        ka[96 + idx * 4..96 + (idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    Some(DecodedGgmlConcatU32T0Launch {
+        src0_ptr,
+        src1_ptr,
+        dst_ptr,
+        src0_bytes,
+        src1_bytes,
+        dst_bytes,
+        grid_dim: [grid_x, grid_y, grid_z],
+        block_dim: [GGML_CONCAT_NON_CONT_U32_T0_THREADS, 1, 1],
         kernarg: ka,
     })
 }
@@ -1501,6 +1738,7 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     metas.push(gdn_f32_d128_kernel_metadata(target));
     metas.push(gdn_mma_d128_kernel_metadata(target));
     metas.push(concat_non_cont_u32_kernel_metadata(target));
+    metas.push(concat_non_cont_u32_t0_kernel_metadata(target));
     metas.push(unary_gated_q8_1_kernel_metadata(target));
     metas.push(dequant_f16_kernel_metadata(
         target,
@@ -3548,6 +3786,182 @@ fn emit_concat_non_cont_u32_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
+fn emit_concat_non_cont_u32_t0_kernel(out: &mut String, attr_idx: u32) {
+    let kname = GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME;
+    // Padded 32x33 u32 LDS tile (4224 B): bank-conflict-free transpose across 32 LDS banks.
+    let _ = writeln!(
+        out,
+        "@{kname}.lds = internal unnamed_addr addrspace(3) global [1056 x i32] poison, align 4\n\n\
+         define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %src0_ptr, ptr addrspace(1) readonly %src1_ptr, \
+         ptr addrspace(1) writeonly %dst_ptr, \
+         i64 %nb01, i64 %nb02, i64 %nb03, i64 %nb10, i64 %nb12, i64 %nb13, \
+         i64 %nb1, i64 %nb2, i64 %nb3, \
+         i32 %ne00, i32 %ne10, i32 %ne0, i32 %ne1, i32 %ne2, i32 %ne3) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_z = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %tx = and i32 %tid, 31\n\
+         \x20 %ty = lshr i32 %tid, 5\n\
+         \x20 %col_base = shl i32 %wg_x, 5\n\
+         \x20 %row_base = shl i32 %wg_y, 5\n\
+         \x20 %ne2_1 = icmp eq i32 %ne2, 1\n\
+         \x20 %ne3_1 = icmp eq i32 %ne3, 1\n\
+         \x20 %is_2d = and i1 %ne2_1, %ne3_1\n\
+         \x20 br i1 %is_2d, label %slice_2d, label %slice_4d\n\n\
+         slice_2d:\n\
+         \x20 br label %slice_mrg\n\n\
+         slice_4d:\n\
+         \x20 %i2_4 = urem i32 %wg_z, %ne2\n\
+         \x20 %i3_4 = udiv i32 %wg_z, %ne2\n\
+         \x20 br label %slice_mrg\n\n\
+         slice_mrg:\n\
+         \x20 %i2 = phi i32 [ 0, %slice_2d ], [ %i2_4, %slice_4d ]\n\
+         \x20 %i3 = phi i32 [ 0, %slice_2d ], [ %i3_4, %slice_4d ]\n\
+         \x20 %i2_64 = zext i32 %i2 to i64\n\
+         \x20 %i3_64 = zext i32 %i3 to i64\n\
+         \x20 %s0_o2 = mul i64 %i2_64, %nb02\n\
+         \x20 %s0_o3 = mul i64 %i3_64, %nb03\n\
+         \x20 %s0_off = add i64 %s0_o2, %s0_o3\n\
+         \x20 %p_s0_sl = getelementptr inbounds i8, ptr addrspace(1) %src0_ptr, i64 %s0_off\n\
+         \x20 %s1_o2 = mul i64 %i2_64, %nb12\n\
+         \x20 %s1_o3 = mul i64 %i3_64, %nb13\n\
+         \x20 %s1_off = add i64 %s1_o2, %s1_o3\n\
+         \x20 %p_s1_sl = getelementptr inbounds i8, ptr addrspace(1) %src1_ptr, i64 %s1_off\n\
+         \x20 %d_o2 = mul i64 %i2_64, %nb2\n\
+         \x20 %d_o3 = mul i64 %i3_64, %nb3\n\
+         \x20 %d_off = add i64 %d_o2, %d_o3\n\
+         \x20 %p_dst_sl = getelementptr inbounds i8, ptr addrspace(1) %dst_ptr, i64 %d_off\n\
+         \x20 %ne00_64 = zext i32 %ne00 to i64\n\
+         \x20 %ne00_b = shl i64 %ne00_64, 2\n\
+         \x20 %p_dst_s1 = getelementptr inbounds i8, ptr addrspace(1) %p_dst_sl, i64 %ne00_b\n\
+         \x20 %s1_row = add i32 %row_base, %tx\n\
+         \x20 %s1_row_ok = icmp ult i32 %s1_row, %ne1\n\
+         \x20 %s1_row64 = zext i32 %s1_row to i64\n\
+         \x20 %s1_row_b = shl i64 %s1_row64, 2\n\
+         \x20 %p_s1_row = getelementptr inbounds i8, ptr addrspace(1) %p_s1_sl, i64 %s1_row_b\n\
+         \x20 br i1 %s1_row_ok, label %ld_0, label %sync\n\n",
+    );
+    // Phase 1: coalesced reads from src1 along i1 (nb11 == 4) into lds[tile_c * 33 + tx].
+    for k in 0..4u32 {
+        let s = k * 8;
+        let next_lbl = if k == 3 {
+            "sync".to_owned()
+        } else {
+            format!("ld_{}", k + 1)
+        };
+        let _ = write!(
+            out,
+            "ld_{k}:\n\
+             \x20 %lc_{k} = add i32 %ty, {s}\n\
+             \x20 %scol_{k} = add i32 %col_base, %lc_{k}\n\
+             \x20 %scol_ok_{k} = icmp ult i32 %scol_{k}, %ne10\n\
+             \x20 br i1 %scol_ok_{k}, label %ld_b_{k}, label %sync\n\n\
+             ld_b_{k}:\n\
+             \x20 %scol64_{k} = zext i32 %scol_{k} to i64\n\
+             \x20 %scol_b_{k} = mul i64 %scol64_{k}, %nb10\n\
+             \x20 %s1p_{k} = getelementptr inbounds i8, ptr addrspace(1) %p_s1_row, i64 %scol_b_{k}\n\
+             \x20 %s1v_{k} = load i32, ptr addrspace(1) %s1p_{k}, align 4\n\
+             \x20 %lw_row_{k} = mul i32 %lc_{k}, 33\n\
+             \x20 %lw_idx_{k} = add i32 %lw_row_{k}, %tx\n\
+             \x20 %lwp_{k} = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds, i32 %lw_idx_{k}\n\
+             \x20 store i32 %s1v_{k}, ptr addrspace(3) %lwp_{k}, align 4\n\
+             \x20 br label %{next_lbl}\n\n"
+        );
+    }
+    // Unconditional barrier executed by all 256 threads in the workgroup.
+    out.push_str(
+        "sync:\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 %d_col = add i32 %col_base, %tx\n\
+         \x20 %d_col_ok = icmp ult i32 %d_col, %ne10\n\
+         \x20 %d_col64 = zext i32 %d_col to i64\n\
+         \x20 %d_col_b = shl i64 %d_col64, 2\n\
+         \x20 %p_dst_col = getelementptr inbounds i8, ptr addrspace(1) %p_dst_s1, i64 %d_col_b\n\
+         \x20 %lr_base = mul i32 %tx, 33\n\
+         \x20 br i1 %d_col_ok, label %st_0, label %pfx_chk\n\n",
+    );
+    // Phase 2: transposed reads from lds[tx * 33 + tile_r] and coalesced stores to dst along i0.
+    for k in 0..4u32 {
+        let s = k * 8;
+        let next_lbl = if k == 3 {
+            "pfx_chk".to_owned()
+        } else {
+            format!("st_{}", k + 1)
+        };
+        let _ = write!(
+            out,
+            "st_{k}:\n\
+             \x20 %lr_{k} = add i32 %ty, {s}\n\
+             \x20 %drow_{k} = add i32 %row_base, %lr_{k}\n\
+             \x20 %drow_ok_{k} = icmp ult i32 %drow_{k}, %ne1\n\
+             \x20 br i1 %drow_ok_{k}, label %st_b_{k}, label %pfx_chk\n\n\
+             st_b_{k}:\n\
+             \x20 %lr_idx_{k} = add i32 %lr_base, %lr_{k}\n\
+             \x20 %lrp_{k} = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds, i32 %lr_idx_{k}\n\
+             \x20 %val_{k} = load i32, ptr addrspace(3) %lrp_{k}, align 4\n\
+             \x20 %drow64_{k} = zext i32 %drow_{k} to i64\n\
+             \x20 %drow_b_{k} = mul i64 %drow64_{k}, %nb1\n\
+             \x20 %dp_{k} = getelementptr inbounds i8, ptr addrspace(1) %p_dst_col, i64 %drow_b_{k}\n\
+             \x20 store i32 %val_{k}, ptr addrspace(1) %dp_{k}, align 4\n\
+             \x20 br label %{next_lbl}\n\n"
+        );
+    }
+    // Phase 3: prefix copy from src0 -> dst[0..ne00) executed only by tile_x == 0 CTAs.
+    out.push_str(
+        "pfx_chk:\n\
+         \x20 %is_wg0 = icmp eq i32 %wg_x, 0\n\
+         \x20 %has_p0 = icmp ne i32 %ne00, 0\n\
+         \x20 %do_pfx = and i1 %is_wg0, %has_p0\n\
+         \x20 br i1 %do_pfx, label %pfx_0, label %exit\n\n",
+    );
+    for k in 0..4u32 {
+        let s = k * 8;
+        let next_lbl = if k == 3 {
+            "exit".to_owned()
+        } else {
+            format!("pfx_{}", k + 1)
+        };
+        let _ = write!(
+            out,
+            "pfx_{k}:\n\
+             \x20 %pr_{k} = add i32 %ty, {s}\n\
+             \x20 %prow_{k} = add i32 %row_base, %pr_{k}\n\
+             \x20 %prow_ok_{k} = icmp ult i32 %prow_{k}, %ne1\n\
+             \x20 br i1 %prow_ok_{k}, label %pfx_r_{k}, label %exit\n\n\
+             pfx_r_{k}:\n\
+             \x20 %prow64_{k} = zext i32 %prow_{k} to i64\n\
+             \x20 %ps0_rb_{k} = mul i64 %prow64_{k}, %nb01\n\
+             \x20 %ps0_rp_{k} = getelementptr inbounds i8, ptr addrspace(1) %p_s0_sl, i64 %ps0_rb_{k}\n\
+             \x20 %pd_rb_{k} = mul i64 %prow64_{k}, %nb1\n\
+             \x20 %pd_rp_{k} = getelementptr inbounds i8, ptr addrspace(1) %p_dst_sl, i64 %pd_rb_{k}\n\
+             \x20 br label %pfx_l_{k}\n\n\
+             pfx_l_{k}:\n\
+             \x20 %p0_{k} = phi i32 [ %tx, %pfx_r_{k} ], [ %p0_n_{k}, %pfx_b_{k} ]\n\
+             \x20 %p0_ok_{k} = icmp ult i32 %p0_{k}, %ne00\n\
+             \x20 br i1 %p0_ok_{k}, label %pfx_b_{k}, label %{next_lbl}\n\n\
+             pfx_b_{k}:\n\
+             \x20 %p0_64_{k} = zext i32 %p0_{k} to i64\n\
+             \x20 %p0_b_{k} = shl i64 %p0_64_{k}, 2\n\
+             \x20 %ps0p_{k} = getelementptr inbounds i8, ptr addrspace(1) %ps0_rp_{k}, i64 %p0_b_{k}\n\
+             \x20 %pv_{k} = load i32, ptr addrspace(1) %ps0p_{k}, align 4\n\
+             \x20 %pdp_{k} = getelementptr inbounds i8, ptr addrspace(1) %pd_rp_{k}, i64 %p0_b_{k}\n\
+             \x20 store i32 %pv_{k}, ptr addrspace(1) %pdp_{k}, align 4\n\
+             \x20 %p0_n_{k} = add i32 %p0_{k}, 32\n\
+             \x20 br label %pfx_l_{k}\n\n"
+        );
+    }
+    out.push_str(
+        "exit:\n\
+         \x20 ret void\n\
+         }\n\n",
+    );
+}
+
 fn emit_unary_gated_q8_1_kernel(out: &mut String, attr_idx: u32) {
     const LOG2E_F64: &str = "0x3FF7154760000000";
     const SW32: [(u32, u32); 5] = [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)];
@@ -4084,6 +4498,7 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_gdn_f32_d128_kernel(out, 4);
     emit_gdn_mma_d128_kernel(out, target, 6);
     emit_concat_non_cont_u32_kernel(out, 6);
+    emit_concat_non_cont_u32_t0_kernel(out, 6);
     emit_unary_gated_q8_1_kernel(out, 6);
     emit_dequant_k_f16_kernel(out, 6, false);
     emit_dequant_k_f16_kernel(out, 6, true);
@@ -4643,6 +5058,497 @@ mod tests {
             if let Ok(dir) = std::env::var("AMDA_DUMP_GDN_IR_DIR") {
                 std::fs::create_dir_all(&dir).expect("create dump dir");
                 std::fs::write(format!("{dir}/q4_gemv_{target}.ll"), ir).expect("write ir");
+            }
+        }
+    }
+
+    fn make_concat_meta() -> KernelMetadata {
+        let cat_name = "_Z15concat_non_contIjLi0EEvPKcS1_Pcllllmmmmllllmmmmllllmmmm";
+        let args: Vec<KernelArgMetadata> = (0..27)
+            .map(|i| KernelArgMetadata {
+                name: format!("c{i}"),
+                offset: i * 8,
+                size: 8,
+                value_kind: if i < 3 {
+                    ValueKind::GlobalBuffer
+                } else {
+                    ValueKind::ByValue
+                },
+            })
+            .collect();
+        KernelMetadata {
+            symbol: format!("{cat_name}.kd"),
+            name: cat_name.to_owned(),
+            kernarg_segment_size: 216,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_concat_ka(
+        src0_ptr: u64,
+        src1_ptr: u64,
+        dst_ptr: u64,
+        ne0: [i64; 4],
+        nb0: [u64; 4],
+        ne1: [i64; 4],
+        nb1: [u64; 4],
+        ned: [i64; 4],
+        nbd: [u64; 4],
+    ) -> [u8; 216] {
+        let mut ka = [0u8; 216];
+        for (i, v) in [src0_ptr, src1_ptr, dst_ptr].iter().enumerate() {
+            ka[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in ne0.iter().enumerate() {
+            ka[24 + i * 8..32 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in nb0.iter().enumerate() {
+            ka[56 + i * 8..64 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in ne1.iter().enumerate() {
+            ka[88 + i * 8..96 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in nb1.iter().enumerate() {
+            ka[120 + i * 8..128 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in ned.iter().enumerate() {
+            ka[152 + i * 8..160 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in nbd.iter().enumerate() {
+            ka[184 + i * 8..192 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        ka
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_concat_t0_cta(
+        src0: &[u32],
+        src1: &[u32],
+        dst: &mut [u32],
+        nb01: usize,
+        nb02: usize,
+        nb03: usize,
+        nb10: usize,
+        nb12: usize,
+        nb13: usize,
+        nb1: usize,
+        nb2: usize,
+        nb3: usize,
+        ne00: usize,
+        ne10: usize,
+        ne1: usize,
+        ne2: usize,
+        wg_x: usize,
+        wg_y: usize,
+        wg_z: usize,
+    ) {
+        let mut lds = [0xDEAD_BEEFu32; 32 * 33];
+        let col_base = wg_x * 32;
+        let row_base = wg_y * 32;
+        let i2 = wg_z % ne2;
+        let i3 = wg_z / ne2;
+        let s0_sl = (i2 * nb02 + i3 * nb03) / 4;
+        let s1_sl = (i2 * nb12 + i3 * nb13) / 4;
+        let d_sl = (i2 * nb2 + i3 * nb3) / 4;
+
+        // Phase 1: coalesced loads along i1 into padded 32x33 LDS tile.
+        for tid in 0..256usize {
+            let tx = tid & 31;
+            let ty = tid >> 5;
+            let s1_row = row_base + tx;
+            if s1_row < ne1 {
+                for k in 0..4usize {
+                    let lc = ty + k * 8;
+                    let scol = col_base + lc;
+                    if scol < ne10 {
+                        let idx = s1_sl + (scol * nb10) / 4 + s1_row;
+                        lds[lc * 33 + tx] = src1[idx];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        // Verify bank-conflict-free LDS indexing across tx=0..31 for any fixed lc / tx.
+        for c in 0..32usize {
+            let mut seen = [false; 32];
+            for tx in 0..32usize {
+                let bank = (c * 33 + tx) % 32;
+                assert!(!seen[bank], "LDS write bank conflict at c={c}, tx={tx}");
+                seen[bank] = true;
+            }
+        }
+        for r in 0..32usize {
+            let mut seen = [false; 32];
+            for tx in 0..32usize {
+                let bank = (tx * 33 + r) % 32;
+                assert!(!seen[bank], "LDS read bank conflict at r={r}, tx={tx}");
+                seen[bank] = true;
+            }
+        }
+        // Phase 2: transposed LDS reads & coalesced dst writes along i0.
+        for tid in 0..256usize {
+            let tx = tid & 31;
+            let ty = tid >> 5;
+            let d_col = col_base + tx;
+            if d_col < ne10 {
+                for k in 0..4usize {
+                    let lr = ty + k * 8;
+                    let drow = row_base + lr;
+                    if drow < ne1 {
+                        let val = lds[tx * 33 + lr];
+                        assert_ne!(val, 0xDEAD_BEEF, "read uninitialized LDS slot");
+                        let didx = d_sl + (drow * nb1) / 4 + ne00 + d_col;
+                        dst[didx] = val;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        // Phase 3: prefix copy by wg_x == 0 only.
+        if wg_x == 0 && ne00 > 0 {
+            for tid in 0..256usize {
+                let tx = tid & 31;
+                let ty = tid >> 5;
+                for k in 0..4usize {
+                    let prow = row_base + ty + k * 8;
+                    if prow < ne1 {
+                        let mut p0 = tx;
+                        while p0 < ne00 {
+                            let s0idx = s0_sl + (prow * nb01) / 4 + p0;
+                            let didx = d_sl + (prow * nb1) / 4 + p0;
+                            dst[didx] = src0[s0idx];
+                            p0 += 32;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concat_non_cont_u32_t0_decode_simulate_and_validate_ir() {
+        let meta = make_concat_meta();
+        assert!(is_ggml_concat_non_cont_u32_symbol(&meta.name, &meta));
+
+        // 1. Qwen4 Gated DeltaNet shape: [3, 8192, 1] + [512, 8192, 1]^T -> [515, 8192, 1]
+        let qwen_ka = pack_concat_ka(
+            0x1_0000_0000,
+            0x2_0000_0000,
+            0x3_0000_0000,
+            [3, 8192, 1, 1],
+            [4, 12, 98_304, 98_304],
+            [512, 8192, 1, 1],
+            [32_768, 4, 16_777_216, 16_777_216],
+            [515, 8192, 1, 1],
+            [4, 2060, 16_875_520, 16_875_520],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_launch(&meta, &qwen_ka).is_none());
+        let dq = decode_ggml_concat_non_cont_u32_t0_launch(&meta, &qwen_ka)
+            .expect("Qwen4 transposed concat must decode");
+        assert_eq!(dq.grid_dim, [16, 256, 1]);
+        assert_eq!(dq.block_dim, [256, 1, 1]);
+        assert_eq!(dq.src0_bytes, 3 * 8192 * 4);
+        assert_eq!(dq.src1_bytes, 512 * 8192 * 4);
+        assert_eq!(dq.dst_bytes, 515 * 8192 * 4);
+        assert_eq!(
+            u64::from_le_bytes(dq.kernarg[48..56].try_into().unwrap()),
+            32_768
+        );
+        assert_eq!(
+            u32::from_le_bytes(dq.kernarg[96..100].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(dq.kernarg[100..104].try_into().unwrap()),
+            512
+        );
+        assert_eq!(
+            u32::from_le_bytes(dq.kernarg[104..108].try_into().unwrap()),
+            515
+        );
+        assert_eq!(
+            u32::from_le_bytes(dq.kernarg[108..112].try_into().unwrap()),
+            8192
+        );
+
+        // 2. Rejection guards.
+        // Contiguous nb10 == 4 must stay on the contiguous kernel.
+        let cont_ka = pack_concat_ka(
+            0x10_0000,
+            0x20_0000,
+            0x30_0000,
+            [3, 64, 1, 1],
+            [4, 12, 768, 768],
+            [32, 64, 1, 1],
+            [4, 128, 8192, 8192],
+            [35, 64, 1, 1],
+            [4, 140, 8960, 8960],
+        );
+        let d_cont =
+            decode_ggml_concat_non_cont_u32_launch(&meta, &cont_ka).expect("contiguous path");
+        assert_eq!(d_cont.src0_bytes, 3 * 64 * 4);
+        assert_eq!(d_cont.src1_bytes, 32 * 64 * 4);
+        assert_eq!(d_cont.dst_bytes, 35 * 64 * 4);
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &cont_ka).is_none());
+
+        // Wrapped negative stride, unaligned nb10, zero nb10, wrong nb11/nb00/nb0.
+        for bad_nb10 in [0u64, 4, 6, (i64::MAX as u64) + 1, u64::MAX - 3] {
+            let bad = pack_concat_ka(
+                0x1_0000,
+                0x2_0000,
+                0x3_0000,
+                [3, 8, 1, 1],
+                [4, 12, 96, 96],
+                [8, 8, 1, 1],
+                [bad_nb10, 4, 256, 256],
+                [11, 8, 1, 1],
+                [4, 44, 352, 352],
+            );
+            assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &bad).is_none());
+        }
+        // In-place aliasing (dst overlaps src1 and dst overlaps src0).
+        let overlap_s1 = pack_concat_ka(
+            0x1_0000_0000,
+            0x2_0000_0000,
+            0x2_0000_0000 + 1024,
+            [3, 8192, 1, 1],
+            [4, 12, 98_304, 98_304],
+            [512, 8192, 1, 1],
+            [32_768, 4, 16_777_216, 16_777_216],
+            [515, 8192, 1, 1],
+            [4, 2060, 16_875_520, 16_875_520],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &overlap_s1).is_none());
+        let overlap_s0 = pack_concat_ka(
+            0x1_0000_0000,
+            0x2_0000_0000,
+            0x1_0000_0000 + 64,
+            [3, 8192, 1, 1],
+            [4, 12, 98_304, 98_304],
+            [512, 8192, 1, 1],
+            [32_768, 4, 16_777_216, 16_777_216],
+            [515, 8192, 1, 1],
+            [4, 2060, 16_875_520, 16_875_520],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &overlap_s0).is_none());
+
+        // grid_z > u16::MAX rejected.
+        let big_z = pack_concat_ka(
+            0x1_0000_0000,
+            0x2_0000_0000,
+            0x3_0000_0000,
+            [1, 1, 256, 257],
+            [4, 4, 4, 1024],
+            [1, 1, 256, 257],
+            [8, 4, 8, 2048],
+            [2, 1, 256, 257],
+            [4, 8, 8, 2048],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &big_z).is_none());
+
+        // Pointer + span overflow rejected.
+        let ptr_ovf = pack_concat_ka(
+            0x1_0000,
+            u64::MAX - 16,
+            0x3_0000,
+            [1, 8, 1, 1],
+            [4, 4, 32, 32],
+            [8, 8, 1, 1],
+            [32, 4, 256, 256],
+            [9, 8, 1, 1],
+            [4, 36, 288, 288],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &ptr_ovf).is_none());
+
+        // Unaligned dst pointer rejected.
+        let unaligned = pack_concat_ka(
+            0x1_0000,
+            0x2_0000,
+            0x3_0002,
+            [1, 8, 1, 1],
+            [4, 4, 32, 32],
+            [8, 8, 1, 1],
+            [32, 4, 256, 256],
+            [9, 8, 1, 1],
+            [4, 36, 288, 288],
+        );
+        assert!(decode_ggml_concat_non_cont_u32_t0_launch(&meta, &unaligned).is_none());
+
+        // 3. Exact CPU simulation across tail, 3D, 4D, large-prefix, and zero-prefix shapes.
+        let cases: &[(usize, usize, usize, usize, usize)] = &[
+            (5, 45, 37, 2, 1),  // non-multiple-of-32 tails, 3D
+            (3, 33, 17, 2, 3),  // 4D slices + single-col tail tile
+            (35, 32, 33, 1, 1), // prefix > 32 (loop wrap) + single-row tail
+            (0, 45, 37, 2, 1),  // empty prefix
+            (3, 64, 64, 1, 1),  // exact multiple-of-32 tiles
+        ];
+        for &(ne00, ne10, ne1, ne2, ne3) in cases {
+            let ne0 = ne00 + ne10;
+            let nb01 = ne00 * 4;
+            let nb02 = ne1 * nb01;
+            let nb03 = ne2 * nb02;
+            let nb10 = ne1 * 4 + 8; // non-tight column stride (> ne1*4) to exercise stride math
+            let nb12 = ne10 * nb10;
+            let nb13 = ne2 * nb12;
+            let nb1 = ne0 * 4;
+            let nb2 = ne1 * nb1;
+            let nb3 = ne2 * nb2;
+
+            let ka = pack_concat_ka(
+                0x1_0000_0000,
+                0x2_0000_0000,
+                0x3_0000_0000,
+                [ne00 as i64, ne1 as i64, ne2 as i64, ne3 as i64],
+                [4, nb01 as u64, nb02 as u64, nb03 as u64],
+                [ne10 as i64, ne1 as i64, ne2 as i64, ne3 as i64],
+                [nb10 as u64, 4, nb12 as u64, nb13 as u64],
+                [ne0 as i64, ne1 as i64, ne2 as i64, ne3 as i64],
+                [4, nb1 as u64, nb2 as u64, nb3 as u64],
+            );
+            let dec = decode_ggml_concat_non_cont_u32_t0_launch(&meta, &ka)
+                .expect("case must decode");
+            assert_eq!(dec.grid_dim[0], (ne10 as u32).div_ceil(32));
+            assert_eq!(dec.grid_dim[1], (ne1 as u32).div_ceil(32));
+            assert_eq!(dec.grid_dim[2], (ne2 * ne3) as u32);
+            let expected_s1_bytes = if ne10 == 0 {
+                0
+            } else {
+                ((ne3 - 1) * nb13 + (ne2 - 1) * nb12 + (ne1 - 1) * 4 + (ne10 - 1) * nb10 + 4) as u64
+            };
+            assert_eq!(dec.src1_bytes, expected_s1_bytes);
+
+            let src0_len = (ne00 * ne1 * ne2 * ne3).max(1);
+            let src0: Vec<u32> = (0..src0_len)
+                .map(|i| 0xA000_0000u32 ^ (i as u32).wrapping_mul(2654435761))
+                .collect();
+            let src1_len = (nb13 * ne3) / 4;
+            let src1: Vec<u32> = (0..src1_len)
+                .map(|i| 0x5000_0000u32 ^ (i as u32).wrapping_mul(2246822519))
+                .collect();
+            let dst_len = (nb3 * ne3) / 4;
+            let mut dst = vec![0xCAFE_BABEu32; dst_len];
+            let mut ref_dst = vec![0xCAFE_BABEu32; dst_len];
+
+            for i3 in 0..ne3 {
+                for i2 in 0..ne2 {
+                    for i1 in 0..ne1 {
+                        for i0 in 0..ne00 {
+                            let s = (i3 * nb03 + i2 * nb02 + i1 * nb01) / 4 + i0;
+                            let d = (i3 * nb3 + i2 * nb2 + i1 * nb1) / 4 + i0;
+                            ref_dst[d] = src0[s];
+                        }
+                        for i0 in 0..ne10 {
+                            let s = (i3 * nb13 + i2 * nb12 + i0 * nb10) / 4 + i1;
+                            let d = (i3 * nb3 + i2 * nb2 + i1 * nb1) / 4 + ne00 + i0;
+                            ref_dst[d] = src1[s];
+                        }
+                    }
+                }
+            }
+
+            for wg_z in 0..dec.grid_dim[2] as usize {
+                for wg_y in 0..dec.grid_dim[1] as usize {
+                    for wg_x in 0..dec.grid_dim[0] as usize {
+                        simulate_concat_t0_cta(
+                            &src0, &src1, &mut dst, nb01, nb02, nb03, nb10, nb12, nb13, nb1, nb2,
+                            nb3, ne00, ne10, ne1, ne2, wg_x, wg_y, wg_z,
+                        );
+                    }
+                }
+            }
+            assert_eq!(dst, ref_dst, "mismatch for case ({ne00},{ne10},{ne1},{ne2},{ne3})");
+        }
+
+        // 4. LLVM IR structural check across CDNA3/CDNA4/RDNA3/RDNA4.
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let metas = crate::q4_gemv::q4_gemv_module_kernel_metadata_list(target);
+            let t0_meta = metas
+                .iter()
+                .find(|m| m.name == GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME)
+                .expect("missing t0 metadata");
+            assert_eq!(t0_meta.group_segment_fixed_size, 4224);
+            assert_eq!(t0_meta.kernarg_segment_size, 120);
+            assert_eq!(t0_meta.max_flat_workgroup_size, 256);
+
+            let lds_decl = format!(
+                "@{GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME}.lds = internal unnamed_addr addrspace(3) global [1056 x i32] poison, align 4"
+            );
+            assert!(ir.contains(&lds_decl), "missing LDS global for {target}");
+            let header = format!(
+                "define amdgpu_kernel void @{GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME}("
+            );
+            let start = ir.find(&header).expect("missing t0 kernel definition");
+            let body = &ir[start..];
+            let end = body.find("\n}\n").expect("missing t0 closing brace");
+            let fn_ir = &body[..end];
+            assert!(!fn_ir.contains("noalias"), "unexpected noalias in {target}");
+            assert_eq!(
+                fn_ir.matches("@llvm.amdgcn.s.barrier()").count(),
+                1,
+                "expected exactly one barrier in t0 kernel for {target}"
+            );
+            assert!(fn_ir.contains("mul i32 %lc_0, 33"));
+            assert!(fn_ir.contains("mul i32 %tx, 33"));
+
+            // Verify unique SSA definitions, defined block labels, and block terminators.
+            let mut defined_ssa = std::collections::HashSet::new();
+            let mut labels = std::collections::HashSet::new();
+            let mut branch_targets = Vec::new();
+            let mut cur_label: Option<&str> = None;
+            let mut cur_has_term = false;
+            for line in fn_ir.lines().skip(1) {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(lbl) = t.strip_suffix(':') {
+                    if let Some(prev) = cur_label {
+                        assert!(cur_has_term, "block {prev} missing terminator on {target}");
+                    }
+                    assert!(labels.insert(lbl), "duplicate label {lbl} on {target}");
+                    cur_label = Some(lbl);
+                    cur_has_term = false;
+                    continue;
+                }
+                if let Some((lhs, _)) = t.split_once(" = ") {
+                    if lhs.starts_with('%') {
+                        assert!(
+                            defined_ssa.insert(lhs),
+                            "duplicate SSA def {lhs} on {target}"
+                        );
+                    }
+                }
+                if t.starts_with("br ") || t.starts_with("ret ") {
+                    cur_has_term = true;
+                    for tok in t.split([' ', ',', ']', '[']) {
+                        if let Some(lbl) = tok.strip_prefix('%') {
+                            if t.contains(&format!("label %{lbl}")) {
+                                branch_targets.push(lbl);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(prev) = cur_label {
+                assert!(cur_has_term, "final block {prev} missing terminator on {target}");
+            }
+            for tgt in branch_targets {
+                assert!(labels.contains(tgt), "undefined branch target %{tgt} on {target}");
             }
         }
     }

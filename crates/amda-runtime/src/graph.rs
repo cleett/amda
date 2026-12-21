@@ -11,7 +11,7 @@ use crate::module::{
 use crate::stream::Stream;
 use amda_compiler::{
     analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
-    decode_ggml_cvt_v4_launch, decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
+    decode_ggml_concat_non_cont_u32_t0_launch, decode_ggml_cvt_v4_launch, decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
     decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
     decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params,
@@ -5318,6 +5318,7 @@ enum NativeSimpleOpKind {
     GdnD128(ParsedGgmlGdnSymbol),
     GdnMmaD128(ParsedGgmlGdnMmaSymbol),
     ConcatNonContU32,
+    ConcatNonContU32T0,
     DequantQ4KF16,
     DequantQ5KF16,
     DequantIq4XsF16,
@@ -7209,8 +7210,30 @@ fn try_decode_simple_native_override(
         ));
     }
     if *is_concat_non_cont_u32 {
-        let dec = decode_ggml_concat_non_cont_u32_launch(metadata, kernarg_bytes)?;
-        let entry = &table.concat_non_cont_u32;
+        if let Some(dec) = decode_ggml_concat_non_cont_u32_launch(metadata, kernarg_bytes) {
+            let entry = &table.concat_non_cont_u32;
+            let access = StepAccessProfile::exact(
+                vec![
+                    ByteInterval::from_base_len(dec.src0_ptr, dec.src0_bytes),
+                    ByteInterval::from_base_len(dec.src1_ptr, dec.src1_bytes),
+                ],
+                vec![ByteInterval::from_base_len(dec.dst_ptr, dec.dst_bytes)],
+            );
+            return Some((
+                entry.handle,
+                entry.metadata.clone(),
+                dec.grid_dim,
+                dec.block_dim,
+                dec.kernarg.to_vec(),
+                NativeSimpleOpKind::ConcatNonContU32,
+                access,
+            ));
+        }
+        if std::env::var("AMDA_DISABLE_CONCAT_TRANSPOSE").as_deref() == Ok("1") {
+            return None;
+        }
+        let entry = table.concat_non_cont_u32_t0.as_ref()?;
+        let dec = decode_ggml_concat_non_cont_u32_t0_launch(metadata, kernarg_bytes)?;
         let access = StepAccessProfile::exact(
             vec![
                 ByteInterval::from_base_len(dec.src0_ptr, dec.src0_bytes),
@@ -7224,7 +7247,7 @@ fn try_decode_simple_native_override(
             dec.grid_dim,
             dec.block_dim,
             dec.kernarg.to_vec(),
-            NativeSimpleOpKind::ConcatNonContU32,
+            NativeSimpleOpKind::ConcatNonContU32T0,
             access,
         ));
     }
@@ -10819,6 +10842,42 @@ impl ExecutableGraph {
                                             return Ok(Some(false));
                                         }
                                         let Some(dec) = decode_ggml_concat_non_cont_u32_launch(
+                                            metadata,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            StepAccessProfile::exact(
+                                                vec![
+                                                    ByteInterval::from_base_len(
+                                                        dec.src0_ptr,
+                                                        dec.src0_bytes,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.src1_ptr,
+                                                        dec.src1_bytes,
+                                                    ),
+                                                ],
+                                                vec![ByteInterval::from_base_len(
+                                                    dec.dst_ptr,
+                                                    dec.dst_bytes,
+                                                )],
+                                            ),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::ConcatNonContU32T0 => {
+                                        if !*is_concat_non_cont_u32
+                                            || std::env::var("AMDA_DISABLE_CONCAT_TRANSPOSE")
+                                                .as_deref()
+                                                == Ok("1")
+                                        {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_concat_non_cont_u32_t0_launch(
                                             metadata,
                                             kernarg_bytes,
                                         ) else {

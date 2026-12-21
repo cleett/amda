@@ -15,7 +15,8 @@ use amda_compiler::{
     ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
     ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
     PtxModule, RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
-    GGML_CONCAT_NON_CONT_U32_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
+    GGML_CONCAT_NON_CONT_U32_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME,
+    GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
     GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
     GGML_DEQUANT_Q4_K_F16_KERNEL_NAME, GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
     GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256,
@@ -52,6 +53,8 @@ pub struct MmvqNativeTable {
     pub gdn_f32_d128: MmvqNativeEntry,
     pub gdn_mma_d128: MmvqNativeEntry,
     pub concat_non_cont_u32: MmvqNativeEntry,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_concat_non_cont_u32_t0`.
+    pub concat_non_cont_u32_t0: Option<MmvqNativeEntry>,
     pub unary_gated_q8_1: MmvqNativeEntry,
     pub dequant_q4_k_f16: MmvqNativeEntry,
     pub dequant_q5_k_f16: MmvqNativeEntry,
@@ -118,6 +121,10 @@ impl MmvqNativeTable {
         let gdn_f32_d128 = load_extra(GGML_GDN_F32_D128_KERNEL_NAME)?;
         let gdn_mma_d128 = load_extra(GGML_GDN_MMA_D128_KERNEL_NAME)?;
         let concat_non_cont_u32 = load_extra(GGML_CONCAT_NON_CONT_U32_KERNEL_NAME)?;
+        let concat_non_cont_u32_t0 = backend
+            .get_kernel(code_object, GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME)
+            .ok()
+            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
         let unary_gated_q8_1 = load_extra(GGML_UNARY_GATED_Q8_1_KERNEL_NAME)?;
         let dequant_q4_k_f16 = load_extra(GGML_DEQUANT_Q4_K_F16_KERNEL_NAME)?;
         let dequant_q5_k_f16 = load_extra(GGML_DEQUANT_Q5_K_F16_KERNEL_NAME)?;
@@ -137,6 +144,7 @@ impl MmvqNativeTable {
             gdn_f32_d128,
             gdn_mma_d128,
             concat_non_cont_u32,
+            concat_non_cont_u32_t0,
             unary_gated_q8_1,
             dequant_q4_k_f16,
             dequant_q5_k_f16,
