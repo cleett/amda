@@ -15,7 +15,7 @@ use amda_compiler::{
     decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch, decode_ggml_dsv4_hc_pre_launch,
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch,
     decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch, decode_ggml_mmq_fixup_ptrs,
-    decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_quantize_mmq_launch,
     decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
     find_fusible_buffer_params, fuse_elementwise_kernels, is_ggml_fattn_stream_k_symbol,
     match_gemm_epilogue_consumer, pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs,
@@ -23,9 +23,9 @@ use amda_compiler::{
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
-    DecodedGgmlDsv4HcPostLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
+    DecodedGgmlDsv4HcPostLaunch, DecodedGgmlQuantizeMmqLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
     DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
-    MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol,
+    MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol, ParsedGgmlQuantizeMmqSymbol,
     ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
     ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
 };
@@ -147,6 +147,7 @@ pub enum GraphNode {
         is_cvt_f16_to_f32_v4: bool,
         dsv4_hc_pre_symbol: Option<ParsedGgmlDsv4HcPreSymbol>,
         dsv4_hc_post_symbol: Option<ParsedGgmlDsv4HcPostSymbol>,
+        quantize_mmq_symbol: Option<ParsedGgmlQuantizeMmqSymbol>,
         metadata: KernelMetadata,
         ir_kernel: Option<Arc<IrKernel>>,
         grid_dim: [u32; 3],
@@ -406,6 +407,7 @@ impl ExecutionGraph {
                 is_cvt_f16_to_f32_v4: false,
                 dsv4_hc_pre_symbol: None,
                 dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
                 metadata,
                 ir_kernel: Some(ir_k),
                 ..
@@ -494,6 +496,7 @@ impl ExecutionGraph {
                 is_cvt_f16_to_f32_v4: func.is_cvt_f16_to_f32_v4,
                 dsv4_hc_pre_symbol: func.dsv4_hc_pre_symbol,
                 dsv4_hc_post_symbol: func.dsv4_hc_post_symbol,
+                quantize_mmq_symbol: func.quantize_mmq_symbol,
                 metadata: func.metadata.clone(),
                 ir_kernel: func.ir_kernel.clone(),
                 grid_dim,
@@ -5334,6 +5337,28 @@ enum NativeSimpleOpKind {
     CvtF16ToF32V4,
     Dsv4HcPre(ParsedGgmlDsv4HcPreSymbol),
     Dsv4HcPost(ParsedGgmlDsv4HcPostSymbol),
+    QuantizeMmqD4(ParsedGgmlQuantizeMmqSymbol),
+}
+
+fn quantize_mmq_access_profile(dec: &DecodedGgmlQuantizeMmqLaunch) -> StepAccessProfile {
+    if dec.ids_ptr != 0 {
+        return StepAccessProfile::unknown();
+    }
+    let span_elems = (u64::from(dec.ne3).saturating_sub(1).saturating_mul(dec.s03 as u64))
+        .saturating_add(u64::from(dec.ne2).saturating_sub(1).saturating_mul(dec.s02 as u64))
+        .saturating_add(u64::from(dec.ne1).saturating_sub(1).saturating_mul(dec.s01 as u64))
+        .saturating_add(dec.ne00 as u64);
+    let x_bytes = span_elems.saturating_mul(4);
+    let vy_bytes = (dec.ne0 as u64)
+        .div_ceil(128)
+        .saturating_mul(144)
+        .saturating_mul(u64::from(dec.ne1))
+        .saturating_mul(u64::from(dec.ne2))
+        .saturating_mul(u64::from(dec.ne3));
+    StepAccessProfile::exact(
+        vec![ByteInterval::from_base_len(dec.x_ptr, x_bytes)],
+        vec![ByteInterval::from_base_len(dec.vy_ptr, vy_bytes)],
+    )
 }
 
 fn dsv4_hc_pre_access_profile(dec: &DecodedGgmlDsv4HcPreLaunch) -> StepAccessProfile {
@@ -7182,8 +7207,10 @@ fn try_decode_simple_native_override(
         is_cvt_f16_to_f32_v4,
         dsv4_hc_pre_symbol,
         dsv4_hc_post_symbol,
+        quantize_mmq_symbol,
         metadata,
         grid_dim,
+        block_dim,
         kernarg_bytes,
         ..
     } = node
@@ -7397,6 +7424,30 @@ fn try_decode_simple_native_override(
             access,
         ));
     }
+    if let Some(parsed) = *quantize_mmq_symbol {
+        if std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1") {
+            return None;
+        }
+        let entry = table.quantize_mmq_q8_1_d4.as_ref()?;
+        let dec = decode_ggml_quantize_mmq_launch(
+            parsed,
+            metadata,
+            *grid_dim,
+            *block_dim,
+            kernarg_bytes,
+        )?;
+        let access = quantize_mmq_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::QuantizeMmqD4(parsed),
+            access,
+        ));
+    }
+
     if let Some(parsed) = *dsv4_hc_pre_symbol {
         if std::env::var("AMDA_DISABLE_DSV4_HC").as_deref() == Ok("1") {
             return None;
@@ -10806,8 +10857,10 @@ impl ExecutableGraph {
                                     is_cvt_f16_to_f32_v4,
                                     dsv4_hc_pre_symbol,
                                     dsv4_hc_post_symbol,
+                                    quantize_mmq_symbol,
                                     metadata,
                                     grid_dim,
+                                    block_dim,
                                     kernarg_bytes,
                                     ..
                                 } = node
@@ -11113,6 +11166,26 @@ impl ExecutableGraph {
                                             dec.block_dim,
                                             dec.kernarg.to_vec(),
                                             cvt_v4_access_profile(&dec),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::QuantizeMmqD4(exp) => {
+                                        if *quantize_mmq_symbol != Some(exp) {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_quantize_mmq_launch(
+                                            exp,
+                                            metadata,
+                                            *grid_dim,
+                                            *block_dim,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            quantize_mmq_access_profile(&dec),
                                         )
                                     }
                                     NativeSimpleOpKind::Dsv4HcPre(exp) => {
