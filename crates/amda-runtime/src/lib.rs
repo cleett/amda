@@ -6106,20 +6106,24 @@ mod tests {
         )
         .unwrap();
         ctx.synchronize().unwrap();
-        let table = ctx.mmvq_native_table().expect("v23 native table loads");
+        let table = ctx.mmvq_native_table().expect("v24 native table loads");
         let qmmq_entry = table
             .quantize_mmq_q8_1_d4
             .as_ref()
-            .expect("v23 AOT must include quantize_mmq_q8_1_d4");
-        assert!(table.quantize_mmq_q8_1_d4_fanout.is_none());
+            .expect("v24 AOT must include quantize_mmq_q8_1_d4");
+        let fanout_entry = table
+            .quantize_mmq_q8_1_d4_fanout
+            .as_ref()
+            .expect("v24 AOT must include quantize_mmq_q8_1_d4_fanout");
+        assert!(table.mm_ids_helper_8.is_some());
         assert!(table.dsv4_hc_pre_w64.is_some());
         assert!(table.dsv4_hc_post_w64.is_some());
         assert!(table.concat_non_cont_u32_t0.is_some());
-        // `launched_handles` records only native AOT handles (0xB000_0000..0xC000_0000), so
-        // `ELb0E` (both ids==NULL and ids!=NULL) intercepted via `v23 d4`, while `ELb1E` fell back.
+        // `launched_handles` records only native AOT handles (0xB000_0000..0xC000_0000):
+        // both `ELb0E` launches hit `d4` and `ELb1E` hits `d4_fanout`.
         assert_eq!(
             backend.launched_handles.lock().unwrap().as_slice(),
-            &[qmmq_entry.handle.0, qmmq_entry.handle.0]
+            &[qmmq_entry.handle.0, qmmq_entry.handle.0, fanout_entry.handle.0]
         );
 
         ctx.free(x).unwrap();

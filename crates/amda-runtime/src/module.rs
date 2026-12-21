@@ -143,14 +143,9 @@ impl MmvqNativeTable {
         let dsv4_hc_pre_w64 = Some(load_extra(GGML_DSV4_HC_PRE_W64_KERNEL_NAME)?);
         let dsv4_hc_post_w64 = Some(load_extra(GGML_DSV4_HC_POST_W64_KERNEL_NAME)?);
         let quantize_mmq_q8_1_d4 = Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME)?);
-        let quantize_mmq_q8_1_d4_fanout = backend
-            .get_kernel(code_object, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
-        let mm_ids_helper_8 = backend
-            .get_kernel(code_object, GGML_MM_IDS_HELPER_8_KERNEL_NAME)
-            .ok()
-            .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata });
+        let quantize_mmq_q8_1_d4_fanout =
+            Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME)?);
+        let mm_ids_helper_8 = Some(load_extra(GGML_MM_IDS_HELPER_8_KERNEL_NAME)?);
         Ok(Self {
             code_object,
             single,
