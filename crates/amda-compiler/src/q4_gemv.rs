@@ -3946,6 +3946,10 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          declare void @llvm.amdgcn.s.barrier() #2\n\
          declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #3\n\
          declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #3\n\
+         declare i32 @llvm.amdgcn.ballot.i32(i1) #3\n\
+         declare i64 @llvm.amdgcn.ballot.i64(i1) #3\n\
+         declare i32 @llvm.ctpop.i32(i32) #1\n\
+         declare i64 @llvm.ctpop.i64(i64) #1\n\
          declare i32 @llvm.amdgcn.perm(i32, i32, i32) #1\n\
          declare i32 @llvm.fshl.i32(i32, i32, i32) #1\n\
          declare float @llvm.fma.f32(float, float, float) #1\n\
@@ -4199,6 +4203,12 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     let _ = writeln!(
         out,
         "attributes #9 = {{ \"amdgpu-flat-work-group-size\"=\"128,128\"{qkv3_w256_hint} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        wave_feat
+    );
+    let _ = writeln!(
+        out,
+        "attributes #10 = {{ \"amdgpu-flat-work-group-size\"=\"32,32\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
         target.as_str(),
         wave_feat
     );
