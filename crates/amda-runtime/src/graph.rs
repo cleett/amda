@@ -4749,10 +4749,7 @@ impl ExecutionGraph {
                                 ) {
                                     let n_words = (count / 4) as u64;
                                     let word = u32::from_le_bytes([value; 4]);
-                                    let blocks = n_words
-                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                        as u32;
+                                    let blocks = crate::launch::memset_d32_blocks(dst, n_words);
                                     let d_b = dst.to_le_bytes();
                                     let v_b = word.to_le_bytes();
                                     let n_b = n_words.to_le_bytes();
@@ -4815,10 +4812,7 @@ impl ExecutionGraph {
                                     crate::launch::MEMSET_D32_KERNEL_NAME,
                                 ) {
                                     let n_words = count as u64;
-                                    let blocks = n_words
-                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                        as u32;
+                                    let blocks = crate::launch::memset_d32_blocks(dst, n_words);
                                     let d_b = dst.to_le_bytes();
                                     let v_b = value.to_le_bytes();
                                     let n_b = n_words.to_le_bytes();
@@ -4885,10 +4879,7 @@ impl ExecutionGraph {
                                     crate::launch::MEMSET_D32_KERNEL_NAME,
                                 ) {
                                     let n_words = count as u64;
-                                    let blocks = n_words
-                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                        as u32;
+                                    let blocks = crate::launch::memset_d32_blocks(dst, n_words);
                                     let d_b = dst.to_le_bytes();
                                     let v_b = 0u32.to_le_bytes();
                                     let n_b = n_words.to_le_bytes();
@@ -10645,10 +10636,7 @@ impl ExecutableGraph {
                                     return Ok(Some(false));
                                 }
                                 let n_words = dec.dst_clear_words as u64;
-                                let blocks = n_words
-                                    .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                    .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                    as u32;
+                                let blocks = crate::launch::memset_d32_blocks(dec.dst_ptr, n_words);
                                 let d_b = dec.dst_ptr.to_le_bytes();
                                 let v_b = 0u32.to_le_bytes();
                                 let n_b = n_words.to_le_bytes();
@@ -11728,10 +11716,7 @@ impl ExecutableGraph {
                                     }
                                     (*dst, *value, *count as u64, (*count as u64).saturating_mul(4))
                                 };
-                                let blocks = n_words
-                                    .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                    .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                    as u32;
+                                let blocks = crate::launch::memset_d32_blocks(dst, n_words);
                                 let d_b = dst.to_le_bytes();
                                 let v_b = word.to_le_bytes();
                                 let n_b = n_words.to_le_bytes();
