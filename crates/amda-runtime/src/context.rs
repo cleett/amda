@@ -2303,7 +2303,11 @@ impl Context {
             } else if let Some(parsed) =
                 (!disable_quantize_mmq).then_some(func.quantize_mmq_symbol).flatten()
             {
-                let entry = table.quantize_mmq_q8_1_d4.as_ref()?;
+                let entry = if parsed.scatter {
+                    table.quantize_mmq_q8_1_d4_fanout.as_ref()?
+                } else {
+                    table.quantize_mmq_q8_1_d4.as_ref()?
+                };
                 let dec = decode_ggml_quantize_mmq_launch(
                     parsed,
                     active_meta,
