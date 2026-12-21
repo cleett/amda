@@ -353,7 +353,8 @@ impl LoadedModule {
         let eager_forced = std::env::var("AMDA_EAGER_MODULE_COMPILE").as_deref() == Ok("1")
             || amda_compiler::is_tile_gemm_module_request(data)
             || amda_compiler::is_flash_attn_module_request(data)
-            || amda_compiler::is_q4_gemv_module_request(data);
+            || amda_compiler::is_q4_gemv_module_request(data)
+            || amda_compiler::is_f32_mfma_module_request(data);
         let prefer_native_hsaco = backend
             .devices()
             .get(device)
