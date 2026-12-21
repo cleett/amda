@@ -219,8 +219,8 @@ fn emit_mfma_bk16_slab(
                 );
             }
         }
-        for mi in 0..2usize {
-            for ni in 0..2usize {
+        for (mi, cur_row) in cur.iter_mut().enumerate() {
+            for (ni, cur_slot) in cur_row.iter_mut().enumerate() {
                 let dst = if ks == 3 {
                     format!("%{acc_out_prefix}{mi}{ni}")
                 } else {
@@ -229,9 +229,9 @@ fn emit_mfma_bk16_slab(
                 let _ = writeln!(
                     out,
                     "  {dst} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x4f32(float %{tag}_af_{ks}_{mi}, float %{tag}_bf_{ks}_{ni}, <4 x float> {}, i32 0, i32 0, i32 0)",
-                    cur[mi][ni]
+                    cur_slot
                 );
-                cur[mi][ni] = dst;
+                *cur_slot = dst;
             }
         }
     }
@@ -1142,7 +1142,7 @@ mod tests {
                                         if gc < n && gkb < k_end { get_b(gkb, gc) } else { 0.0 };
                                 }
                             }
-                            for tid in 0..256usize {
+                            for (tid, acc_t) in acc.iter_mut().enumerate() {
                                 let wave = tid >> 6;
                                 let lane = tid & 63;
                                 let wm = (wave & 1) * 32;
@@ -1176,13 +1176,11 @@ mod tests {
                                                         lds_b[swz(wn + ni * 16 + c, ks * 4 + p)];
                                                 }
                                             }
-                                            for i in 0..4usize {
+                                            for (i, d) in acc_t[mi * 2 + ni].iter_mut().enumerate() {
                                                 let r = lg * 4 + i;
-                                                let mut d = acc[tid][mi * 2 + ni][i];
                                                 for p in 0..4usize {
-                                                    d += a_tile[r][p] * b_tile[p][ll];
+                                                    *d += a_tile[r][p] * b_tile[p][ll];
                                                 }
-                                                acc[tid][mi * 2 + ni][i] = d;
                                             }
                                         }
                                     }
@@ -1190,7 +1188,7 @@ mod tests {
                             }
                             k0 += 16;
                         }
-                        for tid in 0..256usize {
+                        for (tid, acc_t) in acc.iter().enumerate() {
                             let wave = tid >> 6;
                             let lane = tid & 63;
                             let wm = (wave & 1) * 32;
@@ -1204,12 +1202,11 @@ mod tests {
                                     if c >= n {
                                         continue;
                                     }
-                                    for i in 0..4usize {
+                                    for (i, &val) in acc_t[mi * 2 + ni].iter().enumerate() {
                                         let r = r0 + i;
                                         if r >= m {
                                             continue;
                                         }
-                                        let val = acc[tid][mi * 2 + ni][i];
                                         if split_k == 1 {
                                             c_out[c * ldc + r] = val * alpha;
                                         } else {
