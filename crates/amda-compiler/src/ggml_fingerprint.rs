@@ -1051,8 +1051,8 @@ mod tests {
     #[test]
     fn fattn_ext_f16_b13146_matches_and_rejects_unsupported_variants() {
         let mut sizes = [4u32; 39];
-        for i in 0..9 {
-            sizes[i] = 8;
+        for item in sizes.iter_mut().take(9) {
+            *item = 8;
         }
         sizes[16] = 12;
         sizes[28] = 8;

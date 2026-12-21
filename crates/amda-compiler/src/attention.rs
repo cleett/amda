@@ -7029,6 +7029,6 @@ mod tests {
             ..meta
         };
         assert!(is_ggml_fattn_stream_k_symbol(&ext_meta.name, &ext_meta));
-        assert!(!is_ggml_fattn_stream_k_symbol(&tile_name, &ext_meta));
+        assert!(!is_ggml_fattn_stream_k_symbol(tile_name, &ext_meta));
     }
 }
