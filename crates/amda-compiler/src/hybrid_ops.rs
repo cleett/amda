@@ -10264,7 +10264,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v29");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v30");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 22);
 
         for target in [
