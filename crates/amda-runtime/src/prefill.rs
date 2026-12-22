@@ -17,7 +17,7 @@ pub(crate) struct Native {
 
 #[derive(Debug, Default)]
 pub(crate) struct Tables {
-    slots: [OnceLock<Option<Native>>; 2],
+    slots: [OnceLock<Option<Native>>; 3],
 }
 
 impl Tables {
@@ -131,6 +131,57 @@ fn rotary(a: &Args<'_>, key: bool, grid: [u32; 3], block: [u32; 3]) -> bool {
     }
 }
 
+const ATTENTION: &str = "_Z18flash_attn_ext_f16ILi128ELi128ELi32ELi2ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+const FA_IMAGE: &[u8] = include_bytes!("../kernels/attention.hsaco");
+
+fn attention(a: &Args<'_>, grid: [u32; 3], block: [u32; 3]) -> Option<Spec> {
+    let (rows, heads, keys, groups) = (a.word(108), a.word(112), a.word(136), a.word(140));
+    // Require whole output tiles. A split stream-K launch would require
+    // emulating or suppressing its matching fixup. Leave that pair intact.
+    if block != [32, 4, 1]
+        || grid[1..] != [1, 1]
+        || !(32..=65504).contains(&rows)
+        || !rows.is_multiple_of(32)
+        || !(1..=256).contains(&heads)
+        || !(1..=heads).contains(&groups)
+        || !heads.is_multiple_of(groups)
+        || !(heads / groups).is_multiple_of(2)
+        || grid[0] == 0
+        || !((rows / 32) * (heads / 2)).is_multiple_of(grid[0])
+        || !(16..=65536).contains(&keys)
+        || !keys.is_multiple_of(16)
+        || ![0, 8, 16, 24, 56].iter().all(|&i| a.wide(i) != 0)
+        || [32, 40, 48, 64, 216, 224, 232, 240, 248]
+            .iter()
+            .any(|&i| a.wide(i) != 0)
+        || !f32::from_bits(a.word(72)).is_finite()
+        || a.word(76) != 0
+        || a.word(92) != 0
+        || a.word(96) != 128
+        || a.word(132) != 128
+        || a.word(116) != 1
+        || a.word(144) != 1
+        || a.word(184) < rows
+        || a.word(188) != 1
+        || a.word(192) != 1
+        || a.word(196) < keys
+        || a.word(196) > i32::MAX as u32
+        || [120, 124, 148, 152, 168, 172]
+            .iter()
+            .any(|&i| !(64..=i32::MAX as u32).contains(&a.word(i)))
+    {
+        return None;
+    }
+    Some(Spec {
+        slot: 2,
+        image: FA_IMAGE,
+        symbol: "amda_ggml_wmma128",
+        size: 256,
+        grid: [rows / 16, heads, 1],
+        block: [32, 1, 1],
+    })
+}
+
 pub(crate) fn select(
     isa: IsaTarget,
     meta: &KernelMetadata,
@@ -171,6 +222,19 @@ pub(crate) fn select(
                 grid,
                 block: [32, 1, 1],
             })
+        }
+        ATTENTION
+            if raw.len() == 256
+                && layout(
+                    meta,
+                    &[
+                        8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 12, 4, 4, 4, 4, 4, 4, 4, 4,
+                        4, 4, 4, 8, 4, 4, 8, 4, 4, 4, 4, 8, 8, 40,
+                    ],
+                )
+                && std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() != Ok("1") =>
+        {
+            attention(&a, grid, block)
         }
         _ => None,
     }
@@ -238,5 +302,67 @@ mod tests {
         assert!(!rotary(&Args(&b), true, [16, 1, 1], [64, 1, 1]));
         b[204..208].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(!ok(&b, true));
+    }
+
+    #[test]
+    fn embedded_attention_matches_launch_geometry() {
+        let obj = amda_elf::parse_hsaco(FA_IMAGE).unwrap();
+        assert_eq!(obj.isa, IsaTarget::Gfx1201);
+        assert_eq!(obj.kernels.len(), 1);
+        let k = &obj.kernels[0];
+        assert_eq!(k.name, "amda_ggml_wmma128");
+        assert_eq!(k.kernarg_segment_size, 256);
+        assert_eq!(k.private_segment_fixed_size, 0);
+        assert_eq!(k.group_segment_fixed_size, 0);
+        assert_eq!(k.wavefront_size, 32);
+        assert_eq!(k.max_flat_workgroup_size, 32);
+    }
+
+    #[test]
+    fn dense_gqa_requires_whole_tiles_and_a_plain_mask() {
+        let mut raw = [0u8; 256];
+        for (i, x) in [
+            (0, 1u32),
+            (8, 1),
+            (16, 1),
+            (24, 1),
+            (56, 1),
+            (96, 128),
+            (108, 512),
+            (112, 16),
+            (116, 1),
+            (120, 1024),
+            (124, 64),
+            (132, 128),
+            (136, 2048),
+            (140, 8),
+            (144, 1),
+            (148, 512),
+            (152, 64),
+            (168, 512),
+            (172, 64),
+            (184, 512),
+            (188, 1),
+            (192, 1),
+            (196, 2048),
+        ] {
+            raw[i..i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        let select = |b: &[u8], x| attention(&Args(b), [x, 1, 1], [32, 4, 1]);
+        // 512 / 32 * 16 / 2 = 128 output tiles, while the stream-K
+        // scheduler may assign fewer blocks without splitting a tile.
+        assert_eq!(select(&raw, 128).unwrap().grid, [32, 16, 1]);
+        assert!(select(&raw, 0).is_none());
+        assert!(select(&raw, 63).is_none());
+        assert!(attention(&Args(&raw), [128, 2, 1], [32, 4, 1]).is_none());
+        assert!(attention(&Args(&raw), [128, 1, 1], [64, 2, 1]).is_none());
+        assert!(select(&raw, 256).is_none());
+        for off in [
+            24, 32, 40, 48, 64, 76, 92, 96, 108, 116, 136, 140, 188, 192, 216,
+        ] {
+            let mut bad = raw;
+            bad[off] ^= 1;
+            assert!(select(&bad, 128).is_none(), "{off}");
+        }
     }
 }
