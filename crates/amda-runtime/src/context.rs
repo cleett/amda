@@ -269,6 +269,7 @@ impl Runtime {
             force_mmq_fastpath: AtomicBool::new(false),
             elided_mmq_fixups: Mutex::new(HashSet::new()),
             elided_fattn_fixups: Mutex::new(HashSet::new()),
+            prefill: Default::default(),
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
             userptr_mappings: Mutex::new(HashMap::new()),
@@ -405,6 +406,7 @@ pub struct Context {
     elided_fattn_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
     /// Lazily loaded native CDNA `ggml` FlashAttention prefill table (`Some(None)` if unavailable).
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
+    prefill: crate::prefill::Tables,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
     pending_fattn_combines: Mutex<HashMap<(QueueId, u64, u64), DecodedGgmlFattnLaunch>>,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
@@ -2422,6 +2424,16 @@ impl Context {
             }
         });
 
+        let prefill = if self.device_info.backend_name == "kfd" {
+            crate::prefill::select(self.device_info.isa, active_meta, raw_kernarg_bytes, grid_dim, block_dim)
+                .and_then(|spec| {
+                    let entry = self.prefill.get(&*self.backend, self.device_index, &spec)?;
+                    self.needs_sys_acquire.store(true, Ordering::Release);
+                    Some((entry, spec))
+                })
+        } else {
+            None
+        };
         let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes): (
             KernelHandle,
             &KernelMetadata,
@@ -2430,7 +2442,9 @@ impl Context {
             u32,
             bool,
             &[u8],
-        ) = if let Some((entry, ref dec)) = mmq_override {
+        ) = if let Some((entry, spec)) = prefill {
+            (entry.handle, &entry.metadata, spec.grid, spec.block, 0, false, raw_kernarg_bytes)
+        } else if let Some((entry, ref dec)) = mmq_override {
             (
                 entry.handle,
                 &entry.metadata,
@@ -3206,6 +3220,7 @@ impl Drop for Context {
                 }
             }
         }
+        self.prefill.unload(&*self.backend);
         if let Ok(mut ft) = self.fattn_table.lock() {
             if let Some(Some(table)) = ft.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {
