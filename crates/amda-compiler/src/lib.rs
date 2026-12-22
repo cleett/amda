@@ -179,7 +179,8 @@ pub use mmq::{
     is_ggml_mmq_fixup_symbol, mmq_matrix_supported, mmq_module_kernel_metadata_list,
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
-    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V9_KERNEL_COUNT,
+    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V10_KERNEL_COUNT,
+    MMQ_V9_KERNEL_COUNT,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -1149,7 +1150,10 @@ impl Compiler {
                 img.isa == target
                     && matches!(
                         img.kernels.len(),
-                        MMQ_KERNEL_COUNT | MMQ_V9_KERNEL_COUNT | MMQ_LEGACY_KERNEL_COUNT
+                        MMQ_KERNEL_COUNT
+                            | MMQ_V10_KERNEL_COUNT
+                            | MMQ_V9_KERNEL_COUNT
+                            | MMQ_LEGACY_KERNEL_COUNT
                     )
             }) {
                 self.cache.record_hit();
@@ -1170,7 +1174,10 @@ impl Compiler {
                 img.isa == target
                     && matches!(
                         img.kernels.len(),
-                        MMQ_KERNEL_COUNT | MMQ_V9_KERNEL_COUNT | MMQ_LEGACY_KERNEL_COUNT
+                        MMQ_KERNEL_COUNT
+                            | MMQ_V10_KERNEL_COUNT
+                            | MMQ_V9_KERNEL_COUNT
+                            | MMQ_LEGACY_KERNEL_COUNT
                     )
             }) {
                 return Ok(CompiledArtifact {

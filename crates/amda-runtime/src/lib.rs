@@ -4101,8 +4101,8 @@ mod tests {
         assert_eq!(exec.fused_pairs(), 1, "paired mul_mat_q_stream_k_fixup must be elided");
         assert_eq!(
             exec.step_count(),
-            2,
-            "512x128 shallow K (n_chunks=32 < 64) skips Split-K memset: T64x32 + GluT64x64"
+            3,
+            "512x128 (n_chunks=32 >= 16) emits Split-K memset + T64x32 + GluT64x64"
         );
 
         ctx.launch_graph(&exec, None).unwrap();
@@ -4111,7 +4111,7 @@ mod tests {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
             assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            assert_eq!(disp[0].1, [8 * 256, 4, 1]);
+            assert_eq!(disp[0].1, [8 * 256, 4, 4]);
             assert_eq!(disp[1].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 0);
             disp.clear();
@@ -4142,8 +4142,8 @@ mod tests {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
             assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles => AQL grid_size = [8*256, 2, 1]
-            assert_eq!(disp[0].1, [8 * 256, 2, 1]);
+            // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles, split_k = 4 => AQL grid_size = [8*256, 2, 4]
+            assert_eq!(disp[0].1, [8 * 256, 2, 4]);
             disp.clear();
         }
 
@@ -4500,7 +4500,8 @@ mod tests {
         let g = build_prefill_graph(b_attn);
         let exec = ctx.instantiate_graph(&g).unwrap();
         assert_eq!(exec.fused_pairs(), 5, "dup_qmmq + fattn_combine + mmq_glu must elide 5 launches");
-        assert_eq!(exec.step_count(), 6);
+        // 6 kernel steps + 2 Split-K NativeMmqClear steps (Q & K have n_chunks=28 >= 16, base_ctas=112 < 228).
+        assert_eq!(exec.step_count(), 8);
 
         ctx.launch_graph(&exec, None).unwrap();
         ctx.synchronize().unwrap();
@@ -4525,7 +4526,8 @@ mod tests {
         g_live.add_kernel_node(&f_rd, [1, 1, 1], [64, 1, 1], 0, tail_ka, &[10]).unwrap();
         let exec_live = ctx.instantiate_graph(&g_live).unwrap();
         assert_eq!(exec_live.fused_pairs(), 3, "dup_qmmq(x2) + fattn_combine still elided when Gate stays live");
-        assert_eq!(exec_live.step_count(), 9);
+        // 9 kernel steps + 4 Split-K NativeMmqClear steps (Q, K, Gate, Up).
+        assert_eq!(exec_live.step_count(), 13);
 
         drop(exec_live);
         drop(exec);
@@ -4918,6 +4920,9 @@ mod tests {
         .unwrap();
 
         let mut g = ExecutionGraph::new();
+        // Match real KFD hardware where `NativeMmqClear` lowers to an AQL `memset_d32` packet
+        // so `wavefront_schedule_aql_batch` keeps `Q || K` and `bcast(Q) || bcast(K)` grouped.
+        g.set_force_gpu_memops(true);
         let q0 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[]).unwrap();
         let mq = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_q, b_q), &[q0]).unwrap();
         let bq = g.add_kernel_node(&f_bcast, [14, 128, 1], [256, 1, 1], 0, make_bcast_ka(b_q, b_q, 3584, 128), &[mq]).unwrap();

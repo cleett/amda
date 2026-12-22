@@ -638,6 +638,7 @@ mod tests {
                 matches!(
                     parsed_mmq.kernels.len(),
                     crate::MMQ_KERNEL_COUNT
+                        | crate::MMQ_V10_KERNEL_COUNT
                         | crate::MMQ_V9_KERNEL_COUNT
                         | crate::MMQ_LEGACY_KERNEL_COUNT
                 ),
