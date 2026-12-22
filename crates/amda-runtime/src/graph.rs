@@ -21,9 +21,10 @@ use amda_compiler::{
     fuse_elementwise_kernels, is_ggml_fattn_stream_k_symbol, match_gemm_epilogue_consumer,
     pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    pack_ggml_quantize_q8_1_f32_kernargs, pack_ggml_rms_norm_f32_w64_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
-    pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_unary_gated_mmq_d4_kernargs,
-    pack_ggml_unary_gated_q8_1_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
+    pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
+    pack_ggml_unary_silu_q8_1_kernargs,
     patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
     DecodedGgmlDsv4HcPostLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
@@ -2704,6 +2705,130 @@ impl ExecutionGraph {
         ))
     }
 
+    fn unary_silu_skip_reason(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: Option<&MmvqNativeTable>,
+        flags: &GraphFusionFlags,
+    ) -> &'static str {
+        if !flags.quantize_mmvq_fusion {
+            return "quantize_mmvq_fusion_disabled";
+        }
+        if mmvq_table.and_then(|t| t.unary_silu_q8_1.as_ref()).is_none() {
+            return "native_entry_missing";
+        }
+        let us_idx = topo[pos];
+        if pos + 1 >= topo.len() {
+            return "next_missing";
+        }
+        let q_idx = topo[pos + 1];
+        if q_idx != us_idx + 1 {
+            return "next_not_adj_index";
+        }
+        if !self.is_linear_span(us_idx, q_idx) {
+            return "not_linear_span";
+        }
+        let Some(us) = decode_ggml_unary_silu_node(&self.nodes[us_idx]) else {
+            return "us_decode_failed";
+        };
+        let Some(q0) = decode_ggml_quantize_q8_1_multi_node(&self.nodes[q_idx]) else {
+            return "q_decode_failed";
+        };
+        if q0.x_ptr != us.dst_ptr {
+            return "q_x_ne_us_dst";
+        }
+        if us.k != u64::from(q0.ne00).saturating_mul(u64::from(q0.ne1)) {
+            return "k_mismatch";
+        }
+        if !q0.ne0.is_multiple_of(32) || q0.ne0 < u64::from(q0.ne00) || q0.ne0 > u64::from(u32::MAX)
+        {
+            return "ne0_invalid";
+        }
+        let vy_iv = q0.vy_interval();
+        if vy_iv.overlaps(us.x_interval()) || vy_iv.overlaps(us.dst_interval()) {
+            return "vy_overlap";
+        }
+        "unknown"
+    }
+
+    fn maybe_trace_unary_silu_skip(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: Option<&MmvqNativeTable>,
+        flags: &GraphFusionFlags,
+    ) {
+        let us_idx = topo[pos];
+        let GraphNode::KernelLaunch {
+            metadata,
+            grid_dim,
+            block_dim,
+            ..
+        } = &self.nodes[us_idx]
+        else {
+            return;
+        };
+        if !metadata.name.starts_with("_Z15unary_op_kernelI")
+            || !metadata.name.contains("op_silu")
+        {
+            return;
+        }
+        if std::env::var("AMDA_TRACE_FUSION").as_deref() != Ok("1") {
+            return;
+        }
+        let reason = self.unary_silu_skip_reason(topo, pos, mmvq_table, flags);
+        let us_dec = decode_ggml_unary_silu_node(&self.nodes[us_idx]);
+        let (us_x, us_dst, us_k) = us_dec.map_or((0, 0, 0), |u| (u.x_ptr, u.dst_ptr, u.k));
+        let arg_sizes: Vec<u32> = metadata.args.iter().map(|a| a.size).collect();
+        let loaded = mmvq_table
+            .and_then(|t| t.unary_silu_q8_1.as_ref())
+            .is_some();
+        let (next_idx_s, next_name, next_grid, next_block, q_info) =
+            if let Some(&ni) = topo.get(pos + 1) {
+                match &self.nodes[ni] {
+                    GraphNode::KernelLaunch {
+                        metadata: nm,
+                        grid_dim: ng,
+                        block_dim: nb,
+                        ..
+                    } => {
+                        let qi = decode_ggml_quantize_q8_1_multi_node(&self.nodes[ni]).map_or_else(
+                            || "none".to_owned(),
+                            |q| {
+                                format!(
+                                    "x={:#x},vy={:#x},ne00={},ne1={},s01={},ne0={}",
+                                    q.x_ptr, q.vy_ptr, q.ne00, q.ne1, q.s01, q.ne0
+                                )
+                            },
+                        );
+                        (ni.to_string(), nm.name.as_str(), *ng, *nb, qi)
+                    }
+                    _ => (
+                        ni.to_string(),
+                        "<non-kernel>",
+                        [0, 0, 0],
+                        [0, 0, 0],
+                        "none".to_owned(),
+                    ),
+                }
+            } else {
+                (
+                    "<eof>".to_owned(),
+                    "<none>",
+                    [0, 0, 0],
+                    [0, 0, 0],
+                    "none".to_owned(),
+                )
+            };
+        eprintln!(
+            "[AMDA_TRACE_FUSION] unary_silu skip: idx={us_idx} pos={pos} reason={reason} \
+             loaded={loaded} us_grid={grid_dim:?} us_block={block_dim:?} us_args={arg_sizes:?} \
+             us_x={us_x:#x} us_dst={us_dst:#x} us_k={us_k} next_idx={next_idx_s} \
+             next_name={next_name} next_grid={next_grid:?} next_block={next_block:?} q=({q_info})"
+        );
+    }
+
     /// Fuses 1-input `unary_op_kernel<op_silu, float>` + multi-row `quantize_q8_1` into a single
     /// optional `amda_ggml_unary_silu_q8_1` dispatch, eliding the dead `F32` temp store when possible.
     fn try_fuse_unary_silu_quantize_q8_1_staged(
@@ -4355,6 +4480,14 @@ impl ExecutionGraph {
                         }
                     }
                 }
+                if enable_fusion {
+                    self.maybe_trace_unary_silu_skip(
+                        &topo,
+                        pos,
+                        mmvq_table.as_deref(),
+                        &fusion_flags,
+                    );
+                }
 
                 match &self.nodes[idx] {
                     GraphNode::KernelLaunch {
@@ -4603,6 +4736,13 @@ impl ExecutionGraph {
                                         native_meta: meta,
                                     }),
                                 });
+                                if op == NativeSimpleOpKind::QuantizeQ8_1F32 {
+                                    if let Some(q_unfused) =
+                                        decode_ggml_quantize_q8_1_node(&self.nodes[idx])
+                                    {
+                                        live_quant = Some((idx, pos + 1, q_unfused));
+                                    }
+                                }
                                 pos += 1;
                                 continue;
                             }
@@ -5527,6 +5667,7 @@ enum NativeSimpleOpKind {
     QuantizeMmqD4(ParsedGgmlQuantizeMmqSymbol),
     MmIdsHelper8(ParsedGgmlMmIdsHelperSymbol, u32),
     RmsNormF32W64 { wave64: bool },
+    QuantizeQ8_1F32,
 }
 
 fn quantize_mmq_access_profile(dec: &DecodedGgmlQuantizeMmqLaunch) -> StepAccessProfile {
@@ -7345,6 +7486,99 @@ fn decode_ggml_quantize_q8_1_multi_node(node: &GraphNode) -> Option<DecodedQuant
     })
 }
 
+fn decode_ggml_quantize_q8_1_for_native(node: &GraphNode) -> Option<DecodedQuantizeQ8_1> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        metadata,
+        ir_kernel,
+        grid_dim,
+        block_dim,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if grid_dim[2] != 1 || *block_dim != [256, 1, 1] {
+        return None;
+    }
+    let map = amda_compiler::fingerprint_ggml_quantize_q8_1(
+        &metadata.name,
+        metadata,
+        ir_kernel.as_deref(),
+    )?;
+    let a = &metadata.args;
+    let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
+    let vy_ptr = read_ka_u64(kernarg_bytes, a[map.vy_idx].offset as usize)?;
+    let ne00_i64 = read_ka_u64(kernarg_bytes, a[map.ne00_idx].offset as usize)? as i64;
+    let s01 = read_ka_u64(kernarg_bytes, a[map.ne00_idx + 1].offset as usize)? as i64;
+    let ne0_i64 = read_ka_u64(kernarg_bytes, a[map.ne0_idx].offset as usize)? as i64;
+    let ne1 = read_ka_u32(kernarg_bytes, a[map.ne1_idx].offset as usize)?;
+    let ne2_z = read_ka_u32(kernarg_bytes, a[map.ne2_u3_idx].offset as usize + 8)?;
+    if x_ptr == 0
+        || vy_ptr == 0
+        || (x_ptr & 3) != 0
+        || (vy_ptr & 3) != 0
+        || ne00_i64 <= 0
+        || ne00_i64 > i64::from(u32::MAX)
+        || ne0_i64 < ne00_i64
+        || ne0_i64 > i64::from(u32::MAX)
+        || ne1 == 0
+        || grid_dim[1] != ne1
+        || ne2_z != 1
+        || (ne1 > 1 && s01 < ne00_i64)
+    {
+        return None;
+    }
+    let ne00 = ne00_i64 as u32;
+    let ne0 = ne0_i64 as u64;
+    if !ne00.is_multiple_of(32)
+        || !ne0.is_multiple_of(32)
+        || u64::from(grid_dim[0]).saturating_mul(256) < u64::from(ne00)
+    {
+        return None;
+    }
+    let dec = DecodedQuantizeQ8_1 {
+        orig_handle: *kernel_handle,
+        x_ptr,
+        vy_ptr,
+        ne00,
+        ne1,
+        s01,
+        ne0,
+    };
+    if dec.x_interval().overlaps(dec.vy_interval()) {
+        return None;
+    }
+    Some(dec)
+}
+
+fn pack_native_quantize_q8_1_f32(
+    q0: &DecodedQuantizeQ8_1,
+) -> ([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile) {
+    let n_blks_row = (q0.ne0 / 32) as u32;
+    let s01_elems = if q0.ne1 <= 1 {
+        0
+    } else {
+        q0.s01.max(0) as u64
+    };
+    let ka = pack_ggml_quantize_q8_1_f32_kernargs(
+        q0.x_ptr,
+        q0.vy_ptr,
+        s01_elems,
+        q0.ne00,
+        q0.ne1,
+        n_blks_row,
+    );
+    let access = StepAccessProfile::exact(vec![q0.x_interval()], vec![q0.vy_interval()]);
+    (
+        [n_blks_row.div_ceil(8), q0.ne1, 1],
+        [amda_compiler::GGML_QUANTIZE_Q8_1_F32_THREADS, 1, 1],
+        ka.to_vec(),
+        access,
+    )
+}
+
 fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_1> {
     let q0 = decode_ggml_quantize_q8_1_multi_node(node)?;
     if q0.ne1 != 1 {
@@ -8020,6 +8254,24 @@ fn try_decode_simple_native_override(
                     nb,
                     nka,
                     NativeSimpleOpKind::RmsNormF32W64 { wave64 },
+                    access,
+                ));
+            }
+        }
+    }
+    if metadata.name.contains("quantize_q8_1")
+        && std::env::var("AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1").as_deref() != Ok("1")
+    {
+        if let Some(entry) = table.quantize_q8_1_f32.as_ref() {
+            if let Some(q0) = decode_ggml_quantize_q8_1_for_native(node) {
+                let (ng, nb, nka, access) = pack_native_quantize_q8_1_f32(&q0);
+                return Some((
+                    entry.handle,
+                    entry.metadata.clone(),
+                    ng,
+                    nb,
+                    nka,
+                    NativeSimpleOpKind::QuantizeQ8_1F32,
                     access,
                 ));
             }
@@ -12049,6 +12301,13 @@ impl ExecutableGraph {
                                         };
                                         (ng, nb, nka, access)
                                     }
+                                    NativeSimpleOpKind::QuantizeQ8_1F32 => {
+                                        let Some(q0) = decode_ggml_quantize_q8_1_for_native(node)
+                                        else {
+                                            return Ok(Some(false));
+                                        };
+                                        pack_native_quantize_q8_1_f32(&q0)
+                                    }
                                     NativeSimpleOpKind::Dsv4HcPre(exp) => {
                                         if *dsv4_hc_pre_symbol != Some(exp) {
                                             return Ok(Some(false));
@@ -13187,10 +13446,256 @@ mod tg128_q8_1_fusion_tests {
             .expect("decode i32 unary_silu");
         assert_eq!(us32.k, 512);
 
+        // Live mangled Qwen4/v28 symbol with 4-byte `int k` decodes cleanly.
+        let mut meta_live = meta_i32.clone();
+        meta_live.name =
+            "_Z15unary_op_kernelIXadL_ZN38_INTERNAL_6862213c_8_unary_cu_eb6d53667op_siluEfEEfEvPKT0_PS1_i"
+                .to_owned();
+        ka32[16..20].copy_from_slice(&8192u32.to_le_bytes());
+        let us_live = decode_ggml_unary_silu_params(KernelHandle(5), &meta_live, &ka32)
+            .expect("decode live op_silu symbol");
+        assert_eq!(us_live.k, 8192);
+        let q_live = DecodedQuantizeQ8_1 {
+            orig_handle: KernelHandle(6),
+            x_ptr: 0x11_0000,
+            vy_ptr: 0x20_0000,
+            ne00: 8192,
+            ne1: 1,
+            s01: 8192,
+            ne0: 8192,
+        };
+        assert!(validate_unary_silu_quantize_pair(&us_live, &q_live));
+
         // half / bfloat variants must be rejected.
         let mut meta_half = meta_i64.clone();
         meta_half.name = "_Z15unary_op_kernelIL_ZL7op_silu6__halfES0_EvPKT_PS0_l".to_owned();
         assert!(decode_ggml_unary_silu_params(KernelHandle(4), &meta_half, &ka64).is_none());
+    }
+
+    #[test]
+    fn native_quantize_q8_1_f32_decoder_pack_and_guards() {
+        let meta = KernelMetadata {
+            symbol: "q.kd".to_owned(),
+            name: "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3".to_owned(),
+            kernarg_segment_size: 72,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![
+                arg("x", 0, 8),
+                arg("vy", 8, 8),
+                arg("ne00", 16, 8),
+                arg("s01", 24, 8),
+                arg("s02", 32, 8),
+                arg("s03", 40, 8),
+                arg("ne0", 48, 8),
+                arg("ne1", 56, 4),
+                arg("ne2", 60, 12),
+            ],
+        };
+        let make_node = |x: u64, vy: u64, ne00: u64, s01: u64, ne0: u64, ne1: u32, ne2: u32| {
+            let mut ka = vec![0u8; 72];
+            ka[0..8].copy_from_slice(&x.to_le_bytes());
+            ka[8..16].copy_from_slice(&vy.to_le_bytes());
+            ka[16..24].copy_from_slice(&ne00.to_le_bytes());
+            ka[24..32].copy_from_slice(&s01.to_le_bytes());
+            ka[48..56].copy_from_slice(&ne0.to_le_bytes());
+            ka[56..60].copy_from_slice(&ne1.to_le_bytes());
+            ka[68..72].copy_from_slice(&ne2.to_le_bytes());
+            let gx = (ne0 as u32).div_ceil(256);
+            GraphNode::KernelLaunch {
+                kernel_handle: KernelHandle(7),
+                metadata: meta.clone(),
+                ir_kernel: None,
+                warp_packed: None,
+                mmvq_symbol: None,
+                mmq_symbol: None,
+                is_mmq_fixup: false,
+                fattn_tile_symbol: None,
+                is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
+                gdn_symbol: None,
+                gdn_mma_symbol: None,
+                is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
+                dsv4_hc_pre_symbol: None,
+                dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
+                mm_ids_helper_symbol: None,
+                grid_dim: [gx, ne1, 1],
+                block_dim: [256, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka,
+                raw_args: None,
+            }
+        };
+
+        // All 5 live tg128 shapes decode & pack with 64 threads/WG and exact access profiles.
+        for (ne00, ne1, exp_gx) in [(512, 1, 2), (2048, 1, 8), (4096, 1, 16), (8192, 1, 32), (512, 8, 2)] {
+            let n = make_node(0x10_0000, 0x20_0000, ne00, ne00, ne00, ne1, 1);
+            let q = decode_ggml_quantize_q8_1_for_native(&n).expect("decode live shape");
+            let (ng, nb, ka, access) = pack_native_quantize_q8_1_f32(&q);
+            assert_eq!(ng, [exp_gx, ne1, 1]);
+            assert_eq!(nb, [64, 1, 1]);
+            assert_eq!(ka.len(), amda_compiler::GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES as usize);
+            assert!(!access.unknown);
+            assert_eq!(access.reads.len(), 1);
+            assert_eq!(access.writes.len(), 1);
+            assert_eq!(u32::from_le_bytes(ka[24..28].try_into().unwrap()), ne00 as u32);
+            assert_eq!(u32::from_le_bytes(ka[28..32].try_into().unwrap()), ne1);
+            assert_eq!(u32::from_le_bytes(ka[32..36].try_into().unwrap()), (ne00 / 32) as u32);
+        }
+
+        // Non-contiguous s01 > ne00 with ne1 > 1 is supported.
+        let n_strided = make_node(0x10_0000, 0x20_0000, 512, 640, 512, 8, 1);
+        let q_s = decode_ggml_quantize_q8_1_for_native(&n_strided).expect("decode strided");
+        let (_, _, ka_s, _) = pack_native_quantize_q8_1_f32(&q_s);
+        assert_eq!(u64::from_le_bytes(ka_s[16..24].try_into().unwrap()), 640);
+
+        // Guards reject overlap, unaligned pointers, ne2 != 1, and non-multiple-of-32 ne00/ne0.
+        assert!(decode_ggml_quantize_q8_1_for_native(&make_node(0x10_0000, 0x10_0100, 512, 512, 512, 1, 1)).is_none());
+        assert!(decode_ggml_quantize_q8_1_for_native(&make_node(0x10_0002, 0x20_0000, 512, 512, 512, 1, 1)).is_none());
+        assert!(decode_ggml_quantize_q8_1_for_native(&make_node(0x10_0000, 0x20_0000, 512, 512, 512, 1, 2)).is_none());
+        assert!(decode_ggml_quantize_q8_1_for_native(&make_node(0x10_0000, 0x20_0000, 500, 500, 512, 1, 1)).is_none());
+        assert!(decode_ggml_quantize_q8_1_for_native(&make_node(0x10_0000, 0x20_0000, 512, 512, 520, 1, 1)).is_none());
+    }
+
+    #[test]
+    fn unary_silu_skip_reason_reports_exact_guard() {
+        let us_meta = KernelMetadata {
+            symbol: "s.kd".to_owned(),
+            name: "_Z15unary_op_kernelIXadL_ZN38_INTERNAL_6862213c_8_unary_cu_eb6d53667op_siluEfEEfEvPKT0_PS1_i".to_owned(),
+            kernarg_segment_size: 20,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![arg("x", 0, 8), arg("dst", 8, 8), arg("k", 16, 4)],
+        };
+        let q_meta = KernelMetadata {
+            symbol: "q.kd".to_owned(),
+            name: "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3".to_owned(),
+            kernarg_segment_size: 72,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![
+                arg("x", 0, 8),
+                arg("vy", 8, 8),
+                arg("ne00", 16, 8),
+                arg("s01", 24, 8),
+                arg("s02", 32, 8),
+                arg("s03", 40, 8),
+                arg("ne0", 48, 8),
+                arg("ne1", 56, 4),
+                arg("ne2", 60, 12),
+            ],
+        };
+        let mut us_ka = vec![0u8; 20];
+        us_ka[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        us_ka[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        us_ka[16..20].copy_from_slice(&256u32.to_le_bytes());
+        let mut q_ka = vec![0u8; 72];
+        q_ka[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        q_ka[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        q_ka[16..24].copy_from_slice(&8192u64.to_le_bytes());
+        q_ka[24..32].copy_from_slice(&8192u64.to_le_bytes());
+        q_ka[48..56].copy_from_slice(&8192u64.to_le_bytes());
+        q_ka[56..60].copy_from_slice(&1u32.to_le_bytes());
+        q_ka[68..72].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut g = ExecutionGraph::new();
+        g.push_node(
+            GraphNode::KernelLaunch {
+                kernel_handle: KernelHandle(1),
+                metadata: us_meta,
+                ir_kernel: None,
+                warp_packed: None,
+                mmvq_symbol: None,
+                mmq_symbol: None,
+                is_mmq_fixup: false,
+                fattn_tile_symbol: None,
+                is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
+                gdn_symbol: None,
+                gdn_mma_symbol: None,
+                is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
+                dsv4_hc_pre_symbol: None,
+                dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
+                mm_ids_helper_symbol: None,
+                grid_dim: [1, 1, 1],
+                block_dim: [256, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: us_ka,
+                raw_args: None,
+            },
+            &[],
+        )
+        .unwrap();
+        g.push_node(
+            GraphNode::KernelLaunch {
+                kernel_handle: KernelHandle(2),
+                metadata: q_meta,
+                ir_kernel: None,
+                warp_packed: None,
+                mmvq_symbol: None,
+                mmq_symbol: None,
+                is_mmq_fixup: false,
+                fattn_tile_symbol: None,
+                is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
+                gdn_symbol: None,
+                gdn_mma_symbol: None,
+                is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
+                dsv4_hc_pre_symbol: None,
+                dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
+                mm_ids_helper_symbol: None,
+                grid_dim: [32, 1, 1],
+                block_dim: [256, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: q_ka,
+                raw_args: None,
+            },
+            &[0],
+        )
+        .unwrap();
+        let flags = GraphFusionFlags {
+            dup_quant_elision: true,
+            mmq_glu_fusion: true,
+            mmvq_qkv_fusion: true,
+            quantize_mmvq_fusion: true,
+            w256_q8_1_fusion: false,
+            moe_q8_1_fusion: true,
+            max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
+            max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
+            rope_qk_set_rows_fusion: true,
+            tp_collective_fusion: true,
+        };
+        assert_eq!(
+            g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
+            "native_entry_missing"
+        );
     }
 
     #[test]
