@@ -332,8 +332,11 @@ impl GraphFusionFlags {
                 != Ok("1"),
             mmvq_scale_fusion: std::env::var("AMDA_DISABLE_MMVQ_SCALE_FUSION").as_deref()
                 != Ok("1"),
-            mmvq_glu_q8_1_fusion: std::env::var("AMDA_DISABLE_MMVQ_GLU_Q8_1").as_deref()
-                != Ok("1"),
+            // Live MI300X A/B (`v36`): `amda_ggml_mmvq_glu_q8_1_q8_0[bx=16x1x1]` launched only 16 WGs
+            // on 304 CUs (22.9 us/call); splitting back to full-GPU `mmvq` + `quantize_q8_1_f32` won
+            // 8/8 metrics (+5.01 tok/s b13146 UD-Q4_K_M, +4.79 b13603 UD-Q4_K_M, +1.48 b13146 Q8_0).
+            mmvq_glu_q8_1_fusion: std::env::var("AMDA_ENABLE_MMVQ_GLU_Q8_1").as_deref() == Ok("1")
+                && std::env::var("AMDA_DISABLE_MMVQ_GLU_Q8_1").as_deref() != Ok("1"),
         }
     }
 }
