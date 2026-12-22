@@ -35,6 +35,13 @@ Use `--allreduce-only` or `--tp-only` to isolate a sweep. Check the exit status
 and `SUMMARY: failures=0`. Accuracy checks run before timing and sample collective
 outputs on every rank. For TP, the mode column reports the requested fusion
 policy. Pipelined rows synchronize after the entire batch of launches.
+In-place AllReduce checks a nonzero input once, then uses zeros during
+timing to avoid overflow from repeatedly reducing the previous sum.
+
+Both the two-rank and four-rank sweeps completed on PCIe Radeon AI PRO
+R9700 GPUs (gfx1201, KFD). The default eight-rank configuration was
+compile-tested only. This example uses one process with `ncclCommInitAll`.
+Cross-process IPC needs a separate `ncclCommInitRank` test.
 
 ## 2. Cloud testing on MI300X and MI325X (`gfx942`)
 

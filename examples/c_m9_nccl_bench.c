@@ -787,7 +787,7 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
                 CHECK_CUDA(cudaGraphInstantiate(&execs[r], graphs[r], 0));
             }
 
-            // Launch once and validate norm_out across ranks 0 and 7.
+            // Launch once and validate norm_out on every rank.
             for (int r = 0; r < NRANKS; r++) {
                 CHECK_CUDA(cudaSetDevice(r));
                 CHECK_CUDA(cudaGraphLaunch(execs[r], streams[r]));
