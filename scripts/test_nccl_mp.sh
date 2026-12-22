@@ -18,6 +18,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Icrates/amda-cuda/include -Icrates/amda-n
 # Keep the standard boundary but use small staging buffers to exercise multiple chunks.
 export AMDA_NCCL_ONESHOT_MAX_BYTES=2097152 AMDA_NCCL_MP_STAGE_MB=4
 unset AMDA_NCCL_DISABLE_XGMI AMDA_NCCL_INPROC_ONLY AMDA_DISABLE_COMPUTE_DTOD
+# Global synchronization can hide missing release fences on the staged path.
+unset AMDA_ASYNC_SYSTEM_FENCE AMDA_SYNC_LAUNCH
 "$tmp/test" id > "$tmp/uid"
 pids=()
 for rank in 0 1; do
