@@ -4572,7 +4572,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     emit_gdn_wg_barrier(out);
     out.push_str(
         "  br label %chunk_loop\n\n\
-         store_state:\n\",
+         store_state:\n\
          \x20 %so_p0 = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %st_off0\n\
          \x20 %so_p1 = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %st_off1\n\
          \x20 br i1 %st_aligned16, label %st_st_vec, label %st_st_sca\n\n\
