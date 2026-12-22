@@ -24,7 +24,7 @@ use amda_compiler::{
     pack_ggml_quantize_q8_1_f32_kernargs, pack_ggml_rms_norm_f32_w64_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
-    pack_ggml_unary_silu_q8_1_kernargs,
+    pack_ggml_unary_silu_add_f32_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
     patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
     DecodedGgmlDsv4HcPostLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
@@ -228,6 +228,7 @@ struct GraphFusionFlags {
     max_fused_quantize_ncols: u32,
     rope_qk_set_rows_fusion: bool,
     tp_collective_fusion: bool,
+    unary_silu_add_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -263,6 +264,8 @@ impl GraphFusionFlags {
                 .as_deref()
                 != Ok("1"),
             tp_collective_fusion: std::env::var("AMDA_DISABLE_TP_FUSION").as_deref() != Ok("1"),
+            unary_silu_add_fusion: std::env::var("AMDA_DISABLE_UNARY_SILU_ADD").as_deref()
+                != Ok("1"),
         }
     }
 }
@@ -2891,6 +2894,70 @@ impl ExecutionGraph {
         ))
     }
 
+    /// Fuses 1-input `unary_op_kernel<op_silu, float>` + contiguous same-shape `k_bin_bcast<op_add>`
+    /// (2- or 3-input) into a single zero-barrier, zero-LDS `amda_ggml_unary_silu_add_f32` dispatch,
+    /// eliding the dead `F32` `silu` intermediate store when possible.
+    fn try_fuse_unary_silu_add_f32_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<(StagedStep, usize)> {
+        if !flags.unary_silu_add_fusion {
+            return None;
+        }
+        let entry = mmvq_table.unary_silu_add_f32.as_ref()?;
+        let us_idx = topo[pos];
+        if pos + 1 >= topo.len() || topo[pos + 1] != us_idx + 1 {
+            return None;
+        }
+        let bb_idx = topo[pos + 1];
+        if !self.is_linear_span(us_idx, bb_idx) {
+            return None;
+        }
+        let us = decode_ggml_unary_silu_node(&self.nodes[us_idx])?;
+        let bb = decode_ggml_bin_bcast_f32_node(&self.nodes[bb_idx])?;
+        let (other_ptr, src2_ptr) = validate_unary_silu_add_pair(&us, &bb)?;
+        let dst_iv = us.dst_interval();
+        let skip_dst_f32 = bb.dst_ptr == us.dst_ptr
+            || self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let (grid_x, ka) = pack_unary_silu_add_f32_launch(
+            us.x_ptr,
+            other_ptr,
+            src2_ptr,
+            if skip_dst_f32 { 0 } else { us.dst_ptr },
+            bb.dst_ptr,
+            us.k as u32,
+        );
+        let access = unary_silu_add_f32_access_profile(
+            &us,
+            other_ptr,
+            src2_ptr,
+            bb.dst_ptr,
+            !skip_dst_f32,
+        );
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: [grid_x, 1, 1],
+                block_dim: [amda_compiler::GGML_UNARY_SILU_ADD_F32_THREADS, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeUnarySiluAddF32 {
+                    us_idx,
+                    us_orig_handle: us.orig_handle,
+                    bb_idx,
+                    dst_dead_after_pos: pos + 2,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            2,
+        ))
+    }
+
     /// Fuses `unary_gated_op_kernel<op_silu, float>` + `quantize_mmq_q8_1<float, D4, scatter=false>`
     /// (`ids == NULL`) into a single `amda_ggml_unary_gated_mmq_q8_1_d4` dispatch, eliding the dead
     /// `F32` temp store when possible.
@@ -4430,6 +4497,19 @@ impl ExecutionGraph {
                             live_quant = Some((q_src_idx, pos, q0_live));
                             continue;
                         }
+                        if let Some((fused_usa, consumed)) = self
+                            .try_fuse_unary_silu_add_f32_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
+                        {
+                            staged_steps.push(fused_usa);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            continue;
+                        }
                     }
                     if let Some(comp) = compiler {
                         if let Some((fused_tp, consumed)) = self.try_fuse_tp_collective_staged(
@@ -5873,6 +5953,13 @@ enum PacketRecipeKind {
         dst_dead_after_pos: usize,
         native_meta: KernelMetadata,
     },
+    NativeUnarySiluAddF32 {
+        us_idx: usize,
+        us_orig_handle: KernelHandle,
+        bb_idx: usize,
+        dst_dead_after_pos: usize,
+        native_meta: KernelMetadata,
+    },
     NativeUnaryGatedMmqD4 {
         ug_idx: usize,
         ug_orig_handle: KernelHandle,
@@ -6567,6 +6654,11 @@ fn packet_recipe_unchanged(
         | PacketRecipeKind::NativeUnarySiluQ8_1 {
             us_idx: rms_idx,
             quant_idx,
+            ..
+        }
+        | PacketRecipeKind::NativeUnarySiluAddF32 {
+            us_idx: rms_idx,
+            bb_idx: quant_idx,
             ..
         }
         | PacketRecipeKind::NativeUnaryGatedMmqD4 {
@@ -8643,6 +8735,7 @@ struct DecodedBinBcastF32 {
     src1_bytes: u64,
     dst_bytes: u64,
     dst_contiguous: bool,
+    is_add_contiguous_same_shape: bool,
 }
 
 impl DecodedBinBcastF32 {
@@ -8771,6 +8864,23 @@ fn decode_ggml_bin_bcast_f32_params(
     } else {
         0
     };
+    let is_add_contiguous_same_shape = metadata.name.contains("op_add")
+        && extra_len <= 1
+        && dst_contiguous
+        && src0_ptr != 0
+        && src1_ptr != 0
+        && s00 == 1
+        && (ne1 <= 1 || s01 == ne0)
+        && (ne2 <= 1 || u64::from(s02) == ne01_u64)
+        && (ne3 <= 1 || u64::from(s03) == ne012_u64)
+        && ne10 == ne0
+        && ne11 == ne1
+        && ne12 == ne2
+        && ne13 == ne3
+        && s10 == 1
+        && (ne1 <= 1 || s11 == ne0)
+        && (ne2 <= 1 || u64::from(s12) == ne01_u64)
+        && (ne3 <= 1 || u64::from(s13) == ne012_u64);
     Some(DecodedBinBcastF32 {
         src0_ptr,
         src1_ptr,
@@ -8781,6 +8891,7 @@ fn decode_ggml_bin_bcast_f32_params(
         src1_bytes,
         dst_bytes: dst_elems.saturating_mul(4),
         dst_contiguous,
+        is_add_contiguous_same_shape,
     })
 }
 
@@ -8999,6 +9110,128 @@ fn validate_unary_silu_quantize_pair(us: &DecodedUnarySilu, q0: &DecodedQuantize
     }
     let vy_iv = q0.vy_interval();
     !vy_iv.overlaps(us.x_interval()) && !vy_iv.overlaps(us.dst_interval())
+}
+
+fn validate_unary_silu_add_pair(
+    us: &DecodedUnarySilu,
+    bb: &DecodedBinBcastF32,
+) -> Option<(u64, u64)> {
+    if !bb.is_add_contiguous_same_shape
+        || us.k == 0
+        || us.k > u64::from(u32::MAX)
+        || us.k.saturating_mul(4) != bb.dst_bytes
+    {
+        return None;
+    }
+    let extra0 = if bb.extra_src1_len == 1 {
+        bb.extra_src1_ptrs[0]
+    } else {
+        0
+    };
+    let m0 = bb.src0_ptr == us.dst_ptr;
+    let m1 = bb.src1_ptr == us.dst_ptr;
+    let m2 = extra0 != 0 && extra0 == us.dst_ptr;
+    if usize::from(m0) + usize::from(m1) + usize::from(m2) != 1 {
+        return None;
+    }
+    let (other_ptr, src2_ptr) = if m0 {
+        (bb.src1_ptr, extra0)
+    } else if m1 {
+        (bb.src0_ptr, extra0)
+    } else {
+        (bb.src0_ptr, bb.src1_ptr)
+    };
+    if other_ptr == 0 {
+        return None;
+    }
+    let bytes = bb.dst_bytes;
+    let x_iv = ByteInterval::from_base_len(us.x_ptr, bytes);
+    let silu_dst_iv = ByteInterval::from_base_len(us.dst_ptr, bytes);
+    let other_iv = ByteInterval::from_base_len(other_ptr, bytes);
+    let dst_iv = ByteInterval::from_base_len(bb.dst_ptr, bytes);
+    let check_alias = |a: ByteInterval, b: ByteInterval| -> bool {
+        !a.overlaps(b) || (a.start == b.start && a.end == b.end)
+    };
+    // Exact element-wise aliasing is safe (each thread loads before storing).
+    // Reject any shifted partial overlap against either output interval.
+    if !check_alias(silu_dst_iv, x_iv)
+        || !check_alias(silu_dst_iv, other_iv)
+        || !check_alias(silu_dst_iv, dst_iv)
+        || !check_alias(dst_iv, x_iv)
+        || !check_alias(dst_iv, other_iv)
+    {
+        return None;
+    }
+    if src2_ptr != 0 {
+        let s2_iv = ByteInterval::from_base_len(src2_ptr, bytes);
+        if !check_alias(silu_dst_iv, s2_iv) || !check_alias(dst_iv, s2_iv) {
+            return None;
+        }
+    }
+    Some((other_ptr, src2_ptr))
+}
+
+fn pack_unary_silu_add_f32_launch(
+    x_ptr: u64,
+    other_ptr: u64,
+    src2_ptr: u64,
+    dst_f32_ptr: u64,
+    dst_ptr: u64,
+    k: u32,
+) -> (u32, [u8; amda_compiler::GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES as usize]) {
+    let mut flags = 0u32;
+    if src2_ptr != 0 {
+        flags |= 1;
+    }
+    if dst_f32_ptr != 0 {
+        flags |= 2;
+    }
+    let aligned = (x_ptr & 15) == 0
+        && (other_ptr & 15) == 0
+        && (src2_ptr == 0 || (src2_ptr & 15) == 0)
+        && (dst_f32_ptr == 0 || (dst_f32_ptr & 15) == 0)
+        && (dst_ptr & 15) == 0;
+    // Use 4-wide vectorized loads/stores for large prefill tensors (`k >= 65536`);
+    // keep 1-elem/thread for small decode tensors (`k=8192` -> 32 WGs vs 8 WGs).
+    let use_vec4 = k >= 65_536 && k.is_multiple_of(4) && aligned;
+    let grid_x = if use_vec4 {
+        flags |= 4;
+        k.div_ceil(1024)
+    } else {
+        k.div_ceil(256)
+    };
+    let ka = pack_ggml_unary_silu_add_f32_kernargs(
+        x_ptr,
+        other_ptr,
+        src2_ptr,
+        dst_f32_ptr,
+        dst_ptr,
+        k,
+        flags,
+    );
+    (grid_x, ka)
+}
+
+fn unary_silu_add_f32_access_profile(
+    us: &DecodedUnarySilu,
+    other_ptr: u64,
+    src2_ptr: u64,
+    dst_ptr: u64,
+    write_dst_f32: bool,
+) -> StepAccessProfile {
+    let bytes = us.k.saturating_mul(4);
+    let mut reads = Vec::with_capacity(3);
+    reads.push(ByteInterval::from_base_len(us.x_ptr, bytes));
+    reads.push(ByteInterval::from_base_len(other_ptr, bytes));
+    if src2_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(src2_ptr, bytes));
+    }
+    let mut writes = Vec::with_capacity(2);
+    if write_dst_f32 {
+        writes.push(ByteInterval::from_base_len(us.dst_ptr, bytes));
+    }
+    writes.push(ByteInterval::from_base_len(dst_ptr, bytes));
+    StepAccessProfile::exact(reads, writes)
 }
 
 fn unary_silu_q8_1_access_profile(
@@ -11448,6 +11681,71 @@ impl ExecutableGraph {
                                     !skip_dst_f32,
                                 ));
                             }
+                            PacketRecipeKind::NativeUnarySiluAddF32 {
+                                us_idx,
+                                us_orig_handle,
+                                bb_idx,
+                                dst_dead_after_pos,
+                                native_meta,
+                            } => {
+                                let Some(us) =
+                                    nodes.get(*us_idx).and_then(decode_ggml_unary_silu_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(bb) =
+                                    nodes.get(*bb_idx).and_then(decode_ggml_bin_bcast_f32_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if us.orig_handle != *us_orig_handle {
+                                    return Ok(Some(false));
+                                }
+                                let Some((other_ptr, src2_ptr)) =
+                                    validate_unary_silu_add_pair(&us, &bb)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let dst_iv = us.dst_interval();
+                                let skip_dst_f32 = bb.dst_ptr == us.dst_ptr
+                                    || new_graph.is_f32_temp_dead_after(
+                                        &self.expected_topo,
+                                        *dst_dead_after_pos,
+                                        dst_iv,
+                                        &[],
+                                    );
+                                let (grid_x, ka) = pack_unary_silu_add_f32_launch(
+                                    us.x_ptr,
+                                    other_ptr,
+                                    src2_ptr,
+                                    if skip_dst_f32 { 0 } else { us.dst_ptr },
+                                    bb.dst_ptr,
+                                    us.k as u32,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [grid_x, 1, 1],
+                                    [amda_compiler::GGML_UNARY_SILU_ADD_F32_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(unary_silu_add_f32_access_profile(
+                                    &us,
+                                    other_ptr,
+                                    src2_ptr,
+                                    bb.dst_ptr,
+                                    !skip_dst_f32,
+                                ));
+                            }
                             PacketRecipeKind::NativeUnaryGatedMmqD4 {
                                 ug_idx,
                                 ug_orig_handle,
@@ -13530,6 +13828,7 @@ impl ExecutableGraph {
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnarySiluQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeUnarySiluAddF32 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedMmqD4 { native_meta, .. }
                     | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
@@ -13714,6 +14013,68 @@ mod tg128_q8_1_fusion_tests {
         let mut meta_half = meta_i64.clone();
         meta_half.name = "_Z15unary_op_kernelIL_ZL7op_silu6__halfES0_EvPKT_PS0_l".to_owned();
         assert!(decode_ggml_unary_silu_params(KernelHandle(4), &meta_half, &ka64).is_none());
+    }
+
+    #[test]
+    fn unary_silu_add_f32_validator_and_packing_cover_live_shapes() {
+        let us = DecodedUnarySilu {
+            orig_handle: KernelHandle(1),
+            x_ptr: 0x10_0000,
+            dst_ptr: 0x20_0000,
+            k: 8192,
+        };
+        let bb_2in = DecodedBinBcastF32 {
+            src0_ptr: 0x20_0000,
+            src1_ptr: 0x30_0000,
+            extra_src1_ptrs: [0; 4],
+            extra_src1_len: 1,
+            dst_ptr: 0x40_0000,
+            src0_bytes: 8192 * 4,
+            src1_bytes: 8192 * 4,
+            dst_bytes: 8192 * 4,
+            dst_contiguous: true,
+            is_add_contiguous_same_shape: true,
+        };
+        let (other, s2) = validate_unary_silu_add_pair(&us, &bb_2in).expect("2-in add");
+        assert_eq!((other, s2), (0x30_0000, 0));
+        let (gx_dec, ka_dec) = pack_unary_silu_add_f32_launch(us.x_ptr, other, s2, 0, bb_2in.dst_ptr, 8192);
+        // Decode k=8192 stays scalar (32 WGs) for latency hiding.
+        assert_eq!(gx_dec, 32);
+        assert_eq!(u32::from_le_bytes(ka_dec[44..48].try_into().unwrap()), 0);
+
+        // 3-input live variant with extra_src1_ptrs[0] != 0 and prefill k=4_194_304.
+        let us_pp = DecodedUnarySilu {
+            orig_handle: KernelHandle(2),
+            x_ptr: 0x100_0000,
+            dst_ptr: 0x200_0000,
+            k: 4_194_304,
+        };
+        let bb_3in = DecodedBinBcastF32 {
+            src0_ptr: 0x300_0000,
+            src1_ptr: 0x400_0000,
+            extra_src1_ptrs: [0x200_0000, 0, 0, 0],
+            extra_src1_len: 1,
+            dst_ptr: 0x200_0000,
+            src0_bytes: 4_194_304 * 4,
+            src1_bytes: 4_194_304 * 4,
+            dst_bytes: 4_194_304 * 4,
+            dst_contiguous: true,
+            is_add_contiguous_same_shape: true,
+        };
+        let (other3, s2_3) = validate_unary_silu_add_pair(&us_pp, &bb_3in).expect("3-in add");
+        assert_eq!((other3, s2_3), (0x300_0000, 0x400_0000));
+        let (gx_pp, ka_pp) = pack_unary_silu_add_f32_launch(us_pp.x_ptr, other3, s2_3, 0, bb_3in.dst_ptr, 4_194_304);
+        // Prefill k=4M uses vec4_fast (flag bit 2 | has_src2 bit 0 = 5).
+        assert_eq!(gx_pp, 4096);
+        assert_eq!(u32::from_le_bytes(ka_pp[44..48].try_into().unwrap()), 5);
+
+        // Reject shifted partial overlap and duplicate silu+silu match.
+        let mut bb_ov = bb_2in;
+        bb_ov.dst_ptr = 0x20_0004;
+        assert!(validate_unary_silu_add_pair(&us, &bb_ov).is_none());
+        let mut bb_dup = bb_2in;
+        bb_dup.src1_ptr = 0x20_0000;
+        assert!(validate_unary_silu_add_pair(&us, &bb_dup).is_none());
     }
 
     #[test]
@@ -13935,6 +14296,7 @@ mod tg128_q8_1_fusion_tests {
             max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
             rope_qk_set_rows_fusion: true,
             tp_collective_fusion: true,
+            unary_silu_add_fusion: true,
         };
         assert_eq!(
             g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
@@ -13958,6 +14320,7 @@ mod tg128_q8_1_fusion_tests {
             max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
             rope_qk_set_rows_fusion: true,
             tp_collective_fusion: true,
+            unary_silu_add_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,

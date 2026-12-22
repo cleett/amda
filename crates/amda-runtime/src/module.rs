@@ -30,7 +30,8 @@ use amda_compiler::{
     GGML_RMS_NORM_F32_W64_KERNEL_NAME,
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
     GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
-    GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_SILU_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_SILU_ADD_F32_KERNEL_NAME,
+    GGML_UNARY_SILU_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -82,6 +83,8 @@ pub struct MmvqNativeTable {
     pub rms_norm_f32_w64: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_unary_silu_q8_1`.
     pub unary_silu_q8_1: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_unary_silu_add_f32`.
+    pub unary_silu_add_f32: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_quantize_q8_1_f32`.
     pub quantize_q8_1_f32: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_mmvq_w256_f32_q8_0`.
@@ -168,6 +171,7 @@ impl MmvqNativeTable {
         let unary_gated_mmq_d4 = load_optional(GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME);
         let rms_norm_f32_w64 = load_optional(GGML_RMS_NORM_F32_W64_KERNEL_NAME);
         let unary_silu_q8_1 = load_optional(GGML_UNARY_SILU_Q8_1_KERNEL_NAME);
+        let unary_silu_add_f32 = load_optional(GGML_UNARY_SILU_ADD_F32_KERNEL_NAME);
         let quantize_q8_1_f32 = load_optional(GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME);
         let mmvq_w256_f32_q8_0 = load_optional(GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME);
         Ok(Self {
@@ -198,6 +202,7 @@ impl MmvqNativeTable {
             unary_gated_mmq_d4,
             rms_norm_f32_w64,
             unary_silu_q8_1,
+            unary_silu_add_f32,
             quantize_q8_1_f32,
             mmvq_w256_f32_q8_0,
         })

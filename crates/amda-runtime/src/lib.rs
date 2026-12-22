@@ -4080,8 +4080,8 @@ mod tests {
         {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 3);
-            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_q4_0");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_sb_q4_0");
+            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_sb_q4_0");
             assert_eq!(disp[2].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             disp.clear();
         }
@@ -4110,7 +4110,7 @@ mod tests {
         {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
-            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_sb_q4_0");
             assert_eq!(disp[0].1, [8 * 256, 4, 4]);
             assert_eq!(disp[1].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 0);
@@ -4141,7 +4141,7 @@ mod tests {
         {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
-            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_sb_q4_0");
             // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles, split_k = 4 => AQL grid_size = [8*256, 2, 4]
             assert_eq!(disp[0].1, [8 * 256, 2, 4]);
             disp.clear();
@@ -4508,8 +4508,8 @@ mod tests {
         {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 4, "2 mock qmmq + 4 native dispatches");
-            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x64_q4_0");
-            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_q4_0");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x64_sb_q4_0");
+            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_sb_q4_0");
             assert_eq!(disp[2].0, amda_compiler::GGML_FATTN_MFMA_F16);
             assert_eq!(disp[3].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 2);
@@ -4950,7 +4950,7 @@ mod tests {
             let mmq_pos: Vec<(usize, bool)> = sub
                 .iter()
                 .enumerate()
-                .filter(|(_, (n, _))| n == "amda_ggml_mmq_t64x64_q4_0")
+                .filter(|(_, (n, _))| n == "amda_ggml_mmq_t64x64_sb_q4_0")
                 .map(|(idx, (_, b))| (idx, *b))
                 .collect();
             assert_eq!(mmq_pos.len(), 2, "two MMQ dispatches (Q and K)");
