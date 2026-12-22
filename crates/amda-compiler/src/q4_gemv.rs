@@ -745,7 +745,13 @@ pub fn decode_ggml_mmvq_launch(
             }
 
             let width = if is_moe {
-                if nrows_dst >= 512
+                if gate_ptr != 0
+                    && parsed.qtype == GgmlMmQuantType::Q8_0
+                    && nrows_dst == 512
+                    && std::env::var("AMDA_MMVQ_MOE_GATE_W64").as_deref() == Ok("1")
+                {
+                    MmvqWaveWidth::W64
+                } else if nrows_dst >= 512
                     && nrows_dst.is_multiple_of(4)
                     && (shared_up_ptr == 0 || shared_stride_col_dst.is_multiple_of(4))
                 {
@@ -1473,6 +1479,7 @@ fn emit_quant_block_dot_multi(
     vy_ptr: &str,
     kbx: &str,
     tid: &str,
+    cur_lbl: &mut String,
     rows: &[RowDotSpec<'_>],
 ) -> Vec<(String, Option<String>)> {
     match qtype {
@@ -1754,6 +1761,7 @@ fn emit_quant_block_dot_multi(
             let _ = write!(
                 out,
                 "  %{pfx}_sub = and i32 {tid}, 1\n\
+                 \x20 %{pfx}_is_sub1 = icmp ne i32 %{pfx}_sub, 0\n\
                  \x20 %{pfx}_sub4 = shl i32 %{pfx}_sub, 2\n\
                  \x20 %{pfx}_sub16 = shl i32 %{pfx}_sub, 4\n\
                  \x20 %{pfx}_sub16_64 = zext i32 %{pfx}_sub16 to i64\n\
@@ -1787,6 +1795,7 @@ fn emit_quant_block_dot_multi(
                     "  %{rtag}_gblk = add i64 {}, %{pfx}_kbx64\n\
                      \x20 %{rtag}_odd64 = and i64 %{rtag}_gblk, 1\n\
                      \x20 %{rtag}_is_odd = icmp ne i64 %{rtag}_odd64, 0\n\
+                     \x20 %{rtag}_need_d = or i1 %{rtag}_is_odd, %{pfx}_is_sub1\n\
                      \x20 %{rtag}_gpair = lshr i64 %{rtag}_gblk, 1\n\
                      \x20 %{rtag}_pbyte = mul i64 %{rtag}_gpair, 68\n\
                      \x20 %{rtag}_dadd = mul i64 %{rtag}_odd64, 34\n\
@@ -1795,34 +1804,49 @@ fn emit_quant_block_dot_multi(
                      \x20 %{rtag}_voff0 = add i64 %{rtag}_pbyte, %{rtag}_vbase\n\
                      \x20 %{rtag}_voff = add i64 %{rtag}_voff0, %{pfx}_sub16_64\n\
                      \x20 %{rtag}_heven0 = add i64 %{rtag}_pbyte, 16\n\
-                     \x20 %{rtag}_heven = add i64 %{rtag}_heven0, %{pfx}_sub16_64\n\
-                     \x20 %{rtag}_hoff = select i1 %{rtag}_is_odd, i64 %{rtag}_doff, i64 %{rtag}_heven\n",
+                     \x20 %{rtag}_heven = add i64 %{rtag}_heven0, %{pfx}_sub16_64\n",
                     row.x_row_blk
                 );
-                let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
+                let mut emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
+                    let prev_lbl = cur_lbl.clone();
+                    // Keep the coalesced `<4 x i32>` load outside the branches; guard the `d` half
+                    // load so `even, sub == 0` reuses `e0 & 0xFFFF`, and guard `h16` + `fshl` so
+                    // odd blocks skip the dead redundant load and shifts completely.
                     let _ = write!(
                         out,
-                        "  %{tag}_dptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_doff\n\
-                         \x20 %{tag}_dh = load half, ptr addrspace(1) %{tag}_dptr, align 2\n\
-                         \x20 %{tag}_df = fpext half %{tag}_dh to float\n\
-                         \x20 %{tag}_vptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_voff\n\
+                        "  %{tag}_vptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_voff\n\
                          \x20 %{tag}_wv = load <4 x i32>, ptr addrspace(1) %{tag}_vptr, align 4\n\
-                         \x20 %{tag}_hptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_hoff\n\
-                         \x20 %{tag}_h16 = load i16, ptr addrspace(1) %{tag}_hptr, align 2\n\
-                         \x20 %{tag}_h32 = zext i16 %{tag}_h16 to i32\n\
                          \x20 %{tag}_e0 = extractelement <4 x i32> %{tag}_wv, i32 0\n\
                          \x20 %{tag}_e1 = extractelement <4 x i32> %{tag}_wv, i32 1\n\
                          \x20 %{tag}_e2 = extractelement <4 x i32> %{tag}_wv, i32 2\n\
                          \x20 %{tag}_e3 = extractelement <4 x i32> %{tag}_wv, i32 3\n\
+                         \x20 %{tag}_de0_i16 = trunc i32 %{tag}_e0 to i16\n\
+                         \x20 %{tag}_de0_h = bitcast i16 %{tag}_de0_i16 to half\n\
+                         \x20 br i1 %{rtag}_need_d, label %{tag}_dl, label %{tag}_dd\n\n\
+                         {tag}_dl:\n\
+                         \x20 %{tag}_dptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_doff\n\
+                         \x20 %{tag}_dh_mem = load half, ptr addrspace(1) %{tag}_dptr, align 2\n\
+                         \x20 br label %{tag}_dd\n\n\
+                         {tag}_dd:\n\
+                         \x20 %{tag}_dh = phi half [ %{tag}_de0_h, %{prev_lbl} ], [ %{tag}_dh_mem, %{tag}_dl ]\n\
+                         \x20 br i1 %{rtag}_is_odd, label %{tag}_wd, label %{tag}_we\n\n\
+                         {tag}_we:\n\
+                         \x20 %{tag}_hptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_heven\n\
+                         \x20 %{tag}_h16 = load i16, ptr addrspace(1) %{tag}_hptr, align 2\n\
+                         \x20 %{tag}_h32 = zext i16 %{tag}_h16 to i32\n\
                          \x20 %{tag}_sh0 = call i32 @llvm.fshl.i32(i32 %{tag}_e1, i32 %{tag}_e0, i32 16)\n\
                          \x20 %{tag}_sh1 = call i32 @llvm.fshl.i32(i32 %{tag}_e2, i32 %{tag}_e1, i32 16)\n\
                          \x20 %{tag}_sh2 = call i32 @llvm.fshl.i32(i32 %{tag}_e3, i32 %{tag}_e2, i32 16)\n\
                          \x20 %{tag}_sh3 = call i32 @llvm.fshl.i32(i32 %{tag}_h32, i32 %{tag}_e3, i32 16)\n\
-                         \x20 %{tag}_w0 = select i1 %{rtag}_is_odd, i32 %{tag}_e0, i32 %{tag}_sh0\n\
-                         \x20 %{tag}_w1 = select i1 %{rtag}_is_odd, i32 %{tag}_e1, i32 %{tag}_sh1\n\
-                         \x20 %{tag}_w2 = select i1 %{rtag}_is_odd, i32 %{tag}_e2, i32 %{tag}_sh2\n\
-                         \x20 %{tag}_w3 = select i1 %{rtag}_is_odd, i32 %{tag}_e3, i32 %{tag}_sh3\n"
+                         \x20 br label %{tag}_wd\n\n\
+                         {tag}_wd:\n\
+                         \x20 %{tag}_w0 = phi i32 [ %{tag}_e0, %{tag}_dd ], [ %{tag}_sh0, %{tag}_we ]\n\
+                         \x20 %{tag}_w1 = phi i32 [ %{tag}_e1, %{tag}_dd ], [ %{tag}_sh1, %{tag}_we ]\n\
+                         \x20 %{tag}_w2 = phi i32 [ %{tag}_e2, %{tag}_dd ], [ %{tag}_sh2, %{tag}_we ]\n\
+                         \x20 %{tag}_w3 = phi i32 [ %{tag}_e3, %{tag}_dd ], [ %{tag}_sh3, %{tag}_we ]\n\
+                         \x20 %{tag}_df = fpext half %{tag}_dh to float\n"
                     );
+                    *cur_lbl = format!("{tag}_wd");
                     emit_sdot4_call(out, target, &format!("%{tag}_d1"), &format!("%{tag}_w0"), &format!("%{pfx}_y0"), "0");
                     emit_sdot4_call(out, target, &format!("%{tag}_d2"), &format!("%{tag}_w1"), &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
                     emit_sdot4_call(out, target, &format!("%{tag}_d3"), &format!("%{tag}_w2"), &format!("%{pfx}_y2"), &format!("%{tag}_d2"));
@@ -2381,15 +2405,11 @@ fn emit_unrolled_dot_subgraph(
             GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Nl
         );
     let u2_pred_lbl = if use_u4 {
+        let mut u4_cur_lbl = format!("{pfx}_u4");
+        let mut u4_body = String::new();
         let _ = write!(
-            out,
-            "{pfx}_entry:\n\
-             \x20 %{pfx}_can_u4 = icmp uge i32 {nblocks}, {step4}\n\
-             \x20 br i1 %{pfx}_can_u4, label %{pfx}_u4, label %{pfx}_pre_u2\n\n\
-             {pfx}_u4:\n\
-             \x20 %{pfx}_b4 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b4_next, %{pfx}_u4 ]\n\
-             \x20 %{pfx}_u4_acc = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u4_out, %{pfx}_u4 ]\n\
-             \x20 %{pfx}_kbx4_0 = add i32 %{pfx}_b4, {b_in_step}\n\
+            u4_body,
+            "  %{pfx}_kbx4_0 = add i32 %{pfx}_b4, {b_in_step}\n\
              \x20 %{pfx}_b4_1 = add i32 %{pfx}_b4, {step_blocks}\n\
              \x20 %{pfx}_kbx4_1 = add i32 %{pfx}_b4_1, {b_in_step}\n\
              \x20 %{pfx}_b4_2 = add i32 %{pfx}_b4, {step2}\n\
@@ -2400,7 +2420,7 @@ fn emit_unrolled_dot_subgraph(
         );
         let u4_in = format!("%{pfx}_u4_acc");
         let o0 = emit_quant_block_dot_multi(
-            out,
+            &mut u4_body,
             target,
             qtype,
             &format!("{pfx}_q0"),
@@ -2408,6 +2428,7 @@ fn emit_unrolled_dot_subgraph(
             vy_ptr,
             &format!("%{pfx}_kbx4_0"),
             tid,
+            &mut u4_cur_lbl,
             &[RowDotSpec {
                 tag_suffix: "r0",
                 w_ptr: rows[0].w_ptr,
@@ -2418,7 +2439,7 @@ fn emit_unrolled_dot_subgraph(
             }],
         );
         let o1 = emit_quant_block_dot_multi(
-            out,
+            &mut u4_body,
             target,
             qtype,
             &format!("{pfx}_q1"),
@@ -2426,6 +2447,7 @@ fn emit_unrolled_dot_subgraph(
             vy_ptr,
             &format!("%{pfx}_kbx4_1"),
             tid,
+            &mut u4_cur_lbl,
             &[RowDotSpec {
                 tag_suffix: "r0",
                 w_ptr: rows[0].w_ptr,
@@ -2436,7 +2458,7 @@ fn emit_unrolled_dot_subgraph(
             }],
         );
         let o2 = emit_quant_block_dot_multi(
-            out,
+            &mut u4_body,
             target,
             qtype,
             &format!("{pfx}_q2"),
@@ -2444,6 +2466,7 @@ fn emit_unrolled_dot_subgraph(
             vy_ptr,
             &format!("%{pfx}_kbx4_2"),
             tid,
+            &mut u4_cur_lbl,
             &[RowDotSpec {
                 tag_suffix: "r0",
                 w_ptr: rows[0].w_ptr,
@@ -2454,7 +2477,7 @@ fn emit_unrolled_dot_subgraph(
             }],
         );
         let o3 = emit_quant_block_dot_multi(
-            out,
+            &mut u4_body,
             target,
             qtype,
             &format!("{pfx}_q3"),
@@ -2462,6 +2485,7 @@ fn emit_unrolled_dot_subgraph(
             vy_ptr,
             &format!("%{pfx}_kbx4_3"),
             tid,
+            &mut u4_cur_lbl,
             &[RowDotSpec {
                 tag_suffix: "r0",
                 w_ptr: rows[0].w_ptr,
@@ -2473,19 +2497,24 @@ fn emit_unrolled_dot_subgraph(
         );
         let _ = write!(
             out,
-            "  %{pfx}_u4_out = fadd float {}, 0.0\n\
+            "{pfx}_entry:\n\
+             \x20 %{pfx}_can_u4 = icmp uge i32 {nblocks}, {step4}\n\
+             \x20 br i1 %{pfx}_can_u4, label %{pfx}_u4, label %{pfx}_pre_u2\n\n\
+             {pfx}_u4:\n\
+             \x20 %{pfx}_b4 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b4_next, %{u4_cur_lbl} ]\n\
+             \x20 %{pfx}_u4_acc = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u4_out, %{u4_cur_lbl} ]\n\
+             {u4_body}\
+             \x20 %{pfx}_u4_out = fadd float {}, 0.0\n\
              \x20 %{pfx}_b4_next = add i32 %{pfx}_b4, {step4}\n\
              \x20 %{pfx}_b4_end = add i32 %{pfx}_b4_next, {step4}\n\
              \x20 %{pfx}_more4 = icmp ule i32 %{pfx}_b4_end, {nblocks}\n\
              \x20 br i1 %{pfx}_more4, label %{pfx}_u4, label %{pfx}_pre_u2\n\n\
              {pfx}_pre_u2:\n\
-             \x20 %{pfx}_b2_init = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b4_next, %{pfx}_u4 ]\n\
-             \x20 %{pfx}_u2_init0 = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u4_out, %{pfx}_u4 ]\n\
+             \x20 %{pfx}_b2_init = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b4_next, %{u4_cur_lbl} ]\n\
+             \x20 %{pfx}_u2_init0 = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u4_out, %{u4_cur_lbl} ]\n\
              \x20 %{pfx}_b2_chk = add i32 %{pfx}_b2_init, {step2}\n\
              \x20 %{pfx}_can_u2 = icmp ule i32 %{pfx}_b2_chk, {nblocks}\n\
-             \x20 br i1 %{pfx}_can_u2, label %{pfx}_u2, label %{pfx}_after_u2\n\n\
-             {pfx}_u2:\n\
-             \x20 %{pfx}_b2 = phi i32 [ %{pfx}_b2_init, %{pfx}_pre_u2 ], [ %{pfx}_b2_next, %{pfx}_u2 ]\n",
+             \x20 br i1 %{pfx}_can_u2, label %{pfx}_u2, label %{pfx}_after_u2\n\n",
             o3[0].0
         );
         format!("{pfx}_pre_u2")
@@ -2494,31 +2523,14 @@ fn emit_unrolled_dot_subgraph(
             out,
             "{pfx}_entry:\n\
              \x20 %{pfx}_can_u2 = icmp uge i32 {nblocks}, {step2}\n\
-             \x20 br i1 %{pfx}_can_u2, label %{pfx}_u2, label %{pfx}_after_u2\n\n\
-             {pfx}_u2:\n\
-             \x20 %{pfx}_b2 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b2_next, %{pfx}_u2 ]\n"
+             \x20 br i1 %{pfx}_can_u2, label %{pfx}_u2, label %{pfx}_after_u2\n\n"
         );
         format!("{pfx}_entry")
     };
-    for r in 0..rows.len() {
-        let init_up = if use_u4 && r == 0 {
-            format!("%{pfx}_u2_init0")
-        } else {
-            "0.0".to_owned()
-        };
-        let _ = writeln!(
-            out,
-            "  %{pfx}_u2_up_{r} = phi float [ {init_up}, %{u2_pred_lbl} ], [ %{pfx}_u2_up_out_{r}, %{pfx}_u2 ]"
-        );
-        if has_gate {
-            let _ = writeln!(
-                out,
-                "  %{pfx}_u2_gt_{r} = phi float [ 0.0, %{u2_pred_lbl} ], [ %{pfx}_u2_gt_out_{r}, %{pfx}_u2 ]"
-            );
-        }
-    }
+    let mut u2_cur_lbl = format!("{pfx}_u2");
+    let mut u2_body = String::new();
     let _ = write!(
-        out,
+        u2_body,
         "  %{pfx}_kbx2_0 = add i32 %{pfx}_b2, {b_in_step}\n\
          \x20 %{pfx}_b2_mid = add i32 %{pfx}_b2, {step_blocks}\n\
          \x20 %{pfx}_kbx2_1 = add i32 %{pfx}_b2_mid, {b_in_step}\n"
@@ -2552,7 +2564,7 @@ fn emit_unrolled_dot_subgraph(
         })
         .collect();
     let out_a = emit_quant_block_dot_multi(
-        out,
+        &mut u2_body,
         target,
         qtype,
         &format!("{pfx}_a"),
@@ -2560,6 +2572,7 @@ fn emit_unrolled_dot_subgraph(
         vy_ptr,
         &format!("%{pfx}_kbx2_0"),
         tid,
+        &mut u2_cur_lbl,
         &step_a_specs,
     );
     let step_b_specs: Vec<RowDotSpec<'_>> = rows
@@ -2575,7 +2588,7 @@ fn emit_unrolled_dot_subgraph(
         })
         .collect();
     let out_b = emit_quant_block_dot_multi(
-        out,
+        &mut u2_body,
         target,
         qtype,
         &format!("{pfx}_b"),
@@ -2583,8 +2596,38 @@ fn emit_unrolled_dot_subgraph(
         vy_ptr,
         &format!("%{pfx}_kbx2_1"),
         tid,
+        &mut u2_cur_lbl,
         &step_b_specs,
     );
+    if use_u4 {
+        let _ = writeln!(
+            out,
+            "{pfx}_u2:\n  %{pfx}_b2 = phi i32 [ %{pfx}_b2_init, %{pfx}_pre_u2 ], [ %{pfx}_b2_next, %{u2_cur_lbl} ]"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{pfx}_u2:\n  %{pfx}_b2 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b2_next, %{u2_cur_lbl} ]"
+        );
+    }
+    for r in 0..rows.len() {
+        let init_up = if use_u4 && r == 0 {
+            format!("%{pfx}_u2_init0")
+        } else {
+            "0.0".to_owned()
+        };
+        let _ = writeln!(
+            out,
+            "  %{pfx}_u2_up_{r} = phi float [ {init_up}, %{u2_pred_lbl} ], [ %{pfx}_u2_up_out_{r}, %{u2_cur_lbl} ]"
+        );
+        if has_gate {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_u2_gt_{r} = phi float [ 0.0, %{u2_pred_lbl} ], [ %{pfx}_u2_gt_out_{r}, %{u2_cur_lbl} ]"
+            );
+        }
+    }
+    out.push_str(&u2_body);
     for (r, (up_v, gt_v)) in out_b.iter().enumerate() {
         let _ = writeln!(out, "  %{pfx}_u2_up_out_{r} = fadd float {up_v}, 0.0");
         if let Some(gv) = gt_v {
@@ -2603,7 +2646,7 @@ fn emit_unrolled_dot_subgraph(
          \x20 %{pfx}_more2 = icmp ule i32 %{pfx}_b2_end, {nblocks}\n\
          \x20 br i1 %{pfx}_more2, label %{pfx}_u2, label %{pfx}_after_u2\n\n\
          {pfx}_after_u2:\n\
-         \x20 %{pfx}_bs1 = phi i32 [ {b_after_u2_init}, %{u2_pred_lbl} ], [ %{pfx}_b2_next, %{pfx}_u2 ]\n"
+         \x20 %{pfx}_bs1 = phi i32 [ {b_after_u2_init}, %{u2_pred_lbl} ], [ %{pfx}_b2_next, %{u2_cur_lbl} ]\n"
     );
     for r in 0..rows.len() {
         let init_up = if use_u4 && r == 0 {
@@ -2613,12 +2656,12 @@ fn emit_unrolled_dot_subgraph(
         };
         let _ = writeln!(
             out,
-            "  %{pfx}_s1_up_{r} = phi float [ {init_up}, %{u2_pred_lbl} ], [ %{pfx}_u2_up_out_{r}, %{pfx}_u2 ]"
+            "  %{pfx}_s1_up_{r} = phi float [ {init_up}, %{u2_pred_lbl} ], [ %{pfx}_u2_up_out_{r}, %{u2_cur_lbl} ]"
         );
         if has_gate {
             let _ = writeln!(
                 out,
-                "  %{pfx}_s1_gt_{r} = phi float [ 0.0, %{u2_pred_lbl} ], [ %{pfx}_u2_gt_out_{r}, %{pfx}_u2 ]"
+                "  %{pfx}_s1_gt_{r} = phi float [ 0.0, %{u2_pred_lbl} ], [ %{pfx}_u2_gt_out_{r}, %{u2_cur_lbl} ]"
             );
         }
     }
@@ -2644,6 +2687,7 @@ fn emit_unrolled_dot_subgraph(
             gate_acc_in: has_gate.then_some(s1_in_gt[r].as_str()),
         })
         .collect();
+    let mut s1_cur_lbl = format!("{pfx}_s1_body");
     let out_s1 = emit_quant_block_dot_multi(
         out,
         target,
@@ -2653,23 +2697,24 @@ fn emit_unrolled_dot_subgraph(
         vy_ptr,
         &format!("%{pfx}_kbx_s1"),
         tid,
+        &mut s1_cur_lbl,
         &s1_specs,
     );
     let _ = write!(
         out,
         "  br label %{pfx}_after_s1\n\n\
          {pfx}_after_s1:\n\
-         \x20 %{pfx}_btl = phi i32 [ %{pfx}_bs1, %{pfx}_after_u2 ], [ %{pfx}_bs1_end, %{pfx}_s1_body ]\n"
+         \x20 %{pfx}_btl = phi i32 [ %{pfx}_bs1, %{pfx}_after_u2 ], [ %{pfx}_bs1_end, %{s1_cur_lbl} ]\n"
     );
     for (r, (s1_u, s1_g)) in out_s1.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  %{pfx}_tl_up_{r} = phi float [ %{pfx}_s1_up_{r}, %{pfx}_after_u2 ], [ {s1_u}, %{pfx}_s1_body ]"
+            "  %{pfx}_tl_up_{r} = phi float [ %{pfx}_s1_up_{r}, %{pfx}_after_u2 ], [ {s1_u}, %{s1_cur_lbl} ]"
         );
         if let Some(gv) = s1_g {
             let _ = writeln!(
                 out,
-                "  %{pfx}_tl_gt_{r} = phi float [ %{pfx}_s1_gt_{r}, %{pfx}_after_u2 ], [ {gv}, %{pfx}_s1_body ]"
+                "  %{pfx}_tl_gt_{r} = phi float [ %{pfx}_s1_gt_{r}, %{pfx}_after_u2 ], [ {gv}, %{s1_cur_lbl} ]"
             );
         }
     }
@@ -2694,6 +2739,7 @@ fn emit_unrolled_dot_subgraph(
             gate_acc_in: has_gate.then_some(tl_in_gt[r].as_str()),
         })
         .collect();
+    let mut tl_cur_lbl = format!("{pfx}_tl_body");
     let out_tl = emit_quant_block_dot_multi(
         out,
         target,
@@ -2703,6 +2749,7 @@ fn emit_unrolled_dot_subgraph(
         vy_ptr,
         &format!("%{pfx}_kbx_tl"),
         tid,
+        &mut tl_cur_lbl,
         &tl_specs,
     );
     let done_lbl = format!("{pfx}_done");
@@ -2712,13 +2759,13 @@ fn emit_unrolled_dot_subgraph(
         let f_up = format!("%{pfx}_fin_up_{r}");
         let _ = writeln!(
             out,
-            "  {f_up} = phi float [ %{pfx}_tl_up_{r}, %{pfx}_after_s1 ], [ {tl_u}, %{pfx}_tl_body ]"
+            "  {f_up} = phi float [ %{pfx}_tl_up_{r}, %{pfx}_after_s1 ], [ {tl_u}, %{tl_cur_lbl} ]"
         );
         let f_gt = if let Some(gv) = tl_g {
             let fg = format!("%{pfx}_fin_gt_{r}");
             let _ = writeln!(
                 out,
-                "  {fg} = phi float [ %{pfx}_tl_gt_{r}, %{pfx}_after_s1 ], [ {gv}, %{pfx}_tl_body ]"
+                "  {fg} = phi float [ %{pfx}_tl_gt_{r}, %{pfx}_after_s1 ], [ {gv}, %{tl_cur_lbl} ]"
             );
             Some(fg)
         } else {
@@ -2778,6 +2825,7 @@ fn emit_compact_lds_dot_subgraph(
         acc_in: &format!("%{pfx}_acc"),
         gate_acc_in: has_gate.then_some(gacc_name.as_str()),
     }];
+    let mut bd_cur_lbl = format!("{pfx}_body");
     let res = emit_quant_block_dot_multi(
         out,
         target,
@@ -2787,6 +2835,7 @@ fn emit_compact_lds_dot_subgraph(
         lds_vy_sym,
         &format!("%{pfx}_kbx"),
         tid,
+        &mut bd_cur_lbl,
         &spec,
     );
     let latch_lbl = format!("{pfx}_latch");
@@ -2794,14 +2843,14 @@ fn emit_compact_lds_dot_subgraph(
         out,
         "  br label %{latch_lbl}\n\n\
          {latch_lbl}:\n\
-         \x20 %{pfx}_acc_next = phi float [ %{pfx}_acc, %{pfx}_loop ], [ {}, %{pfx}_body ]\n",
+         \x20 %{pfx}_acc_next = phi float [ %{pfx}_acc, %{pfx}_loop ], [ {}, %{bd_cur_lbl} ]\n",
         res[0].0
     );
     let g_out = if let Some(ref gv) = res[0].1 {
         let gn = format!("%{pfx}_gacc_next");
         let _ = writeln!(
             out,
-            "  {gn} = phi float [ %{pfx}_gacc, %{pfx}_loop ], [ {gv}, %{pfx}_body ]"
+            "  {gn} = phi float [ %{pfx}_gacc, %{pfx}_loop ], [ {gv}, %{bd_cur_lbl} ]"
         );
         Some(gn)
     } else {
@@ -3760,6 +3809,7 @@ fn emit_compact_lds_dot_subgraph_2row(
             gate_acc_in: has_gate.then_some(gacc1_name.as_str()),
         },
     ];
+    let mut bd_cur_lbl = format!("{pfx}_body");
     let res = emit_quant_block_dot_multi(
         out,
         target,
@@ -3769,6 +3819,7 @@ fn emit_compact_lds_dot_subgraph_2row(
         lds_vy_sym,
         &format!("%{pfx}_kbx"),
         tid,
+        &mut bd_cur_lbl,
         &specs,
     );
     let latch_lbl = format!("{pfx}_latch");
@@ -3776,8 +3827,8 @@ fn emit_compact_lds_dot_subgraph_2row(
         out,
         "  br label %{latch_lbl}\n\n\
          {latch_lbl}:\n\
-         \x20 %{pfx}_acc0_next = phi float [ %{pfx}_acc0, %{pfx}_loop ], [ {}, %{pfx}_body ]\n\
-         \x20 %{pfx}_acc1_next = phi float [ %{pfx}_acc1, %{pfx}_loop ], [ {}, %{pfx}_body ]\n",
+         \x20 %{pfx}_acc0_next = phi float [ %{pfx}_acc0, %{pfx}_loop ], [ {}, %{bd_cur_lbl} ]\n\
+         \x20 %{pfx}_acc1_next = phi float [ %{pfx}_acc1, %{pfx}_loop ], [ {}, %{bd_cur_lbl} ]\n",
         res[0].0, res[1].0
     );
     let (g0_out, g1_out) = match (&res[0].1, &res[1].1) {
@@ -3786,8 +3837,8 @@ fn emit_compact_lds_dot_subgraph_2row(
             let gn1 = format!("%{pfx}_gacc1_next");
             let _ = write!(
                 out,
-                "  {gn0} = phi float [ %{pfx}_gacc0, %{pfx}_loop ], [ {gv0}, %{pfx}_body ]\n\
-                 \x20 {gn1} = phi float [ %{pfx}_gacc1, %{pfx}_loop ], [ {gv1}, %{pfx}_body ]\n"
+                "  {gn0} = phi float [ %{pfx}_gacc0, %{pfx}_loop ], [ {gv0}, %{bd_cur_lbl} ]\n\
+                 \x20 {gn1} = phi float [ %{pfx}_gacc1, %{pfx}_loop ], [ {gv1}, %{bd_cur_lbl} ]\n"
             );
             (Some(gn0), Some(gn1))
         }
@@ -5519,6 +5570,7 @@ fn emit_mmvq_glu_q8_1_kernel(
             acc_in: "%pk_au",
             gate_acc_in: Some("%pk_ag"),
         }];
+        let mut pk_cur_lbl = "pk_body".to_owned();
         let res = emit_quant_block_dot_multi(
             out,
             target,
@@ -5528,6 +5580,7 @@ fn emit_mmvq_glu_q8_1_kernel(
             "%vy_in_ptr",
             "%pk_kbx",
             "%tid",
+            &mut pk_cur_lbl,
             &row_cfgs,
         );
         let up_val = &res[0].0;
@@ -5536,8 +5589,8 @@ fn emit_mmvq_glu_q8_1_kernel(
             out,
             "  br label %pk_latch\n\n\
              pk_latch:\n\
-             \x20 %pk_au_next = phi float [ %pk_au, %pk_loop ], [ {up_val}, %pk_body ]\n\
-             \x20 %pk_ag_next = phi float [ %pk_ag, %pk_loop ], [ {gt_val}, %pk_body ]\n\
+             \x20 %pk_au_next = phi float [ %pk_au, %pk_loop ], [ {up_val}, %{pk_cur_lbl} ]\n\
+             \x20 %pk_ag_next = phi float [ %pk_ag, %pk_loop ], [ {gt_val}, %{pk_cur_lbl} ]\n\
              \x20 %pk_b_next = add i32 %pk_b, {step_blocks}\n\
              \x20 %pk_more = icmp ult i32 %pk_b_next, %nblocks\n\
              \x20 br i1 %pk_more, label %pk_loop, label %pass_reduce\n\n\
@@ -6458,5 +6511,139 @@ mod tests {
             assert!(fn_ir.contains("@llvm.amdgcn.s.barrier()"));
             validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
         }
+    }
+
+    #[test]
+    fn q8_0_eliminates_dead_odd_h16_load_and_even_sub0_d_load() {
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let ir = emit_q4_gemv_module_llvm_ir(target);
+            for kname in [
+                "amda_ggml_mmvq_w64_q8_0",
+                "amda_ggml_mmvq_w256_q8_0",
+                GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME,
+            ] {
+                let marker = format!("define amdgpu_kernel void @{kname}(");
+                let start = ir
+                    .find(&marker)
+                    .unwrap_or_else(|| panic!("missing {kname} on {target}"));
+                let rest = &ir[start..];
+                let end = rest.find("\n}\n").expect("closing brace");
+                let fn_ir = &rest[..end + 2];
+                assert!(
+                    !fn_ir.contains("_hoff = select"),
+                    "{kname} must not emit dead odd hoff select on {target}"
+                );
+                assert!(
+                    fn_ir.contains("_need_d = or i1"),
+                    "{kname} must guard d load for even sub==0 on {target}"
+                );
+                assert!(
+                    fn_ir.contains("_de0_h = bitcast i16"),
+                    "{kname} must reuse e0 low 16 bits for d on even sub==0 on {target}"
+                );
+                assert!(
+                    fn_ir.contains("_is_odd, label %"),
+                    "{kname} must branch around h16 load/fshl on odd blocks on {target}"
+                );
+                assert!(
+                    fn_ir.contains("load <4 x i32>, ptr addrspace(1) %")
+                        && fn_ir.contains(", align 4\n"),
+                    "{kname} must preserve align 4 on <4 x i32> load on {target}"
+                );
+                assert!(
+                    fn_ir.contains("_dh_mem = load half, ptr addrspace(1) %")
+                        && fn_ir.contains("_h16 = load i16, ptr addrspace(1) %"),
+                    "{kname} must keep guarded align 2 loads on {target}"
+                );
+            }
+            validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn moe_gate_q8_0_512_w64_toggle_defaults_off_and_updates_grid_and_block() {
+        let struct_arg = |nm: &str, off: u32, sz: u32| KernelArgMetadata {
+            name: nm.to_owned(),
+            offset: off,
+            size: sz,
+            value_kind: ValueKind::ByValue,
+        };
+        let name = "_Z13mul_mat_vec_qIL9ggml_type8ELi1ELb1ELb1ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePvS0_j5uint3jjjS7_jjjS7_jjjj";
+        let meta = KernelMetadata {
+            name: name.to_owned(),
+            symbol: format!("{name}.kd"),
+            kernarg_segment_size: 204,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 128,
+            args: vec![
+                ptr_arg("vx", 0),
+                ptr_arg("vy", 8),
+                ptr_arg("ids", 16),
+                struct_arg("fusion", 24, 80),
+                ptr_arg("dst", 104),
+                val32_arg("type_dst", 112),
+                val32_arg("ncols_x", 116),
+                struct_arg("nchannels_y", 120, 12),
+                val32_arg("stride_row_x", 132),
+                val32_arg("stride_col_y", 136),
+                val32_arg("stride_col_dst", 140),
+                struct_arg("channel_ratio", 144, 12),
+                val32_arg("stride_channel_x", 156),
+                val32_arg("stride_channel_y", 160),
+                val32_arg("stride_channel_dst", 164),
+                struct_arg("sample_ratio", 168, 12),
+                val32_arg("stride_sample_x", 180),
+                val32_arg("stride_sample_y", 184),
+                val32_arg("stride_sample_dst", 188),
+                val32_arg("ids_stride", 192),
+            ],
+        };
+        let parsed = parse_ggml_mmvq_symbol(name, &meta).expect("q8_0 moe v3 must parse");
+        let mut ka = [0u8; 204];
+        ka[0..8].copy_from_slice(&0xA000u64.to_le_bytes());
+        ka[8..16].copy_from_slice(&0xB000u64.to_le_bytes());
+        ka[16..24].copy_from_slice(&0xC000u64.to_le_bytes()); // ids_ptr
+        ka[32..40].copy_from_slice(&0xD000u64.to_le_bytes()); // gate_ptr
+        ka[104..112].copy_from_slice(&0xE000u64.to_le_bytes()); // dst
+        ka[116..120].copy_from_slice(&2048u32.to_le_bytes()); // ncols_x
+        ka[128..132].copy_from_slice(&1u32.to_le_bytes()); // nchannels_y.z
+        ka[132..136].copy_from_slice(&64u32.to_le_bytes()); // stride_row_x
+        ka[140..144].copy_from_slice(&512u32.to_le_bytes()); // stride_col_dst = nrows_dst
+        ka[152..156].copy_from_slice(&1u32.to_le_bytes()); // channel_ratio.z
+        ka[176..180].copy_from_slice(&1u32.to_le_bytes()); // sample_ratio.z
+
+        // Default OFF -> W256 (128x9x1, block 128).
+        std::env::remove_var("AMDA_MMVQ_MOE_GATE_W64");
+        let dec_off =
+            decode_ggml_mmvq_launch(parsed, &meta, [256, 9, 1], [32, 2, 1], &ka).expect("decode off");
+        assert_eq!(dec_off.width, MmvqWaveWidth::W256);
+        assert_eq!(dec_off.grid_dim, [128, 9, 1]);
+        assert_eq!(dec_off.block_dim, [128, 1, 1]);
+
+        // Toggle ON -> W64 (512x9x1, block 64) for gate+Q8_0+512 only.
+        std::env::set_var("AMDA_MMVQ_MOE_GATE_W64", "1");
+        let dec_on =
+            decode_ggml_mmvq_launch(parsed, &meta, [256, 9, 1], [32, 2, 1], &ka).expect("decode on");
+        assert_eq!(dec_on.width, MmvqWaveWidth::W64);
+        assert_eq!(dec_on.grid_dim, [512, 9, 1]);
+        assert_eq!(dec_on.block_dim, [64, 1, 1]);
+
+        // Without gate_ptr, stays W256 even with toggle ON.
+        let mut ka_nogate = ka;
+        ka_nogate[32..40].copy_from_slice(&0u64.to_le_bytes());
+        let dec_ng = decode_ggml_mmvq_launch(parsed, &meta, [256, 9, 1], [32, 2, 1], &ka_nogate)
+            .expect("decode no gate");
+        assert_eq!(dec_ng.width, MmvqWaveWidth::W256);
+        assert_eq!(dec_ng.grid_dim, [128, 9, 1]);
+        assert_eq!(dec_ng.block_dim, [128, 1, 1]);
+
+        std::env::remove_var("AMDA_MMVQ_MOE_GATE_W64");
     }
 }
