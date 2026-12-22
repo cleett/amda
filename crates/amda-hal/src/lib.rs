@@ -1233,7 +1233,9 @@ local_mem_size 0
             8_192
         );
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx942, 8), 32);
-        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1100, 6), 32);
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1100, 6), 192);
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1101, 3), 96);
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1102, 2), 64);
         let rsrc = kfd::build_scratch_resource_descriptor(0x0000_0123_4567_0000, 512 * 1024 * 1024);
         assert_eq!(rsrc[0], 0x4567_0000);
         assert_eq!(rsrc[1], 0x0123 | (1u32 << 30));
