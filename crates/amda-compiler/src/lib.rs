@@ -184,7 +184,7 @@ pub use mmq::{
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
     MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V10_KERNEL_COUNT,
-    MMQ_V9_KERNEL_COUNT,
+    MMQ_V11_KERNEL_COUNT, MMQ_V9_KERNEL_COUNT,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -1155,6 +1155,7 @@ impl Compiler {
                     && matches!(
                         img.kernels.len(),
                         MMQ_KERNEL_COUNT
+                            | MMQ_V11_KERNEL_COUNT
                             | MMQ_V10_KERNEL_COUNT
                             | MMQ_V9_KERNEL_COUNT
                             | MMQ_LEGACY_KERNEL_COUNT
@@ -1179,6 +1180,7 @@ impl Compiler {
                     && matches!(
                         img.kernels.len(),
                         MMQ_KERNEL_COUNT
+                            | MMQ_V11_KERNEL_COUNT
                             | MMQ_V10_KERNEL_COUNT
                             | MMQ_V9_KERNEL_COUNT
                             | MMQ_LEGACY_KERNEL_COUNT

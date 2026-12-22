@@ -220,7 +220,9 @@ impl MmqNativeTable {
         for variant in MmqTileVariant::ALL {
             let optional = matches!(
                 variant,
-                MmqTileVariant::IdT64x32Sb
+                MmqTileVariant::T64x32Sb
+                    | MmqTileVariant::T64x64Sb
+                    | MmqTileVariant::IdT64x32Sb
                     | MmqTileVariant::IdGluT64x32Sb
                     | MmqTileVariant::T128x64Sb
             );
@@ -231,7 +233,7 @@ impl MmqNativeTable {
                         kernels.insert((variant, qtype), MmvqNativeEntry { handle, metadata });
                     }
                     Err(_) if optional => {
-                        // Optional single-buffered variant absent in legacy 49/56/63-kernel v8/v9/v10 AOT bundles.
+                        // Optional single-buffered variant absent in legacy 49/56/63/70-kernel v8/v9/v10/v11 AOT bundles.
                     }
                     Err(e) => {
                         let _ = backend.unload_code_object(code_object);
@@ -247,8 +249,9 @@ impl MmqNativeTable {
     }
 
     /// Looks up `(variant, qtype)`, falling back from optional single-buffered variants
-    /// (`IdT64x32Sb`, `IdGluT64x32Sb`, `T128x64Sb`) to their double-buffered counterparts when
-    /// loaded from a legacy `49`/`56`/`63`-kernel `v8`/`v9`/`v10` AOT bundle.
+    /// (`T64x32Sb`, `T64x64Sb`, `IdT64x32Sb`, `IdGluT64x32Sb`, `T128x64Sb`) to their
+    /// double-buffered counterparts when loaded from a legacy `49`/`56`/`63`/`70`-kernel
+    /// `v8`/`v9`/`v10`/`v11` AOT bundle.
     pub fn get_with_fallback(
         &self,
         variant: MmqTileVariant,
@@ -256,6 +259,8 @@ impl MmqNativeTable {
     ) -> Option<&MmvqNativeEntry> {
         self.kernels.get(&(variant, qtype)).or_else(|| {
             let fallback = match variant {
+                MmqTileVariant::T64x32Sb => MmqTileVariant::T64x32,
+                MmqTileVariant::T64x64Sb => MmqTileVariant::T64x64,
                 MmqTileVariant::IdT64x32Sb => MmqTileVariant::IdT64x32,
                 MmqTileVariant::IdGluT64x32Sb => MmqTileVariant::IdGluT64x32,
                 MmqTileVariant::T128x64Sb => MmqTileVariant::T128x64,
