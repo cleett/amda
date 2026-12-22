@@ -263,6 +263,7 @@ impl TpFusionPolicy {
 
 #[derive(Clone, Copy)]
 struct GraphFusionFlags {
+    isa: IsaTarget,
     dup_quant_elision: bool,
     mmq_glu_fusion: bool,
     mmvq_qkv_fusion: bool,
@@ -275,7 +276,7 @@ struct GraphFusionFlags {
 }
 
 impl GraphFusionFlags {
-    fn from_env() -> Self {
+    fn from_env(isa: IsaTarget) -> Self {
         let max_fused_quantize_ncols = std::env::var("AMDA_MAX_FUSED_QUANTIZE_NCOLS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -289,6 +290,7 @@ impl GraphFusionFlags {
             .filter(|&v| v > 0)
             .unwrap_or(MAX_FUSED_QUANTIZE_ROWS);
         Self {
+            isa,
             dup_quant_elision: std::env::var("AMDA_DISABLE_DUP_QUANT_ELISION").as_deref()
                 != Ok("1"),
             mmq_glu_fusion: std::env::var("AMDA_DISABLE_MMQ_GLU_FUSION").as_deref() != Ok("1"),
@@ -2481,6 +2483,7 @@ impl ExecutionGraph {
         {
             return Ok(None);
         }
+        let down_dec = down_dec.for_target(flags.isa);
         let Some(down_entry) = mmvq_table.single.get(&(down_dec.width, down_dec.qtype)) else {
             return Ok(None);
         };
@@ -2978,6 +2981,7 @@ impl ExecutionGraph {
         {
             return Ok(None);
         }
+        let wo_dec = wo_dec.for_target(flags.isa);
         let Some(wo_entry) = mmvq_table.single.get(&(wo_dec.width, wo_dec.qtype)) else {
             return Ok(None);
         };
@@ -3327,6 +3331,7 @@ impl ExecutionGraph {
         }
         let q0 = decode_ggml_quantize_q8_1_node(&self.nodes[q_idx])?;
         let (orig_handle, parsed_mmvq, dec) = decode_graph_node_mmvq(&self.nodes[m_idx])?;
+        let dec = dec.for_target(flags.isa);
         if !validate_single_quantize_mmvq_pair(&q0, &dec, flags)
             || !self.is_vy_dead_after(topo, pos + 2, q0.vy_ptr, q0.vy_written_bytes())
         {
@@ -4098,7 +4103,7 @@ impl ExecutionGraph {
             std::env::var("AMDA_GRAPH_SYSTEM_FENCE").as_deref() == Ok("1");
         let allow_concurrent =
             std::env::var("AMDA_DISABLE_CONCURRENT_GRAPH").as_deref() != Ok("1");
-        let fusion_flags = GraphFusionFlags::from_env();
+        let fusion_flags = GraphFusionFlags::from_env(isa);
         let mut ro_cache: HashMap<usize, Vec<bool>> = HashMap::new();
 
         let mut staged_steps = Vec::with_capacity(topo.len());
@@ -4611,6 +4616,7 @@ impl ExecutionGraph {
                                 *block_dim,
                                 kernarg_bytes,
                             ) {
+                                let dec = dec.for_target(isa);
                                 if let Some(entry) = table.single.get(&(dec.width, dec.qtype)) {
                                     let access = mmvq_1d_access_profile(&dec);
                                     staged_steps.push(StagedStep::Kernel {
@@ -10467,7 +10473,7 @@ impl ExecutableGraph {
             return Ok(Some(false));
         }
 
-        let fusion_flags = GraphFusionFlags::from_env();
+        let fusion_flags = GraphFusionFlags::from_env(self.isa);
         let mut guard = self.state.lock().expect("exec graph state lock");
         let nodes = &new_graph.nodes;
         let lookup_prom =
@@ -12172,6 +12178,7 @@ impl ExecutableGraph {
                                 let Some((nh, np, mut dec)) = decode_graph_node_mmvq(node) else {
                                     return Ok(Some(false));
                                 };
+                                dec = dec.for_target(self.isa);
                                 if nh != *orig_handle || np != *parsed || dec.width != *width {
                                     return Ok(Some(false));
                                 }
@@ -13293,6 +13300,7 @@ mod tg128_q8_1_fusion_tests {
         assert_eq!(dyn_lds_vy_bytes(MmvqWaveWidth::W256, 2048), 2320);
 
         let base_flags = GraphFusionFlags {
+            isa: IsaTarget::Gfx942,
             dup_quant_elision: true,
             mmq_glu_fusion: true,
             mmvq_qkv_fusion: true,
