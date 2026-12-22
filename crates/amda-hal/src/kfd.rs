@@ -502,17 +502,18 @@ pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize
 ///
 /// On GFX12 (`gfx1200`/`gfx1201`), pairing `4 KiB/lane` with [`KFD_GFX12_SCRATCH_WAVES_PER_SE`]
 /// keeps scratch VRAM at `64 MiB` on a 4-SE `gfx1201` (`256` waves) and `32 MiB` on a 2-SE
-/// `gfx1200` (`128` waves). Kernels requiring more than the configured lane size fail fast in
+/// `gfx1200` (`128` waves). Other discrete GPUs default to `32 KiB/lane` (covers `16416 B`
+/// kernels observed on `gfx1101` with headroom; costs `+95.8 MiB` VRAM/queue vs `16 KiB/lane`
+/// on a 3-SE `gfx1101`). Kernels requiring more than the configured lane size fail fast in
 /// [`validate_aql_packet_scratch`] unless `AMDA_SCRATCH_LANE_BYTES` is raised.
 pub const fn kfd_scratch_default_lane_bytes(
     isa: IsaTarget,
-    vram_bytes: u64,
+    _vram_bytes: u64,
     is_apu: bool,
 ) -> usize {
     match isa {
         IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => KFD_GFX12_SCRATCH_LANE_BYTES,
-        _ if !is_apu && vram_bytes >= 32 * 1024 * 1024 * 1024 => 32_768,
-        _ if !is_apu => 16_384,
+        _ if !is_apu => 32_768,
         _ => 8_192,
     }
 }
@@ -5262,35 +5263,35 @@ pub mod linux {
                                             kname.contains("mmvq") || kname.contains("mul_mat_vec");
                                         if is_mmvq_layout {
                                             if let Some((_, _, ka)) = dump_gpu_bytes(karg, 112) {
-                                            let u64s: Vec<u64> = (0..6)
-                                                .map(|i| {
-                                                    let o = i * 8;
-                                                    u64::from_le_bytes([
-                                                        ka[o], ka[o + 1], ka[o + 2], ka[o + 3],
-                                                        ka[o + 4], ka[o + 5], ka[o + 6], ka[o + 7],
-                                                    ])
-                                                })
-                                                .collect();
-                                            let u32s: Vec<u32> = (0..16)
-                                                .map(|i| {
-                                                    let o = 48 + i * 4;
-                                                    u32::from_le_bytes([ka[o], ka[o + 1], ka[o + 2], ka[o + 3]])
-                                                })
-                                                .collect();
-                                            let _ = writeln!(
-                                                diag,
-                                                "      karg_ptrs vx=0x{:x} vy=0x{:x} dst=0x{:x} xb=0x{:x} gt=0x{:x} gb=0x{:x}",
-                                                u64s[0], u64s[1], u64s[2], u64s[3], u64s[4], u64s[5]
-                                            );
-                                            let _ = writeln!(
-                                                diag,
-                                                "      karg_u32 ncols_x={} nrows_dst={} stride_row_x={} stride_col_y={} stride_col_dst={} cr={} scx={} scy={} scd={} sr={} ssx={} ssy={} ssd={} glu_op={} glu_lim=0x{:08x} flags=0x{:08x}",
-                                                u32s[0], u32s[1], u32s[2], u32s[3], u32s[4],
-                                                u32s[5], u32s[6], u32s[7], u32s[8], u32s[9],
-                                                u32s[10], u32s[11], u32s[12], u32s[13], u32s[14], u32s[15]
-                                            );
-                                            let _ = writeln!(diag, "      vx_alloc:  {}", describe_gpu_va(u64s[0]));
-                                            let _ = writeln!(diag, "      vy_alloc:  {}", describe_gpu_va(u64s[1]));
+                                                let u64s: Vec<u64> = (0..6)
+                                                    .map(|i| {
+                                                        let o = i * 8;
+                                                        u64::from_le_bytes([
+                                                            ka[o], ka[o + 1], ka[o + 2], ka[o + 3],
+                                                            ka[o + 4], ka[o + 5], ka[o + 6], ka[o + 7],
+                                                        ])
+                                                    })
+                                                    .collect();
+                                                let u32s: Vec<u32> = (0..16)
+                                                    .map(|i| {
+                                                        let o = 48 + i * 4;
+                                                        u32::from_le_bytes([ka[o], ka[o + 1], ka[o + 2], ka[o + 3]])
+                                                    })
+                                                    .collect();
+                                                let _ = writeln!(
+                                                    diag,
+                                                    "      karg_ptrs vx=0x{:x} vy=0x{:x} dst=0x{:x} xb=0x{:x} gt=0x{:x} gb=0x{:x}",
+                                                    u64s[0], u64s[1], u64s[2], u64s[3], u64s[4], u64s[5]
+                                                );
+                                                let _ = writeln!(
+                                                    diag,
+                                                    "      karg_u32 ncols_x={} nrows_dst={} stride_row_x={} stride_col_y={} stride_col_dst={} cr={} scx={} scy={} scd={} sr={} ssx={} ssy={} ssd={} glu_op={} glu_lim=0x{:08x} flags=0x{:08x}",
+                                                    u32s[0], u32s[1], u32s[2], u32s[3], u32s[4],
+                                                    u32s[5], u32s[6], u32s[7], u32s[8], u32s[9],
+                                                    u32s[10], u32s[11], u32s[12], u32s[13], u32s[14], u32s[15]
+                                                );
+                                                let _ = writeln!(diag, "      vx_alloc:  {}", describe_gpu_va(u64s[0]));
+                                                let _ = writeln!(diag, "      vy_alloc:  {}", describe_gpu_va(u64s[1]));
                                                 let _ = writeln!(diag, "      dst_alloc: {}", describe_gpu_va(u64s[2]));
                                             }
                                         }

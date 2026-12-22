@@ -1226,7 +1226,11 @@ local_mem_size 0
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1030, 16 * 1024 * 1024 * 1024, false),
-            16_384
+            32_768
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1101, 16 * 1024 * 1024 * 1024, false),
+            32_768
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1151, 128 * 1024 * 1024 * 1024, true),
