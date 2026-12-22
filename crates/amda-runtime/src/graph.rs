@@ -8463,7 +8463,7 @@ pub(crate) fn rms_norm_2d_trace_enabled() -> bool {
 }
 
 pub(crate) fn rms_norm_bx4_enabled() -> bool {
-    std::env::var("AMDA_RMS_NORM_BX4").as_deref() == Ok("1")
+    std::env::var("AMDA_RMS_NORM_BX4").as_deref() != Ok("0")
 }
 
 fn rms_norm_w64_grid_eligible_with(grid_dim: [u32; 3], allow_bx4: bool) -> bool {
@@ -8498,9 +8498,9 @@ fn decode_ggml_rms_norm_f32_w64_launch(
     kernarg_bytes: &[u8],
     is_wave64: bool,
 ) -> Option<([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile)> {
-    // Restrict to 2D launches (`grid_dim[1] > 1`, e.g. `pp512`) by default: 1D decode launches
-    // (`grid_dim[1] == 1`) regressed `-2.2 tok/s` on `tg128` when routed to `rms_norm_f32_w64`.
-    // `AMDA_RMS_NORM_BX4=1` opts in to 1D launches with `grid_dim[0] >= 4` while keeping `bx=1` guarded.
+    // Default ON for 2D launches and 1D launches with `grid_dim[0] >= 4` (`v34` MI300X A/B:
+    // +275.7 / +479.3 tok/s pp512 and +0.93 / +0.30 tok/s tg128 on Qwen4 Q8_0 / UD-Q4_K_M);
+    // `AMDA_RMS_NORM_BX4=0` disables 1D launches while keeping `bx < 4` guarded.
     if !rms_norm_w64_grid_eligible(grid_dim) {
         return None;
     }
