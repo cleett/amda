@@ -308,8 +308,10 @@ impl GraphFusionFlags {
             rope_qk_set_rows_fusion: std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION")
                 .as_deref()
                 != Ok("1"),
-            unary_silu_add_fusion: std::env::var("AMDA_DISABLE_UNARY_SILU_ADD").as_deref()
-                != Ok("1"),
+            // Live MI300X A/B (`v30`): disabling `unary_silu_add_f32` gained +50.2 tok/s pp512
+            // and +1.29 tok/s tg128 on Qwen4 Q8_0 (7,820 / 116.18 vs 7,770 / 114.89); keep opt-in.
+            unary_silu_add_fusion: std::env::var("AMDA_ENABLE_UNARY_SILU_ADD").as_deref() == Ok("1")
+                && std::env::var("AMDA_DISABLE_UNARY_SILU_ADD").as_deref() != Ok("1"),
         }
     }
 }

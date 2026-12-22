@@ -543,12 +543,12 @@ pub fn decode_ggml_mmq_launch_for_target(
                 MmqTileVariant::T128x64
             }
         } else if (ncols_dst >= 256 && nrows_x >= 512) || (ncols_dst >= 128 && nrows_x >= 1024) {
-            if std::env::var("AMDA_MMQ_T64_SB").as_deref() != Ok("0") {
+            if std::env::var("AMDA_MMQ_T64_SB").as_deref() == Ok("1") {
                 MmqTileVariant::T64x64Sb
             } else {
                 MmqTileVariant::T64x64
             }
-        } else if std::env::var("AMDA_MMQ_T64_SB").as_deref() != Ok("0") {
+        } else if std::env::var("AMDA_MMQ_T64_SB").as_deref() == Ok("1") {
             MmqTileVariant::T64x32Sb
         } else {
             MmqTileVariant::T64x32
@@ -4115,9 +4115,10 @@ mod tests {
         let prev_sk_min = std::env::var("AMDA_MMQ_SPLITK_MIN_CHUNKS").ok();
         std::env::remove_var("AMDA_MMQ_SPLITK_MIN_CHUNKS");
         // With default `AMDA_MMQ_SPLITK_MIN_CHUNKS=16`, `n_chunks = 28` (`base_ctas = 112 < 228`) splits 3-way.
+        // Single-buffered `T64x32Sb`/`T64x64Sb` are opt-in (`AMDA_MMQ_T64_SB=1`) after MI300X A/B (`v30`).
         let dec_cdna =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128");
-        assert_eq!(dec_cdna.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec_cdna.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_cdna.split_k, 3);
         assert_eq!(dec_cdna.grid_dim, [56, 2, 3]);
         assert_eq!(dec_cdna.dst_clear_words, 3584 * 128);
@@ -4126,7 +4127,7 @@ mod tests {
         std::env::set_var("AMDA_MMQ_SPLITK_MIN_CHUNKS", "64");
         let dec_cdna_old_floor =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128 old floor");
-        assert_eq!(dec_cdna_old_floor.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec_cdna_old_floor.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_cdna_old_floor.split_k, 1);
         assert_eq!(dec_cdna_old_floor.grid_dim, [56, 2, 1]);
         assert_eq!(dec_cdna_old_floor.dst_clear_words, 0);
@@ -4142,7 +4143,7 @@ mod tests {
         wr_u32(&mut sk_ka, 15, 64);
         let dec_8x8_16 =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] nch=16");
-        assert_eq!(dec_8x8_16.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec_8x8_16.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_8x8_16.split_k, 2);
         assert_eq!(dec_8x8_16.grid_dim, [8, 8, 2]);
         assert_eq!(dec_8x8_16.dst_clear_words, 512 * 512);
@@ -4151,7 +4152,7 @@ mod tests {
         wr_u32(&mut sk_ka, 15, 128);
         let dec_8x8_32 =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] nch=32");
-        assert_eq!(dec_8x8_32.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec_8x8_32.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_8x8_32.split_k, 4);
         assert_eq!(dec_8x8_32.grid_dim, [8, 8, 4]);
 
@@ -4159,21 +4160,21 @@ mod tests {
         wr_u32(&mut sk_ka, 17, 64);
         let dec_1x16_32 =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] nch=32");
-        assert_eq!(dec_1x16_32.variant, MmqTileVariant::T64x32Sb);
+        assert_eq!(dec_1x16_32.variant, MmqTileVariant::T64x32);
         assert_eq!(dec_1x16_32.split_k, 4);
         assert_eq!(dec_1x16_32.grid_dim, [1, 16, 4]);
         assert_eq!(dec_1x16_32.dst_clear_words, 512 * 64);
 
-        // `AMDA_MMQ_T64_SB=0` reverts `T64x32Sb`/`T64x64Sb` to double-buffered `T64x32`/`T64x64`.
-        std::env::set_var("AMDA_MMQ_T64_SB", "0");
-        let dec_1x16_db =
-            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] db");
-        assert_eq!(dec_1x16_db.variant, MmqTileVariant::T64x32);
+        // `AMDA_MMQ_T64_SB=1` opts into single-buffered `T64x32Sb`/`T64x64Sb`.
+        std::env::set_var("AMDA_MMQ_T64_SB", "1");
+        let dec_1x16_sb =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] sb");
+        assert_eq!(dec_1x16_sb.variant, MmqTileVariant::T64x32Sb);
         wr_u32(&mut sk_ka, 13, 512);
         wr_u32(&mut sk_ka, 17, 512);
-        let dec_8x8_db =
-            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] db");
-        assert_eq!(dec_8x8_db.variant, MmqTileVariant::T64x64);
+        let dec_8x8_sb =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] sb");
+        assert_eq!(dec_8x8_sb.variant, MmqTileVariant::T64x64Sb);
         std::env::remove_var("AMDA_MMQ_T64_SB");
         wr_u32(&mut sk_ka, 13, 64);
         wr_u32(&mut sk_ka, 17, 64);
@@ -4195,7 +4196,7 @@ mod tests {
         wr_u32(&mut ka, 15, 592);
         let dec_cdna_sk =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna down pp128");
-        assert_eq!(dec_cdna_sk.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec_cdna_sk.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_cdna_sk.split_k, 4);
         assert_eq!(dec_cdna_sk.grid_dim, [56, 2, 4]);
         assert_eq!(dec_cdna_sk.dst_clear_words, 3584 * 128);
@@ -4210,7 +4211,7 @@ mod tests {
 
         let dec512_cdna =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp512");
-        assert_eq!(dec512_cdna.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec512_cdna.variant, MmqTileVariant::T64x64);
         assert_eq!(dec512_cdna.split_k, 1);
         assert_eq!(dec512_cdna.grid_dim, [56, 8, 1]);
 
@@ -4219,7 +4220,7 @@ mod tests {
         wr_u32(&mut ka, 15, 592);
         let dec512_down =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna down pp512");
-        assert_eq!(dec512_down.variant, MmqTileVariant::T64x64Sb);
+        assert_eq!(dec512_down.variant, MmqTileVariant::T64x64);
         assert_eq!(dec512_down.split_k, 1);
         assert_eq!(dec512_down.grid_dim, [56, 8, 1]);
         match prev_t64_sb {
