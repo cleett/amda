@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v10";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v11";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
