@@ -250,7 +250,11 @@ impl GraphFusionFlags {
             mmvq_qkv_fusion: std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() != Ok("1"),
             quantize_mmvq_fusion: std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref()
                 != Ok("1"),
-            w256_q8_1_fusion: std::env::var("AMDA_DISABLE_W256_Q8_1_FUSION").as_deref() != Ok("1"),
+            // Live MI300X A/B (`v28`): `mmvq_w256_f32_q8_0` regressed `tg128` by ~2.9 tok/s
+            // on Q8_0 (106.47 vs 109.37 tok/s) and ~2.6 tok/s on UD-Q4_K_M (96.96 vs 99.60);
+            // keep it opt-in until the inline W256 quantize stage is reworked.
+            w256_q8_1_fusion: std::env::var("AMDA_ENABLE_W256_Q8_1_FUSION").as_deref() == Ok("1")
+                && std::env::var("AMDA_DISABLE_W256_Q8_1_FUSION").as_deref() != Ok("1"),
             moe_q8_1_fusion: std::env::var("AMDA_DISABLE_MOE_Q8_1_FUSION").as_deref() != Ok("1"),
             max_fused_quantize_rows,
             max_fused_quantize_ncols,
