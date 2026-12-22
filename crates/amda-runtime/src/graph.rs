@@ -282,6 +282,7 @@ struct GraphFusionFlags {
     unary_silu_add_fusion: bool,
     gated_sigmoid_q8_1_fusion: bool,
     mmvq_scale_fusion: bool,
+    mmvq_glu_q8_1_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -330,6 +331,8 @@ impl GraphFusionFlags {
             gated_sigmoid_q8_1_fusion: std::env::var("AMDA_DISABLE_GATED_SIGMOID_Q8_1").as_deref()
                 != Ok("1"),
             mmvq_scale_fusion: std::env::var("AMDA_DISABLE_MMVQ_SCALE_FUSION").as_deref()
+                != Ok("1"),
+            mmvq_glu_q8_1_fusion: std::env::var("AMDA_DISABLE_MMVQ_GLU_Q8_1").as_deref()
                 != Ok("1"),
         }
     }
@@ -2421,7 +2424,7 @@ impl ExecutionGraph {
         alt_vy_scratch_ptr: &mut Option<u64>,
         flags: &GraphFusionFlags,
     ) -> Result<StagedFattnCombineMatch, RuntimeError> {
-        if !flags.quantize_mmvq_fusion {
+        if !flags.quantize_mmvq_fusion || !flags.mmvq_glu_q8_1_fusion {
             return Ok(None);
         }
         let m_idx = topo[pos];
@@ -12663,7 +12666,8 @@ impl ExecutableGraph {
                                 else {
                                     return Ok(Some(false));
                                 };
-                                if nh != *mmvq_orig_handle
+                                if !fusion_flags.mmvq_glu_q8_1_fusion
+                                    || nh != *mmvq_orig_handle
                                     || np != *parsed
                                     || q0.orig_handle != *quant_orig_handle
                                     || !validate_mmvq_glu_quantize_pair(&dec, &q0)
@@ -15080,6 +15084,7 @@ mod tg128_q8_1_fusion_tests {
             unary_silu_add_fusion: true,
             gated_sigmoid_q8_1_fusion: true,
             mmvq_scale_fusion: true,
+            mmvq_glu_q8_1_fusion: true,
         };
         assert_eq!(
             g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
@@ -15107,6 +15112,7 @@ mod tg128_q8_1_fusion_tests {
             unary_silu_add_fusion: true,
             gated_sigmoid_q8_1_fusion: true,
             mmvq_scale_fusion: true,
+            mmvq_glu_q8_1_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,
@@ -15768,6 +15774,7 @@ mod tg128_q8_1_fusion_tests {
             unary_silu_add_fusion: true,
             gated_sigmoid_q8_1_fusion: true,
             mmvq_scale_fusion: true,
+            mmvq_glu_q8_1_fusion: true,
         };
         assert!(!validate_single_quantize_mmvq_pair(&q0, &dec, &flags));
         flags.w64_q8_1_fusion = true;
