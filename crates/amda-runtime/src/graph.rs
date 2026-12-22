@@ -2724,20 +2724,12 @@ impl ExecutionGraph {
         let ug = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])?;
         let (q_orig_handle, q_meta, q_dims) =
             decode_ggml_quantize_mmq_for_ug_fusion(&self.nodes[q_idx])?;
+        let (eff_o0, eff_o1) = unary_gated_mmq_effective_strides(&ug, &q_dims)?;
         if !validate_unary_gated_quantize_mmq_pair(&ug, &q_dims) {
             return None;
         }
         let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, ug.k.saturating_mul(4));
         let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
-        let flat_contiguous = q_dims.ne1 == 1
-            && u64::from(q_dims.ne00) == ug.k
-            && ug.o0 == ug.n
-            && ug.o1 == ug.n;
-        let (eff_o0, eff_o1) = if flat_contiguous {
-            (q_dims.ne00, q_dims.ne00)
-        } else {
-            (ug.o0 as u32, ug.o1 as u32)
-        };
         let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
             ug.x_ptr,
             ug.g_ptr,
@@ -7355,25 +7347,35 @@ fn decode_ggml_quantize_mmq_for_ug_fusion(
     ))
 }
 
+fn unary_gated_mmq_effective_strides(
+    ug: &DecodedUnaryGatedSilu,
+    q: &DecodedQuantizeMmqUgDims,
+) -> Option<(u32, u32)> {
+    let total_elems = u64::from(q.ne00).saturating_mul(u64::from(q.ne1));
+    if ug.k != total_elems || (q.ne1 != 1 && q.s01 != q.ne00) {
+        return None;
+    }
+    if u64::from(q.ne00) == ug.n {
+        return Some((u32::try_from(ug.o0).ok()?, u32::try_from(ug.o1).ok()?));
+    }
+    // Contiguous `unary_gated_op_kernel` (`o0 == n && o1 == n`) computes
+    // `dst[i] = silu(x[i]) * g[i]` flat across `0..k`, so any `ne1 >= 1`
+    // consumer with dense rows (`s01 == ne00`) reads with row stride `ne00`.
+    if ug.o0 == ug.n && ug.o1 == ug.n {
+        return Some((q.ne00, q.ne00));
+    }
+    None
+}
+
 fn validate_unary_gated_quantize_mmq_pair(
     ug: &DecodedUnaryGatedSilu,
     q: &DecodedQuantizeMmqUgDims,
 ) -> bool {
-    let exact_rows = u64::from(q.ne00) == ug.n
-        && ug.k == u64::from(q.ne00).saturating_mul(u64::from(q.ne1))
-        && (q.ne1 == 1 || q.s01 == q.ne00);
-    let flat_contiguous = q.ne1 == 1
-        && u64::from(q.ne00) == ug.k
-        && ug.o0 == ug.n
-        && ug.o1 == ug.n
-        && q.ne0 >= q.ne00;
     if q.x_ptr != ug.dst_ptr
-        || (!exact_rows && !flat_contiguous)
+        || unary_gated_mmq_effective_strides(ug, q).is_none()
         || q.ne0 < 128
         || (q.ne0 & 127) != 0
         || q.ne0 < q.ne00
-        || ug.o0 > u64::from(u32::MAX)
-        || ug.o1 > u64::from(u32::MAX)
     {
         return false;
     }
@@ -7405,7 +7407,9 @@ fn decode_ggml_rms_norm_f32_w64_launch(
     kernarg_bytes: &[u8],
     is_wave64: bool,
 ) -> Option<([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile)> {
-    if grid_dim[0] == 0 || grid_dim[1] == 0 || grid_dim[2] != 1 {
+    // Restrict strictly to 2D launches (`grid_dim[1] > 1`, e.g. `pp512`): 1D decode launches
+    // (`grid_dim[1] == 1`) regressed `-2.2 tok/s` on `tg128` when routed to `rms_norm_f32_w64`.
+    if grid_dim[0] == 0 || grid_dim[1] <= 1 || grid_dim[2] != 1 {
         return None;
     }
     let map = amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)?;
@@ -7893,8 +7897,9 @@ fn try_decode_simple_native_override(
             StepAccessProfile::unknown(),
         ));
     }
-    if metadata.name.starts_with("_Z12rms_norm_f32I")
-        && std::env::var("AMDA_ENABLE_RMS_NORM_2D").as_deref() == Ok("1")
+    if grid_dim[1] > 1
+        && metadata.name.starts_with("_Z12rms_norm_f32I")
+        && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() != Ok("1")
     {
         if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
             let wave64 = entry.metadata.wavefront_size == 64;
@@ -10710,14 +10715,10 @@ impl ExecutableGraph {
                                     dst_iv,
                                     &[],
                                 );
-                                let flat_contiguous = q_dims.ne1 == 1
-                                    && u64::from(q_dims.ne00) == ug.k
-                                    && ug.o0 == ug.n
-                                    && ug.o1 == ug.n;
-                                let (eff_o0, eff_o1) = if flat_contiguous {
-                                    (q_dims.ne00, q_dims.ne00)
-                                } else {
-                                    (ug.o0 as u32, ug.o1 as u32)
+                                let Some((eff_o0, eff_o1)) =
+                                    unary_gated_mmq_effective_strides(&ug, &q_dims)
+                                else {
+                                    return Ok(Some(false));
                                 };
                                 let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
                                     ug.x_ptr,
