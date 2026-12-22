@@ -2449,6 +2449,9 @@ mod tests {
 
     #[test]
     fn m6_ggml_quantize_q8_1_and_interleaved_rope_qkv3_layer_fusion() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         use amda_elf::{parse_hsaco, KernelMetadata};
         use amda_hal::{
             AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
@@ -6304,6 +6307,8 @@ mod tests {
     #[test]
     fn track2_max_fused_quantize_ncols_8192_and_rejection() {
         let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
         let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
         let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
@@ -6542,6 +6547,8 @@ mod tests {
     #[test]
     fn track2_moe_quantize_q8_1_mmvq_fusion_and_guards() {
         let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
         let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
         let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
