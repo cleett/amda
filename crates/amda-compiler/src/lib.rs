@@ -1527,7 +1527,7 @@ impl Compiler {
                 "FlashAttention Matrix-Core module requires CDNA MFMA or RDNA3/4 WMMA (target {target})"
             )));
         }
-        let src_tag = FLASH_ATTN_AOT_TAG;
+        let src_tag = attention::flash_attn_aot_tag(target);
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
@@ -2405,6 +2405,36 @@ mod tests {
             !names.iter().any(|n| n.ends_with(WARP_PACK64_SUFFIX)),
             "Tier 0 fallback must not expose dangling wp64 kernel metadata: {names:?}"
         );
+    }
+
+    #[test]
+    fn bounds64_preserves_sign_and_high_word() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(include_str!("../tests/bounds64.ptx")).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        let (_, llvm) = llvm.split_once("define amdgpu_kernel void @bounds64").unwrap();
+        for pred in ["slt", "sgt", "ult", "ugt"] {
+            assert!(llvm.contains(&format!("icmp {pred} i64")));
+        }
+        assert_eq!(llvm.matches(" = select i1 ").count(), 4);
+    }
+
+    #[test]
+    fn mixed_tail_splits_private_and_global_loads() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(include_str!("../tests/mixed_tail.ptx")).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        let (_, body) = llvm
+            .split_once("define amdgpu_kernel void @mixed_tail")
+            .unwrap();
+        assert_eq!(body.matches("icmp uge i64").count(), 2);
+        for space in [1, 5] {
+            let load = format!("load i32, ptr addrspace({space}) %t");
+            assert_eq!(body.matches(&load).count(), 2);
+        }
+        assert!(!body.contains("load i32, ptr %"));
     }
 
     #[test]

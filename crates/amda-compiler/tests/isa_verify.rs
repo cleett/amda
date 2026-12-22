@@ -1107,9 +1107,10 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
         let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(fa_img.isa, target);
-        // Embedded AOT for RDNA3/3.5/4 carries 2 kernels (f16 prefill + decode) until the
-        // next AOT rebuild; fresh compilation (e.g. AMDA_DISABLE_AOT=1) emits 3 (+bf16 prefill).
-        let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx950 {
+        let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx1201 {
+            assert!(fa_img.kernels.iter().any(|k| k.name == "amda_flash_attn_decode_bf16"));
+            &[4]
+        } else if target == IsaTarget::Gfx950 {
             &[10]
         } else {
             &[2, 3]
@@ -1632,28 +1633,31 @@ fn m10b_aten_compute_120_and_triton_sm89_fp8_compile_and_reject_hopper() {
 }
 "#;
     let parsed_fp8 = parse_ptx(triton_fp8_ptx).expect("parse Triton sm_89 FP8 PTX");
-    let llvm_fp8 = {
-        let ir = amda_compiler::IrModule {
-            target: IsaTarget::Gfx942,
-            ..lower_ptx_to_ir(&parsed_fp8, IsaTarget::Gfx942).expect("lower Triton sm_89 FP8")
+    // FP8 m16n8k32 mma.sync is kept as a hardware MFMA only when external LLVM codegen exists.
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
+        && LlvmToolchain::discover().has_codegen_tools()
+    {
+        let llvm_fp8 = {
+            let ir = amda_compiler::IrModule {
+                target: IsaTarget::Gfx942,
+                ..lower_ptx_to_ir(&parsed_fp8, IsaTarget::Gfx942).expect("lower Triton sm_89 FP8")
+            };
+            amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942)
         };
-        amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942)
-    };
-    validate_llvm_ir(&llvm_fp8).expect("validate Triton sm_89 FP8 LLVM IR");
-    for pat in [
-        "@__amda_f32_to_e4m3",
-        "@__amda_f32_to_e5m2",
-        "@__amda_e4m3_to_f16",
-        "@__amda_fp8_sanitize_negzero_i64",
-        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.bf8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.fp8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.bf8",
-    ] {
-        assert!(llvm_fp8.contains(pat), "missing {pat} in Triton sm_89 LLVM IR");
-    }
+        validate_llvm_ir(&llvm_fp8).expect("validate Triton sm_89 FP8 LLVM IR");
+        for pat in [
+            "@__amda_f32_to_e4m3",
+            "@__amda_f32_to_e5m2",
+            "@__amda_e4m3_to_f16",
+            "@__amda_fp8_sanitize_negzero_i64",
+            "@llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.fp8.bf8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.bf8.fp8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.bf8.bf8",
+        ] {
+            assert!(llvm_fp8.contains(pat), "missing {pat} in Triton sm_89 LLVM IR");
+        }
 
-    if LlvmToolchain::discover().has_codegen_tools() {
         let compiler = Compiler::with_cache_dir(None);
         let art = compiler
             .compile_ptx_with_policy(triton_fp8_ptx, IsaTarget::Gfx942, TierPolicy::Auto)

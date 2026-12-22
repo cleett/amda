@@ -264,6 +264,7 @@ fn resolve_cuda_api() -> Result<&'static CudaDispatchTable, CublasStatusT> {
 type CUevent = *mut c_void;
 
 struct ExtendedCudaApi {
+    cu_stream_synchronize: Option<extern "C" fn(CUstream) -> c_int>,
     cu_ctx_get_device: Option<extern "C" fn(*mut c_int) -> c_int>,
     cu_device_get_attribute: Option<extern "C" fn(*mut c_int, c_int, c_int) -> c_int>,
     cu_mem_alloc: Option<extern "C" fn(*mut CUdeviceptr, usize) -> c_int>,
@@ -337,6 +338,9 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
             ) -> c_int {
                 amda_cuda::cuEventElapsedTime(ms, s.cast(), e.cast()) as c_int
             }
+            extern "C" fn wrap_cu_stream_sync(st: CUstream) -> c_int {
+                amda_cuda::cuStreamSynchronize(st) as c_int
+            }
             extern "C" fn wrap_cu_stream_capturing(st: CUstream, out: *mut c_int) -> c_int {
                 let mut status = amda_cuda::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
                 let rc = amda_cuda::cuStreamIsCapturing(st, &mut status) as c_int;
@@ -348,6 +352,8 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
                 rc
             }
             ExtendedCudaApi {
+                cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize")
+                    .or(Some(wrap_cu_stream_sync)),
                 cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice")
                     .or(Some(wrap_cu_ctx_get_device)),
                 cu_device_get_attribute: resolve_dyn_symbol(c"cuDeviceGetAttribute")
@@ -377,6 +383,7 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
         }
         #[cfg(not(test))]
         ExtendedCudaApi {
+            cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize"),
             cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice"),
             cu_device_get_attribute: resolve_dyn_symbol(c"cuDeviceGetAttribute"),
             cu_mem_alloc: resolve_dyn_symbol(c"cuMemAlloc_v2"),
@@ -673,6 +680,7 @@ struct CachedKernels {
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
     cu_count: u32,
+    r9700: bool,
     /// `true` on CDNA3 (`gfx942`, FNUZ FP8 requiring `alpha * 4.0`); `false` on CDNA4 (`gfx950`, OCP FP8).
     is_fnuz_fp8: bool,
     /// Optional fast kernel module (`0` when unavailable; dispatch then uses baseline kernels).
@@ -729,6 +737,7 @@ struct FastKernels {
     flash_splitkv_reduce: usize,
     flash_paged_f16: usize,
     flash_decode_f16: usize,
+    flash_decode_bf16: usize,
     /// Native Wave64/Wave32 + portable PTX Q4_0 GEMV modules.
     q4_native_module: usize,
     q4_native_fn: usize,
@@ -761,14 +770,48 @@ const STREAMK_MAX_WGS: u32 = 608;
 const Q4_SK_WS_PARTIAL_BYTES: usize = 48 * 1024 * 1024;
 const TILE_GEMV_ROWS: u32 = 4;
 
-fn use_tile128(m: u32, n: u32, batch: u32) -> bool {
-    match std::env::var("AMDA_CUBLAS_TILE128").as_deref() {
-        Ok("0") => return false,
-        Ok("1") => return true,
+// Test the device once when the handle's kernel cache is populated. CU count
+// alone would also match unrelated hardware. Keep the default on lookup errors.
+fn is_r9700(ext: &ExtendedCudaApi, cu_count: u32) -> bool {
+    if cu_count != 64 {
+        return false;
+    }
+    type GetName = extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+    let Some(get_name) = (unsafe { resolve_dyn_symbol::<GetName>(c"cuDeviceGetName") }) else {
+        return false;
+    };
+    let Some(get_device) = ext.cu_ctx_get_device else {
+        return false;
+    };
+    let mut device = 0;
+    let mut name = [0u8; 256];
+    if get_device(&mut device) != CUDA_SUCCESS
+        || get_name(name.as_mut_ptr().cast(), name.len() as c_int, device) != CUDA_SUCCESS
+    {
+        return false;
+    }
+    let Ok(name) = core::ffi::CStr::from_bytes_until_nul(&name) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    name.contains("gfx1201") || name.contains("R9700")
+}
+
+fn use_tile128(m: u32, n: u32, k: u32, batch: u32, r9700_tn: bool, mode: Option<&str>) -> bool {
+    match mode {
+        Some("0") => return false,
+        Some("1") => return true,
         _ => {}
     }
     if m < TILE128_MN || n < TILE128_MN {
         return false;
+    }
+    // These TN grids fill 112–192 complete tiles. Shorter K and partial
+    // grids did not show the same improvement on the 64-CU gfx1201.
+    if r9700_tn && batch == 1 && k == 3584
+        && matches!((m, n), (14336 | 16384 | 18944 | 24576, 128) | (3584 | 4096, 512))
+    {
+        return true;
     }
     let tiles = u64::from(m.div_ceil(TILE128_MN))
         * u64::from(n.div_ceil(TILE128_MN))
@@ -809,6 +852,7 @@ impl GemmStrategy {
 
 #[derive(Clone, Copy, Default)]
 struct GemmKernelCaps {
+    r9700_tn: bool,
     has_asm_256x256: bool,
     has_asm_256: bool,
     has_asm_256x128: bool,
@@ -1489,7 +1533,9 @@ fn select_gemm_strategy(
         && tiles_64x64 >= 16
     {
         GemmStrategy::Skinny64x64
-    } else if caps.has_128 && use_tile128(m, n, batch) {
+    } else if caps.has_128
+        && use_tile128(m, n, k, batch, caps.r9700_tn, std::env::var("AMDA_CUBLAS_TILE128").ok().as_deref())
+    {
         GemmStrategy::Tile128
     } else {
         GemmStrategy::Tile64
@@ -1569,6 +1615,7 @@ struct LoadedFlashKernels {
     splitkv_reduce: usize,
     paged_f16: usize,
     decode_f16: usize,
+    decode_bf16: usize,
 }
 
 impl FastKernels {
@@ -1698,6 +1745,7 @@ impl FastKernels {
                     flash_splitkv_reduce: fk.splitkv_reduce,
                     flash_paged_f16: fk.paged_f16,
                     flash_decode_f16: fk.decode_f16,
+                    flash_decode_bf16: fk.decode_bf16,
                     q4_native_module,
                     q4_native_fn,
                     q4_ptx_module,
@@ -1833,6 +1881,7 @@ impl FastKernels {
             splitkv_reduce: get(c"amda_flash_attn_splitkv_reduce"),
             paged_f16: get(c"amda_flash_attn_paged_f16"),
             decode_f16,
+            decode_bf16: get(c"amda_flash_attn_decode_bf16"),
         }
     }
 
@@ -2735,6 +2784,7 @@ fn load_gemm_kernels_for_stream(
             fn_sgemv_strided,
             fn_strsm_f32,
             cu_count,
+            r9700: is_r9700(ext_api, cu_count),
             is_fnuz_fp8,
             fast: FastKernels::load(api),
         },
@@ -3843,6 +3893,7 @@ fn dispatch_gemm_with_stream(
         None
     };
     let caps = GemmKernelCaps {
+        r9700_tn: kernels.r9700 && ta_flag == 1 && tb_flag == 0,
         has_asm_256x256,
         has_asm_256,
         has_asm_256x128,
@@ -6758,6 +6809,7 @@ fn dispatch_gemm_lt(
     let ta_imm = ta;
     let tb_imm = tb;
     let caps = GemmKernelCaps {
+        r9700_tn: false,
         has_asm_256x256,
         has_asm_256,
         has_asm_256x128,
@@ -7369,13 +7421,15 @@ pub extern "C" fn amdaFlashAttentionBf16(
                 (&mut caus as *mut u32).cast(),
                 (&mut q_off as *mut u32).cast(),
             ];
-            let (gx, bx) = if kernels.fast.flash_mfma_f16_br64 != 0 {
-                (sq.div_ceil(128), 512u32)
+            let (func, gx, bx) = if sq <= 4 && kernels.fast.flash_decode_bf16 != 0 {
+                (kernels.fast.flash_decode_bf16, sq, 256u32)
+            } else if kernels.fast.flash_mfma_f16_br64 != 0 {
+                (kernels.fast.flash_mfma_bf16, sq.div_ceil(128), 512u32)
             } else {
-                (sq.div_ceil(32), 128u32)
+                (kernels.fast.flash_mfma_bf16, sq.div_ceil(32), 128u32)
             };
             let rc = (api.cu_launch_kernel)(
-                kernels.fast.flash_mfma_bf16 as CUfunction,
+                func as CUfunction,
                 gx,
                 nh_q,
                 batch_size as u32,
@@ -7555,6 +7609,15 @@ pub extern "C" fn amdaFlashAttentionPaged(
 
         // Portable / MockBackend host fallback
         let ext = resolve_extended_cuda_api();
+        // The host must wait for producers on the handle's stream. The driver
+        // also invalidates an active capture here, before any host reads or
+        // writes could silently bypass the graph.
+        let sync = ext.cu_stream_synchronize.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+        match sync(stream as CUstream) {
+            CUDA_SUCCESS => {}
+            900 | 901 => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
+            _ => return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED),
+        }
         let (Some(dtoh), Some(htod)) = (ext.cu_memcpy_dtoh, ext.cu_memcpy_htod) else {
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
         };
@@ -10593,6 +10656,76 @@ mod tests {
             CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
         );
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn r9700_tile128_selects_only_measured_tn_grids() {
+        for (m, n) in [(3584, 512), (4096, 512), (14336, 128), (16384, 128),
+                       (18944, 128), (24576, 128)] {
+            assert!(use_tile128(m, n, 3584, 1, true, None));
+            assert!(!use_tile128(m, n, 3584, 1, false, None));
+            assert!(!use_tile128(m, n, 1024, 1, true, None));
+            assert!(!use_tile128(m, n, 3584, 1, true, Some("0")));
+        }
+        assert!(!use_tile128(12288, 128, 3584, 1, true, None));
+        assert!(!use_tile128(3583, 512, 3584, 1, true, None));
+        assert!(!use_tile128(3584, 512, 3584, 2, true, None));
+        assert!(use_tile128(3584, 128, 3584, 1, true, Some("1")));
+        assert!(use_tile128(4096, 4096, 1024, 1, false, None));
+    }
+
+    #[test]
+    fn paged_host_fallback_rejects_capture_before_writing() {
+        use amda_cuda::{cudaStreamBeginCapture, cudaStreamEndCapture, CudaStreamCaptureMode};
+        use std::ptr::null_mut;
+
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut h = null_mut();
+        let mut stream = null_mut();
+        assert_eq!(cublasCreate_v2(&mut h), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(amda_cuda::cudaStreamCreate(&mut stream), CudaErrorT::CudaSuccess);
+        let mut data = [null_mut(); 6];
+        for ptr in &mut data {
+            assert_eq!(cudaMalloc(ptr, 4), CudaErrorT::CudaSuccess);
+            assert_eq!(amda_cuda::cudaMemset(*ptr, 0, 4), CudaErrorT::CudaSuccess);
+        }
+        let [q, k, v, out, table, lens] = data;
+        // An empty context normally writes zeros, distinguishing eager execution
+        // from a rejected capture that must leave the sentinel intact.
+        for st in [stream, null_mut()] {
+            assert_eq!(cublasSetStream_v2(h, st), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+            for fp8 in [0, 1] {
+                let call = || amdaFlashAttentionPaged(
+                    h, q, k, v, out, table.cast(), lens.cast(), 1, 1, 1, 1, 2, 1, 1,
+                    1.0, 1, fp8, 1.0, 1.0,
+                );
+                assert_eq!(amda_cuda::cudaMemset(out, 0x55, 4), CudaErrorT::CudaSuccess);
+                assert_eq!(amda_cuda::cudaDeviceSynchronize(), CudaErrorT::CudaSuccess);
+                let mode = CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed;
+                assert_eq!(cudaStreamBeginCapture(st, mode), CudaErrorT::CudaSuccess);
+                assert_eq!(call(), CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+                let mut graph = null_mut();
+                assert_eq!(cudaStreamEndCapture(st, &mut graph), CudaErrorT::CudaErrorStreamCaptureInvalidated);
+                assert!(graph.is_null());
+                let read = || {
+                    let mut value = 0u32;
+                    assert_eq!(
+                        cudaMemcpy((&mut value as *mut u32).cast(), out, 4, CudaMemcpyKind::DeviceToHost),
+                        CudaErrorT::CudaSuccess
+                    );
+                    value
+                };
+                assert_eq!(read(), 0x55555555);
+                assert_eq!(call(), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+                assert_eq!(read(), 0);
+            }
+        }
+        for ptr in data {
+            assert_eq!(cudaFree(ptr), CudaErrorT::CudaSuccess);
+        }
+        assert_eq!(amda_cuda::cudaStreamDestroy(stream), CudaErrorT::CudaSuccess);
+        assert_eq!(cublasDestroy_v2(h), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 
     #[test]

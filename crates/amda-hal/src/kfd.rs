@@ -2,7 +2,7 @@
 //! GPUVM virtual address management, hardware signal layout, and native Linux KFD backend.
 
 use crate::aql::AqlPacketType;
-use crate::device::{DeviceInfo, HardwareFeatures};
+use crate::device::{DeviceInfo, HardwareFeatures, PciAddress};
 use crate::error::HalError;
 use amda_elf::{HsacoImage, IsaTarget, KernelMetadata};
 use core::mem::size_of;
@@ -849,6 +849,9 @@ impl KfdGpuVaAllocator {
 /// Parsed GPU properties from `/sys/class/kfd/kfd/topology/nodes/<n>/properties`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KfdNodeProps {
+    pub domain: Option<u16>,
+    pub location_id: Option<u32>,
+    pub unique_id: Option<u64>,
     pub gpu_id: u32,
     pub simd_count: u32,
     pub simd_per_cu: u32,
@@ -895,6 +898,9 @@ pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
 
 /// Parses a KFD sysfs `properties` text block. Returns `None` for CPU-only topology nodes.
 pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
+    let mut domain = None;
+    let mut location_id = None;
+    let mut unique_id = None;
     let mut gpu_id = 0u32;
     let mut simd_count = 0u32;
     let mut simd_per_cu = 2u32;
@@ -921,6 +927,9 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         let val_str = parts.next().unwrap_or("").trim();
 
         match key {
+            "domain" => domain = val_str.parse().ok(),
+            "location_id" => location_id = val_str.parse().ok(),
+            "unique_id" => unique_id = val_str.parse::<u64>().ok().filter(|&v| v != 0),
             "gpu_id" => gpu_id = val_str.parse().unwrap_or(0),
             "simd_count" => simd_count = val_str.parse().unwrap_or(0),
             "simd_per_cu" => simd_per_cu = val_str.parse().unwrap_or(2).max(1),
@@ -953,6 +962,9 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         .unwrap_or_else(|_| format!("gfx{gfx_target_version}"));
 
     Some(KfdNodeProps {
+        domain,
+        location_id,
+        unique_id,
         gpu_id,
         simd_count,
         simd_per_cu,
@@ -1082,10 +1094,19 @@ pub fn parse_kfd_io_link_properties(text: &str) -> Option<KfdIoLink> {
     })
 }
 
-/// Discovers GPU-to-GPU interconnect edges `(from_gpu_idx, to_gpu_idx, KfdIoLink)` from
-/// `/sys/class/kfd/kfd/topology/nodes/*/io_links/*/properties` without opening `/dev/kfd`.
+const TOPOLOGY_NODES: &str = "/sys/class/kfd/kfd/topology/nodes";
+
+/// Discovers directed GPU links from both KFD topology directories.
 pub fn discover_kfd_gpu_io_links() -> Vec<(usize, usize, KfdIoLink)> {
-    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+    discover_gpu_links_at(std::path::Path::new(TOPOLOGY_NODES))
+        .into_iter()
+        .map(|(from, to, link, _)| (from, to, link))
+        .collect()
+}
+
+// The final field distinguishes a direct io_links edge from an indirect
+// p2p_links route. A reported route alone does not grant peer access.
+fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdIoLink, bool)> {
     let Ok(entries) = std::fs::read_dir(topo_root) else {
         return Vec::new();
     };
@@ -1130,28 +1151,42 @@ pub fn discover_kfd_gpu_io_links() -> Vec<(usize, usize, KfdIoLink)> {
         }
     }
 
-    let mut out = Vec::new();
+    let mut edges = BTreeMap::new();
     for path in &sorted_paths {
-        let Ok(links) = std::fs::read_dir(path.join("io_links")) else {
+        let Some(node) = path.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        for link_entry in links.flatten() {
-            if let Ok(ltext) = std::fs::read_to_string(link_entry.path().join("properties")) {
-                if let Some(link) = parse_kfd_io_link_properties(&ltext) {
-                    if let (Some(&from_idx), Some(&to_idx)) = (
-                        node_to_gpu_idx.get(&link.node_from),
-                        node_to_gpu_idx.get(&link.node_to),
-                    ) {
-                        if from_idx != to_idx {
-                            out.push((from_idx, to_idx, link));
-                        }
-                    }
+        let Some(&from) = node_to_gpu_idx.get(&node) else {
+            continue;
+        };
+        for (dir, direct) in [("io_links", true), ("p2p_links", false)] {
+            let Ok(links) = std::fs::read_dir(path.join(dir)) else {
+                continue;
+            };
+            for entry in links.flatten() {
+                let Some(link) = std::fs::read_to_string(entry.path().join("properties"))
+                    .ok().and_then(|s| parse_kfd_io_link_properties(&s)) else {
+                    continue;
+                };
+                let Some(&to) = node_to_gpu_idx.get(&link.node_to) else {
+                    continue;
+                };
+                if link.node_from != node || from == to {
+                    continue;
+                }
+                // Prefer direct links, then xGMI and the highest reported bandwidth.
+                let key = (direct, link.is_xgmi(), link.max_bandwidth_mbps);
+                let best = edges.entry((from, to)).or_insert((key, link));
+                if key > best.0 {
+                    *best = (key, link);
                 }
             }
         }
     }
-    out.sort_by_key(|&(f, t, _)| (f, t));
-    out
+    edges.into_iter()
+        .map(|((from, to), ((direct, _, _), link))| (from, to, link, direct))
+        .collect()
 }
 
 /// Hardware queue auxiliary buffer sizes required by KFD/MEC across `num_xcc` XCCs.
@@ -1710,8 +1745,30 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
         8 * 1024 * 1024 * 1024
     };
 
+    let pci_address = props.location_id.map(|loc| PciAddress {
+        domain: props.domain.unwrap_or(0),
+        bus: (loc >> 8) as u8,
+        device: ((loc >> 3) & 31) as u8,
+        function: (loc & 7) as u8,
+    });
+    // HIP reports the 16 lowercase hex digits of the nonzero KFD unique ID.
+    // Keep the physical location (including partition bits) as a fallback.
+    let mut uuid = [0u8; 16];
+    if let Some(id) = props.unique_id {
+        uuid.copy_from_slice(format!("{id:016x}").as_bytes());
+    } else if let Some(loc) = props.location_id {
+        uuid[..4].copy_from_slice(b"PCI:");
+        uuid[4..6].copy_from_slice(&props.domain.unwrap_or(0).to_le_bytes());
+        uuid[6..10].copy_from_slice(&loc.to_le_bytes());
+    } else {
+        uuid[..4].copy_from_slice(b"KFD:");
+        uuid[4..8].copy_from_slice(&props.gpu_id.to_le_bytes());
+        uuid[8..].copy_from_slice(&(index as u64).to_le_bytes());
+    }
     Ok(DeviceInfo {
         index,
+        pci_address,
+        uuid: Some(uuid),
         name: props.name.clone(),
         isa,
         vram_bytes: effective_vram,
@@ -1997,6 +2054,21 @@ pub mod linux {
             unsafe { core::ptr::copy(src.as_ptr(), self.host_ptr, src.len()) };
             publish_host_write(self.hdp);
         }
+
+        // SAFETY: host_ptr must be readable for dst.len() bytes.
+        unsafe fn read_host(&self, dst: &mut [u8]) {
+            // Earlier CPU reads can leave lines in the HDP that a later SDMA
+            // or GPU write does not replace. Go through the HDP register
+            // before reading so the CPU sees the data in VRAM.
+            publish_host_write(self.hdp);
+            if (self.host_ptr as usize).abs_diff(dst.as_mut_ptr() as usize) >= dst.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.host_ptr, dst.as_mut_ptr(), dst.len())
+                };
+            } else {
+                unsafe { core::ptr::copy(self.host_ptr, dst.as_mut_ptr(), dst.len()) };
+            }
+        }
     }
 
     #[test]
@@ -2019,6 +2091,26 @@ pub mod linux {
         let mut encoder = SdmaRingEncoder::with_capacity(1);
         encoder.push_copy_linear(0x1000, 0x2000, 8);
         assert_eq!(encoder.total_dwords(), 7);
+    }
+
+    #[test]
+    fn host_read_goes_through_hdp_first() {
+        // The mock MEM register aliases the first source word, so a flush
+        // before the copy is visible in the bytes read back.
+        let mut words = [7u32, 9];
+        let ptr = words.as_mut_ptr();
+        let page = HdpPage {
+            addr: ptr as usize,
+            handle: 0,
+        };
+        let src = KfdResolvedSlice {
+            host_ptr: ptr.cast(),
+            mapped_on_gpu: true,
+            hdp: Some(&page),
+        };
+        let mut out = [0xaau8; 8];
+        unsafe { src.read_host(&mut out) };
+        assert_eq!(out, [0, 0, 0, 0, 9, 0, 0, 0]);
     }
 
     struct KfdEventPageState {
@@ -2054,7 +2146,7 @@ pub mod linux {
         code_objects: RwLock<HashMap<u64, KfdCodeObject>>,
         kernels: RwLock<HashMap<u64, KfdKernelEntry>>,
         peer_enabled: RwLock<HashSet<(usize, usize)>>,
-        interconnects: Vec<(usize, usize, &'static str, u32)>,
+        interconnects: Vec<(usize, usize, KfdIoLink, bool)>,
         next_id: AtomicU64,
         watchdog_ms: u64,
     }
@@ -2313,12 +2405,10 @@ pub mod linux {
                 .map(|_| Mutex::new(None))
                 .collect();
 
-            let interconnects: Vec<(usize, usize, &'static str, u32)> = discover_kfd_gpu_io_links()
+            let interconnects = discover_gpu_links_at(std::path::Path::new(TOPOLOGY_NODES))
                 .into_iter()
-                .filter_map(|(f, t, l)| {
-                    let nf = *orig_to_new.get(&f)?;
-                    let nt = *orig_to_new.get(&t)?;
-                    Some((nf, nt, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
+                .filter_map(|(f, t, link, direct)| {
+                    Some((*orig_to_new.get(&f)?, *orig_to_new.get(&t)?, link, direct))
                 })
                 .collect();
 
@@ -3828,10 +3918,15 @@ pub mod linux {
             dst: u64,
             src: u64,
             len: usize,
+            local_dtod: bool,
         ) -> Result<(), HalError> {
             let chunks = len.div_ceil(crate::sdma::SDMA_MAX_COPY_CHUNK_BYTES);
-            let mut encoder = SdmaRingEncoder::with_capacity(chunks + 4);
-            encoder.push_copy_linear(src, dst, len);
+            let mut encoder = SdmaRingEncoder::with_capacity(chunks + 6);
+            if local_dtod && sdma_q.isa == IsaTarget::Gfx1030 {
+                encoder.push_gfx1030_dtod(src, dst, len);
+            } else {
+                encoder.push_copy_linear(src, dst, len);
+            }
 
             let seq = {
                 let mut ring_state = sdma_q.ring_state.lock().expect("sdma ring_state lock");
@@ -4261,6 +4356,7 @@ pub mod linux {
                             dst + offset as u64,
                             sdma_q.gpu_va_staging,
                             chunk_len,
+                            false,
                         )?;
                         offset += chunk_len;
                     }
@@ -4302,6 +4398,7 @@ pub mod linux {
                             sdma_q.gpu_va_staging,
                             src + offset as u64,
                             chunk_len,
+                            false,
                         )?;
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -4320,17 +4417,7 @@ pub mod linux {
                     "GPU allocation lacks host mmap access".to_owned(),
                 ));
             }
-            unsafe {
-                if (src_info.host_ptr as usize).abs_diff(dst.as_mut_ptr() as usize) >= dst.len() {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        dst.as_mut_ptr(),
-                        dst.len(),
-                    );
-                } else {
-                    core::ptr::copy(src_info.host_ptr as *const u8, dst.as_mut_ptr(), dst.len());
-                }
-            }
+            unsafe { src_info.read_host(dst) };
             Ok(())
         }
 
@@ -4354,7 +4441,7 @@ pub mod linux {
                     self.active_sdma_queue(device)
                 };
                 if let Some(sdma_q) = maybe_sdma {
-                    return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                    return self.sdma_copy_sync(&sdma_q, dst, src, len, true);
                 }
             }
             if src_info.host_ptr.is_null() || dst_info.host_ptr.is_null() {
@@ -4365,21 +4452,13 @@ pub mod linux {
             if len <= 4096 {
                 let mut stack_tmp = [0u8; 4096];
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        stack_tmp.as_mut_ptr(),
-                        len,
-                    );
+                    src_info.read_host(&mut stack_tmp[..len]);
                     dst_info.write_host(&stack_tmp[..len]);
                 }
             } else {
                 let mut tmp = vec![0u8; len];
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        tmp.as_mut_ptr(),
-                        len,
-                    );
+                    src_info.read_host(&mut tmp);
                     dst_info.write_host(&tmp);
                 }
             }
@@ -5535,7 +5614,14 @@ pub mod linux {
                 ));
             }
             for pkt in packets {
-                validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes)?;
+                if let Err(err) = validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes) {
+                    static WARNED_SCRATCH_BOUNDS: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_SCRATCH_BOUNDS.swap(true, Ordering::Relaxed) {
+                        eprintln!("[amda] {err}");
+                    }
+                    return Err(err);
+                }
             }
 
             let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
@@ -5608,7 +5694,7 @@ pub mod linux {
             if self
                 .interconnects
                 .iter()
-                .any(|&(f, t, _, _)| f == device && t == peer_device)
+                .any(|&(f, t, _, direct)| direct && f == device && t == peer_device)
             {
                 return Ok(true);
             }
@@ -5716,7 +5802,7 @@ pub mod linux {
                 ) {
                     if src_info.mapped_on_gpu && dst_info.mapped_on_gpu {
                         if let Some(sdma_q) = self.ensure_sdma_queue(dst_device) {
-                            return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                            return self.sdma_copy_sync(&sdma_q, dst, src, len, false);
                         }
                     }
                 }
@@ -5727,7 +5813,12 @@ pub mod linux {
         }
 
         fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
-            self.interconnects.clone()
+            self.interconnects
+                .iter()
+                .map(|&(f, t, link, _)| {
+                    (f, t, link.kind_str(), link.max_bandwidth_mbps / 1000)
+                })
+                .collect()
         }
 
         fn export_dmabuf(&self, device: usize, ptr: u64) -> Result<ExportedDmabuf, HalError> {
@@ -6250,3 +6341,41 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
 }
 
 const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    #[test]
+    fn direct_and_indirect_peer_routes_are_directed_and_unique() {
+        let root = std::env::temp_dir().join(format!("amda-kfd-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let write = |rel: &str, props: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("properties"), props).unwrap();
+        };
+        write("0", "simd_count 0");
+        for node in ["2", "10", "11"] {
+            write(node, "gpu_id 1\nsimd_count 128\ngfx_target_version 120001");
+        }
+        write("2/io_links/0", "type 11\nnode_from 2\nnode_to 10\nmax_bandwidth 448000");
+        write("2/io_links/1", "type 2\nnode_from 2\nnode_to 0");
+        write("2/p2p_links/0", "type 2\nnode_from 2\nnode_to 10");
+        write("10/p2p_links/1", "type 2\nnode_from 10\nnode_to 2");
+        write("10/p2p_links/2", "type 2\nnode_from 10\nnode_to 11");
+        write("10/p2p_links/3", "type 2\nnode_from 10\nnode_to 10");
+        write("10/p2p_links/4", "incomplete");
+        let links = discover_gpu_links_at(&root);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(links.len(), 3);
+        let (from, to, link, direct) = links[0];
+        assert_eq!((from, to, link.kind_str(), direct), (0, 1, "xGMI", true));
+        assert_eq!(link.max_bandwidth_mbps, 448000);
+        for (i, dest) in [(1, 0), (2, 2)] {
+            let (from, to, link, direct) = links[i];
+            assert_eq!((from, to, link.kind_str(), direct), (1, dest, "PCIe", false));
+            assert_eq!(link.max_bandwidth_mbps, 0);
+        }
+    }
+}
