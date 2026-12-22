@@ -8,7 +8,7 @@ pub mod ipc;
 pub(crate) mod launch;
 pub mod memory;
 pub mod module;
-mod prefill;
+pub mod prefill;
 pub mod profile;
 pub mod stream;
 pub mod trace;

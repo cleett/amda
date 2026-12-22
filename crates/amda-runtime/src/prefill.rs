@@ -131,8 +131,92 @@ fn rotary(a: &Args<'_>, key: bool, grid: [u32; 3], block: [u32; 3]) -> bool {
     }
 }
 
-const ATTENTION: &str = "_Z18flash_attn_ext_f16ILi128ELi128ELi32ELi2ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
-const FA_IMAGE: &[u8] = include_bytes!("../kernels/attention.hsaco");
+pub const ATTENTION: &str = "_Z18flash_attn_ext_f16ILi128ELi128ELi32ELi2ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+pub const ATTENTION4: &str = "_Z18flash_attn_ext_f16ILi128ELi128ELi16ELi4ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+pub(crate) const FA_IMAGE: &[u8] = include_bytes!("../kernels/attention.hsaco");
+
+/// Parameter widths for the specific GGML half KV, no-bias template.
+pub const FA_WIDTHS: [u32; 39] = [
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 12, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 4, 4,
+    8, 4, 4, 4, 4, 8, 8, 40,
+];
+
+/// Validate the public PTX parameter layout before attempting a direct launch.
+/// Reject static shared storage to keep the dynamic shared memory limit unchanged.
+pub fn registered_attention(image: &[u8], name: &str) -> bool {
+    use amda_compiler::fatbin::{inspect_module_bytes, ExtractedInput};
+    if !matches!(name, ATTENTION | ATTENTION4) {
+        return false;
+    }
+    let Ok(ExtractedInput::FatbinPtx(src)) = inspect_module_bytes(image) else {
+        return false;
+    };
+    let Ok(module) = amda_compiler::parse_ptx(&src) else {
+        return false;
+    };
+    let Some(k) = module.kernels.iter().find(|k| k.name == name) else {
+        return false;
+    };
+    module.address_size == 64
+        && module.target == "sm_80"
+        && k.maxntid
+            .or(k.reqntid)
+            .is_some_and(|v| v.into_iter().try_fold(1u32, u32::checked_mul) == Some(128))
+        && module
+            .shared_decls
+            .iter()
+            .chain(&k.shared_decls)
+            .all(|d| d.is_extern)
+        && k.params.len() == FA_WIDTHS.len()
+        && k.params.iter().zip(FA_WIDTHS).all(|(p, n)| {
+            let align = if matches!(n, 4 | 12) { 4 } else { 8 };
+            p.ty.byte_size().checked_mul(p.count) == Some(n)
+                && p.align.is_none_or(|declared| declared == align)
+        })
+}
+
+#[derive(Debug)]
+pub(crate) struct UniformFixup {
+    pub dst: u64,
+    pub parts: u64,
+    pub grid: [u32; 3],
+}
+
+impl UniformFixup {
+    pub fn matches(&self, ptrs: Option<(u64, u64)>, grid: [u32; 3], block: [u32; 3]) -> bool {
+        ptrs == Some((self.dst, self.parts)) && grid == self.grid && block == [128, 1, 1]
+    }
+}
+
+type DirectLaunch = (Spec, Option<(u64, u64)>);
+
+/// Direct CUDA launches can substitute a complete attention calculation
+/// for a uniform stream-K launch. Return the expected fixup buffer pair.
+pub(crate) fn direct(
+    gqa4: bool,
+    raw: &[u8; 256],
+    grid: [u32; 3],
+    block: [u32; 3],
+) -> Option<DirectLaunch> {
+    let a = Args(raw);
+    // 32x2 and 16x4 cover the same tile count on whole multiples of 32.
+    if gqa4 && (a.word(140) == 0 || !(a.word(112) / a.word(140)).is_multiple_of(4)) {
+        return None;
+    }
+    let partials = a.wide(64);
+    if partials == 0 {
+        return attention(&a, grid, block).map(|s| (s, None));
+    }
+    let tiles = (a.word(108) / 32).checked_mul(a.word(112) / 2)?;
+    if tiles == 0 || grid[0] <= tiles || !grid[0].is_multiple_of(tiles) {
+        return None;
+    }
+    // Only an integral number of blocks per output tile uses uniform fixup.
+    let mut whole = *raw;
+    whole[64..72].fill(0);
+    let spec = attention(&Args(&whole), [tiles, grid[1], grid[2]], block)?;
+    Some((spec, Some((a.wide(56), partials))))
+}
 
 fn attention(a: &Args<'_>, grid: [u32; 3], block: [u32; 3]) -> Option<Spec> {
     let (rows, heads, keys, groups) = (a.word(108), a.word(112), a.word(136), a.word(140));
@@ -225,13 +309,7 @@ pub(crate) fn select(
         }
         ATTENTION
             if raw.len() == 256
-                && layout(
-                    meta,
-                    &[
-                        8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 12, 4, 4, 4, 4, 4, 4, 4, 4,
-                        4, 4, 4, 8, 4, 4, 8, 4, 4, 4, 4, 8, 8, 40,
-                    ],
-                )
+                && layout(meta, &FA_WIDTHS)
                 && std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() != Ok("1") =>
         {
             attention(&a, grid, block)
@@ -357,6 +435,24 @@ mod tests {
         assert!(attention(&Args(&raw), [128, 2, 1], [32, 4, 1]).is_none());
         assert!(attention(&Args(&raw), [128, 1, 1], [64, 2, 1]).is_none());
         assert!(select(&raw, 256).is_none());
+        assert!(direct(true, &raw, [64, 1, 1], [32, 4, 1]).is_none());
+        let mut grouped = raw;
+        grouped[112] = 32;
+        assert_eq!(
+            direct(true, &grouped, [64, 1, 1], [32, 4, 1])
+                .unwrap()
+                .0
+                .grid,
+            [32, 32, 1]
+        );
+        let mut split = raw;
+        split[64] = 3;
+        assert!(direct(false, &split, [64, 1, 1], [32, 4, 1]).is_none());
+        assert!(direct(false, &split, [150, 1, 1], [32, 4, 1]).is_none());
+        assert_eq!(
+            direct(false, &split, [256, 1, 1], [32, 4, 1]).unwrap().1,
+            Some((1, 3))
+        );
         for off in [
             24, 32, 40, 48, 64, 76, 92, 96, 108, 116, 136, 140, 188, 192, 216,
         ] {
@@ -364,5 +460,30 @@ mod tests {
             bad[off] ^= 1;
             assert!(select(&bad, 128).is_none(), "{off}");
         }
+    }
+
+    #[test]
+    fn uniform_fixup_checks_both_pointers_and_geometry() {
+        let expected = UniformFixup {
+            dst: 10,
+            parts: 20,
+            grid: [32, 32, 2],
+        };
+        let grid = [32, 32, 2];
+        let block = [128, 1, 1];
+        assert!(expected.matches(Some((10, 20)), grid, block));
+        assert!(!expected.matches(Some((11, 20)), grid, block));
+        assert!(!expected.matches(Some((10, 21)), grid, block));
+        assert!(!expected.matches(None, grid, block));
+        assert!(!expected.matches(Some((10, 20)), [31, 32, 2], block));
+        assert!(!expected.matches(Some((10, 20)), [32, 16, 4], block));
+        assert!(!expected.matches(Some((10, 20)), grid, [64, 1, 1]));
+    }
+
+    #[test]
+    fn registration_rejects_unverified_bytes() {
+        assert!(!registered_attention(FA_IMAGE, ATTENTION));
+        assert!(!registered_attention(b"", ATTENTION4));
+        assert!(!registered_attention(b"", "another_entry"));
     }
 }

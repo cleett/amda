@@ -269,6 +269,8 @@ impl Runtime {
             force_mmq_fastpath: AtomicBool::new(false),
             elided_mmq_fixups: Mutex::new(HashSet::new()),
             elided_fattn_fixups: Mutex::new(HashSet::new()),
+            direct_fa: Default::default(),
+            direct_fixups: Default::default(),
             prefill: Default::default(),
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
@@ -406,6 +408,8 @@ pub struct Context {
     elided_fattn_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
     /// Lazily loaded native CDNA `ggml` FlashAttention prefill table (`Some(None)` if unavailable).
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
+    direct_fa: std::sync::OnceLock<Option<LoadedModule>>,
+    direct_fixups: Mutex<HashMap<QueueId, crate::prefill::UniformFixup>>,
     prefill: crate::prefill::Tables,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
     pending_fattn_combines: Mutex<HashMap<(QueueId, u64, u64), DecodedGgmlFattnLaunch>>,
@@ -1709,6 +1713,8 @@ impl Context {
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         if stream.queue_id != self.default_queue {
+            // A recycled hardware queue must not inherit a split launch.
+            self.direct_fixups.lock().expect("direct fixups lock").remove(&stream.queue_id);
             let mut fq = self.free_queues.lock().expect("free_queues lock");
             if fq.len() < MAX_POOLED_QUEUES {
                 fq.push(stream.queue_id);
@@ -2021,6 +2027,24 @@ impl Context {
                 &heap_kernarg_buf
             }
         };
+        // GGML submits the uniform fixup immediately after the split kernel.
+        // Consume the marker once, even on a mismatch or an intervening kernel.
+        if self.direct_fa.get().is_some() {
+            let pending = self.direct_fixups.lock().expect("direct fixups lock")
+                .remove(&target_stream.queue_id);
+            if let Some(expected) = pending {
+                if func.is_fattn_stream_k_fixup
+                    && active_meta.args.len() == 11
+                    && expected.matches(
+                        decode_ggml_fattn_stream_k_fixup_ptrs(active_meta, raw_kernarg_bytes),
+                        grid_dim,
+                        block_dim,
+                    )
+                {
+                    return Ok(());
+                }
+            }
+        }
         if func.is_fattn_stream_k_fixup {
             if let Some((dst_ptr, fixup_ptr)) =
                 decode_ggml_fattn_stream_k_fixup_ptrs(active_meta, raw_kernarg_bytes)
@@ -3179,6 +3203,51 @@ impl Context {
     }
 }
 
+impl Context {
+    /// Metadata comes from the native object, including its actual scratch usage.
+    pub fn registered_attention_kernel(&self) -> Option<&KernelFunction> {
+        if self.device_info.isa != amda_elf::IsaTarget::Gfx1201
+            || self.device_info.backend_name != "kfd"
+            || std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1")
+        {
+            return None;
+        }
+        self.direct_fa
+            .get_or_init(|| self.load_module(crate::prefill::FA_IMAGE).ok())
+            .as_ref()?
+            .kernels
+            .get("amda_ggml_wmma128")
+    }
+
+    /// Attempt a validated, uncaptured GGML prefill without compiling the PTX fallback.
+    /// The embedded object is loaded once per hardware context.
+    pub fn try_registered_attention(
+        &self,
+        gqa4: bool,
+        raw: &[u8; 256],
+        grid: [u32; 3],
+        block: [u32; 3],
+        stream: Stream,
+    ) -> Result<bool, RuntimeError> {
+        let Some((spec, fixup)) = crate::prefill::direct(gqa4, raw, grid, block) else {
+            return Ok(false);
+        };
+        let Some(func) = self.registered_attention_kernel() else {
+            return Ok(false);
+        };
+        self.launch_kernel(func, spec.grid, spec.block, 0, Some(stream), &[raw])?;
+        if let Some((dst, parts)) = fixup {
+            let [x, y] = if gqa4 { [16, 4] } else { [32, 2] };
+            let grid = [spec.grid[0] * spec.grid[1] / 4, x, y];
+            self.direct_fixups.lock().expect("direct fixups lock").insert(
+                stream.queue_id,
+                crate::prefill::UniformFixup { dst, parts, grid },
+            );
+        }
+        Ok(true)
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let _ = self.synchronize();
@@ -3219,6 +3288,9 @@ impl Drop for Context {
                     }
                 }
             }
+        }
+        if let Some(Some(module)) = self.direct_fa.take() {
+            let _ = self.unload_module(module);
         }
         self.prefill.unload(&*self.backend);
         if let Ok(mut ft) = self.fattn_table.lock() {
