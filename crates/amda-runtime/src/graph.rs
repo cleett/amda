@@ -7502,6 +7502,24 @@ fn unary_gated_mmq_d4_access_profile(
     StepAccessProfile::exact(reads, writes)
 }
 
+pub(crate) fn rms_norm_2d_trace_enabled() -> bool {
+    std::env::var("AMDA_TRACE_RMSNORM").as_deref() == Ok("1")
+        || std::env::var("AMDA_TRACE_FUSION").as_deref() == Ok("1")
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_ggml_rms_norm_f32_w64_eager(
+    metadata: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    grid_dim: [u32; 3],
+    kernarg_bytes: &[u8],
+    is_wave64: bool,
+) -> Option<([u32; 3], [u32; 3], Vec<u8>)> {
+    let (ng, nb, ka, _) =
+        decode_ggml_rms_norm_f32_w64_launch(metadata, ir_kernel, grid_dim, kernarg_bytes, is_wave64)?;
+    Some((ng, nb, ka))
+}
+
 #[allow(clippy::type_complexity)]
 fn decode_ggml_rms_norm_f32_w64_launch(
     metadata: &KernelMetadata,
@@ -7515,52 +7533,182 @@ fn decode_ggml_rms_norm_f32_w64_launch(
     if grid_dim[0] == 0 || grid_dim[1] <= 1 || grid_dim[2] != 1 {
         return None;
     }
-    let map = amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)?;
+    let tr = rms_norm_2d_trace_enabled();
+    let rej = |reason: &str, detail: std::fmt::Arguments<'_>| {
+        if tr {
+            eprintln!(
+                "[amda:rms_norm_2d] reject reason={reason} sym={} grid={grid_dim:?} {detail}",
+                metadata.name
+            );
+        }
+    };
+    let Some(map) =
+        amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)
+    else {
+        rej(
+            "fingerprint_none",
+            format_args!("argc={} ka_len={}", metadata.args.len(), kernarg_bytes.len()),
+        );
+        return None;
+    };
     let a = &metadata.args;
-    let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
-    let dst_ptr = read_ka_u64(kernarg_bytes, a[map.dst_idx].offset as usize)?;
-    let ncols = read_ka_u32(kernarg_bytes, a[map.ncols_idx].offset as usize)?;
-    let nchannels = read_ka_u32(kernarg_bytes, a[map.nchannels_idx].offset as usize)?;
-    let nsamples = read_ka_u32(kernarg_bytes, a[map.nsamples_idx].offset as usize)?;
-    let stride_row = read_ka_u64(kernarg_bytes, a[map.stride_row_idx].offset as usize)? as i64;
-    let stride_ch = read_ka_u64(kernarg_bytes, a[map.stride_row_idx + 1].offset as usize)? as i64;
-    let eps = f32::from_bits(read_ka_u32(kernarg_bytes, a[map.eps_idx].offset as usize)?);
+    let Some(x_ptr) = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize) else {
+        rej(
+            "ka_oob_x",
+            format_args!("off={} len={}", a[map.x_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let Some(dst_ptr) = read_ka_u64(kernarg_bytes, a[map.dst_idx].offset as usize) else {
+        rej(
+            "ka_oob_dst",
+            format_args!("off={} len={}", a[map.dst_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let Some(ncols) = read_ka_u32(kernarg_bytes, a[map.ncols_idx].offset as usize) else {
+        rej(
+            "ka_oob_ncols",
+            format_args!("off={} len={}", a[map.ncols_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let Some(nchannels) = read_ka_u32(kernarg_bytes, a[map.nchannels_idx].offset as usize) else {
+        rej(
+            "ka_oob_nchannels",
+            format_args!("off={} len={}", a[map.nchannels_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let Some(nsamples) = read_ka_u32(kernarg_bytes, a[map.nsamples_idx].offset as usize) else {
+        rej(
+            "ka_oob_nsamples",
+            format_args!("off={} len={}", a[map.nsamples_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let Some(stride_row) = read_ka_u64(kernarg_bytes, a[map.stride_row_idx].offset as usize) else {
+        rej(
+            "ka_oob_stride_row",
+            format_args!("off={} len={}", a[map.stride_row_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let stride_row = stride_row as i64;
+    let Some(stride_ch) = read_ka_u64(kernarg_bytes, a[map.stride_row_idx + 1].offset as usize)
+    else {
+        rej(
+            "ka_oob_stride_ch",
+            format_args!(
+                "off={} len={}",
+                a[map.stride_row_idx + 1].offset,
+                kernarg_bytes.len()
+            ),
+        );
+        return None;
+    };
+    let stride_ch = stride_ch as i64;
+    let Some(eps_bits) = read_ka_u32(kernarg_bytes, a[map.eps_idx].offset as usize) else {
+        rej(
+            "ka_oob_eps",
+            format_args!("off={} len={}", a[map.eps_idx].offset, kernarg_bytes.len()),
+        );
+        return None;
+    };
+    let eps = f32::from_bits(eps_bits);
     let nrows = grid_dim[0];
-    if x_ptr == 0
-        || dst_ptr == 0
-        || ncols < 4
-        || !ncols.is_multiple_of(4)
-        || nchannels != grid_dim[1]
-        || nsamples != 1
-        || stride_row < 0
+    if x_ptr == 0 || dst_ptr == 0 {
+        rej("ptr_zero", format_args!("x={x_ptr:#x} dst={dst_ptr:#x}"));
+        return None;
+    }
+    if ncols < 4 || !ncols.is_multiple_of(4) {
+        rej("ncols_bad", format_args!("ncols={ncols} nrows={nrows} nch={nchannels}"));
+        return None;
+    }
+    if nchannels != grid_dim[1] || nsamples != 1 {
+        rej(
+            "dims_mismatch",
+            format_args!("ncols={ncols} nrows={nrows} nch={nchannels} ns={nsamples}"),
+        );
+        return None;
+    }
+    if stride_row < 0
         || stride_ch < 0
-        || (nrows > 1 && stride_row < i64::from(ncols))
+        || (nrows > 1 && stride_row != 0 && stride_row < i64::from(ncols))
     {
+        rej(
+            "x_stride_bad",
+            format_args!(
+                "ncols={ncols} nrows={nrows} nch={nchannels} sr={stride_row} sc={stride_ch}"
+            ),
+        );
         return None;
     }
     let (mul_ptr, mul_sr, mul_sc, mul_bytes) = if map.do_mul {
-        let p = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize)?;
-        let sr = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize)? as i64;
-        let sc = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx + 1].offset as usize)? as i64;
-        let m_nc = read_ka_u32(kernarg_bytes, a[map.mul_ncols_u3_idx].offset as usize + 8)?;
-        let m_nr = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx].offset as usize + 8)?;
-        let m_nch = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 1].offset as usize + 8)?;
-        let m_ns = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 2].offset as usize + 8)?;
+        let Some(p) = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize) else {
+            rej("ka_oob_mul_ptr", format_args!("off={}", a[map.mul_ptr_idx].offset));
+            return None;
+        };
+        let Some(sr) = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize) else {
+            rej("ka_oob_mul_sr", format_args!("off={}", a[map.mul_stride_row_idx].offset));
+            return None;
+        };
+        let sr = sr as i64;
+        let Some(sc) = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx + 1].offset as usize)
+        else {
+            rej(
+                "ka_oob_mul_sc",
+                format_args!("off={}", a[map.mul_stride_row_idx + 1].offset),
+            );
+            return None;
+        };
+        let sc = sc as i64;
+        let Some(m_nc) = read_ka_u32(kernarg_bytes, a[map.mul_ncols_u3_idx].offset as usize + 8)
+        else {
+            rej("ka_oob_mul_nc", format_args!("off={}", a[map.mul_ncols_u3_idx].offset + 8));
+            return None;
+        };
+        let Some(m_nr) = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx].offset as usize + 8)
+        else {
+            rej("ka_oob_mul_nr", format_args!("off={}", a[map.mul_nrows_u3_idx].offset + 8));
+            return None;
+        };
+        let Some(m_nch) =
+            read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 1].offset as usize + 8)
+        else {
+            rej("ka_oob_mul_nch", format_args!("off={}", a[map.mul_nrows_u3_idx + 1].offset + 8));
+            return None;
+        };
+        let Some(m_ns) =
+            read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 2].offset as usize + 8)
+        else {
+            rej("ka_oob_mul_ns", format_args!("off={}", a[map.mul_nrows_u3_idx + 2].offset + 8));
+            return None;
+        };
+        // No modulo in kernel: allow broadcast (`dim == 1`) or non-wrapping (`dim >= extent`).
         if p == 0
-            || m_nc != ncols
-            || (m_nr != 1 && m_nr != nrows)
-            || (m_nch != 1 && m_nch != nchannels)
-            || m_ns != 1
-            || sr < 0
-            || sc < 0
+            || m_nc < ncols
+            || m_nr == 0
+            || (m_nr != 1 && m_nr < nrows)
+            || m_nch == 0
+            || (m_nch != 1 && m_nch < nchannels)
+            || m_ns == 0
+            || (m_nr > 1 && sr < 0)
+            || (m_nch > 1 && sc < 0)
         {
+            rej(
+                "mul_bad",
+                format_args!(
+                    "p={p:#x} m_nc={m_nc} m_nr={m_nr} m_nch={m_nch} m_ns={m_ns} sr={sr} sc={sc} ncols={ncols} nrows={nrows} nch={nchannels}"
+                ),
+            );
             return None;
         }
         let eff_sr = if m_nr == 1 { 0 } else { sr };
         let eff_sc = if m_nch == 1 { 0 } else { sc };
-        let span = u64::from(m_nch.saturating_sub(1))
+        let span = u64::from(m_nch.min(nchannels).saturating_sub(1))
             .saturating_mul(eff_sc as u64)
-            .saturating_add(u64::from(m_nr.saturating_sub(1)).saturating_mul(eff_sr as u64))
+            .saturating_add(u64::from(m_nr.min(nrows).saturating_sub(1)).saturating_mul(eff_sr as u64))
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
         (p, eff_sr, eff_sc, span)
@@ -7568,28 +7716,69 @@ fn decode_ggml_rms_norm_f32_w64_launch(
         (0, 0, 0, 0)
     };
     let (add_ptr, add_sr, add_sc, add_bytes) = if map.do_add {
-        let p = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize)?;
-        let sr = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize)? as i64;
-        let sc = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx + 1].offset as usize)? as i64;
-        let a_nc = read_ka_u32(kernarg_bytes, a[map.add_ncols_u3_idx].offset as usize + 8)?;
-        let a_nr = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx].offset as usize + 8)?;
-        let a_nch = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 1].offset as usize + 8)?;
-        let a_ns = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 2].offset as usize + 8)?;
+        let Some(p) = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize) else {
+            rej("ka_oob_add_ptr", format_args!("off={}", a[map.add_ptr_idx].offset));
+            return None;
+        };
+        let Some(sr) = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize) else {
+            rej("ka_oob_add_sr", format_args!("off={}", a[map.add_stride_row_idx].offset));
+            return None;
+        };
+        let sr = sr as i64;
+        let Some(sc) = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx + 1].offset as usize)
+        else {
+            rej(
+                "ka_oob_add_sc",
+                format_args!("off={}", a[map.add_stride_row_idx + 1].offset),
+            );
+            return None;
+        };
+        let sc = sc as i64;
+        let Some(a_nc) = read_ka_u32(kernarg_bytes, a[map.add_ncols_u3_idx].offset as usize + 8)
+        else {
+            rej("ka_oob_add_nc", format_args!("off={}", a[map.add_ncols_u3_idx].offset + 8));
+            return None;
+        };
+        let Some(a_nr) = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx].offset as usize + 8)
+        else {
+            rej("ka_oob_add_nr", format_args!("off={}", a[map.add_nrows_u3_idx].offset + 8));
+            return None;
+        };
+        let Some(a_nch) =
+            read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 1].offset as usize + 8)
+        else {
+            rej("ka_oob_add_nch", format_args!("off={}", a[map.add_nrows_u3_idx + 1].offset + 8));
+            return None;
+        };
+        let Some(a_ns) =
+            read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 2].offset as usize + 8)
+        else {
+            rej("ka_oob_add_ns", format_args!("off={}", a[map.add_nrows_u3_idx + 2].offset + 8));
+            return None;
+        };
         if p == 0
-            || a_nc != ncols
-            || (a_nr != 1 && a_nr != nrows)
-            || (a_nch != 1 && a_nch != nchannels)
-            || a_ns != 1
-            || sr < 0
-            || sc < 0
+            || a_nc < ncols
+            || a_nr == 0
+            || (a_nr != 1 && a_nr < nrows)
+            || a_nch == 0
+            || (a_nch != 1 && a_nch < nchannels)
+            || a_ns == 0
+            || (a_nr > 1 && sr < 0)
+            || (a_nch > 1 && sc < 0)
         {
+            rej(
+                "add_bad",
+                format_args!(
+                    "p={p:#x} a_nc={a_nc} a_nr={a_nr} a_nch={a_nch} a_ns={a_ns} sr={sr} sc={sc} ncols={ncols} nrows={nrows} nch={nchannels}"
+                ),
+            );
             return None;
         }
         let eff_sr = if a_nr == 1 { 0 } else { sr };
         let eff_sc = if a_nch == 1 { 0 } else { sc };
-        let span = u64::from(a_nch.saturating_sub(1))
+        let span = u64::from(a_nch.min(nchannels).saturating_sub(1))
             .saturating_mul(eff_sc as u64)
-            .saturating_add(u64::from(a_nr.saturating_sub(1)).saturating_mul(eff_sr as u64))
+            .saturating_add(u64::from(a_nr.min(nrows).saturating_sub(1)).saturating_mul(eff_sr as u64))
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
         (p, eff_sr, eff_sc, span)
@@ -7597,11 +7786,22 @@ fn decode_ggml_rms_norm_f32_w64_launch(
         (0, 0, 0, 0)
     };
     let scale_out = if map.do_scale {
-        f32::from_bits(read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize)?)
+        let Some(bits) = read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize) else {
+            rej("ka_oob_scale_out", format_args!("off={}", a[map.scale_out_idx].offset));
+            return None;
+        };
+        f32::from_bits(bits)
     } else {
         1.0
     };
     if map.convert_dst_idx.is_some() {
+        rej(
+            "has_convert_dst",
+            format_args!(
+                "ncols={ncols} nrows={nrows} nch={nchannels} do_mul={} do_add={} do_scale={}",
+                map.do_mul, map.do_add, map.do_scale
+            ),
+        );
         return None;
     }
     let eff_sr_x = if nrows > 1 { stride_row } else { 0 };
@@ -7621,12 +7821,31 @@ fn decode_ggml_rms_norm_f32_w64_launch(
         && (nrows == 1 || eff_sr_x == i64::from(ncols))
         && (nchannels == 1 || eff_sc_x == i64::from(nrows) * i64::from(ncols));
     if dst_iv.overlaps(x_iv) && !exact_inplace {
+        rej(
+            "overlap_x",
+            format_args!(
+                "x={x_ptr:#x}..{:#x} dst={dst_ptr:#x}..{:#x} ncols={ncols} nrows={nrows} nch={nchannels} sr={eff_sr_x} sc={eff_sc_x} do_mul={} do_scale={}",
+                x_iv.end, dst_iv.end, map.do_mul, map.do_scale
+            ),
+        );
         return None;
     }
     if mul_ptr != 0 && dst_iv.overlaps(ByteInterval::from_base_len(mul_ptr, mul_bytes)) {
+        rej(
+            "overlap_mul",
+            format_args!(
+                "mul={mul_ptr:#x} len={mul_bytes} dst={dst_ptr:#x} len={dst_bytes} ncols={ncols} nrows={nrows} nch={nchannels}"
+            ),
+        );
         return None;
     }
     if add_ptr != 0 && dst_iv.overlaps(ByteInterval::from_base_len(add_ptr, add_bytes)) {
+        rej(
+            "overlap_add",
+            format_args!(
+                "add={add_ptr:#x} len={add_bytes} dst={dst_ptr:#x} len={dst_bytes} ncols={ncols} nrows={nrows} nch={nchannels}"
+            ),
+        );
         return None;
     }
     let pair_mode = is_wave64 && ncols <= 128 && nrows.is_multiple_of(2);
@@ -7682,6 +7901,22 @@ fn try_decode_simple_native_override(
     StepAccessProfile,
 )> {
     if std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1") {
+        if rms_norm_2d_trace_enabled() {
+            if let GraphNode::KernelLaunch {
+                metadata,
+                grid_dim,
+                block_dim,
+                ..
+            } = node
+            {
+                if grid_dim[1] > 1 && metadata.name.starts_with("_Z12rms_norm_f32I") {
+                    eprintln!(
+                        "[amda:rms_norm_2d] reject reason=graph:hybrid_disabled sym={} grid={grid_dim:?} block={block_dim:?}",
+                        metadata.name
+                    );
+                }
+            }
+        }
         return None;
     }
     let GraphNode::KernelLaunch {
@@ -8000,11 +8235,15 @@ fn try_decode_simple_native_override(
             StepAccessProfile::unknown(),
         ));
     }
-    if grid_dim[1] > 1
-        && metadata.name.starts_with("_Z12rms_norm_f32I")
-        && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() != Ok("1")
-    {
-        if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
+    if grid_dim[1] > 1 && metadata.name.starts_with("_Z12rms_norm_f32I") {
+        if std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() == Ok("1") {
+            if rms_norm_2d_trace_enabled() {
+                eprintln!(
+                    "[amda:rms_norm_2d] reject reason=graph:rms_norm_2d_disabled sym={} grid={grid_dim:?} block={block_dim:?}",
+                    metadata.name
+                );
+            }
+        } else if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
             let wave64 = entry.metadata.wavefront_size == 64;
             if let Some((ng, nb, nka, access)) = decode_ggml_rms_norm_f32_w64_launch(
                 metadata,
@@ -8023,6 +8262,11 @@ fn try_decode_simple_native_override(
                     access,
                 ));
             }
+        } else if rms_norm_2d_trace_enabled() {
+            eprintln!(
+                "[amda:rms_norm_2d] reject reason=graph:table_missing sym={} grid={grid_dim:?} block={block_dim:?}",
+                metadata.name
+            );
         }
     }
     None
