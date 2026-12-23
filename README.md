@@ -144,6 +144,7 @@ The workspace is split across 11 `std`-only crates: [`amda-elf`](crates/amda-elf
 - [Architecture](docs/ARCHITECTURE.md): 5-layer stack, Tier 0/1 JIT, cross-kernel IR fusion, and KFD AQL rings
 - [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9` and Post-M9, `M10` `1× MI300X` verification (`8×` pending), and community `M9.5` bringup
 - [M10 plan](docs/M10_PLAN.md): unmodified PyTorch, Triton, and vLLM serving (`1× MI300X` verified; `8×` pending hardware)
+- [M11 plan](docs/M11_PLAN.md): cross-process single-flight cache and workload AOT packs, per-SKU tile autotuning and IR-first fingerprinting, and Linux LTS `/dev/kfd` UAPI matrix
 - [Benchmarks](docs/BENCHMARKS.md): reproducible Tier 0/1, AQL graph, `cublasLt`, `MMQ`, `llama.cpp`, and PyTorch/vLLM measurements
 - [M10 1× MI300X report](docs/hardware_reports/gfx942-20261217-m10-1x.md): unmodified PyTorch 2.16, Triton 3.9, and vLLM 0.35.0 V1 verification data
 - [M9 8× MI300X report](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md): bare-metal 8-GPU xGMI4 and LLM verification data

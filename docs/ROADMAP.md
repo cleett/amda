@@ -32,6 +32,9 @@ M6 (Done: 967/365 tok/s decode) ──► M7 (Done: +13%–39% vs ROCm 10.2) ─
                                                              ┌───────────────────────────────────────────────────────────────────────────────────┴──────────────────┐
                                                              ▼                                                                                                      ▼
                                              M9.5 (Community-Driven: Live RDNA2/3/3.5/4 HW PRs #3/#4/#13/#14)                             M10 (1× Done: PyTorch 2.16 + Triton 3.9 + vLLM V1; 8× Pending)
+                                                                                                                                                  │
+                                                                                                                                                  ▼
+                                                                                                                           M11 (Planned: Single-Flight Cache + Per-SKU Autotuner + LTS KFD Matrix)
 ```
 
 ## 3. Completed milestones (`M0`–`M5`)
@@ -155,6 +158,13 @@ M10 brings upstream CUDA `PyTorch`, `Triton`, and `vLLM` V1 wheels onto `/dev/kf
 - M10b (`1× MI300X` **done**): Unmodified `torch-2.16.0.dev20261102+cu130`, `triton-3.9.0+gitb7ddcf86`, `torchvision-0.30.0.dev20261103+cu130`, and `vllm-0.35.0` V1 (`TRITON_ATTN`) running end-to-end with `BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`, `amda doctor` `HEALTHY` (`AMDA_WATCHDOG_MS=30000`), `13.86 MiB` tarball / `7.21 MiB` `.deb`, and zero failed KFD workspace tests. Fixed PTX `.param .ptr .align 1` ABI alignment, `.relaxed`/`.acquire`/`.release` vector volatile lowering, and workgroup release/acquire barrier fences in [ir.rs](../crates/amda-compiler/src/ir.rs). Verified ATen FP32/FP16/BF16/FP64/`_scaled_mm` FP8/SDPA/`curand`, `CUDAGraph` replay, Triton `vector_add`/`RMSNorm`/FP8 GEMM/causal FA2, and `vLLM 0.35.0` V1 (`Qwen/Qwen2.5-0.5B-Instruct` `bfloat16`, `56.6 GiB` KV cache, `51` piecewise + `51` full CUDA graphs, `2.02 s` generation).
 - M10c (`8× MI300X` **code-complete, pending `8×` hardware**): Cross-process `amda-nccl` (`crates/amda-nccl/src/mp.rs`) Unix/TCP rendezvous and KFD DMA-BUF peer VRAM mapping for `torchrun` and `vLLM` `TP=8` workers (`<= 25 µs` 4 KiB AllReduce, `>= 265 GB/s` 128 MiB busbw), multi-rank soak, and closing `Qwen4-35B-A3B` / `UD-Q4_K_M` `llama.cpp` gaps.
 - M10d (`8× MI300X` **pending `8×` hardware**): Head-to-head `vLLM` V1 `TP=8` ITL and high-batch throughput runs against Stock ROCm 10.2 and 25-round multi-process zero-fault soak on `8× MI300X`.
+
+### M11: Single-flight cache scaling, per-SKU tile autotuning, and Linux LTS `/dev/kfd` ABI matrix (planned)
+M11 hardens multi-process cold-start scaling, closes cross-SKU GEMM/FA2 gaps without hand-tuning every new board by hand, and guards `/dev/kfd` ABI compatibility across Linux LTS releases while keeping the zero-daemon, `std`-only `< 20 MiB` core design intact (see [M11_PLAN.md](M11_PLAN.md)):
+
+- Track 1 (Cross-process single-flight cache and workload `.amda-aot` packs): Replace in-place `fs::write` in [cache.rs](../crates/amda-compiler/src/cache.rs) and [amda-nvrtc](../crates/amda-nvrtc/src/lib.rs) with per-key `flock(LOCK_EX)` single-flight compilation, double-checked cache reads, and atomic `.tmp` + `rename` publication so `TP=8` cold starts compile each kernel once and never read torn `.hsaco` files; pair with harvestable external `.amda-aot` workload packs for `llama.cpp` and `vLLM`.
+- Track 2 (Per-SKU parameterized tile autotuner and IR-first structural fingerprinting): Parameterize `.s` and LLVM-IR tile generators over `(bm, bn, bk, waves, lds_stages, lds_pad, split_k / stream_k)` searched via 100 MHz AQL timestamps (`amda tune`, targeting `gfx950` `160 KiB` LDS and `gfx1201` WMMA gaps), and upgrade [ggml_fingerprint.rs](../crates/amda-compiler/src/ggml_fingerprint.rs) + [graph.rs](../crates/amda-runtime/src/graph.rs) to dead-parameter-aware IR-first `IrSignature` matching.
+- Track 3 (Multi-LTS-kernel `/dev/kfd` UAPI and hardware matrix): Vendor upstream `kfd_ioctl.h` headers across Linux `5.15`, `6.1`, `6.6`, `6.8`, and `6.12` LTS for every-PR `sizeof`/`offsetof`/`_IOWR` CI verification, record and negotiate `AMDKFD_IOC_GET_VERSION` `(major, minor)` capabilities in [kfd.rs](../crates/amda-hal/src/kfd.rs) (including `88`-byte `< 1.11` vs. `96`-byte `>= 1.11` `CREATE_QUEUE` sizing), and report kernel ABI health in `amda doctor` and `hardware_report.sh`.
 
 ## 5. Technical constraints and how we handle them
 
