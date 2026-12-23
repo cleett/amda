@@ -361,12 +361,15 @@ pub fn fingerprint_ggml_rms_norm_f32(
         return None;
     }
 
-    let convert_dst_idx = a
-        .iter()
-        .enumerate()
-        .skip(scale_out_idx + 1)
-        .find(|(_, arg)| arg.size >= 32)
-        .map(|(idx, _)| idx);
+    let convert_dst_idx = if matched_name && !expect_convert {
+        None
+    } else {
+        a.iter()
+            .enumerate()
+            .skip(scale_out_idx + 1)
+            .find(|(_, arg)| arg.size >= 32)
+            .map(|(idx, _)| idx)
+    };
 
     if matched_name && expect_convert && convert_dst_idx.is_none() {
         return None;
@@ -524,31 +527,37 @@ fn classify_mmvq_master_abi(
     if !common_head_ok {
         return None;
     }
-    let check_tail = |base: usize| -> bool {
-        a.len() >= base + 14
-            && a[base].size == 4
-            && a[base + 1].size == 12
-            && a[base + 2].size == 4
-            && a[base + 3].size == 4
-            && a[base + 4].size == 4
-            && a[base + 5].size == 12
-            && a[base + 6].size == 4
-            && a[base + 7].size == 4
-            && a[base + 8].size == 4
-            && a[base + 9].size == 12
-            && a[base + 10].size == 4
-            && a[base + 11].size == 4
-            && a[base + 12].size == 4
-            && a[base + 13].size == 4
+    let check_nch_tail = |nch_base: usize| -> bool {
+        a.len() >= nch_base + 13
+            && a[nch_base].size == 12
+            && a[nch_base + 1].size == 4
+            && a[nch_base + 2].size == 4
+            && a[nch_base + 3].size == 4
+            && a[nch_base + 4].size == 12
+            && a[nch_base + 5].size == 4
+            && a[nch_base + 6].size == 4
+            && a[nch_base + 7].size == 4
+            && a[nch_base + 8].size == 12
+            && a[nch_base + 9].size == 4
+            && a[nch_base + 10].size == 4
+            && a[nch_base + 11].size == 4
+            && a[nch_base + 12].size == 4
     };
-    if a.len() == 19 && check_tail(5) {
+    if a.len() == 19 && a[5].size == 4 && check_nch_tail(6) {
         return Some(GgmlMmvqAbi::V2Master {
             has_fusion,
             small_k,
         });
     }
-    if a.len() >= 20 && a[5].size == 4 && check_tail(6) {
+    if a.len() >= 20 && a[5].size == 4 && a[6].size == 4 && check_nch_tail(7) {
         return Some(GgmlMmvqAbi::V3Master {
+            has_fusion,
+            small_k,
+        });
+    }
+    // `b13603+`: `type_dst` (a[5]), `ncols_x` (a[6]), `nrows_dst` (a[7]), `nchannels_y..` (a[8..]).
+    if a.len() >= 21 && a[5].size == 4 && a[6].size == 4 && a[7].size == 4 && check_nch_tail(8) {
+        return Some(GgmlMmvqAbi::V4Master {
             has_fusion,
             small_k,
         });
@@ -1017,6 +1026,16 @@ mod tests {
         assert_eq!(matched.convert_dst_idx, Some(26));
         assert_eq!(matched.scale_out_idx, 25);
         assert!(matched.do_scale && !matched.do_mul && !matched.do_add);
+
+        // `b13603`: `rms_norm_f32<..., void>` appends a trailing `rms_norm_convert_dst<void>` arg
+        // even when `do_convert == false`; `convert_dst_idx` must stay `None`.
+        let void_conv_meta = meta.clone();
+        let void_conv_sym =
+            "_Z12rms_norm_f32IfLi512ELi1ELb1ELb1ELb0ELb0EfvEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f20rms_norm_convert_dstIT7_E";
+        let matched_void =
+            fingerprint_ggml_rms_norm_f32(void_conv_sym, &void_conv_meta, None).expect("b13603 void convert");
+        assert!(matched_void.do_mul && !matched_void.do_add && !matched_void.do_scale);
+        assert!(matched_void.convert_dst_idx.is_none());
     }
 
     #[test]
@@ -1042,6 +1061,25 @@ mod tests {
             parsed.abi,
             GgmlMmvqAbi::V3Master {
                 has_fusion: true,
+                small_k: false
+            }
+        );
+
+        // `b13603+` `V4Master`: 21 args adding `nrows_dst` (`a[7]`).
+        let mmvq_v4_meta = KernelMetadata {
+            args: [8, 8, 8, 80, 8, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 4]
+                .into_iter()
+                .map(|sz| arg(sz, 0, false))
+                .collect(),
+            ..mmvq_meta.clone()
+        };
+        let sym_v4 = "_Z13mul_mat_vec_qIL9ggml_type8ELi1ELb0ELb0ELb0EEvPKv";
+        let parsed_v4 = fingerprint_ggml_mmvq(sym_v4, &mmvq_v4_meta, None).expect("v4 mmvq");
+        assert_eq!(parsed_v4.qtype, GgmlMmQuantType::Q8_0);
+        assert_eq!(
+            parsed_v4.abi,
+            GgmlMmvqAbi::V4Master {
+                has_fusion: false,
                 small_k: false
             }
         );

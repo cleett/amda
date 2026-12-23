@@ -41,6 +41,9 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
     if tier == CompileTier::Tier1Optimizing {
         buf.push(1u8);
         buf.push(0);
+    } else {
+        // Tier 0 bundles built from the disk cache use the native key.
+        buf.extend_from_slice(crate::cache::NATIVE_CACHE_SALT);
     }
     if target == IsaTarget::Gfx1030 && tier == CompileTier::Tier1Optimizing {
         buf.extend_from_slice(b"gfx1030-llvm-v4\0");
@@ -591,6 +594,8 @@ mod tests {
                 91
             } else if crate::tile_m8::tile_pingpong_supported(target) {
                 67
+            } else if target == IsaTarget::Gfx1201 {
+                20
             } else {
                 18
             };

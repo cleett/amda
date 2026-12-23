@@ -1414,7 +1414,7 @@ impl Compiler {
                 "tile GEMM module requires CDNA MFMA or RDNA3/4 WMMA matrix cores (target {target})"
             )));
         }
-        let src_tag = TILE_GEMM_AOT_TAG;
+        let src_tag = tile::tile_gemm_aot_tag(target);
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
@@ -1967,6 +1967,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_ir03_without_per_kernel_vec4_hints() {
+        let ptx = parse_ptx(VECTOR_ADD_PTX).unwrap();
+        let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx1030).unwrap();
+        let mut bytes = ir.to_bytes();
+        assert_eq!(&bytes[..8], b"AMDAIR04");
+        assert!(ir.kernels[0].vec4_global_pcs.is_empty());
+
+        // IR03 ended each kernel before the IR04 vec4 count.
+        bytes.truncate(bytes.len() - 4);
+        assert!(IrModule::from_bytes(&bytes).is_err());
+        bytes[..8].copy_from_slice(b"AMDAIR03");
+        let decoded = IrModule::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), ir.to_bytes());
+
+        bytes[..8].copy_from_slice(b"AMDAIR99");
+        assert!(IrModule::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
     fn divergence_analysis_and_tier0_native_isa_codegen() {
         let ptx = parse_ptx(VECTOR_ADD_PTX).unwrap();
         let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx1100).unwrap();
@@ -2408,6 +2427,29 @@ mod tests {
             !names.iter().any(|n| n.ends_with(WARP_PACK64_SUFFIX)),
             "Tier 0 fallback must not expose dangling wp64 kernel metadata: {names:?}"
         );
+    }
+
+    #[test]
+    fn cg_tile_state_stays_paired() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(r#"
+.version 7.0
+.target sm_61
+.address_size 64
+.visible .entry tile(.param .u64 addr) {
+    .reg .b64 %rd;
+    .reg .b32 %r<3>;
+    ld.param.u64 %rd, [addr];
+    ld.cg.v2.u32 {%r1, %r2}, [%rd];
+    st.cg.v2.u32 [%rd+8], {%r1, %r2};
+    ret;
+}
+"#).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        for op in ["load", "store"] {
+            assert_eq!(llvm.matches(&format!("{op} volatile <2 x i32>")).count(), 1);
+        }
     }
 
     #[test]

@@ -2450,6 +2450,9 @@ mod tests {
 
     #[test]
     fn m6_ggml_quantize_q8_1_and_interleaved_rope_qkv3_layer_fusion() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         use amda_elf::{parse_hsaco, KernelMetadata};
         use amda_hal::{
             AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
@@ -3581,6 +3584,7 @@ mod tests {
         let n2 = g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, dn_ka, &[n1]).unwrap();
         g.add_kernel_node(&f_ft, [2, 1, 1], [64, 1, 1], 0, ft_ka, &[n2]).unwrap();
 
+        let _glu_on = EnvVarGuard::set("AMDA_ENABLE_MMVQ_GLU_Q8_1", "1");
         let exec = ctx.instantiate_graph(&g).unwrap();
         assert_eq!(exec.fused_pairs(), 1, "mmvq_glu + quantize_q8_1 must fuse via alt_vy_scratch when fattn_tile overwrites vy_alias");
         assert_eq!(exec.step_count(), 3, "4 nodes collapse to [amda_ggml_mmvq_glu_q8_1_q4_0, down, fattn_tile]");
@@ -6305,6 +6309,8 @@ mod tests {
     #[test]
     fn track2_max_fused_quantize_ncols_8192_and_rejection() {
         let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
         let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
         let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
@@ -6543,6 +6549,8 @@ mod tests {
     #[test]
     fn track2_moe_quantize_q8_1_mmvq_fusion_and_guards() {
         let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_w64_on = EnvVarGuard::set("AMDA_ENABLE_W64_Q8_1_FUSION", "1");
+        let _g_w64_off = EnvVarGuard::remove("AMDA_DISABLE_W64_Q8_1_FUSION");
         let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
         let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
         let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
@@ -6866,7 +6874,7 @@ mod tests {
             assert_eq!(dispatched[2].2, [64, 1, 1]);
         }
 
-        // 2) 1D `tg128` (`grid_dim[1] == 1`) MUST NOT intercept (avoids -2.2 tok/s decode regression).
+        // 2) 1D `grid_dim = [4, 1, 1]` intercepts by default (`v34` win) and falls back under `AMDA_RMS_NORM_BX4=0`.
         rec.dispatched.lock().unwrap().clear();
         let mut g_1d = ExecutionGraph::new();
         g_1d.add_kernel_node(
@@ -6883,9 +6891,22 @@ mod tests {
         ctx.synchronize().unwrap();
         {
             let dispatched = rec.dispatched.lock().unwrap();
+            assert_eq!(dispatched.len(), 1);
+            assert_eq!(
+                dispatched[0].0,
+                amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME
+            );
+        }
+        {
+            let _g = EnvVarGuard::set("AMDA_RMS_NORM_BX4", "0");
+            rec.dispatched.lock().unwrap().clear();
+            let exec_1d_off = ctx.instantiate_graph_with_fusion(&g_1d, true).unwrap();
+            ctx.launch_graph(&exec_1d_off, None).unwrap();
+            ctx.synchronize().unwrap();
+            let dispatched = rec.dispatched.lock().unwrap();
             assert!(
                 dispatched.is_empty(),
-                "1D rms_norm_f32 must fall back to PTX, not native rms_norm_f32_w64"
+                "AMDA_RMS_NORM_BX4=0 must force 1D rms_norm_f32 back to PTX"
             );
         }
 
@@ -7256,12 +7277,28 @@ mod tests {
         ctx.synchronize().unwrap();
         {
             let d = rec.dispatched.lock().unwrap();
-            assert_eq!(d.len(), 2, "eager path must intercept 2D only and exclude 1D");
+            assert_eq!(d.len(), 3, "eager path must intercept 2D and 1D bx>=4 by default");
             assert_eq!(d[0].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
             assert_eq!(d[0].1, [4 * 64, 512, 1]);
             assert_eq!(d[1].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
             assert_eq!(d[1].1, [4 * 64, 512, 1]);
             assert_eq!(f32::from_le_bytes(d[1].4[100..104].try_into().unwrap()), 0.25);
+            assert_eq!(d[2].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+            assert_eq!(d[2].1, [4 * 64, 1, 1]);
+        }
+
+        // Eager path honors AMDA_RMS_NORM_BX4=0 (excludes 1D bx=4 while keeping 2D).
+        {
+            let _g_bx4 = EnvVarGuard::set("AMDA_RMS_NORM_BX4", "0");
+            rec.dispatched.lock().unwrap().clear();
+            ctx.launch_kernel(&f_mul, [4, 512, 1], [512, 1, 1], 0, None, &pack_slices(&ka_e1, &f_mul.metadata))
+                .unwrap();
+            ctx.launch_kernel(&f_mul, [4, 1, 1], [512, 1, 1], 0, None, &pack_slices(&ka_1d, &f_mul.metadata))
+                .unwrap();
+            ctx.synchronize().unwrap();
+            let d = rec.dispatched.lock().unwrap();
+            assert_eq!(d.len(), 1, "AMDA_RMS_NORM_BX4=0 must exclude 1D bx=4 on eager path");
+            assert_eq!(d[0].1, [4 * 64, 512, 1]);
         }
 
         // Eager path honors AMDA_DISABLE_RMS_NORM_2D=1.
