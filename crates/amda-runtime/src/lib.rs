@@ -3035,6 +3035,10 @@ mod tests {
 
     #[test]
     fn m6_ggml_qkv3_dealias_q_raw_and_concurrent_rope_set_rows() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _g_w64_off = EnvVarGuard::remove("AMDA_ENABLE_W64_Q8_1_FUSION");
         use amda_elf::{parse_hsaco, KernelMetadata};
         use amda_hal::{
             AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
