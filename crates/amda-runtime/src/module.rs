@@ -15,11 +15,12 @@ use amda_compiler::{
     parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol,
     parse_ggml_moe_weighted_reduction_symbol, parse_ggml_quantize_mmq_symbol,
     parse_ggml_ssm_conv_state_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256,
-    CompileTier, Compiler, DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType, IrKernel,
-    IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol,
-    ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
-    ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol,
-    ParsedGgmlMmvqSymbol, ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlQuantizeMmqSymbol,
+    CompileError, CompileTier, Compiler, DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType,
+    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
+    ParsedGgmlDsv4HcPostSymbol, ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol,
+    ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol,
+    ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
+    ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlQuantizeMmqSymbol,
     ParsedGgmlSsmConvStateSymbol, ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
     GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
     GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
@@ -39,11 +40,55 @@ use amda_compiler::{
     GGML_TOPK_QSA_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME,
     GGML_UNARY_SILU_ADD_F32_KERNEL_NAME, GGML_UNARY_SILU_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    WG256_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+type Wg256CompanionMap = HashMap<(usize, KernelHandle), (KernelHandle, KernelMetadata)>;
+
+static WG256_COMPANION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn wg256_companion_registry() -> &'static RwLock<Wg256CompanionMap> {
+    static REG: OnceLock<RwLock<Wg256CompanionMap>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn backend_data_addr(backend: &dyn DeviceBackend) -> usize {
+    (backend as *const dyn DeviceBackend as *const ()) as usize
+}
+
+pub(crate) fn set_wg256_companion(
+    backend: &dyn DeviceBackend,
+    base_handle: KernelHandle,
+    companion: Option<(KernelHandle, KernelMetadata)>,
+) {
+    let key = (backend_data_addr(backend), base_handle);
+    match companion {
+        Some(pair) => {
+            let mut map = wg256_companion_registry()
+                .write()
+                .expect("wg256_companion_registry write lock");
+            if map.insert(key, pair).is_none() {
+                WG256_COMPANION_COUNT.fetch_add(1, Ordering::Release);
+            }
+        }
+        None => {
+            if WG256_COMPANION_COUNT.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let mut map = wg256_companion_registry()
+                .write()
+                .expect("wg256_companion_registry write lock");
+            if map.remove(&key).is_some() {
+                WG256_COMPANION_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
 
 const LAZY_PTX_KERNEL_THRESHOLD: usize = 8;
 
@@ -460,6 +505,24 @@ pub struct KernelFunction {
     pub regalloc: Option<RegAllocSummary>,
 }
 
+impl KernelFunction {
+    /// Looks up the optional Wave64 `"1,256"` companion kernel (`__amda_wg256`) registered for
+    /// `self.handle` on `backend`.
+    pub fn wg256_companion(
+        &self,
+        backend: &dyn DeviceBackend,
+    ) -> Option<(KernelHandle, KernelMetadata)> {
+        if WG256_COMPANION_COUNT.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        wg256_companion_registry()
+            .read()
+            .expect("wg256_companion_registry read lock")
+            .get(&(backend_data_addr(backend), self.handle))
+            .cloned()
+    }
+}
+
 struct LazyPtxModule {
     ptx_src: Arc<str>,
     entries: Arc<Vec<(String, usize, usize)>>,
@@ -471,6 +534,7 @@ struct LazyPtxModule {
     isa: IsaTarget,
     policy: TierPolicy,
     compiled_kernels: Mutex<HashMap<String, KernelFunction>>,
+    failed_kernels: Mutex<HashMap<String, String>>,
     code_objects: Mutex<Vec<CodeObjectId>>,
 }
 
@@ -562,6 +626,7 @@ impl LoadedModule {
                                 isa,
                                 policy,
                                 compiled_kernels: Mutex::new(HashMap::new()),
+                                failed_kernels: Mutex::new(HashMap::new()),
                                 code_objects: Mutex::new(Vec::new()),
                             }),
                         });
@@ -601,6 +666,7 @@ impl LoadedModule {
         let code_object = backend.load_code_object(device, &artifact.hsaco)?;
         let mut raw_handles = HashMap::with_capacity(image.kernels.len());
         let mut wp_lds_map = HashMap::new();
+        let mut wg256_map: HashMap<String, (KernelHandle, KernelMetadata)> = HashMap::new();
         let mut non_wp_metas = Vec::with_capacity(image.kernels.len());
         for meta in image.kernels {
             if meta.name.ends_with(WARP_PACK64_SUFFIX) {
@@ -610,6 +676,10 @@ impl LoadedModule {
                         resolved_meta.group_segment_fixed_size,
                     );
                     raw_handles.insert(resolved_meta.name, handle);
+                }
+            } else if meta.name.ends_with(WG256_SUFFIX) {
+                if let Ok((handle, resolved_meta)) = backend.get_kernel(code_object, &meta.name) {
+                    wg256_map.insert(resolved_meta.name.clone(), (handle, resolved_meta));
                 }
             } else {
                 let (handle, resolved_meta) = backend.get_kernel(code_object, &meta.name)?;
@@ -623,6 +693,8 @@ impl LoadedModule {
             let wp_name = format!("{}{WARP_PACK64_SUFFIX}", resolved_meta.name);
             let warp_packed_handle = raw_handles.get(&wp_name).copied();
             let warp_packed_lds_bytes = wp_lds_map.get(&wp_name).copied().unwrap_or(0);
+            let wg256_name = format!("{}{WG256_SUFFIX}", resolved_meta.name);
+            set_wg256_companion(backend, handle, wg256_map.remove(&wg256_name));
             let ir_kernel = ir_mod.as_ref().and_then(|m| {
                 m.kernels
                     .iter()
@@ -770,6 +842,17 @@ impl LoadedModule {
         if !lazy.entries.iter().any(|(k, _, _)| k == name) {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
+        if let Some(cached_err) = lazy
+            .failed_kernels
+            .lock()
+            .expect("lazy failed_kernels lock")
+            .get(name)
+            .cloned()
+        {
+            return Err(RuntimeError::Compile(CompileError::LoweringError(
+                cached_err,
+            )));
+        }
         if let Some(dir) = std::env::var_os("AMDA_DUMP_PTX_DIR") {
             if let Some((_, start, end)) = lazy.entries.iter().find(|(k, _, _)| k == name) {
                 if let Some(body) = lazy.ptx_src.get(*start..*end) {
@@ -783,7 +866,7 @@ impl LoadedModule {
             }
         }
 
-        let artifact = lazy.compiler.compile_ptx_single_kernel_lazy(
+        let artifact = match lazy.compiler.compile_ptx_single_kernel_lazy(
             &lazy.ptx_src,
             &lazy.entries,
             &lazy.fallback_ptx_mod,
@@ -791,7 +874,18 @@ impl LoadedModule {
             name,
             lazy.isa,
             lazy.policy,
-        )?;
+        ) {
+            Ok(art) => art,
+            Err(e) => {
+                if !matches!(e, CompileError::CacheIo(_)) {
+                    lazy.failed_kernels
+                        .lock()
+                        .expect("lazy failed_kernels lock")
+                        .insert(name.to_owned(), e.to_string());
+                }
+                return Err(RuntimeError::Compile(e));
+            }
+        };
         let code_object = lazy.backend.load_code_object(lazy.device, &artifact.hsaco)?;
         let (handle, resolved_meta) = match lazy.backend.get_kernel(code_object, name) {
             Ok(pair) => pair,
@@ -820,6 +914,8 @@ impl LoadedModule {
             Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
             Err(_) => (None, 0),
         };
+        let wg256_name = format!("{name}{WG256_SUFFIX}");
+        let wg256_opt = lazy.backend.get_kernel(code_object, &wg256_name).ok();
         let mmvq_symbol = fingerprint_ggml_mmvq(
             &resolved_meta.name,
             &resolved_meta,
@@ -918,6 +1014,7 @@ impl LoadedModule {
             let _ = lazy.backend.unload_code_object(code_object);
             return Ok(raced);
         }
+        set_wg256_companion(&*lazy.backend, handle, wg256_opt);
         ck_guard.insert(name.to_owned(), kf.clone());
         drop(ck_guard);
         lazy.code_objects
@@ -999,4 +1096,231 @@ pub fn pack_kernargs(meta: &KernelMetadata, arg_slices: &[&[u8]]) -> Result<Vec<
     let mut buf = vec![0u8; meta.kernarg_segment_size as usize];
     pack_kernargs_into(meta, arg_slices, &mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amda_hal::MockBackend;
+
+    #[test]
+    fn lazy_ptx_module_negative_caches_failed_kernel_compilation() {
+        let mut ptx = String::from(".version 8.0\n.target sm_80\n.address_size 64\n\n");
+        for i in 0..9 {
+            ptx.push_str(&format!(
+                ".visible .entry ok_k{i}(.param .u64 p) {{ ret; }}\n"
+            ));
+        }
+        ptx.push_str(
+            ".visible .entry broken_k(.param .u64 p) {\n  .reg .u32 %r0;\n  mov.u32 %r0, UNDEFINED_SYMBOL_XYZ;\n  ret;\n}\n",
+        );
+
+        let backend: Arc<dyn DeviceBackend> = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let compiler = Arc::new(Compiler::with_cache_dir(None).with_ir_only_fallback());
+        let loaded = LoadedModule::load_shared(&backend, &compiler, 0, IsaTarget::Gfx942, ptx.as_bytes())
+            .expect("lazy load_shared must succeed up-front");
+        assert_eq!(loaded.lazy_kernel_count(), Some(10));
+
+        let err1 = loaded
+            .get_function("broken_k")
+            .expect_err("broken_k must fail lowering");
+        assert!(
+            err1.to_string().contains("UNDEFINED_SYMBOL_XYZ"),
+            "unexpected error: {err1}"
+        );
+        assert!(
+            loaded
+                .lazy
+                .as_ref()
+                .unwrap()
+                .failed_kernels
+                .lock()
+                .unwrap()
+                .contains_key("broken_k"),
+            "broken_k failure must be negative-cached"
+        );
+
+        // Repeated lookup returns cached compile error immediately, while valid sibling compiles cleanly.
+        let err2 = loaded
+            .get_function("broken_k")
+            .expect_err("cached broken_k must still fail");
+        assert!(err2.to_string().contains("UNDEFINED_SYMBOL_XYZ"));
+        let ok = loaded
+            .get_function("ok_k0")
+            .expect("valid sibling kernel in lazy module must compile");
+        assert_eq!(ok.name, "ok_k0");
+    }
+
+    #[test]
+    fn loaded_module_hides_wg256_companion_from_primary_map_and_registers_companion() {
+        use amda_hal::{DeviceInfo, HalError, KernelDispatchPacket, QueueId, SignalId};
+
+        struct HsacoMetaBackend {
+            inner: MockBackend,
+            devices: Vec<DeviceInfo>,
+            hsaco_kernels: Mutex<HashMap<u64, Vec<(KernelHandle, KernelMetadata)>>>,
+            dispatched: Mutex<Vec<(u64, u32)>>,
+        }
+
+        impl HsacoMetaBackend {
+            fn new(isa: IsaTarget) -> Self {
+                let inner = MockBackend::with_isa(isa);
+                let mut devices = inner.devices().to_vec();
+                for d in &mut devices {
+                    d.backend_name = "hsaco-meta-test";
+                }
+                Self {
+                    inner,
+                    devices,
+                    hsaco_kernels: Mutex::new(HashMap::new()),
+                    dispatched: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl DeviceBackend for HsacoMetaBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                &self.devices
+            }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, sz, al)
+            }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, ptr)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, rs: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, rs)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, iv: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(iv)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn load_code_object(&self, _d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco)
+                    .map_err(|_| HalError::InvalidCodeObject("bad hsaco".to_owned()))?;
+                let mut guard = self.hsaco_kernels.lock().unwrap();
+                let obj_id = (guard.len() as u64) + 1;
+                let entries = parsed
+                    .kernels
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, m)| (KernelHandle(obj_id * 1000 + (i as u64) + 1), m))
+                    .collect();
+                guard.insert(obj_id, entries);
+                Ok(CodeObjectId(obj_id))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                self.hsaco_kernels.lock().unwrap().remove(&obj.0);
+                Ok(())
+            }
+            fn get_kernel(
+                &self,
+                obj: CodeObjectId,
+                name: &str,
+            ) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                self.hsaco_kernels
+                    .lock()
+                    .unwrap()
+                    .get(&obj.0)
+                    .and_then(|v| v.iter().find(|(_, m)| m.name == name).cloned())
+                    .ok_or_else(|| HalError::KernelNotFound(name.to_owned()))
+            }
+            fn submit_aql_packet(&self, _q: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
+                let pkt = KernelDispatchPacket::from_bytes(packet);
+                self.dispatched
+                    .lock()
+                    .unwrap()
+                    .push((pkt.kernel_object, pkt.private_segment_size));
+                if pkt.completion_signal != 0 {
+                    let _ = self.signal_store(SignalId(pkt.completion_signal), 0);
+                }
+                Ok(())
+            }
+        }
+
+        if !amda_compiler::tier1_has_external_llvm() {
+            return;
+        }
+        let mut ptx = String::from(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry heavy_reg_k(.param .u64 out_p) {\n\
+               .reg .u64 %rd<3>;\n\
+               .reg .f64 %fd<210>;\n\
+               ld.param.u64 %rd0, [out_p];\n\
+               cvta.to.global.u64 %rd1, %rd0;\n\
+               ld.global.f64 %fd0, [%rd1];\n",
+        );
+        for idx in 1..205usize {
+            let prev = idx - 1;
+            ptx.push_str(&format!("  add.f64 %fd{idx}, %fd{prev}, %fd0;\n"));
+        }
+        ptx.push_str("  st.global.f64 [%rd1], %fd204;\n  ret;\n}\n");
+
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler
+            .compile_ptx_with_policy(&ptx, IsaTarget::Gfx942, TierPolicy::ForceTier1)
+            .expect("Tier 1 compile heavy_reg_k");
+
+        let meta_backend = Arc::new(HsacoMetaBackend::new(IsaTarget::Gfx942));
+        let backend_dyn: Arc<dyn DeviceBackend> = meta_backend.clone();
+        let rt = crate::Runtime::with_backend(backend_dyn);
+        let ctx = rt.create_context(0).expect("create context");
+        let loaded = ctx.load_module(&art.hsaco).expect("load heavy_reg_k HSACO");
+        assert!(
+            !loaded
+                .kernels
+                .keys()
+                .any(|k| k.ends_with(WG256_SUFFIX) || k.ends_with(WARP_PACK64_SUFFIX)),
+            "companion kernels must be hidden from primary user-visible kernels map: {:?}",
+            loaded.kernels.keys().collect::<Vec<_>>()
+        );
+        let kf = loaded.get_function("heavy_reg_k").expect("heavy_reg_k");
+        let (wg_h, wg_meta) = kf
+            .wg256_companion(&*meta_backend)
+            .expect("expected __amda_wg256 companion");
+        assert_eq!(wg_meta.name, format!("heavy_reg_k{WG256_SUFFIX}"));
+        assert_eq!(wg_meta.max_flat_workgroup_size, 256);
+
+        let arg_ptr: u64 = 0x1000;
+        let arg_bytes = arg_ptr.to_le_bytes();
+        ctx.launch_kernel(&kf, [4, 1, 1], [64, 1, 1], 0, None, &[&arg_bytes])
+            .expect("launch <= 256 threads");
+        ctx.launch_kernel(&kf, [4, 1, 1], [512, 1, 1], 0, None, &[&arg_bytes])
+            .expect("launch > 256 threads");
+
+        let dispatches = meta_backend.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatches.len(), 2);
+        assert_eq!(
+            dispatches[0].0, wg_h.0,
+            "<= 256-thread launch must select __amda_wg256 companion handle"
+        );
+        assert_eq!(
+            dispatches[1].0, kf.handle.0,
+            "> 256-thread launch must select primary 1,1024 handle"
+        );
+        ctx.unload_module(loaded).expect("unload module");
+    }
 }

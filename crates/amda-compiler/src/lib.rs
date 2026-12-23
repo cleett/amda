@@ -187,10 +187,10 @@ pub use hybrid_ops::{
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
-    is_wave64_warp_pack_eligible, lower_ptx_to_ir, validate_llvm_ir, AddressSpace, AtomicOp,
-    BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrParam,
-    IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
-    WARP_PACK64_SUFFIX,
+    is_wave64_warp_pack_eligible, is_wg256_companion_eligible, lower_ptx_to_ir, validate_llvm_ir,
+    AddressSpace, AtomicOp, BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp,
+    IrOperand, IrParam, IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp,
+    VoteMode, WaveMode, LOCAL_APERTURE_MIN, WARP_PACK64_SUFFIX, WG256_SUFFIX,
 };
 pub use q4_gemv::{
     decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_glu_q8_1_kernel_name,
@@ -865,6 +865,15 @@ impl Compiler {
                 wp_meta.symbol = format!("{}.kd", wp_meta.name);
                 wp_meta.max_flat_workgroup_size = 64;
                 metas.push(wp_meta);
+            }
+        }
+        for k in &ir.kernels {
+            if is_wg256_companion_eligible(k, target) {
+                let mut wg_meta = k.metadata.clone();
+                wg_meta.name = format!("{}{WG256_SUFFIX}", k.name);
+                wg_meta.symbol = format!("{}.kd", wg_meta.name);
+                wg_meta.max_flat_workgroup_size = 256;
+                metas.push(wg_meta);
             }
         }
         let mut llvm = emit_llvm_ir(&ir, target);
@@ -3199,7 +3208,10 @@ mod tests {
             "gfx1030 Tier 1 cache key must invalidate stale unsalted entries"
         );
         if crate::cache::tier1_has_external_llvm() {
-            assert_eq!(key_gfx1030, aot_gfx1030);
+            assert_ne!(
+                key_gfx1030, aot_gfx1030,
+                "external Tier 1 cache key must include TIER1_PTX_CACHE_SALT while AOT key stays invariant"
+            );
         }
 
         // Non-gfx1030 targets must keep their exact unsalted Tier 1 AOT/cache keys.

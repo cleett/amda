@@ -471,7 +471,12 @@ fn extract_module_from_fatbin<'a>(
         return Ok(ExtractedInput::FatbinHsaco(h));
     }
 
-    Err(CompileError::MissingPtxInFatbin)
+    Err(CompileError::InvalidFatbin(
+        "fatbin has no PTX or AMDGPU ELF entries (raw NVIDIA SASS cubin without embedded PTX is unsupported by design): \
+         for stripped-PTX Python wheels (flash-attn, vllm, bitsandbytes), run `amda python-setup`; \
+         for custom CUDA builds, compile with PTX enabled (`nvcc -gencode arch=compute_80,code=[sm_80,compute_80]` or `amda cc`)"
+            .to_owned(),
+    ))
 }
 
 /// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
@@ -1264,5 +1269,42 @@ mod tests {
         assert!(!linked.contains(".extern .func"), "resolved extern should be dropped:\n{linked}");
         assert!(linked.contains(".visible .func"), "should keep helper definition:\n{linked}");
         assert!(linked.contains(".visible .entry merkle_k"), "should keep kernel entry:\n{linked}");
+    }
+
+    #[test]
+    fn sass_only_cubin_fatbin_returns_actionable_diagnostic() {
+        let mut entries = Vec::new();
+        append_fatbin_entry(
+            &mut entries,
+            2, // SASS cubin (kind = 2)
+            80,
+            &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0],
+            0,
+            8,
+        );
+        let mut sass_fb = Vec::with_capacity(16 + entries.len());
+        sass_fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        sass_fb.extend_from_slice(&1u16.to_le_bytes());
+        sass_fb.extend_from_slice(&16u16.to_le_bytes());
+        sass_fb.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        sass_fb.extend_from_slice(&entries);
+
+        for res in [
+            inspect_module_bytes(&sass_fb).map(|_| ()),
+            extract_ptx_from_fatbin(&sass_fb).map(|_| ()),
+        ] {
+            let err = res.expect_err("SASS-only fatbin must fail");
+            let CompileError::InvalidFatbin(msg) = &err else {
+                panic!("expected CompileError::InvalidFatbin, got {err:?}");
+            };
+            assert!(msg.contains("no PTX"), "missing 'no PTX' in: {msg}");
+            assert!(msg.contains("SASS") && msg.contains("cubin"), "missing SASS/cubin explanation in: {msg}");
+            assert!(msg.contains("amda python-setup"), "missing wheel guidance in: {msg}");
+            assert!(
+                msg.contains("nvcc -gencode arch=compute_80,code=[sm_80,compute_80]")
+                    && msg.contains("amda cc"),
+                "missing custom build guidance in: {msg}"
+            );
+        }
     }
 }

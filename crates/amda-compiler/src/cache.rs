@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.9.0-m9";
 
 pub(crate) const NATIVE_CACHE_SALT: &[u8] = b"native-exec-v3\0";
+pub(crate) const TIER1_PTX_CACHE_SALT: &[u8] = b"tier1-ptx-ir-v2\0";
 
 /// Returns `true` when external LLVM codegen tools (`llc` + `ld.lld`) are available and enabled.
 pub fn tier1_has_external_llvm() -> bool {
@@ -375,9 +376,11 @@ impl ArtifactCache {
         {
             buf.extend_from_slice(b"gfx12-isa-v2\0");
         }
-        // Invalidate native code with the old divergent back-edge lowering,
-        // including Tier 1 fallback, without changing embedded LLVM AOT keys.
-        if !external {
+        // Invalidate stale Tier 1 PTX disk-cache entries and old native divergent back-edge
+        // lowering without changing embedded LLVM AOT bundle keys.
+        if external {
+            buf.extend_from_slice(TIER1_PTX_CACHE_SALT);
+        } else {
             buf.extend_from_slice(NATIVE_CACHE_SALT);
         }
         buf.extend_from_slice(source);
@@ -683,5 +686,47 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier1_ptx_cache_salt_preserves_aot_keys_and_salts_external_tier1_key() {
+        let src = b".version 8.0\n.target sm_80\n.visible .entry k() { ret; }\n";
+
+        // 1. Embedded AOT keys must remain 100% invariant (no TIER1_PTX_CACHE_SALT).
+        let mut expected_aot_gfx942 = Vec::new();
+        expected_aot_gfx942.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+        expected_aot_gfx942.push(0);
+        expected_aot_gfx942.extend_from_slice(IsaTarget::Gfx942.as_str().as_bytes());
+        expected_aot_gfx942.push(0);
+        expected_aot_gfx942.push(CompileTier::Tier1Optimizing.as_tag());
+        expected_aot_gfx942.push(0);
+        expected_aot_gfx942.push(1u8);
+        expected_aot_gfx942.push(0);
+        let mut expected_ext_gfx942 = expected_aot_gfx942.clone();
+        expected_aot_gfx942.extend_from_slice(src);
+        expected_ext_gfx942.extend_from_slice(TIER1_PTX_CACHE_SALT);
+        expected_ext_gfx942.extend_from_slice(src);
+
+        let aot_key =
+            ArtifactCache::compute_aot_key(IsaTarget::Gfx942, CompileTier::Tier1Optimizing, src);
+        assert_eq!(
+            aot_key,
+            sha256(&expected_aot_gfx942),
+            "compute_aot_key must remain unchanged for core_builtin.amda-aot compatibility"
+        );
+
+        let disk_key =
+            ArtifactCache::compute_key(IsaTarget::Gfx942, CompileTier::Tier1Optimizing, src);
+        assert_ne!(
+            disk_key, aot_key,
+            "Tier 1 disk cache key must differ from unsalted AOT key"
+        );
+        if tier1_has_external_llvm() {
+            assert_eq!(
+                disk_key,
+                sha256(&expected_ext_gfx942),
+                "external LLVM Tier 1 compute_key must include TIER1_PTX_CACHE_SALT"
+            );
+        }
     }
 }

@@ -2467,8 +2467,10 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
     .unwrap_or(core::ptr::null_mut())
 }
 
-/// Locates the ELF file containing `fatbin_ptr` via `dladdr` on Unix, extracts its `.nv_fatbin`
-/// section, and links any sibling `0xBA55ED50` PTX entries into one PTX module.
+/// Locates the ELF file containing `fatbin_ptr` via `dladdr` on Unix (falling back to
+/// `/proc/self/exe` on Linux when `fatbin_ptr` resides in the main executable and `dli_fname` is
+/// empty or unresolvable), extracts both `.nv_fatbin` and `__nv_relfatbin` sections, and links all
+/// `0xBA55ED50` PTX entries into one PTX module.
 #[cfg(unix)]
 fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<String> {
     #[repr(C)]
@@ -2489,16 +2491,28 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<Strin
         dli_saddr: core::ptr::null_mut(),
     };
     let ok = unsafe { dladdr(fatbin_ptr, &mut info) };
-    if ok == 0 || info.dli_fname.is_null() {
-        return None;
-    }
-    let path_str = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().ok()?;
-    let elf_bytes = std::fs::read(path_str).ok()?;
-    let nv_fatbin = extract_elf64_section(&elf_bytes, b".nv_fatbin")
-        .or_else(|| extract_elf64_section(&elf_bytes, b"__nv_relfatbin"))?;
-    amda_compiler::extract_and_link_rdc_ptx_from_nv_fatbin_section(nv_fatbin, None)
-        .ok()
-        .flatten()
+    let path_opt = if ok != 0 && !info.dli_fname.is_null() {
+        unsafe { CStr::from_ptr(info.dli_fname) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let elf_bytes = match path_opt.and_then(|p| std::fs::read(p).ok()) {
+        Some(bytes) => bytes,
+        None => {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read("/proc/self/exe").ok()?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return None;
+            }
+        }
+    };
+    extract_rdc_linked_ptx_from_elf64_bytes(&elf_bytes)
 }
 
 #[cfg(not(unix))]
@@ -2506,8 +2520,38 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(_fatbin_ptr: *const c_void) -> Option<Stri
     None
 }
 
-#[cfg(unix)]
-fn extract_elf64_section<'a>(elf: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
+/// Collects all `.nv_fatbin` and `__nv_relfatbin` section payloads from a 64-bit little-endian
+/// ELF image and links all embedded `0xBA55ED50` PTX containers into a single PTX module.
+///
+/// In `nvcc -dc` / `-rdc=true` binaries, `.nv_fatbin` typically carries `dlink.o`'s SASS-only
+/// device-linked cubin (`0` PTX entries) while `__nv_relfatbin` carries the per-TU relocatable
+/// PTX fatbins, so both sections must be scanned together.
+#[cfg(any(unix, test))]
+fn extract_rdc_linked_ptx_from_elf64_bytes(elf_bytes: &[u8]) -> Option<String> {
+    let sections = extract_elf64_fatbin_sections(elf_bytes)?;
+    if sections.is_empty() {
+        return None;
+    }
+    if sections.len() == 1 {
+        return amda_compiler::extract_and_link_rdc_ptx_from_nv_fatbin_section(sections[0], None)
+            .ok()
+            .flatten();
+    }
+    let total_cap: usize = sections.iter().map(|s| (s.len() + 7) & !7).sum();
+    let mut combined = Vec::with_capacity(total_cap);
+    for sec in sections {
+        while !combined.len().is_multiple_of(8) {
+            combined.push(0);
+        }
+        combined.extend_from_slice(sec);
+    }
+    amda_compiler::extract_and_link_rdc_ptx_from_nv_fatbin_section(&combined, None)
+        .ok()
+        .flatten()
+}
+
+#[cfg(any(unix, test))]
+fn extract_elf64_fatbin_sections(elf: &[u8]) -> Option<Vec<&[u8]>> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
         return None;
     }
@@ -2537,18 +2581,32 @@ fn extract_elf64_section<'a>(elf: &'a [u8], target_name: &[u8]) -> Option<&'a [u
     let shstr_size = rd_u64(shstr_hdr + 32)? as usize;
     let shstr = elf.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
 
+    let mut matches: Vec<&[u8]> = Vec::new();
     for idx in 0..e_shnum {
         let sh = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
         let name_off = rd_u32(sh)? as usize;
-        let name_slice = shstr.get(name_off..)?;
-        let nul = name_slice.iter().position(|&b| b == 0)?;
-        if &name_slice[..nul] == target_name {
+        let Some(name_slice) = shstr.get(name_off..) else {
+            continue;
+        };
+        let Some(nul) = name_slice.iter().position(|&b| b == 0) else {
+            continue;
+        };
+        let sec_name = &name_slice[..nul];
+        if sec_name == b".nv_fatbin" || sec_name == b"__nv_relfatbin" {
             let off = rd_u64(sh + 24)? as usize;
             let size = rd_u64(sh + 32)? as usize;
-            return elf.get(off..off.checked_add(size)?);
+            if size > 0 {
+                if let Some(payload) = elf.get(off..off.checked_add(size)?) {
+                    matches.push(payload);
+                }
+            }
         }
     }
-    None
+    if matches.is_empty() {
+        None
+    } else {
+        Some(matches)
+    }
 }
 
 #[no_mangle]
@@ -4923,6 +4981,117 @@ mod tests {
         assert_eq!(queried, ok_smem);
         assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
         assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn rdc_elf64_with_sass_nv_fatbin_and_ptx_nv_relfatbin_recovers_and_compiles_multi_tu_ptx() {
+        // 1. Build a SASS-only (`kind = 2`, 0 PTX entries) `.nv_fatbin` section simulating `dlink.o`.
+        let mut sass_fb = vec![0u8; 16 + 64 + 8];
+        sass_fb[0..4].copy_from_slice(&amda_compiler::fatbin::FATBIN_MAGIC.to_le_bytes());
+        sass_fb[4..6].copy_from_slice(&1u16.to_le_bytes());
+        sass_fb[6..8].copy_from_slice(&16u16.to_le_bytes());
+        sass_fb[8..16].copy_from_slice(&72u64.to_le_bytes());
+        sass_fb[16..18].copy_from_slice(&2u16.to_le_bytes()); // kind = 2 (SASS cubin)
+        sass_fb[18..20].copy_from_slice(&1u16.to_le_bytes());
+        sass_fb[20..24].copy_from_slice(&64u32.to_le_bytes());
+        sass_fb[24..32].copy_from_slice(&8u64.to_le_bytes());
+        sass_fb[32..36].copy_from_slice(&8u32.to_le_bytes());
+        sass_fb[44..48].copy_from_slice(&80u32.to_le_bytes());
+        sass_fb[80..88].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
+        assert!(!amda_compiler::fatbin_has_ptx(&sass_fb));
+
+        // 2. Build a 2-TU relocatable PTX `__nv_relfatbin` section (`extern .func callee` + `.visible .func callee`).
+        let tu_main = ".version 8.0\n.target sm_80\n.address_size 64\n\
+                       .extern .func (.param .b32 rv) callee(.param .b32 x);\n\
+                       .visible .entry merkle_rdc_entry(.param .u64 out_p) {\n\
+                         .reg .u64 %rd<3>;\n\
+                         .reg .b32 %r0;\n\
+                         ld.param.u64 %rd0, [out_p];\n\
+                         cvta.to.global.u64 %rd1, %rd0;\n\
+                         { .param .b32 p0; .param .b32 r0; st.param.b32 [p0], 1; call (r0), callee, (p0); ld.param.b32 %r0, [r0]; }\n\
+                         st.global.u32 [%rd1], %r0;\n\
+                         ret;\n\
+                       }\n";
+        let tu_helper = ".version 8.0\n.target sm_80\n.address_size 64\n\
+                         .visible .func (.param .b32 rv) callee(.param .b32 x) {\n\
+                           .reg .b32 %r0;\n\
+                           ld.param.b32 %r0, [x];\n\
+                           add.u32 %r0, %r0, 41;\n\
+                           st.param.b32 [rv], %r0;\n\
+                           ret;\n\
+                         }\n";
+        let fb_tu1 = amda_compiler::build_uncompressed_ptx_fatbin(tu_main);
+        let fb_tu2 = amda_compiler::build_lz4_ptx_fatbin(tu_helper);
+        let mut relfatbin = Vec::new();
+        for rec in [&fb_tu1, &fb_tu2] {
+            while !relfatbin.len().is_multiple_of(8) {
+                relfatbin.push(0);
+            }
+            relfatbin.extend_from_slice(rec);
+        }
+
+        // 3. Construct a minimal 64-bit little-endian ELF image containing `.shstrtab`,
+        //    SASS-only `.nv_fatbin`, and 2-TU PTX `__nv_relfatbin`.
+        let shstrtab = b"\0.shstrtab\0.nv_fatbin\0__nv_relfatbin\0";
+        let mut elf = vec![0u8; 64]; // Elf64_Ehdr
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+
+        let shstr_off = elf.len();
+        elf.extend_from_slice(shstrtab);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let nv_fatbin_off = elf.len();
+        elf.extend_from_slice(&sass_fb);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let relfatbin_off = elf.len();
+        elf.extend_from_slice(&relfatbin);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+
+        let shoff = elf.len();
+        let push_shdr = |buf: &mut Vec<u8>, name_off: u32, off: usize, size: usize| {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name_off.to_le_bytes());
+            sh[4..8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+            sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+        elf.extend_from_slice(&[0u8; 64]); // [0] SHT_NULL
+        push_shdr(&mut elf, 1, shstr_off, shstrtab.len()); // [1] .shstrtab
+        push_shdr(&mut elf, 11, nv_fatbin_off, sass_fb.len()); // [2] .nv_fatbin
+        push_shdr(&mut elf, 22, relfatbin_off, relfatbin.len()); // [3] __nv_relfatbin
+
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+        // 4. Verify multi-section RDC extraction & linking, plus full PTX->HSACO compilation.
+        let linked_ptx = extract_rdc_linked_ptx_from_elf64_bytes(&elf)
+            .expect("must recover PTX from __nv_relfatbin even when .nv_fatbin is SASS-only");
+        assert!(
+            !linked_ptx.contains(".extern .func"),
+            "resolved extern declaration must be stripped:\n{linked_ptx}"
+        );
+        assert!(
+            linked_ptx.contains(".visible .func") && linked_ptx.contains("merkle_rdc_entry"),
+            "both callee definition and kernel entry must be linked:\n{linked_ptx}"
+        );
+
+        let compiler = amda_compiler::Compiler::with_cache_dir(None);
+        let artifact = compiler
+            .compile_ptx(&linked_ptx, amda_elf::IsaTarget::Gfx942)
+            .expect("linked multi-TU RDC PTX must compile cleanly");
+        let parsed = amda_elf::parse_hsaco(&artifact.hsaco).expect("valid HSACO");
+        assert!(parsed.kernels.iter().any(|k| k.name == "merkle_rdc_entry"));
     }
 }
 

@@ -40,7 +40,7 @@ use amda_compiler::{
     mmq_matrix_supported, pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr,
     promote_threshold_from_env, tile_mfma_supported, tile_wmma_supported, CompileTier, Compiler,
     DecodedGgmlFattnLaunch, IrKernel, IrModule, MmqTileVariant, GGML_QUANTIZE_Q8_1_F32_THREADS,
-    WARP_PACK64_SUFFIX,
+    WARP_PACK64_SUFFIX, WG256_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -61,6 +61,8 @@ struct PromotedKernel {
     handle: KernelHandle,
     warp_packed_handle: Option<KernelHandle>,
     warp_packed_lds_bytes: u32,
+    wg256_handle: Option<KernelHandle>,
+    wg256_meta: Option<KernelMetadata>,
     metadata: KernelMetadata,
     code_object: CodeObjectId,
 }
@@ -1723,12 +1725,14 @@ impl Context {
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
             let mut removed_objs = Vec::new();
             for kf in module.kernels.values() {
+                crate::module::set_wg256_companion(&*self.backend, kf.handle, None);
                 kt.remove(&kf.handle);
                 if let Some(p) = pk.remove(&kf.handle) {
                     removed_objs.push(p.code_object);
                 }
             }
             for h in lazy_handles {
+                crate::module::set_wg256_companion(&*self.backend, h, None);
                 kt.remove(&h);
                 if let Some(p) = pk.remove(&h) {
                     removed_objs.push(p.code_object);
@@ -2065,17 +2069,24 @@ impl Context {
         } else {
             None
         };
-        let (base_handle, wp_candidate, wp_lds, active_meta) = match &promoted {
+        let eager_wg256 = if promoted.is_none() {
+            func.wg256_companion(&*self.backend)
+        } else {
+            None
+        };
+        let (base_handle, wp_candidate, wp_lds, wg256_candidate, active_meta) = match &promoted {
             Some(p) => (
                 p.handle,
                 p.warp_packed_handle,
                 p.warp_packed_lds_bytes,
+                p.wg256_handle.zip(p.wg256_meta.as_ref()),
                 &p.metadata,
             ),
             None => (
                 func.handle,
                 func.warp_packed_handle,
                 func.warp_packed_lds_bytes,
+                eager_wg256.as_ref().map(|(h, m)| (*h, m)),
                 &func.metadata,
             ),
         };
@@ -2631,6 +2642,22 @@ impl Context {
                 true,
                 raw_kernarg_bytes,
             )
+        } else if let Some((wg_h, wg_m)) = wg256_candidate.filter(|_| {
+            self.device_info.backend_name != "mock-virtual-gpu"
+                && u64::from(block_dim[0])
+                    .saturating_mul(u64::from(block_dim[1]))
+                    .saturating_mul(u64::from(block_dim[2]))
+                    <= 256
+        }) {
+            (
+                wg_h,
+                wg_m,
+                grid_dim,
+                block_dim,
+                shared_mem,
+                false,
+                raw_kernarg_bytes,
+            )
         } else {
             (
                 base_handle,
@@ -3103,6 +3130,12 @@ impl Context {
                     Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
                     Err(_) => (None, 0),
                 };
+                let wg256_name = format!("{}{WG256_SUFFIX}", func.name);
+                let (new_wg256_handle, new_wg256_meta) =
+                    match self.backend.get_kernel(code_obj, &wg256_name) {
+                        Ok((h, wg_meta)) => (Some(h), Some(wg_meta)),
+                        Err(_) => (None, None),
+                    };
 
                 let inserted = {
                     let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
@@ -3113,6 +3146,8 @@ impl Context {
                                 handle: new_handle,
                                 warp_packed_handle: new_wp_handle,
                                 warp_packed_lds_bytes: new_wp_lds,
+                                wg256_handle: new_wg256_handle,
+                                wg256_meta: new_wg256_meta,
                                 metadata: new_meta,
                                 code_object: code_obj,
                             });
@@ -3180,18 +3215,43 @@ impl Context {
                 Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
                 Err(_) => (None, 0),
             };
-            resolved.push((*orig_handle, new_handle, new_wp_handle, new_wp_lds, new_meta));
+            let wg256_name = format!("{kname}{WG256_SUFFIX}");
+            let (new_wg256_handle, new_wg256_meta) =
+                match self.backend.get_kernel(code_obj, &wg256_name) {
+                    Ok((h, wg_meta)) => (Some(h), Some(wg_meta)),
+                    Err(_) => (None, None),
+                };
+            resolved.push((
+                *orig_handle,
+                new_handle,
+                new_wp_handle,
+                new_wp_lds,
+                new_wg256_handle,
+                new_wg256_meta,
+                new_meta,
+            ));
         }
         let mut inserted_count = 0usize;
         {
             let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
-            for (orig_handle, new_handle, new_wp_handle, new_wp_lds, new_meta) in resolved {
+            for (
+                orig_handle,
+                new_handle,
+                new_wp_handle,
+                new_wp_lds,
+                new_wg256_handle,
+                new_wg256_meta,
+                new_meta,
+            ) in resolved
+            {
                 if let Entry::Vacant(slot) = pk.entry(orig_handle) {
                     slot.insert(PromotedKernel {
                         handle: new_handle,
                         warp_packed_handle: new_wp_handle,
                         warp_packed_lds_bytes: new_wp_lds,
+                        wg256_handle: new_wg256_handle,
+                        wg256_meta: new_wg256_meta,
                         metadata: new_meta,
                         code_object: code_obj,
                     });

@@ -14,6 +14,9 @@ use std::fmt::Write as _;
 /// Symbol suffix appended to Wave64 `2×32 -> 64-lane` warp-packed companion kernels.
 pub const WARP_PACK64_SUFFIX: &str = "__amda_wp64";
 
+/// Symbol suffix appended to Wave64 `"amdgpu-flat-work-group-size"="1,256"` companion kernels.
+pub const WG256_SUFFIX: &str = "__amda_wg256";
+
 /// Maximum per-CTA static shared memory (bytes) eligible for `2×32 -> 64-lane` Wave64 CTA-pair packing.
 pub const MAX_WARP_PACK64_SHARED_BYTES: u32 = 16_384;
 
@@ -74,6 +77,59 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
         }
     }
     true
+}
+
+/// Returns `true` when a register-heavy Wave64 kernel without explicit `<= 256` launch bounds
+/// should emit an `"amdgpu-flat-work-group-size"="1,256"` companion kernel (`__amda_wg256`).
+pub fn is_wg256_companion_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
+    target.native_wave_size() == 64
+        && kernel.metadata.max_flat_workgroup_size > 256
+        && kernel.reg_types.len() >= 192
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompanionMode {
+    Primary,
+    WarpPack64,
+    Wg256,
+}
+
+impl CompanionMode {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Primary => "",
+            Self::WarpPack64 => WARP_PACK64_SUFFIX,
+            Self::Wg256 => WG256_SUFFIX,
+        }
+    }
+}
+
+fn has_generic_memory_op(kernel: &IrKernel) -> bool {
+    kernel.insts.iter().any(|inst| {
+        matches!(
+            inst.op,
+            IrOp::Load {
+                space: AddressSpace::Generic,
+                ..
+            }
+            | IrOp::Store {
+                space: AddressSpace::Generic,
+                ..
+            }
+            | IrOp::Atomic {
+                space: AddressSpace::Generic | AddressSpace::Private,
+                ..
+            }
+        )
+    })
+}
+
+fn local_ssa_vector_bytes(kernel: &IrKernel) -> Option<u32> {
+    if kernel.private_bytes > 0 && kernel.private_bytes <= 32 && !has_generic_memory_op(kernel) {
+        Some(kernel.private_bytes.next_power_of_two().clamp(4, 32))
+    } else {
+        None
+    }
 }
 
 fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_wg: u32) -> usize {
@@ -1339,6 +1395,7 @@ fn lower_kernel(
         private_bytes = align_up_u32(private_bytes, 16);
     }
 
+    let mut max_private_bytes = private_bytes;
     let mut inline_ctx = LowerCtx {
         target,
         func_map: &func_map,
@@ -1350,6 +1407,7 @@ fn lower_kernel(
         const_offsets: &const_offsets,
         local_offsets: &mut local_offsets,
         private_bytes: &mut private_bytes,
+        max_private_bytes: &mut max_private_bytes,
         carry_reg: &mut carry_reg,
         llvm_spans: &mut llvm_spans,
         vec4_global_pcs: &mut vec4_global_pcs,
@@ -1377,6 +1435,7 @@ fn lower_kernel(
             }
         }
     }
+    private_bytes = private_bytes.max(max_private_bytes);
 
     let wave_mode = if target.is_rdna() {
         WaveMode::NativeWave32
@@ -1446,6 +1505,7 @@ struct LowerCtx<'a> {
     const_offsets: &'a HashMap<String, u32>,
     local_offsets: &'a mut HashMap<String, u32>,
     private_bytes: &'a mut u32,
+    max_private_bytes: &'a mut u32,
     carry_reg: &'a mut Option<u32>,
     llvm_spans: &'a mut Vec<LlvmSpan>,
     vec4_global_pcs: &'a mut Vec<u32>,
@@ -1689,6 +1749,11 @@ fn lower_bar_red(
 /// Software local aperture outside gfx1030 global VA. The low word is
 /// the byte offset in the PTX frame, including offset zero.
 pub const LOCAL_TAG: u64 = 0xffff_ffff_0000_0000;
+
+/// Lower bound of the tagged software `.local` aperture, accommodating transient negative byte
+/// offsets (e.g. `[%rd + -16]` from `.local` offset `0` -> `0xffff_fffe_ffff_fff0`) without
+/// falling into `AddressSpace::Global`.
+pub const LOCAL_APERTURE_MIN: u64 = 0xffff_fffe_0000_0000;
 
 #[allow(clippy::too_many_arguments)]
 fn lower_instruction(
@@ -2273,7 +2338,7 @@ fn lower_instruction(
                             dst: is_tagged,
                             ty: IrType::U64,
                             lhs: src.clone(),
-                            rhs: IrOperand::ImmU64(LOCAL_TAG),
+                            rhs: IrOperand::ImmU64(LOCAL_APERTURE_MIN),
                         },
                     });
                     let untagged = alloc_anon_reg(ctx, IrType::U64);
@@ -2921,26 +2986,42 @@ fn lower_instruction(
                 })
                 .unwrap_or(ShuffleMode::Down);
 
-            let (dst_name, opt_pred_dst) = match inst.operands.first() {
-                Some(PtxOperand::Reg(r)) => (r.as_str(), None),
-                Some(PtxOperand::Tuple(items)) => match items.as_slice() {
-                    [PtxOperand::Reg(r), PtxOperand::Reg(p), ..] if p != "_" => {
-                        (r.as_str(), Some(p.as_str()))
-                    }
-                    [PtxOperand::Reg(r), ..] => (r.as_str(), None),
-                    _ => {
+            let is_sink =
+                |op: &PtxOperand| matches!(op, PtxOperand::Ident(s) | PtxOperand::Reg(s) if s == "_");
+            let (dst, opt_pred_dst) = match inst.operands.first() {
+                Some(op) if is_sink(op) => (alloc_anon_reg(ctx, inst_ty), None),
+                Some(PtxOperand::Reg(r)) => (
+                    resolve_reg(ctx.reg_map, ctx.reg_types, r, inst_ty),
+                    None,
+                ),
+                Some(PtxOperand::Tuple(items)) => {
+                    let first = items.first().ok_or_else(|| {
+                        CompileError::LoweringError(
+                            "shfl destination tuple missing register".to_owned(),
+                        )
+                    })?;
+                    let d = if is_sink(first) {
+                        alloc_anon_reg(ctx, inst_ty)
+                    } else if let PtxOperand::Reg(r) = first {
+                        resolve_reg(ctx.reg_map, ctx.reg_types, r, inst_ty)
+                    } else {
                         return Err(CompileError::LoweringError(
                             "shfl destination tuple missing register".to_owned(),
-                        ))
-                    }
-                },
+                        ));
+                    };
+                    let p_opt = match items.get(1) {
+                        Some(op) if is_sink(op) => None,
+                        Some(PtxOperand::Reg(p)) => Some(p.as_str()),
+                        _ => None,
+                    };
+                    (d, p_opt)
+                }
                 _ => {
                     return Err(CompileError::LoweringError(
                         "shfl missing destination register".to_owned(),
                     ))
                 }
             };
-            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
             let src_op = inst
                 .operands
                 .get(1)
@@ -3246,8 +3327,15 @@ fn lower_instruction(
             } else {
                 IrType::Pred
             };
-            let dst_name = expect_reg_operand(&inst.operands, 0, "vote dst")?;
-            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
+            let dst = match inst.operands.first() {
+                Some(PtxOperand::Ident(s) | PtxOperand::Reg(s)) if s == "_" => {
+                    alloc_anon_reg(ctx, dst_ty)
+                }
+                _ => {
+                    let dst_name = expect_reg_operand(&inst.operands, 0, "vote dst")?;
+                    resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty)
+                }
+            };
             let (pred_reg, negated) = match inst.operands.get(1) {
                 Some(PtxOperand::Reg(r)) => (
                     resolve_reg(ctx.reg_map, ctx.reg_types, r, IrType::Pred),
@@ -3534,15 +3622,18 @@ fn inline_ptx_call(
         ret_vregs.push((rvreg, pty));
     }
 
-    // Allocate callee `.local` scratch if present
+    // Allocate callee `.local` scratch reusing sequential sibling call frames while tracking high-water mark.
+    let frame_base = *ctx.private_bytes;
+    let mut call_cursor = frame_base;
     let mut callee_locals = ctx.local_offsets.clone();
     for l in &func.local_decls {
         let align = l.align.max(l.ty.byte_size()).max(1);
-        *ctx.private_bytes = align_up_u32(*ctx.private_bytes, align);
-        callee_locals.insert(l.name.clone(), *ctx.private_bytes);
-        *ctx.private_bytes += l.ty.byte_size() * l.count.max(1);
+        call_cursor = align_up_u32(call_cursor, align);
+        callee_locals.insert(l.name.clone(), call_cursor);
+        call_cursor += l.ty.byte_size() * l.count.max(1);
     }
-    *ctx.private_bytes = align_up_u32(*ctx.private_bytes, 16);
+    call_cursor = align_up_u32(call_cursor, 16);
+    *ctx.max_private_bytes = (*ctx.max_private_bytes).max(call_cursor);
 
     let empty_pmap: HashMap<String, u32> = HashMap::new();
     let mut callee_carry: Option<u32> = None;
@@ -3556,7 +3647,8 @@ fn inline_ptx_call(
         shared_offsets: ctx.shared_offsets,
         const_offsets: ctx.const_offsets,
         local_offsets: &mut callee_locals,
-        private_bytes: ctx.private_bytes,
+        private_bytes: &mut call_cursor,
+        max_private_bytes: ctx.max_private_bytes,
         carry_reg: &mut callee_carry,
         llvm_spans: ctx.llvm_spans,
         vec4_global_pcs: ctx.vec4_global_pcs,
@@ -3592,6 +3684,7 @@ fn inline_ptx_call(
         }
     }
     ctx.inline_counter = sub_ctx.inline_counter;
+    *ctx.max_private_bytes = (*ctx.max_private_bytes).max(call_cursor);
 
     out.push(IrInst {
         pred: None,
@@ -4112,7 +4205,9 @@ fn lower_op_ctx(
         }
         PtxOperand::ImmFloat(v) => Ok(IrOperand::ImmF64(*v)),
         PtxOperand::Ident(sym) => {
-            if let Some(&off) = ctx.shared_offsets.get(sym) {
+            if sym == "WARP_SZ" {
+                Ok(IrOperand::ImmU64(32))
+            } else if let Some(&off) = ctx.shared_offsets.get(sym) {
                 Ok(IrOperand::SharedOffset(off))
             } else if let Some(&off) = ctx.const_offsets.get(sym) {
                 Ok(IrOperand::ImmU64(u64::from(off)))
@@ -4127,7 +4222,9 @@ fn lower_op_ctx(
             }
         }
         PtxOperand::SymbolOffset { sym, offset } => {
-            if let Some(&off) = ctx.shared_offsets.get(sym) {
+            if sym == "WARP_SZ" {
+                Ok(IrOperand::ImmI64(32 + *offset))
+            } else if let Some(&off) = ctx.shared_offsets.get(sym) {
                 let eff = (i64::from(off) + *offset).max(0) as u32;
                 Ok(IrOperand::SharedOffset(eff))
             } else if let Some(&off) = ctx.const_offsets.get(sym) {
@@ -8505,6 +8602,13 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare double @llvm.floor.f64(double) #1");
     let _ = writeln!(out, "declare float @llvm.ceil.f32(float) #1");
     let _ = writeln!(out, "declare double @llvm.ceil.f64(double) #1");
+    for intr in ["llvm.fptosi.sat", "llvm.fptoui.sat"] {
+        for (flt_ll, flt_sfx) in [("float", "f32"), ("double", "f64")] {
+            for int_ll in ["i8", "i16", "i32", "i64"] {
+                let _ = writeln!(out, "declare {int_ll} @{intr}.{int_ll}.{flt_sfx}({flt_ll}) #1");
+            }
+        }
+    }
     let _ = writeln!(
         out,
         "declare <2 x half> @llvm.fma.v2f16(<2 x half>, <2 x half>, <2 x half>) #1"
@@ -8637,14 +8741,39 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     for kernel in &module.kernels {
         let max_wg = kernel.metadata.max_flat_workgroup_size.clamp(1, 1024);
         let attr_idx = find_or_push_wg_attr(&mut custom_wg_sizes, 1, max_wg);
-        used_no_fine_grained_md |=
-            emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx, false, bf16_abi);
+        used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
+            &mut out,
+            kernel,
+            target,
+            attr_idx,
+            CompanionMode::Primary,
+            bf16_abi,
+        );
     }
     for kernel in &module.kernels {
         if is_wave64_warp_pack_eligible(kernel, target) {
             let wp_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 64, 64);
-            used_no_fine_grained_md |=
-                emit_llvm_kernel_with_attr(&mut out, kernel, target, wp_attr, true, bf16_abi);
+            used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
+                &mut out,
+                kernel,
+                target,
+                wp_attr,
+                CompanionMode::WarpPack64,
+                bf16_abi,
+            );
+        }
+    }
+    for kernel in &module.kernels {
+        if is_wg256_companion_eligible(kernel, target) {
+            let wg256_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 1, 256);
+            used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
+                &mut out,
+                kernel,
+                target,
+                wg256_attr,
+                CompanionMode::Wg256,
+                bf16_abi,
+            );
         }
     }
 
@@ -8696,6 +8825,8 @@ struct LlvmEmitter<'a> {
     kernel: &'a IrKernel,
     target: IsaTarget,
     warp_pack64: bool,
+    companion: CompanionMode,
+    local_vec_n: Option<u32>,
     bf16_abi: Bf16OperandAbi,
     tmp_id: usize,
     bb_id: usize,
@@ -8713,7 +8844,8 @@ impl<'a> LlvmEmitter<'a> {
         out: &'a mut String,
         kernel: &'a IrKernel,
         target: IsaTarget,
-        warp_pack64: bool,
+        companion: CompanionMode,
+        local_vec_n: Option<u32>,
         bf16_abi: Bf16OperandAbi,
         needs_workgroup_fence_on_barrier: bool,
         ptr_origins: Vec<Option<u32>>,
@@ -8723,7 +8855,9 @@ impl<'a> LlvmEmitter<'a> {
             out,
             kernel,
             target,
-            warp_pack64,
+            warp_pack64: companion == CompanionMode::WarpPack64,
+            companion,
+            local_vec_n,
             bf16_abi,
             tmp_id: 0,
             bb_id: 0,
@@ -9315,11 +9449,21 @@ impl<'a> LlvmEmitter<'a> {
         }
 
         let addr = self.eval_operand(base, IrType::U64);
+        let eff_addr = if offset != 0 {
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = add i64 {addr}, {offset}");
+            t
+        } else {
+            addr
+        };
         let local = self.next_tmp();
         let private_bb = self.next_bb("private");
         let global_bb = self.next_bb("global");
         let done = self.next_bb("mem_done");
-        let _ = writeln!(self.out, "  {local} = icmp uge i64 {addr}, {LOCAL_TAG}");
+        let _ = writeln!(
+            self.out,
+            "  {local} = icmp uge i64 {eff_addr}, {LOCAL_APERTURE_MIN}"
+        );
         let _ = writeln!(
             self.out,
             "  br i1 {local}, label %{private_bb}, label %{global_bb}"
@@ -10115,6 +10259,12 @@ impl<'a> LlvmEmitter<'a> {
                 base,
                 offset,
             } => {
+                if *space == AddressSpace::Private {
+                    if let Some(n) = self.local_vec_n {
+                        self.emit_local_vec_load(*dst, *ty, base, *offset, n);
+                        return;
+                    }
+                }
                 self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
                     let lt = ty.llvm_ty();
                     let align = ty.byte_size().max(1);
@@ -10133,6 +10283,12 @@ impl<'a> LlvmEmitter<'a> {
                 offset,
                 src,
             } => {
+                if *space == AddressSpace::Private {
+                    if let Some(n) = self.local_vec_n {
+                        self.emit_local_vec_store(*ty, base, *offset, src, n);
+                        return;
+                    }
+                }
                 self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
                     let is_zero_imm = matches!(src, IrOperand::ImmU64(0) | IrOperand::ImmI64(0));
                     if *space == AddressSpace::Private
@@ -11484,7 +11640,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
             } else {
-                format!("@__amda_lds_{}", self.kernel.name)
+                format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
             };
             let ptr = self.next_tmp();
             // Non-`inbounds` GEP preserves addrspace(3) provenance without assuming fixed bounds
@@ -11574,6 +11730,158 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn emit_local_vec_load(
+        &mut self,
+        dst: u32,
+        ty: IrType,
+        base: &IrOperand,
+        offset: i64,
+        n: u32,
+    ) {
+        let base32 = self.eval_operand(base, IrType::U32);
+        let off32 = if offset != 0 {
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
+            t
+        } else {
+            base32
+        };
+        let vec_val = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {vec_val} = load <{n} x i8>, ptr addrspace(5) %__amda_local, align 16"
+        );
+        let nbytes = ty.byte_size();
+        let int_ty = match nbytes {
+            1 => "i8",
+            2 => "i16",
+            4 => "i32",
+            _ => "i64",
+        };
+        let mask = n - 1;
+        let mut acc = String::new();
+        for b in 0..nbytes {
+            let idx_raw = if b == 0 {
+                off32.clone()
+            } else {
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = add i32 {off32}, {b}");
+                t
+            };
+            let idx = self.next_tmp();
+            let _ = writeln!(self.out, "  {idx} = and i32 {idx_raw}, {mask}");
+            let byte_v = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {byte_v} = extractelement <{n} x i8> {vec_val}, i32 {idx}"
+            );
+            if nbytes == 1 {
+                acc = byte_v;
+            } else if b == 0 {
+                let ext = self.next_tmp();
+                let _ = writeln!(self.out, "  {ext} = zext i8 {byte_v} to {int_ty}");
+                acc = ext;
+            } else {
+                let ext = self.next_tmp();
+                let sh = self.next_tmp();
+                let comb = self.next_tmp();
+                let _ = writeln!(self.out, "  {ext} = zext i8 {byte_v} to {int_ty}");
+                let _ = writeln!(self.out, "  {sh} = shl {int_ty} {ext}, {}", b * 8);
+                let _ = writeln!(self.out, "  {comb} = or {int_ty} {acc}, {sh}");
+                acc = comb;
+            }
+        }
+        let res = if ty == IrType::Pred {
+            let tr = self.next_tmp();
+            let _ = writeln!(self.out, "  {tr} = trunc i8 {acc} to i1");
+            tr
+        } else if ty.is_float_ty() {
+            let bc = self.next_tmp();
+            let _ = writeln!(self.out, "  {bc} = bitcast {int_ty} {acc} to {}", ty.llvm_ty());
+            bc
+        } else {
+            acc
+        };
+        self.store_reg(dst, &res, ty);
+    }
+
+    fn emit_local_vec_store(
+        &mut self,
+        ty: IrType,
+        base: &IrOperand,
+        offset: i64,
+        src: &IrOperand,
+        n: u32,
+    ) {
+        let val = self.eval_operand(src, ty);
+        let nbytes = ty.byte_size();
+        let int_ty = match nbytes {
+            1 => "i8",
+            2 => "i16",
+            4 => "i32",
+            _ => "i64",
+        };
+        let int_val = if ty == IrType::Pred {
+            let zx = self.next_tmp();
+            let _ = writeln!(self.out, "  {zx} = zext i1 {val} to i8");
+            zx
+        } else if ty.is_float_ty() {
+            let bc = self.next_tmp();
+            let _ = writeln!(self.out, "  {bc} = bitcast {} {val} to {int_ty}", ty.llvm_ty());
+            bc
+        } else {
+            val
+        };
+        let base32 = self.eval_operand(base, IrType::U32);
+        let off32 = if offset != 0 {
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
+            t
+        } else {
+            base32
+        };
+        let mut cur_vec = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {cur_vec} = load <{n} x i8>, ptr addrspace(5) %__amda_local, align 16"
+        );
+        let mask = n - 1;
+        for b in 0..nbytes {
+            let byte_v = if nbytes == 1 {
+                int_val.clone()
+            } else if b == 0 {
+                let tr = self.next_tmp();
+                let _ = writeln!(self.out, "  {tr} = trunc {int_ty} {int_val} to i8");
+                tr
+            } else {
+                let sh = self.next_tmp();
+                let tr = self.next_tmp();
+                let _ = writeln!(self.out, "  {sh} = lshr {int_ty} {int_val}, {}", b * 8);
+                let _ = writeln!(self.out, "  {tr} = trunc {int_ty} {sh} to i8");
+                tr
+            };
+            let idx_raw = if b == 0 {
+                off32.clone()
+            } else {
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = add i32 {off32}, {b}");
+                t
+            };
+            let idx = self.next_tmp();
+            let _ = writeln!(self.out, "  {idx} = and i32 {idx_raw}, {mask}");
+            let next_vec = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {next_vec} = insertelement <{n} x i8> {cur_vec}, i8 {byte_v}, i32 {idx}"
+            );
+            cur_vec = next_vec;
+        }
+        let _ = writeln!(
+            self.out,
+            "  store <{n} x i8> {cur_vec}, ptr addrspace(5) %__amda_local, align 16"
+        );
+    }
+
     fn emit_cvt(&mut self, dst_ty: IrType, src_ty: IrType, val: &str) -> String {
         if dst_ty == src_ty {
             return val.to_owned();
@@ -11594,12 +11902,25 @@ impl<'a> LlvmEmitter<'a> {
             return res;
         }
         if src_ty.is_float_ty() && !dst_ty.is_float_ty() && dst_ty != IrType::Pred {
-            let op = if dst_ty.is_signed_int_ty() {
-                "fptosi"
-            } else {
-                "fptoui"
+            let (flt_val, flt_ll, flt_sfx) = match src_ty {
+                IrType::F64 => (val.to_owned(), "double", "f64"),
+                IrType::F32 => (val.to_owned(), "float", "f32"),
+                IrType::F16 | IrType::Bf16 => {
+                    let ext = self.next_tmp();
+                    let _ = writeln!(self.out, "  {ext} = fpext {st} {val} to float");
+                    (ext, "float", "f32")
+                }
+                _ => unreachable!(),
             };
-            let _ = writeln!(self.out, "  {res} = {op} {st} {val} to {dt}");
+            let intr = if dst_ty.is_signed_int_ty() {
+                "llvm.fptosi.sat"
+            } else {
+                "llvm.fptoui.sat"
+            };
+            let _ = writeln!(
+                self.out,
+                "  {res} = call {dt} @{intr}.{dt}.{flt_sfx}({flt_ll} {flt_val})"
+            );
             return res;
         }
         if src_ty.is_float_ty() && dst_ty.is_float_ty() {
@@ -12507,9 +12828,11 @@ fn emit_llvm_kernel_with_attr(
     kernel: &IrKernel,
     target: IsaTarget,
     attr_idx: usize,
-    warp_pack64: bool,
+    companion: CompanionMode,
     bf16_abi: Bf16OperandAbi,
 ) -> bool {
+    let warp_pack64 = companion == CompanionMode::WarpPack64;
+    let suffix = companion.suffix();
     let subwarp_stride = warp_pack64_subwarp_lds_stride(kernel);
     if subwarp_stride > 0 {
         if warp_pack64 {
@@ -12522,19 +12845,19 @@ fn emit_llvm_kernel_with_attr(
         } else if kernel.shared_bytes == 0 {
             let _ = writeln!(
                 out,
-                "@__amda_lds_{} = external hidden addrspace(3) global [0 x i8], align 16",
+                "@__amda_lds_{}{suffix} = external hidden addrspace(3) global [0 x i8], align 16",
                 kernel.name
             );
         } else {
             let _ = writeln!(
                 out,
-                "@__amda_lds_{} = internal addrspace(3) global [{} x i8] undef, align 16",
+                "@__amda_lds_{}{suffix} = internal addrspace(3) global [{} x i8] undef, align 16",
                 kernel.name, kernel.shared_bytes
             );
         }
     }
 
-    if !warp_pack64 && !kernel.const_data.is_empty() {
+    if companion == CompanionMode::Primary && !kernel.const_data.is_empty() {
         let _ = write!(
             out,
             "@__amda_const_{} = internal addrspace(4) constant [{} x i8] [",
@@ -12551,10 +12874,10 @@ fn emit_llvm_kernel_with_attr(
     }
 
     let readonly_params = detect_readonly_global_ptr_params(kernel);
-    let emitted_name = if warp_pack64 {
-        format!("{}{WARP_PACK64_SUFFIX}", kernel.name)
-    } else {
+    let emitted_name = if suffix.is_empty() {
         kernel.name.clone()
+    } else {
+        format!("{}{suffix}", kernel.name)
     };
     let _ = write!(out, "define amdgpu_kernel void @{emitted_name}(");
     for (idx, p) in kernel.params.iter().enumerate() {
@@ -12586,7 +12909,17 @@ fn emit_llvm_kernel_with_attr(
         kernel.wave_mode, kernel.metadata.kernarg_segment_size, kernel.shared_bytes, kernel.private_bytes
     );
 
-    if kernel.private_bytes > 0 {
+    let local_vec_n = local_ssa_vector_bytes(kernel);
+    if let Some(n) = local_vec_n {
+        let _ = writeln!(
+            out,
+            "  %__amda_local = alloca <{n} x i8>, align 16, addrspace(5)"
+        );
+        let _ = writeln!(
+            out,
+            "  store <{n} x i8> zeroinitializer, ptr addrspace(5) %__amda_local, align 16"
+        );
+    } else if kernel.private_bytes > 0 {
         let _ = writeln!(
             out,
             "  %__amda_local = alloca [{} x i8], align 16, addrspace(5)",
@@ -12714,7 +13047,8 @@ fn emit_llvm_kernel_with_attr(
         out,
         kernel,
         target,
-        warp_pack64,
+        companion,
+        local_vec_n,
         bf16_abi,
         needs_workgroup_fence_on_barrier,
         ptr_origins,
@@ -14344,8 +14678,12 @@ mod track1_hecbench_tests {
 }
 "#;
         let (_ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
-        // `cvta.local` / `cvta.to.local` must tag/untag on gfx942 (not only gfx1030)
-        assert!(llvm.contains(&LOCAL_TAG.to_string()), "expected LOCAL_TAG on gfx942:\n{llvm}");
+        // `cvta.local` / `cvta.to.local` must tag/untag with LOCAL_TAG and guard with LOCAL_APERTURE_MIN on gfx942
+        assert!(
+            llvm.contains(&(LOCAL_TAG as i64).to_string())
+                && llvm.contains(&LOCAL_APERTURE_MIN.to_string()),
+            "expected LOCAL_TAG and LOCAL_APERTURE_MIN on gfx942:\n{llvm}"
+        );
         // Runtime generic pointer must emit tagged private/global branch on gfx942
         assert!(llvm.contains("icmp uge i64"), "expected runtime LOCAL_TAG branch:\n{llvm}");
         assert!(llvm.contains("ptr addrspace(5)"), "expected addrspace(5) access:\n{llvm}");
@@ -14521,8 +14859,12 @@ mod track1_hecbench_tests {
         assert!(llvm.contains("call afn float @llvm.log2.f32"), "expected afn log2:\n{llvm}");
         assert!(llvm.contains("call afn float @llvm.sin.f32"), "expected afn sin:\n{llvm}");
         assert!(llvm.contains("call afn float @llvm.cos.f32"), "expected afn cos:\n{llvm}");
-        // Byte-decomposed zero store to small .local array
-        assert!(llvm.contains("store i8 0, ptr addrspace(5)"), "expected byte-decomposed zero store:\n{llvm}");
+        // Small <= 32B .local array without generic addressing promotes to `<16 x i8>` SSA vector
+        assert!(
+            llvm.contains("%__amda_local = alloca <16 x i8>, align 16, addrspace(5)")
+                && llvm.contains("insertelement <16 x i8>"),
+            "expected `<16 x i8>` SSA vector promotion for small .local array:\n{llvm}"
+        );
         // Helpers use #5 with alwaysinline and target-cpu/target-features
         assert!(llvm.contains("define internal float @__amda_rsqrt_f32(float %x) #5"), "expected helper attr #5:\n{llvm}");
         assert!(llvm.contains("attributes #5 = { alwaysinline"), "expected alwaysinline on #5:\n{llvm}");
@@ -14550,5 +14892,197 @@ mod track1_hecbench_tests {
         assert!(llvm2.contains("fence syncscope(\"workgroup\") release"), "expected workgroup release:\n{llvm2}");
         assert!(llvm2.contains("fence syncscope(\"workgroup\") acquire"), "expected workgroup acquire:\n{llvm2}");
         assert!(llvm2.contains("fence syncscope(\"workgroup\") acq_rel"), "expected membar.cta acq_rel:\n{llvm2}");
+    }
+
+    #[test]
+    fn warp_sz_constant_and_underscore_sinks_in_shfl_and_vote_lower_cleanly() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry aa_levmar_k(.param .u64 out_p) {
+    .reg .pred %p<4>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [out_p];
+    cvta.to.global.u64 %rd1, %rd0;
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, WARP_SZ;
+    mov.s32 %r2, WARP_SZ-1;
+    rem.u32 %r3, %r0, %r1;
+    and.b32 %r4, %r0, %r2;
+    shfl.sync.bfly.b32 _|%p1, %r3, 1, 0x1f, 0xffffffff;
+    shfl.sync.down.b32 _, %r4, 1, 0x1f, 0xffffffff;
+    vote.sync.ballot.b32 _, %p1, 0xffffffff;
+    vote.sync.any.pred _, %p1, 0xffffffff;
+    selp.u32 %r5, %r1, 0, %p1;
+    add.u32 %r6, %r5, %r4;
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        assert_eq!(ir.kernels.len(), 1);
+        assert!(
+            ir.kernels[0].insts.iter().any(|i| matches!(
+                i.op,
+                IrOp::Mov {
+                    src: IrOperand::ImmU64(32),
+                    ..
+                }
+            )),
+            "expected WARP_SZ -> ImmU64(32)"
+        );
+        assert!(
+            ir.kernels[0].insts.iter().any(|i| matches!(
+                i.op,
+                IrOp::Mov {
+                    src: IrOperand::ImmI64(31),
+                    ..
+                }
+            )),
+            "expected WARP_SZ-1 -> ImmI64(31)"
+        );
+        validate_llvm_ir(&llvm).expect("WARP_SZ + sink shfl/vote LLVM IR must validate");
+    }
+
+    #[test]
+    fn saturating_fptosi_fptoui_and_signed_offset_local_aperture_guard() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry bn_sat_local_k(.param .u64 out_p, .param .f32 big_neg) {
+    .local .align 4 .b8 scratch[16];
+    .reg .u64 %rd<6>;
+    .reg .u32 %r<4>;
+    .reg .s32 %s<2>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.f32 %f0, [big_neg];
+    cvt.rzi.s32.f32 %s0, %f0;
+    cvt.rzi.u32.f32 %r0, %f0;
+    mov.u64 %rd1, scratch;
+    cvta.local.u64 %rd2, %rd1;
+    add.s64 %rd3, %rd2, -16;
+    st.u32 [%rd3+16], %r0;
+    cvta.to.local.u64 %rd4, %rd3;
+    ld.local.u32 %r1, [%rd4+16];
+    cvta.to.global.u64 %rd5, %rd0;
+    add.s32 %s1, %s0, %r1;
+    st.global.s32 [%rd5], %s1;
+    ret;
+}
+"#;
+        let (_ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        assert!(
+            llvm.contains("call i32 @llvm.fptosi.sat.i32.f32(float "),
+            "expected saturating @llvm.fptosi.sat.i32.f32:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("call i32 @llvm.fptoui.sat.i32.f32(float "),
+            "expected saturating @llvm.fptoui.sat.i32.f32:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains(" = fptosi ") && !llvm.contains(" = fptoui "),
+            "must not emit raw poison-producing fptosi/fptoui:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("icmp uge i64 %t") && llvm.contains(&LOCAL_APERTURE_MIN.to_string()),
+            "expected LOCAL_APERTURE_MIN guard on effective address:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("bn saturating cvt + local aperture IR must validate");
+    }
+
+    #[test]
+    fn sequential_inline_ptx_calls_reuse_local_frame_and_emit_wg256_companion() {
+        let mut body = String::from(
+            r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.func (.param .f64 rv) leaf_helper(.param .f64 x) {
+    .local .align 8 .b8 leaf_buf[16];
+    .reg .f64 %fd<3>;
+    ld.param.f64 %fd0, [x];
+    st.local.f64 [leaf_buf], %fd0;
+    ld.local.f64 %fd1, [leaf_buf];
+    st.param.f64 [rv], %fd1;
+    ret;
+}
+
+.func (.param .f64 rv) trig_slowpath(.param .f64 x) {
+    .local .align 8 .b8 slow_buf[40];
+    .reg .f64 %fd<4>;
+    ld.param.f64 %fd0, [x];
+    st.local.f64 [slow_buf], %fd0;
+    {
+        .param .f64 p0;
+        .param .f64 r0;
+        st.param.f64 [p0], %fd0;
+        call.uni (r0), leaf_helper, (p0);
+        ld.param.f64 %fd1, [r0];
+    }
+    ld.local.f64 %fd2, [slow_buf];
+    add.f64 %fd3, %fd1, %fd2;
+    st.param.f64 [rv], %fd3;
+    ret;
+}
+
+.visible .entry heavy_fft_like(.param .u64 ptr) {
+    .shared .align 8 .b8 smem[128];
+    .reg .u64 %rd<3>;
+    .reg .u32 %r<2>;
+    .reg .f64 %fd<220>;
+    ld.param.u64 %rd0, [ptr];
+    cvta.to.global.u64 %rd1, %rd0;
+    mov.u32 %r0, %tid.x;
+    ld.global.f64 %fd0, [%rd1];
+"#,
+        );
+        for idx in 0..20usize {
+            let next = idx + 1;
+            let _ = writeln!(
+                body,
+                "    {{ .param .f64 a; .param .f64 b; st.param.f64 [a], %fd{idx}; call.uni (b), trig_slowpath, (a); ld.param.f64 %fd{next}, [b]; }}"
+            );
+        }
+        for idx in 21..210usize {
+            let prev = idx - 1;
+            let _ = writeln!(body, "    add.f64 %fd{idx}, %fd{prev}, %fd0;");
+        }
+        body.push_str(
+            "    st.shared.f64 [smem], %fd209;\n    bar.sync 0;\n    ld.shared.f64 %fd210, [smem];\n    st.global.f64 [%rd1], %fd210;\n    ret;\n}\n",
+        );
+
+        let (ir, llvm) = lower_and_emit(&body, IsaTarget::Gfx942);
+        let k = &ir.kernels[0];
+        // trig_slowpath (48B aligned) + nested leaf_helper (16B aligned) = 64B high-water mark,
+        // reused across all 20 sequential calls (instead of 20 * 64 = 1280B).
+        assert_eq!(
+            k.private_bytes, 64,
+            "sequential inline_ptx_call frames must reuse .local offsets while stacking nested calls"
+        );
+        assert!(is_wg256_companion_eligible(k, IsaTarget::Gfx942));
+        assert!(
+            llvm.contains(&format!(
+                "define amdgpu_kernel void @heavy_fft_like{WG256_SUFFIX}("
+            )),
+            "expected __amda_wg256 companion kernel:\n{llvm}"
+        );
+        assert!(
+            llvm.contains(&format!(
+                "@__amda_lds_heavy_fft_like{WG256_SUFFIX} = internal addrspace(3) global [128 x i8]"
+            )),
+            "expected dedicated LDS symbol for __amda_wg256 companion:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("\"amdgpu-flat-work-group-size\"=\"1,256\""),
+            "expected 1,256 flat-work-group-size attribute:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("__amda_wg256 companion LLVM IR must validate");
     }
 }
