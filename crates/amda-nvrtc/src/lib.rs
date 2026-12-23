@@ -2,7 +2,9 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
-use amda_compiler::cache::sha256;
+use amda_compiler::cache::{
+    acquire_single_flight_lock, is_plausible_elf64_hsaco, sha256, write_bytes_atomic,
+};
 use amda_compiler::clang::{compile_cu_to_hsaco, compile_cu_to_ptx};
 use amda_compiler::fatbin::build_lz4_ptx_fatbin;
 use amda_compiler::ptx::parse_ptx;
@@ -68,7 +70,7 @@ where
     }
 }
 
-fn cache_dir() -> Option<PathBuf> {
+fn nvrtc_cache_dir() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("AMDA_CACHE_DIR").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(dir).join("nvrtc"));
     }
@@ -231,14 +233,60 @@ fn resolve_nvrtc_hsaco_target() -> IsaTarget {
     )
 }
 
-fn compile_cuda_source(
+fn try_load_cached_nvrtc(
+    dir: &Path,
+    key: &str,
+    hsaco_target: IsaTarget,
+) -> Option<CompiledNvrtcOutput> {
+    // Check .bin FIRST and .ptx SECOND (matching the reverse atomic publish order) so a lock-free
+    // reader never observes .bin without its already-published .ptx companion.
+    let bin_path = dir.join(format!("{key}.bin"));
+    let ptx_path = dir.join(format!("{key}.ptx"));
+    if let Ok(cubin) = fs::read(&bin_path) {
+        if !cubin.is_empty() {
+            if let Ok(ptx) = fs::read_to_string(&ptx_path) {
+                if !ptx.is_empty() {
+                    let kernels = parse_ptx(&ptx)
+                        .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
+                        .unwrap_or_default();
+                    return Some(CompiledNvrtcOutput {
+                        ptx: Some(ptx),
+                        cubin,
+                        kernels,
+                        log: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let hsaco_path = dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str()));
+    if let Ok(bin) = fs::read(&hsaco_path) {
+        if is_plausible_elf64_hsaco(&bin) {
+            if let Ok(parsed) = parse_hsaco(&bin) {
+                if parsed.isa == hsaco_target {
+                    let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
+                    return Some(CompiledNvrtcOutput {
+                        ptx: None,
+                        cubin: bin,
+                        kernels,
+                        log: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn compile_nvrtc_program(
     src: &str,
     name: &str,
     headers: &[(String, String)],
     name_expressions: &[String],
     raw_opts: &[String],
 ) -> Result<CompiledNvrtcOutput, String> {
-    // Check disk cache first
     let mut cache_key_input = Vec::new();
     cache_key_input.extend_from_slice(src.as_bytes());
     cache_key_input.push(0);
@@ -254,42 +302,28 @@ fn compile_cuda_source(
     }
     let key = hex_sha256(&cache_key_input);
     let hsaco_target = resolve_nvrtc_hsaco_target();
-    let cdir = cache_dir();
+    let cdir = nvrtc_cache_dir();
+
+    // 1. Lock-free fast path.
     if let Some(dir) = &cdir {
-        let ptx_path = dir.join(format!("{key}.ptx"));
-        let bin_path = dir.join(format!("{key}.bin"));
-        let hsaco_path = dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str()));
-        if ptx_path.is_file() {
-            if let Ok(ptx) = fs::read_to_string(&ptx_path) {
-                let kernels = parse_ptx(&ptx)
-                    .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
-                    .unwrap_or_default();
-                let cubin = fs::read(&bin_path).unwrap_or_else(|_| build_lz4_ptx_fatbin(&ptx));
-                return Ok(CompiledNvrtcOutput {
-                    ptx: Some(ptx),
-                    cubin,
-                    kernels,
-                    log: String::new(),
-                });
-            }
-        } else if hsaco_path.is_file() {
-            if let Ok(bin) = fs::read(&hsaco_path) {
-                if let Ok(parsed) = parse_hsaco(&bin) {
-                    if parsed.isa == hsaco_target {
-                        let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
-                        return Ok(CompiledNvrtcOutput {
-                            ptx: None,
-                            cubin: bin,
-                            kernels,
-                            log: String::new(),
-                        });
-                    }
-                }
+        if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target) {
+            return Ok(cached);
+        }
+    }
+
+    // 2. Acquire per-key single-flight lock and double-check disk cache.
+    let lock_guard = cdir
+        .as_deref()
+        .and_then(|dir| acquire_single_flight_lock(dir, &key));
+    if lock_guard.is_some() {
+        if let Some(dir) = &cdir {
+            if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target) {
+                return Ok(cached);
             }
         }
     }
 
-    // Prepare temporary directory with headers + .cu source.
+    // 3. True miss: prepare temporary directory with headers + .cu source.
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = env::temp_dir().join(format!("amda_nvrtc_{}_{seq}", std::process::id()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create NVRTC temp dir: {e}"))?;
@@ -303,7 +337,6 @@ fn compile_cuda_source(
         let _ = fs::write(&dest, hbody.as_bytes());
     }
 
-    // Ensure template name_expressions get instantiated if needed via explicit dummy global/instantiation?
     // Note: explicit `template` instantiation is usually already in user source or `__global__`; keep source pristine.
     let _ = name_expressions;
 
@@ -329,9 +362,11 @@ fn compile_cuda_source(
                 .unwrap_or_default();
             let cubin = build_lz4_ptx_fatbin(&ptx);
             if let Some(dir) = &cdir {
-                let _ = fs::create_dir_all(dir);
-                let _ = fs::write(dir.join(format!("{key}.ptx")), ptx.as_bytes());
-                let _ = fs::write(dir.join(format!("{key}.bin")), &cubin);
+                // Publish <key>.ptx FIRST and <key>.bin SECOND so lock-free readers checking
+                // .bin then .ptx never observe .bin without .ptx.
+                if write_bytes_atomic(dir, &format!("{key}.ptx"), ptx.as_bytes()).is_ok() {
+                    let _ = write_bytes_atomic(dir, &format!("{key}.bin"), &cubin);
+                }
             }
             Ok(CompiledNvrtcOutput {
                 ptx: Some(ptx),
@@ -350,11 +385,8 @@ fn compile_cuda_source(
                             .map(|h| h.kernels.into_iter().map(|k| k.name).collect())
                             .unwrap_or_default();
                         if let Some(dir) = &cdir {
-                            let _ = fs::create_dir_all(dir);
-                            let _ = fs::write(
-                                dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str())),
-                                &hsaco,
-                            );
+                            let hsaco_name = format!("{key}.{}.hsaco", hsaco_target.as_str());
+                            let _ = write_bytes_atomic(dir, &hsaco_name, &hsaco);
                         }
                         Ok(CompiledNvrtcOutput {
                             ptx: None,
@@ -372,6 +404,7 @@ fn compile_cuda_source(
     };
 
     let _ = fs::remove_dir_all(&tmp_dir);
+    drop(lock_guard);
     res
 }
 
@@ -536,7 +569,7 @@ pub extern "C" fn nvrtcCompileProgram(
             )
         };
 
-        let result = compile_cuda_source(&src, &name, &headers, &name_exprs, &opts);
+        let result = compile_nvrtc_program(&src, &name, &headers, &name_exprs, &opts);
         let mut map = programs().lock().expect("nvrtc lock");
         let st = map
             .get_mut(&(prog as usize))

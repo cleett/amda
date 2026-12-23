@@ -1,7 +1,7 @@
 //! Pure-Rust LZ4-compressed Ahead-of-Time (`.amda-aot`) HSACO kernel bundle container,
 //! embedded core runtime bundle loader, external `.amda-aot` pack discovery, and ELF fatbin scanner.
 
-use crate::cache::sha256;
+use crate::cache::{is_plausible_elf64_hsaco, sha256};
 use crate::error::CompileError;
 use crate::fatbin::{
     inspect_module_bytes, lz4_compress_block, lz4_decompress_block, unpack_fatbin, ExtractedInput,
@@ -41,12 +41,18 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
     if tier == CompileTier::Tier1Optimizing {
         buf.push(1u8);
         buf.push(0);
+        if target == IsaTarget::Gfx1030 {
+            buf.extend_from_slice(b"gfx1030-llvm-v4\0");
+        }
     } else {
-        // Tier 0 bundles built from the disk cache use the native key.
+        // Tier 0 bundles harvested from the disk cache use the exact native key salts.
+        if target == IsaTarget::Gfx1030 {
+            buf.extend_from_slice(b"gfx1030-isa-v2\0");
+        }
+        if target.is_gfx12_family() {
+            buf.extend_from_slice(b"gfx12-isa-v2\0");
+        }
         buf.extend_from_slice(crate::cache::NATIVE_CACHE_SALT);
-    }
-    if target == IsaTarget::Gfx1030 && tier == CompileTier::Tier1Optimizing {
-        buf.extend_from_slice(b"gfx1030-llvm-v4\0");
     }
     buf.extend_from_slice(source);
     sha256(&buf)
@@ -341,7 +347,7 @@ pub struct AotSummary {
     pub external_bundles: Vec<(PathBuf, usize, usize)>,
 }
 
-type ExternalBundleMap = HashMap<(PathBuf, u64), Arc<AotIndex>>;
+type ExternalBundleMap = HashMap<(PathBuf, u64, Option<std::time::SystemTime>), Arc<AotIndex>>;
 
 static EMBEDDED_AOT: OnceLock<Option<AotIndex>> = OnceLock::new();
 static EXTERNAL_AOT_CACHE: OnceLock<Mutex<ExternalBundleMap>> = OnceLock::new();
@@ -362,7 +368,7 @@ fn load_cached_external_bundle(path: &Path) -> Option<Arc<AotIndex>> {
     if !meta.is_file() {
         return None;
     }
-    let cache_key = (path.to_path_buf(), meta.len());
+    let cache_key = (path.to_path_buf(), meta.len(), meta.modified().ok());
     let cache = EXTERNAL_AOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(existing) = guard.get(&cache_key) {
@@ -477,6 +483,82 @@ pub fn aot_bundle_summary() -> AotSummary {
         embedded_targets,
         external_bundles,
     }
+}
+
+/// Harvests validated executable `<64-hex>.hsaco` entries from an `AMDA_CACHE_DIR` directory
+/// into `builder`, ignoring `.tmp.*` in-flight files, subdirectories (such as `locks/`),
+/// corrupt/truncated ELF files, and interpreter-only IR artifacts.
+///
+/// When `target_filter` is `Some(targets)`, only HSACOs matching one of `targets` are included.
+/// Returns the number of HSACO entries harvested from `dir`.
+pub fn harvest_cache_dir(
+    dir: &Path,
+    target_filter: Option<&[IsaTarget]>,
+    builder: &mut AotBundleBuilder,
+) -> Result<usize, CompileError> {
+    let rd = fs::read_dir(dir)
+        .map_err(|e| CompileError::CacheIo(format!("read cache dir '{}': {e}", dir.display())))?;
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut harvested = 0usize;
+    for path in paths {
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with(".tmp.") {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("hsaco") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(key) = parse_hex_key(stem) else {
+            continue;
+        };
+        let Ok(hsaco) = fs::read(&path) else {
+            continue;
+        };
+        if !is_plausible_elf64_hsaco(&hsaco) {
+            eprintln!(
+                "Skipping corrupt/truncated HSACO in cache: {}",
+                path.display()
+            );
+            continue;
+        }
+        let Ok(parsed) = amda_elf::parse_hsaco(&hsaco) else {
+            eprintln!("Skipping unparseable HSACO in cache: {}", path.display());
+            continue;
+        };
+        if parsed.kernels.is_empty() {
+            eprintln!(
+                "Skipping HSACO without kernel metadata in cache: {}",
+                path.display()
+            );
+            continue;
+        }
+        if let Some(allowed) = target_filter {
+            if !allowed.contains(&parsed.isa) {
+                continue;
+            }
+        }
+        if crate::hsaco_requires_ir_interpreter(&parsed) {
+            eprintln!(
+                "Skipping HSACO without executable kernel code: {}",
+                path.display()
+            );
+            continue;
+        }
+        builder.insert(key, parsed.isa, CompileTier::Tier1Optimizing, hsaco);
+        harvested += 1;
+    }
+
+    Ok(harvested)
 }
 
 /// Scans an ELF binary, shared library (`.so`), standalone `.fatbin`, or `.ptx` file and returns

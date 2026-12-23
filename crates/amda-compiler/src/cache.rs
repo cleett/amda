@@ -6,9 +6,11 @@ use crate::tier::CompileTier;
 use amda_elf::IsaTarget;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::time::{Duration, SystemTime};
 
 /// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.9.0-m9";
@@ -114,11 +116,204 @@ pub fn to_hex(digest: &[u8; 32]) -> String {
     s
 }
 
-/// Snapshot of artifact cache hits and misses.
+/// Snapshot of artifact cache hits, misses, and cross-process single-flight waited hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
+    pub waited_hits: u64,
+}
+
+/// Outcome of [`ArtifactCache::get_or_try_compile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheOutcome<T> {
+    /// Served from in-memory or disk cache (`waited` is `true` when satisfied after waiting on a single-flight lock).
+    Hit { bytes: Vec<u8>, waited: bool },
+    /// Compiled fresh via the miss closure.
+    Compiled(T),
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static LOCK_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Returns `true` when `bytes` begins with a plausible 64-bit little-endian ELF header
+/// (`>= 64` bytes, `\x7fELF`, `ELFCLASS64 = 2`, `ELFDATA2LSB = 1`).
+pub fn is_plausible_elf64_hsaco(bytes: &[u8]) -> bool {
+    bytes.len() >= 64 && &bytes[..4] == b"\x7fELF" && bytes[4] == 2 && bytes[5] == 1
+}
+
+fn sweep_stale_tmp_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".tmp.") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = now.duration_since(modified) {
+                if age > max_age {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Atomically publishes `bytes` to `<dir>/<file_name>` via a per-process/sequence temporary file,
+/// optional `fdatasync` (`AMDA_CACHE_FSYNC != "0"`), and POSIX `rename(2)`.
+pub fn write_bytes_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), CompileError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| CompileError::CacheIo(format!("create cache dir {}: {e}", dir.display())))?;
+    sweep_stale_tmp_files(dir, STALE_TMP_MAX_AGE);
+
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp.{file_name}.{pid}.{seq}"));
+    let final_path = dir.join(file_name);
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        if std::env::var("AMDA_CACHE_FSYNC").as_deref() != Ok("0") {
+            file.sync_data()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CompileError::CacheIo(format!(
+            "write temp {}: {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CompileError::CacheIo(format!(
+            "rename {} -> {}: {err}",
+            tmp_path.display(),
+            final_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: core::ffi::c_int, operation: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+#[cfg(unix)]
+const LOCK_EX: core::ffi::c_int = 2;
+#[cfg(unix)]
+const LOCK_UN: core::ffi::c_int = 8;
+
+fn log_lock_fallback_once(path: &Path, err: &std::io::Error) {
+    if std::env::var("AMDA_TRACE_CACHE").as_deref() == Ok("1")
+        && !LOCK_FALLBACK_LOGGED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "[amda-cache] single-flight lock unavailable at {} ({err}); proceeding unlocked with atomic rename",
+            path.display()
+        );
+    }
+}
+
+/// RAII guard holding an exclusive advisory `flock(2)` on `<dir>/locks/<key_name>.lock`.
+///
+/// Never unlinks the `.lock` file so all concurrent processes lock the exact same inode;
+/// dropping the guard (or receiving `SIGKILL`) releases `LOCK_EX` automatically.
+pub struct FileLockGuard {
+    #[cfg(unix)]
+    file: fs::File,
+    #[cfg(not(unix))]
+    _private: (),
+}
+
+#[cfg(unix)]
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // Explicitly release LOCK_EX before closing the file descriptor so a concurrent fork()
+        // in another thread cannot briefly prolong the lock prior to execve() closing O_CLOEXEC fds.
+        // SAFETY: `self.file` owns a valid open file descriptor for the lifetime of `self`.
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+/// Acquires a per-key exclusive advisory file lock under `<dir>/locks/<key_name>.lock`.
+///
+/// Returns `None` if `<dir>/locks` cannot be created (e.g. read-only mount) or if the filesystem
+/// does not support `flock(2)` (`EOPNOTSUPP` / `ENOLCK`), allowing callers to proceed unlocked
+/// with crash-safe atomic `rename`.
+pub fn acquire_single_flight_lock(dir: &Path, key_name: &str) -> Option<FileLockGuard> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let locks_dir = dir.join("locks");
+        if let Err(err) = fs::create_dir_all(&locks_dir) {
+            log_lock_fallback_once(&locks_dir, &err);
+            return None;
+        }
+        let lock_path = locks_dir.join(format!("{key_name}.lock"));
+        let file = match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                log_lock_fallback_once(&lock_path, &err);
+                return None;
+            }
+        };
+
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor and `LOCK_EX` is a standard flock op.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+            if rc == 0 {
+                return Some(FileLockGuard { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            log_lock_fallback_once(&lock_path, &err);
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, key_name);
+        let _ = &log_lock_fallback_once;
+        None
+    }
 }
 
 /// Thread-safe HSACO artifact cache backed by memory and optionally `AMDA_CACHE_DIR`.
@@ -127,6 +322,7 @@ pub struct ArtifactCache {
     disk_dir: Option<PathBuf>,
     hits: AtomicU64,
     misses: AtomicU64,
+    waited_hits: AtomicU64,
 }
 
 impl ArtifactCache {
@@ -145,6 +341,7 @@ impl ArtifactCache {
             disk_dir,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            waited_hits: AtomicU64::new(0),
         }
     }
 
@@ -196,55 +393,151 @@ impl ArtifactCache {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Speculatively probes memory and disk cache without incrementing `misses` when absent.
-    pub(crate) fn probe_cached(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
-        if let Ok(guard) = self.mem.read() {
-            if let Some(bytes) = guard.get(key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes.clone());
+    /// Speculatively probes memory and disk cache with a caller validation transform,
+    /// recording a hit only when `accept` succeeds and without incrementing `misses` when absent.
+    pub(crate) fn probe_cached_with<T>(
+        &self,
+        key: &[u8; 32],
+        mut accept: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Option<T> {
+        let mem_candidate = self
+            .mem
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned());
+        if let Some(bytes) = mem_candidate {
+            if is_plausible_elf64_hsaco(&bytes) {
+                if let Some(out) = accept(bytes) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(out);
+                }
             }
         }
 
         if let Some(dir) = &self.disk_dir {
             let path = dir.join(format!("{}.hsaco", to_hex(key)));
             if let Ok(bytes) = fs::read(&path) {
-                if let Ok(mut guard) = self.mem.write() {
-                    guard.insert(*key, bytes.clone());
+                if is_plausible_elf64_hsaco(&bytes) {
+                    if let Some(out) = accept(bytes.clone()) {
+                        if let Ok(mut guard) = self.mem.write() {
+                            guard.insert(*key, bytes);
+                        }
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Some(out);
+                    }
                 }
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes);
             }
         }
 
         None
     }
 
-    pub(crate) fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
+    /// Speculatively probes memory and disk cache without incrementing `misses` when absent.
+    pub(crate) fn probe_cached(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        self.probe_cached_with(key, Some)
     }
 
     /// Looks up a cached HSACO artifact by key.
+    ///
+    /// Corrupt or truncated files on disk failing [`is_plausible_elf64_hsaco`] are treated as
+    /// cache misses so callers rebuild and overwrite them cleanly.
     pub fn get(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
-        if let Ok(guard) = self.mem.read() {
-            if let Some(bytes) = guard.get(key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes.clone());
-            }
+        if let Some(bytes) = self.probe_cached(key) {
+            return Some(bytes);
         }
-
-        if let Some(dir) = &self.disk_dir {
-            let path = dir.join(format!("{}.hsaco", to_hex(key)));
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(mut guard) = self.mem.write() {
-                    guard.insert(*key, bytes.clone());
-                }
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes);
-            }
-        }
-
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
+    }
+
+    /// Looks up `key` via a lock-free fast path (in-memory `RwLock` then lock-free disk read),
+    /// falling back on miss to a per-key cross-process single-flight `flock` + double-checked
+    /// read + `compile` callback + atomic `rename` publication.
+    pub fn get_or_try_compile<T, U, C>(
+        &self,
+        key: &[u8; 32],
+        usable: U,
+        compile: C,
+    ) -> Result<CacheOutcome<T>, CompileError>
+    where
+        U: Fn(&[u8]) -> bool,
+        C: FnOnce() -> Result<(T, Vec<u8>, bool), CompileError>,
+    {
+        // 1. Lock-free fast path: check in-memory map, then lock-free disk file.
+        if let Some(bytes) = self.try_read_valid_mem(key, &usable) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(CacheOutcome::Hit {
+                bytes,
+                waited: false,
+            });
+        }
+
+        let hex = to_hex(key);
+        let file_name = format!("{hex}.hsaco");
+
+        if let Some(dir) = &self.disk_dir {
+            if let Some(bytes) = Self::try_read_valid_disk(&dir.join(&file_name), &usable) {
+                self.put_memory_only(*key, &bytes);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(CacheOutcome::Hit {
+                    bytes,
+                    waited: false,
+                });
+            }
+        }
+
+        // 2. Single-flight advisory lock + double-checked memory & disk read.
+        let lock_guard = self
+            .disk_dir
+            .as_deref()
+            .and_then(|dir| acquire_single_flight_lock(dir, &hex));
+
+        if lock_guard.is_some() {
+            if let Some(bytes) = self.try_read_valid_mem(key, &usable) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.waited_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(CacheOutcome::Hit {
+                    bytes,
+                    waited: true,
+                });
+            }
+            if let Some(dir) = &self.disk_dir {
+                if let Some(bytes) = Self::try_read_valid_disk(&dir.join(&file_name), &usable) {
+                    self.put_memory_only(*key, &bytes);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.waited_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(CacheOutcome::Hit {
+                        bytes,
+                        waited: true,
+                    });
+                }
+            }
+        }
+
+        // 3. True miss: run compile callback under single-flight lock and publish atomically.
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let (output, hsaco_bytes, persist_to_disk) = compile()?;
+        self.put_memory_only(*key, &hsaco_bytes);
+        if persist_to_disk {
+            if let Some(dir) = &self.disk_dir {
+                write_bytes_atomic(dir, &file_name, &hsaco_bytes)?;
+            }
+        }
+        drop(lock_guard);
+        Ok(CacheOutcome::Compiled(output))
+    }
+
+    fn try_read_valid_mem(&self, key: &[u8; 32], usable: &impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        let candidate = self
+            .mem
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())?;
+        (is_plausible_elf64_hsaco(&candidate) && usable(&candidate)).then_some(candidate)
+    }
+
+    fn try_read_valid_disk(path: &Path, usable: &impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        let bytes = fs::read(path).ok()?;
+        (is_plausible_elf64_hsaco(&bytes) && usable(&bytes)).then_some(bytes)
     }
 
     /// Stores an artifact only for the lifetime of this compiler.
@@ -254,24 +547,141 @@ impl ArtifactCache {
         }
     }
 
-    /// Stores a compiled HSACO artifact under `key` in memory and on disk (if configured).
+    /// Stores a compiled HSACO artifact under `key` in memory and atomically on disk (if configured).
     pub fn put(&self, key: [u8; 32], hsaco: &[u8]) -> Result<(), CompileError> {
         self.put_memory_only(key, hsaco);
         if let Some(dir) = &self.disk_dir {
-            fs::create_dir_all(dir)
-                .map_err(|e| CompileError::CacheIo(format!("create cache dir: {e}")))?;
-            let path = dir.join(format!("{}.hsaco", to_hex(&key)));
-            fs::write(&path, hsaco)
-                .map_err(|e| CompileError::CacheIo(format!("write {}: {e}", path.display())))?;
+            let file_name = format!("{}.hsaco", to_hex(&key));
+            write_bytes_atomic(dir, &file_name, hsaco)?;
         }
         Ok(())
     }
 
-    /// Returns cumulative hit/miss statistics.
+    /// Returns cumulative hit/miss/waited_hit statistics.
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            waited_hits: self.waited_hits.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_elf64_hsaco(tag: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[64] = tag;
+        buf
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("amda_cache_{label}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn plausible_elf64_hsaco_rejects_truncated_and_bad_magic() {
+        assert!(!is_plausible_elf64_hsaco(b""));
+        assert!(!is_plausible_elf64_hsaco(b"\x7fELF\x02\x01short"));
+        let mut bad_class = fake_elf64_hsaco(1);
+        bad_class[4] = 1; // ELFCLASS32
+        assert!(!is_plausible_elf64_hsaco(&bad_class));
+        let mut bad_endian = fake_elf64_hsaco(1);
+        bad_endian[5] = 2; // ELFDATA2MSB
+        assert!(!is_plausible_elf64_hsaco(&bad_endian));
+        assert!(is_plausible_elf64_hsaco(&fake_elf64_hsaco(7)));
+    }
+
+    #[test]
+    fn write_bytes_atomic_sweeps_stale_tmp_and_preserves_fresh_tmp() {
+        let dir = temp_test_dir("sweep");
+        fs::create_dir_all(&dir).unwrap();
+
+        let stale_tmp = dir.join(".tmp.deadbeef.hsaco.99999.1");
+        {
+            let f = fs::File::create(&stale_tmp).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+        let fresh_tmp = dir.join(".tmp.inflight.hsaco.99999.2");
+        fs::write(&fresh_tmp, b"in-flight").unwrap();
+        let regular_file = dir.join("keep.hsaco");
+        fs::write(&regular_file, fake_elf64_hsaco(3)).unwrap();
+
+        let payload = fake_elf64_hsaco(9);
+        write_bytes_atomic(&dir, "published.hsaco", &payload).unwrap();
+
+        assert!(!stale_tmp.exists(), "stale >1h .tmp.* file must be swept");
+        assert!(fresh_tmp.exists(), "fresh <1h .tmp.* file must not be removed");
+        assert!(regular_file.exists(), "non-.tmp files must not be removed");
+        assert_eq!(fs::read(dir.join("published.hsaco")).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_disk_hsaco_is_treated_as_miss_and_self_heals() {
+        let dir = temp_test_dir("self_heal");
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = sha256(b"corrupt-self-heal-key");
+        let hsaco_path = dir.join(format!("{}.hsaco", to_hex(&key)));
+        fs::write(&hsaco_path, b"\x7fELF\x02\x01truncated").unwrap();
+
+        let cache = ArtifactCache::new(Some(dir.clone()));
+        assert!(cache.get(&key).is_none(), "truncated HSACO must miss");
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 0,
+                misses: 1,
+                waited_hits: 0,
+            }
+        );
+
+        let healed = fake_elf64_hsaco(0x42);
+        let outcome = cache
+            .get_or_try_compile(&key, |_| true, || Ok((42usize, healed.clone(), true)))
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Compiled(42));
+        assert_eq!(fs::read(&hsaco_path).unwrap(), healed);
+
+        let fresh_cache = ArtifactCache::new(Some(dir.clone()));
+        let hit = fresh_cache
+            .get_or_try_compile(
+                &key,
+                |_| true,
+                || -> Result<(usize, Vec<u8>, bool), CompileError> {
+                    panic!("healed disk HSACO must hit without recompiling")
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            hit,
+            CacheOutcome::Hit {
+                bytes: healed,
+                waited: false,
+            }
+        );
+        assert_eq!(
+            fresh_cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 0,
+                waited_hits: 0,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

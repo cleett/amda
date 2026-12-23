@@ -1,10 +1,10 @@
 //! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
 
 use amda_compiler::{
-    aot_bundle_summary, build_cu_target, mmq_matrix_supported, parse_hex_key, parse_ptx,
-    scan_embedded_fatbin_ptx, sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex,
-    ArtifactCache, ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler,
-    LlvmToolchain, TierPolicy, MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
+    aot_bundle_summary, build_cu_target, mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx,
+    sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache,
+    ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain,
+    TierPolicy, MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -205,6 +205,12 @@ fn cmd_info() -> Result<(), String> {
         targets_str.join(","),
         aot.external_bundles.len()
     );
+    for (pack_path, entries, bytes) in &aot.external_bundles {
+        println!(
+            "{}",
+            format_external_aot_pack_line(pack_path, *entries, *bytes)
+        );
+    }
     let tc = LlvmToolchain::discover();
     let tc_disabled = env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1");
     println!(
@@ -230,6 +236,19 @@ fn cmd_info() -> Result<(), String> {
         println!("Interconnect    : {}", describe_links(&links));
     }
     Ok(())
+}
+
+fn format_external_aot_pack_line(
+    pack_path: &std::path::Path,
+    entries: usize,
+    bytes: usize,
+) -> String {
+    format!(
+        "  External AOT  : {} ({} artifacts, {:.1} KiB)",
+        pack_path.display(),
+        entries,
+        (bytes as f64) / 1024.0
+    )
 }
 
 fn describe_links(links: &[(usize, usize, &str, u32)]) -> String {
@@ -1794,6 +1813,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     let mut inspect_path: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut kernel_filter: Option<String> = None;
+    let mut explicit_targets: Option<Vec<IsaTarget>> = None;
     let mut targets = vec![
         IsaTarget::Gfx942,
         IsaTarget::Gfx950,
@@ -1832,7 +1852,9 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             "--targets" => {
                 i += 1;
                 let csv = args.get(i).ok_or("missing value after --targets")?;
-                targets = parse_target_list(csv)?;
+                let parsed_targets = parse_target_list(csv)?;
+                targets = parsed_targets.clone();
+                explicit_targets = Some(parsed_targets);
             }
             "--kernel-filter" => {
                 i += 1;
@@ -2039,32 +2061,12 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     }
 
     for dir in &cache_dirs {
-        let entries = fs::read_dir(dir).map_err(|e| format!("read cache dir '{dir}': {e}"))?;
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("hsaco") {
-                continue;
-            }
-            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(key) = parse_hex_key(stem) else {
-                continue;
-            };
-            let Ok(hsaco) = fs::read(&p) else {
-                continue;
-            };
-            let Ok(parsed) = parse_hsaco(&hsaco) else {
-                continue;
-            };
-            if targets.contains(&parsed.isa) {
-                if amda_compiler::hsaco_requires_ir_interpreter(&parsed) {
-                    eprintln!("Skipping HSACO without executable kernel code: {}", p.display());
-                    continue;
-                }
-                builder.insert(key, parsed.isa, CompileTier::Tier1Optimizing, hsaco);
-            }
-        }
+        amda_compiler::harvest_cache_dir(
+            std::path::Path::new(dir),
+            explicit_targets.as_deref(),
+            &mut builder,
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     if builder.is_empty() {
@@ -2072,12 +2074,17 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     }
 
     let (blob, uncomp_bytes) = builder.finish().map_err(|e| e.to_string())?;
-    if let Some(parent) = std::path::Path::new(&out_file).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("create output dir: {e}"))?;
-        }
-    }
-    fs::write(&out_file, &blob).map_err(|e| format!("write '{out_file}': {e}"))?;
+    let out_path = std::path::Path::new(&out_file);
+    let out_dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let out_name = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid output bundle path '{out_file}'"))?;
+    amda_compiler::write_bytes_atomic(out_dir, out_name, &blob)
+        .map_err(|e| format!("write '{out_file}': {e}"))?;
     println!(
         "Wrote {} AOT HSACO artifacts to {} ({:.1} KiB LZ4 from {:.1} KiB raw, {:.2}x ratio, {:.2}s)",
         builder.len(),
@@ -2946,12 +2953,41 @@ mod tests {
                 ret;\n\
             }\n";
 
-        // Populate cache_dir with a Tier 0 artifact (works even without external LLVM)
+        // Populate cache_dir with Tier 0 artifacts across multiple ISAs (also creating locks/*.lock).
         let comp_seed = Compiler::with_cache_dir(Some(cache_dir.clone()));
         let seeded = comp_seed
             .compile_ptx_with_policy(custom_ptx, IsaTarget::Gfx1151, TierPolicy::ForceTier0)
-            .expect("seed Tier 0 HSACO");
+            .expect("seed Tier 0 Gfx1151 HSACO");
         assert!(!seeded.cache_hit);
+        let seeded_942 = comp_seed
+            .compile_ptx_with_policy(custom_ptx, IsaTarget::Gfx942, TierPolicy::ForceTier0)
+            .expect("seed Tier 0 Gfx942 HSACO");
+        assert!(!seeded_942.cache_hit);
+        assert!(
+            cache_dir.join("locks").is_dir(),
+            "single-flight compilation must create cache_dir/locks/"
+        );
+
+        // Plant .tmp.* in-flight files, a directory ending in .hsaco, and a corrupt .hsaco file
+        // to ensure --from-cache skips locks/, directories, .tmp.*, and corrupt entries cleanly.
+        let fake_tmp_key = amda_compiler::to_hex(&[0x11; 32]);
+        fs::write(
+            cache_dir.join(format!(".tmp.{fake_tmp_key}.hsaco.4242.1")),
+            &seeded.hsaco,
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join(format!(".tmp.{fake_tmp_key}.hsaco")),
+            &seeded.hsaco,
+        )
+        .unwrap();
+        fs::create_dir_all(cache_dir.join(format!("{}.hsaco", amda_compiler::to_hex(&[0x22; 32]))))
+            .unwrap();
+        fs::write(
+            cache_dir.join(format!("{}.hsaco", amda_compiler::to_hex(&[0x33; 32]))),
+            b"\x7fELFcorrupt",
+        )
+        .unwrap();
 
         // A cache with interpreter-only kernels must not export them as executable AOT code.
         let metadata = [seeded.ir.kernels[0].metadata.clone()];
@@ -2991,7 +3027,24 @@ mod tests {
         ])
         .expect("bundle --from-cache");
         let index = AotIndex::from_bytes(fs::read(&cache_bundle).unwrap()).unwrap();
-        assert_eq!(index.len(), 1, "only the executable artifact may be exported");
+        assert_eq!(index.len(), 1, "only the executable gfx1151 artifact may be exported");
+        assert_eq!(index.targets(), vec![IsaTarget::Gfx1151]);
+
+        let unfiltered_bundle = tmp.join("from_cache_all.amda-aot");
+        cmd_bundle(&[
+            "--from-cache".to_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+            "-o".to_owned(),
+            unfiltered_bundle.to_string_lossy().into_owned(),
+        ])
+        .expect("bundle --from-cache without --targets");
+        let unfiltered_index = AotIndex::from_bytes(fs::read(&unfiltered_bundle).unwrap()).unwrap();
+        assert_eq!(
+            unfiltered_index.len(),
+            2,
+            "unfiltered --from-cache must export both gfx942 and gfx1151 while skipping locks/ and .tmp.*"
+        );
+
         cmd_bundle(&[
             "--inspect".to_owned(),
             cache_bundle.to_string_lossy().into_owned(),
@@ -2999,10 +3052,26 @@ mod tests {
         .expect("bundle --inspect");
 
         // Verify AMDA_AOT_BUNDLE resolves the bundled HSACO with external LLVM disabled
+        // and `amda info` reports external workload pack details.
         let prev_aot = env::var_os("AMDA_AOT_BUNDLE");
         let prev_no_llvm = env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
         env::set_var("AMDA_AOT_BUNDLE", &cache_bundle);
         env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
+
+        let summary = aot_bundle_summary();
+        assert!(
+            summary
+                .external_bundles
+                .iter()
+                .any(|(p, entries, _)| p == &cache_bundle && *entries == 1),
+            "aot_bundle_summary must include external workload pack"
+        );
+        let formatted_line =
+            format_external_aot_pack_line(&cache_bundle, 1, fs::metadata(&cache_bundle).unwrap().len() as usize);
+        assert!(formatted_line.contains(&cache_bundle.display().to_string()));
+        assert!(formatted_line.contains("1 artifacts"));
+        assert!(formatted_line.contains("KiB"));
+        cmd_info().expect("amda info with active external AOT pack must succeed");
 
         let comp_zero = Compiler::with_cache_dir(None);
         let hit = comp_zero

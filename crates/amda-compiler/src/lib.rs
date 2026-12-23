@@ -29,8 +29,9 @@ pub mod tile_m8;
 pub mod zstd_dec;
 
 pub use aot::{
-    aot_bundle_summary, aot_enabled, lookup_aot_hsaco, parse_hex_key, probe_aot_exists,
-    scan_embedded_fatbin_ptx, AotBundleBuilder, AotIndex, AotSummary, CORE_BUILTIN_AOT_BYTES,
+    aot_bundle_summary, aot_enabled, harvest_cache_dir, lookup_aot_hsaco, parse_hex_key,
+    probe_aot_exists, scan_embedded_fatbin_ptx, AotBundleBuilder, AotIndex, AotSummary,
+    CORE_BUILTIN_AOT_BYTES,
 };
 pub use clang::{
     build_cu_target, compile_cu_to_fatbin, compile_cu_to_hsaco, compile_cu_to_ptx,
@@ -68,7 +69,9 @@ pub use backend::{
     RegAllocSummary,
 };
 pub use cache::{
-    sha256, tier1_has_external_llvm, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH,
+    acquire_single_flight_lock, is_plausible_elf64_hsaco, sha256, tier1_has_external_llvm, to_hex,
+    write_bytes_atomic, ArtifactCache, CacheOutcome, CacheStats, FileLockGuard,
+    COMPILER_CACHE_EPOCH,
 };
 pub use cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
@@ -335,6 +338,13 @@ impl Default for Compiler {
     }
 }
 
+enum IrFallback<'a> {
+    Ptx(&'a str),
+    PtxAndOwnedIr(&'a str, IrModule),
+    OwnedIr(IrModule),
+    BorrowedIr(&'a IrModule),
+}
+
 impl Compiler {
     /// Creates a compiler backed by the environment-configured artifact cache.
     pub fn new() -> Self {
@@ -368,16 +378,18 @@ impl Compiler {
 
     /// Returns `true` when a reusable Tier 1 HSACO for `(target, source)` exists in AOT or cache.
     pub fn has_tier1_aot_or_cached(&self, target: IsaTarget, source: &[u8]) -> bool {
-        let is_usable = |hsaco: Vec<u8>| {
-            parse_hsaco(&hsaco)
+        let is_usable = |hsaco: &[u8]| {
+            parse_hsaco(hsaco)
                 .is_ok_and(|image| image.isa == target && self.can_reuse_cached_hsaco(&image))
         };
         let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, source);
-        if aot::lookup_aot_artifact(&aot_key, |hsaco| is_usable(hsaco).then_some(())).is_some() {
+        if aot::lookup_aot_artifact(&aot_key, |hsaco| is_usable(&hsaco).then_some(())).is_some() {
             return true;
         }
         let cache_key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, source);
-        self.cache.probe_cached(&cache_key).is_some_and(is_usable)
+        self.cache
+            .probe_cached_with(&cache_key, |hsaco| is_usable(&hsaco).then_some(()))
+            .is_some()
     }
 
     fn can_reuse_cached_hsaco(&self, image: &HsacoImage) -> bool {
@@ -387,16 +399,108 @@ impl Compiler {
         !hsaco_requires_ir_interpreter(image)
     }
 
-    fn cache_compiled_artifact(
+    fn should_persist_artifact(&self, artifact: &CompiledArtifact) -> bool {
+        !(self.allow_ir_only_fallback && artifact.regalloc.iter().any(|r| r.code_bytes == 0))
+    }
+
+    fn compile_ir_single_flight<L>(
         &self,
         key: [u8; 32],
-        artifact: &CompiledArtifact,
-    ) -> Result<(), CompileError> {
-        if self.allow_ir_only_fallback && artifact.regalloc.iter().any(|r| r.code_bytes == 0) {
-            self.cache.put_memory_only(key, &artifact.hsaco);
-            Ok(())
-        } else {
-            self.cache.put(key, &artifact.hsaco)
+        fallback: IrFallback<'_>,
+        target: IsaTarget,
+        tier: CompileTier,
+        lower_ir: L,
+    ) -> Result<CompiledArtifact, CompileError>
+    where
+        L: FnOnce() -> Result<IrModule, CompileError>,
+    {
+        let (fallback_ptx_src, pre_lowered_ir, borrowed_ir) = match fallback {
+            IrFallback::Ptx(ptx) => (Some(ptx), None, None),
+            IrFallback::PtxAndOwnedIr(ptx, ir) => (Some(ptx), Some(ir), None),
+            IrFallback::OwnedIr(ir) => (None, Some(ir), None),
+            IrFallback::BorrowedIr(ir) => (None, None, Some(ir)),
+        };
+        let ir_slot = std::cell::RefCell::new(pre_lowered_ir);
+        let hydrated_slot: std::cell::RefCell<Option<CompiledArtifact>> =
+            std::cell::RefCell::new(None);
+
+        let outcome = self.cache.get_or_try_compile(
+            &key,
+            |bytes| {
+                let slot_ref = ir_slot.borrow();
+                let fb_ir = borrowed_ir.or(slot_ref.as_ref());
+                if let Ok(art) = self.hydrate_cached_artifact(
+                    bytes.to_vec(),
+                    fallback_ptx_src,
+                    fb_ir,
+                    target,
+                    tier,
+                ) {
+                    *hydrated_slot.borrow_mut() = Some(art);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                let ir = match ir_slot.borrow_mut().take() {
+                    Some(existing) => existing,
+                    None => lower_ir()?,
+                };
+                let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
+                let hsaco = artifact.hsaco.clone();
+                let persist = self.should_persist_artifact(&artifact);
+                Ok((artifact, hsaco, persist))
+            },
+        )?;
+
+        match outcome {
+            CacheOutcome::Hit { bytes, .. } => match hydrated_slot.into_inner() {
+                Some(art) => Ok(art),
+                None => {
+                    let slot_ref = ir_slot.borrow();
+                    let fb_ir = borrowed_ir.or(slot_ref.as_ref());
+                    self.hydrate_cached_artifact(bytes, fallback_ptx_src, fb_ir, target, tier)
+                }
+            },
+            CacheOutcome::Compiled(artifact) => Ok(artifact),
+        }
+    }
+
+    fn compile_builtin_module_single_flight<V, B>(
+        &self,
+        key: [u8; 32],
+        target: IsaTarget,
+        valid_img: V,
+        build: B,
+    ) -> Result<CompiledArtifact, CompileError>
+    where
+        V: Fn(&HsacoImage) -> bool,
+        B: FnOnce() -> Result<CompiledArtifact, CompileError>,
+    {
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        match self.cache.get_or_try_compile(
+            &key,
+            |bytes| parse_hsaco(bytes).is_ok_and(|img| img.isa == target && valid_img(&img)),
+            || {
+                let artifact = build()?;
+                let hsaco = artifact.hsaco.clone();
+                Ok((artifact, hsaco, true))
+            },
+        )? {
+            CacheOutcome::Hit { bytes, .. } => Ok(CompiledArtifact {
+                tier: CompileTier::Tier1Optimizing,
+                hsaco: bytes,
+                llvm_ir: None,
+                native_asm: None,
+                regalloc: Vec::new(),
+                ir: empty_ir(),
+                cache_hit: true,
+            }),
+            CacheOutcome::Compiled(artifact) => Ok(artifact),
         }
     }
 
@@ -436,18 +540,16 @@ impl Compiler {
                 return Ok(art);
             }
             let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
-            if let Some(cached_hsaco) = self.cache.get(&key) {
-                if let Ok(art) =
-                    self.hydrate_cached_artifact(cached_hsaco, Some(ptx_src), None, target, tier)
-                {
-                    return Ok(art);
-                }
-            }
-            let ptx_mod = parse_ptx(ptx_src)?;
-            let ir = lower_ptx_to_ir(&ptx_mod, target)?;
-            let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-            self.cache_compiled_artifact(key, &artifact)?;
-            return Ok(artifact);
+            return self.compile_ir_single_flight(
+                key,
+                IrFallback::Ptx(ptx_src),
+                target,
+                tier,
+                || {
+                    let ptx_mod = parse_ptx(ptx_src)?;
+                    lower_ptx_to_ir(&ptx_mod, target)
+                },
+            );
         }
 
         let auto_key = compute_auto_key(target, ptx_src.as_bytes());
@@ -479,19 +581,20 @@ impl Compiler {
         };
         for &cand_tier in probe_order {
             let cand_key = ArtifactCache::compute_key(target, cand_tier, ptx_src.as_bytes());
-            if let Some(cached_hsaco) = self.cache.probe_cached(&cand_key) {
-                if let Ok(art) = self.hydrate_cached_artifact(
+            if let Some(art) = self.cache.probe_cached_with(&cand_key, |cached_hsaco| {
+                self.hydrate_cached_artifact(
                     cached_hsaco,
                     Some(ptx_src),
                     None,
                     target,
                     cand_tier,
-                ) {
-                    if let Ok(mut g) = self.auto_tiers.write() {
-                        g.insert(auto_key, cand_tier);
-                    }
-                    return Ok(art);
+                )
+                .ok()
+            }) {
+                if let Ok(mut g) = self.auto_tiers.write() {
+                    g.insert(auto_key, cand_tier);
                 }
+                return Ok(art);
             }
         }
 
@@ -503,18 +606,16 @@ impl Compiler {
         }
 
         let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
-        if let Some(cached_hsaco) = self.cache.probe_cached(&key) {
-            if let Ok(art) =
-                self.hydrate_cached_artifact(cached_hsaco, Some(ptx_src), Some(&ir), target, tier)
-            {
-                return Ok(art);
-            }
-        }
-        self.cache.record_miss();
-
-        let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache_compiled_artifact(key, &artifact)?;
-        Ok(artifact)
+        self.compile_ir_single_flight(
+            key,
+            IrFallback::PtxAndOwnedIr(ptx_src, ir),
+            target,
+            tier,
+            || {
+                let reparsed = parse_ptx(ptx_src)?;
+                lower_ptx_to_ir(&reparsed, target)
+            },
+        )
     }
 
     /// Compiles an already-lowered [`IrModule`] directly at `tier` (used for hot promotion).
@@ -534,17 +635,13 @@ impl Compiler {
             return Ok(art);
         }
         let key = ArtifactCache::compute_key(target, tier, &ir_bytes);
-        if let Some(cached_hsaco) = self.cache.get(&key) {
-            if let Ok(art) =
-                self.hydrate_cached_artifact(cached_hsaco, None, Some(ir), target, tier)
-            {
-                return Ok(art);
-            }
-        }
-
-        let artifact = self.emit_ir_for_tier(ir.clone(), target, tier, false)?;
-        self.cache_compiled_artifact(key, &artifact)?;
-        Ok(artifact)
+        self.compile_ir_single_flight(
+            key,
+            IrFallback::BorrowedIr(ir),
+            target,
+            tier,
+            || Ok(ir.clone()),
+        )
     }
 
     /// Compiles and caches a single named `.entry` kernel from an already-parsed [`PtxModule`].
@@ -604,17 +701,9 @@ impl Compiler {
         let threshold = promote_threshold_from_env();
         let tier = select_tier(&ir, policy, 0, false, threshold);
         let key = ArtifactCache::compute_key(target, tier, &key_payload);
-        if let Some(cached_hsaco) = self.cache.get(&key) {
-            if let Ok(art) =
-                self.hydrate_cached_artifact(cached_hsaco, None, Some(&ir), target, tier)
-            {
-                return Ok(art);
-            }
-        }
-
-        let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache_compiled_artifact(key, &artifact)?;
-        Ok(artifact)
+        self.compile_ir_single_flight(key, IrFallback::OwnedIr(ir), target, tier, || {
+            lower_ptx_to_ir(&single_ptx, target)
+        })
     }
 
     /// Compiles or loads from AOT/disk cache a single `.entry` kernel from raw `ptx_src` without
@@ -654,12 +743,11 @@ impl Compiler {
         // Probe memory & disk cache before lexing/parsing a single byte of PTX.
         for &cand_tier in tier_candidates {
             let key = ArtifactCache::compute_key(target, cand_tier, &key_payload);
-            if let Some(cached_hsaco) = self.cache.probe_cached(&key) {
-                if let Ok(art) =
-                    self.hydrate_cached_artifact(cached_hsaco, None, None, target, cand_tier)
-                {
-                    return Ok(art);
-                }
+            if let Some(art) = self.cache.probe_cached_with(&key, |cached_hsaco| {
+                self.hydrate_cached_artifact(cached_hsaco, None, None, target, cand_tier)
+                    .ok()
+            }) {
+                return Ok(art);
             }
         }
 
@@ -1071,70 +1159,68 @@ impl Compiler {
             spec.name, spec.shape, spec.a_elem, spec.b_elem, spec.with_epilogue
         );
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, key_tag.as_bytes());
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
-                return Ok(CompiledArtifact {
-                    tier: CompileTier::Tier1Optimizing,
-                    hsaco,
-                    llvm_ir: None,
-                    native_asm: None,
-                    regalloc: Vec::new(),
-                    ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "compile_tile_spec requires external LLVM (llc + ld.lld)".to_owned(),
-            ));
-        }
-        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
-            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
-        } else {
-            &[None]
-        };
-        let mut last_err = None;
-        for &bf16 in variants {
-            let Some(llvm) = emit_tile_spec_llvm_ir(spec, target, bf16) else {
-                continue;
-            };
-            let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
-                Ok(h) => h,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| !img.kernels.is_empty(),
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "compile_tile_spec requires external LLVM (llc + ld.lld)".to_owned(),
+                    ));
                 }
-            };
-            let mut metas = vec![tile_spec_kernel_metadata(spec, target)];
-            let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-            let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
-                .unwrap_or(llvm_hsaco);
-            let text_len = parse_hsaco(&hsaco)
-                .ok()
-                .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-                .unwrap_or(0);
-            let regalloc = synthesize_regalloc_from_descriptors(
-                target,
-                &descriptors,
-                text_len,
-                &empty_ir(),
-                Some(&metas),
-            );
-            self.cache.put(key, &hsaco)?;
-            return Ok(CompiledArtifact {
-                tier: CompileTier::Tier1Optimizing,
-                hsaco,
-                llvm_ir: Some(llvm),
-                native_asm: None,
-                regalloc,
-                ir: empty_ir(),
-                cache_hit: false,
-            });
-        }
-        Err(last_err.unwrap_or_else(|| {
-            CompileError::LoweringError(format!("TileSpec '{}' emission failed", spec.name))
-        }))
+                let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
+                    &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
+                } else {
+                    &[None]
+                };
+                let mut last_err = None;
+                for &bf16 in variants {
+                    let Some(llvm) = emit_tile_spec_llvm_ir(spec, target, bf16) else {
+                        continue;
+                    };
+                    let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let mut metas = vec![tile_spec_kernel_metadata(spec, target)];
+                    let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                    let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                        .unwrap_or(llvm_hsaco);
+                    let text_len = parse_hsaco(&hsaco)
+                        .ok()
+                        .and_then(|img| {
+                            img.sections
+                                .iter()
+                                .find(|s| s.name == ".text")
+                                .map(|s| s.data.len())
+                        })
+                        .unwrap_or(0);
+                    let regalloc = synthesize_regalloc_from_descriptors(
+                        target,
+                        &descriptors,
+                        text_len,
+                        &empty_ir(),
+                        Some(&metas),
+                    );
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: Some(llvm),
+                        native_asm: None,
+                        regalloc,
+                        ir: empty_ir(),
+                        cache_hit: false,
+                    });
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    CompileError::LoweringError(format!("TileSpec '{}' emission failed", spec.name))
+                }))
+            },
+        )
     }
 
     /// Compiles the native AMDGPU Wave64/Wave32 Quantized GEMV & `ggml` `mmvq` module
@@ -1161,20 +1247,51 @@ impl Compiler {
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17) {
-                return Ok(CompiledArtifact {
+        let res = self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() >= 17,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "Q4_0 GEMV native module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
+                }
+                let llvm = emit_q4_gemv_module_llvm_ir(target);
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let mut metas = q4_gemv_module_kernel_metadata_list(target);
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
-                    llvm_ir: None,
+                    llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
+                    cache_hit: false,
+                })
+            },
+        );
+        if res.is_err() && !crate::cache::tier1_has_external_llvm() {
             let prev_aot_key = ArtifactCache::compute_aot_key(
                 target,
                 CompileTier::Tier1Optimizing,
@@ -1200,10 +1317,10 @@ impl Compiler {
                 CompileTier::Tier1Optimizing,
                 Q4_GEMV_PREV_AOT_TAG,
             );
-            if let Some(hsaco) = self.cache.get(&prev_key) {
-                if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17)
-                {
-                    return Ok(CompiledArtifact {
+            if let Some(art) = self.cache.probe_cached_with(&prev_key, |hsaco| {
+                parse_hsaco(&hsaco)
+                    .is_ok_and(|img| img.isa == target && img.kernels.len() >= 17)
+                    .then(|| CompiledArtifact {
                         tier: CompileTier::Tier1Optimizing,
                         hsaco,
                         llvm_ir: None,
@@ -1211,41 +1328,12 @@ impl Compiler {
                         regalloc: Vec::new(),
                         ir: empty_ir(),
                         cache_hit: true,
-                    });
-                }
+                    })
+            }) {
+                return Ok(art);
             }
-            return Err(CompileError::LoweringError(
-                "Q4_0 GEMV native module requires external LLVM (llc + ld.lld) or AOT bundle"
-                    .to_owned(),
-            ));
         }
-        let llvm = emit_q4_gemv_module_llvm_ir(target);
-        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let mut metas = q4_gemv_module_kernel_metadata_list(target);
-        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-        let hsaco =
-            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
-        let text_len = parse_hsaco(&hsaco)
-            .ok()
-            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-            .unwrap_or(0);
-        let regalloc = synthesize_regalloc_from_descriptors(
-            target,
-            &descriptors,
-            text_len,
-            &empty_ir(),
-            Some(&metas),
-        );
-        self.cache.put(key, &hsaco)?;
-        Ok(CompiledArtifact {
-            tier: CompileTier::Tier1Optimizing,
-            hsaco,
-            llvm_ir: Some(llvm),
-            native_asm: None,
-            regalloc,
-            ir: empty_ir(),
-            cache_hit: false,
-        })
+        res
     }
 
     /// Compiles the native Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) MMQ
@@ -1261,6 +1349,17 @@ impl Compiler {
             target,
             kernels: Vec::new(),
         };
+        let is_valid_mmq_count = |n: usize| {
+            matches!(
+                n,
+                MMQ_KERNEL_COUNT
+                    | MMQ_V13_KERNEL_COUNT
+                    | MMQ_V11_KERNEL_COUNT
+                    | MMQ_V10_KERNEL_COUNT
+                    | MMQ_V9_KERNEL_COUNT
+                    | MMQ_LEGACY_KERNEL_COUNT
+            )
+        };
         let aot_tags: &[&[u8]] = if !crate::cache::tier1_has_external_llvm() {
             &[MMQ_AOT_TAG, MMQ_PREV_AOT_TAG]
         } else {
@@ -1269,18 +1368,9 @@ impl Compiler {
         for &tag in aot_tags {
             let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, tag);
             if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
-                if parse_hsaco(&hsaco).is_ok_and(|img| {
-                    img.isa == target
-                        && matches!(
-                            img.kernels.len(),
-                            MMQ_KERNEL_COUNT
-                                | MMQ_V13_KERNEL_COUNT
-                                | MMQ_V11_KERNEL_COUNT
-                                | MMQ_V10_KERNEL_COUNT
-                                | MMQ_V9_KERNEL_COUNT
-                                | MMQ_LEGACY_KERNEL_COUNT
-                        )
-                }) {
+                if parse_hsaco(&hsaco)
+                    .is_ok_and(|img| img.isa == target && is_valid_mmq_count(img.kernels.len()))
+                {
                     self.cache.record_hit();
                     return Ok(CompiledArtifact {
                         tier: CompileTier::Tier1Optimizing,
@@ -1295,62 +1385,50 @@ impl Compiler {
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| {
-                img.isa == target
-                    && matches!(
-                        img.kernels.len(),
-                        MMQ_KERNEL_COUNT
-                            | MMQ_V13_KERNEL_COUNT
-                            | MMQ_V11_KERNEL_COUNT
-                            | MMQ_V10_KERNEL_COUNT
-                            | MMQ_V9_KERNEL_COUNT
-                            | MMQ_LEGACY_KERNEL_COUNT
-                    )
-            }) {
-                return Ok(CompiledArtifact {
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| is_valid_mmq_count(img.kernels.len()),
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "MMQ native module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
+                }
+                let llvm = emit_mmq_module_llvm_ir(target)?;
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let mut metas = mmq_module_kernel_metadata_list(target);
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
-                    llvm_ir: None,
+                    llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "MMQ native module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
-            ));
-        }
-        let llvm = emit_mmq_module_llvm_ir(target)?;
-        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let mut metas = mmq_module_kernel_metadata_list(target);
-        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-        let hsaco =
-            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
-        let text_len = parse_hsaco(&hsaco)
-            .ok()
-            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-            .unwrap_or(0);
-        let regalloc = synthesize_regalloc_from_descriptors(
-            target,
-            &descriptors,
-            text_len,
-            &empty_ir(),
-            Some(&metas),
-        );
-        self.cache.put(key, &hsaco)?;
-        Ok(CompiledArtifact {
-            tier: CompileTier::Tier1Optimizing,
-            hsaco,
-            llvm_ir: Some(llvm),
-            native_asm: None,
-            regalloc,
-            ir: empty_ir(),
-            cache_hit: false,
-        })
+                    cache_hit: false,
+                })
+            },
+        )
     }
 
     /// Compiles the native xGMI4 multi-GPU collective & fused TP module (`; AMDA_NCCL_XGMI_MODULE v1`).
@@ -1381,60 +1459,58 @@ impl Compiler {
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco)
-                .is_ok_and(|img| img.isa == target && img.kernels.len() == NCCL_XGMI_KERNEL_COUNT)
-            {
-                return Ok(CompiledArtifact {
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == NCCL_XGMI_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "NCCL xGMI4 module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
+                }
+                let llvm = emit_nccl_xgmi_llvm_ir(target);
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let parsed = parse_hsaco(&llvm_hsaco).map_err(|e| {
+                    CompileError::InvalidFatbin(format!("invalid nccl_xgmi HSACO: {e}"))
+                })?;
+                let mut metas = Vec::with_capacity(parsed.kernels.len());
+                for k in &parsed.kernels {
+                    if let Some(m) = nccl_xgmi_kernel_metadata(target, &k.name) {
+                        metas.push(m);
+                    }
+                }
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
-                    llvm_ir: None,
+                    llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "NCCL xGMI4 module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
-            ));
-        }
-        let llvm = emit_nccl_xgmi_llvm_ir(target);
-        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let parsed = parse_hsaco(&llvm_hsaco)
-            .map_err(|e| CompileError::InvalidFatbin(format!("invalid nccl_xgmi HSACO: {e}")))?;
-        let mut metas = Vec::with_capacity(parsed.kernels.len());
-        for k in &parsed.kernels {
-            if let Some(m) = nccl_xgmi_kernel_metadata(target, &k.name) {
-                metas.push(m);
-            }
-        }
-        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-        let hsaco =
-            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
-        let text_len = parse_hsaco(&hsaco)
-            .ok()
-            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-            .unwrap_or(0);
-        let regalloc = synthesize_regalloc_from_descriptors(
-            target,
-            &descriptors,
-            text_len,
-            &empty_ir(),
-            Some(&metas),
-        );
-        self.cache.put(key, &hsaco)?;
-        Ok(CompiledArtifact {
-            tier: CompileTier::Tier1Optimizing,
-            hsaco,
-            llvm_ir: Some(llvm),
-            native_asm: None,
-            regalloc,
-            ir: empty_ir(),
-            cache_hit: false,
-        })
+                    cache_hit: false,
+                })
+            },
+        )
     }
 
     /// Compiles the standalone CDNA FP32 MFMA Split-K GEMM & flat reduction module
@@ -1453,56 +1529,53 @@ impl Compiler {
             target,
             kernels: Vec::new(),
         };
-        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, F32_MFMA_CACHE_TAG);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco)
-                .is_ok_and(|img| img.isa == target && img.kernels.len() == F32_MFMA_KERNEL_COUNT)
-            {
-                return Ok(CompiledArtifact {
+        let key =
+            ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, F32_MFMA_CACHE_TAG);
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == F32_MFMA_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "FP32 MFMA module requires external LLVM (llc + ld.lld)".to_owned(),
+                    ));
+                }
+                let llvm = emit_f32_mfma_module_llvm_ir(target).ok_or_else(|| {
+                    CompileError::LoweringError(format!("unsupported FP32 MFMA target {target}"))
+                })?;
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let mut metas = f32_mfma_module_kernel_metadata_list();
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
-                    llvm_ir: None,
+                    llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "FP32 MFMA module requires external LLVM (llc + ld.lld)".to_owned(),
-            ));
-        }
-        let llvm = emit_f32_mfma_module_llvm_ir(target).ok_or_else(|| {
-            CompileError::LoweringError(format!("unsupported FP32 MFMA target {target}"))
-        })?;
-        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
-        let mut metas = f32_mfma_module_kernel_metadata_list();
-        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-        let hsaco =
-            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
-        let text_len = parse_hsaco(&hsaco)
-            .ok()
-            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-            .unwrap_or(0);
-        let regalloc = synthesize_regalloc_from_descriptors(
-            target,
-            &descriptors,
-            text_len,
-            &empty_ir(),
-            Some(&metas),
-        );
-        self.cache.put(key, &hsaco)?;
-        Ok(CompiledArtifact {
-            tier: CompileTier::Tier1Optimizing,
-            hsaco,
-            llvm_ir: Some(llvm),
-            native_asm: None,
-            regalloc,
-            ir: empty_ir(),
-            cache_hit: false,
-        })
+                    cache_hit: false,
+                })
+            },
+        )
     }
 }
 
@@ -1548,88 +1621,87 @@ impl Compiler {
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
-                return Ok(CompiledArtifact {
-                    tier: CompileTier::Tier1Optimizing,
-                    hsaco,
-                    llvm_ir: None,
-                    native_asm: None,
-                    regalloc: Vec::new(),
-                    ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "tile GEMM module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
-            ));
-        }
-
-        let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
-            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
-        } else {
-            &[None]
-        };
-        let mut last_err = None;
-        let has_asm_tools = LlvmToolchain::discover().has_asm_tools();
-        let use_cdna3_asm = target == IsaTarget::Gfx942 && has_asm_tools;
-        let use_cdna4_asm = target == IsaTarget::Gfx950 && has_asm_tools;
-        for &bf16 in variants {
-            let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
-                continue;
-            };
-            let hsaco_res = if use_cdna3_asm {
-                let asm = emit_cdna3_asm_gemm_module();
-                compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna3_asm_gemm", &asm)], target)
-            } else if use_cdna4_asm {
-                let asm = emit_cdna4_asm_gemm_module();
-                compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna4_asm_gemm", &asm)], target)
-            } else {
-                compile_llvm_ir_to_hsaco(&llvm, target)
-            };
-            let llvm_hsaco = match hsaco_res {
-                Ok(h) => h,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| !img.kernels.is_empty(),
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "tile GEMM module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
                 }
-            };
-            let mut metas = tile_module_kernel_metadata_list_for_target(target, bf16);
-            if use_cdna3_asm {
-                metas.extend(cdna3_asm_gemm_kernel_metadata_list());
-            } else if use_cdna4_asm {
-                metas.extend(cdna4_asm_gemm_kernel_metadata_list());
-            }
-            let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-            let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
-                .unwrap_or(llvm_hsaco);
-            let text_len = parse_hsaco(&hsaco)
-                .ok()
-                .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-                .unwrap_or(0);
-            let regalloc = synthesize_regalloc_from_descriptors(
-                target,
-                &descriptors,
-                text_len,
-                &empty_ir(),
-                Some(&metas),
-            );
-            self.cache.put(key, &hsaco)?;
-            return Ok(CompiledArtifact {
-                tier: CompileTier::Tier1Optimizing,
-                hsaco,
-                llvm_ir: Some(llvm),
-                native_asm: None,
-                regalloc,
-                ir: empty_ir(),
-                cache_hit: false,
-            });
-        }
-        Err(last_err.unwrap_or_else(|| {
-            CompileError::LoweringError("tile GEMM module emission failed".to_owned())
-        }))
+
+                let variants: &[Option<Bf16OperandAbi>] = if tile_bf16_supported(target) {
+                    &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat), None]
+                } else {
+                    &[None]
+                };
+                let mut last_err = None;
+                let has_asm_tools = LlvmToolchain::discover().has_asm_tools();
+                let use_cdna3_asm = target == IsaTarget::Gfx942 && has_asm_tools;
+                let use_cdna4_asm = target == IsaTarget::Gfx950 && has_asm_tools;
+                for &bf16 in variants {
+                    let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
+                        continue;
+                    };
+                    let hsaco_res = if use_cdna3_asm {
+                        let asm = emit_cdna3_asm_gemm_module();
+                        compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna3_asm_gemm", &asm)], target)
+                    } else if use_cdna4_asm {
+                        let asm = emit_cdna4_asm_gemm_module();
+                        compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna4_asm_gemm", &asm)], target)
+                    } else {
+                        compile_llvm_ir_to_hsaco(&llvm, target)
+                    };
+                    let llvm_hsaco = match hsaco_res {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let mut metas = tile_module_kernel_metadata_list_for_target(target, bf16);
+                    if use_cdna3_asm {
+                        metas.extend(cdna3_asm_gemm_kernel_metadata_list());
+                    } else if use_cdna4_asm {
+                        metas.extend(cdna4_asm_gemm_kernel_metadata_list());
+                    }
+                    let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                    let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                        .unwrap_or(llvm_hsaco);
+                    let text_len = parse_hsaco(&hsaco)
+                        .ok()
+                        .and_then(|img| {
+                            img.sections
+                                .iter()
+                                .find(|s| s.name == ".text")
+                                .map(|s| s.data.len())
+                        })
+                        .unwrap_or(0);
+                    let regalloc = synthesize_regalloc_from_descriptors(
+                        target,
+                        &descriptors,
+                        text_len,
+                        &empty_ir(),
+                        Some(&metas),
+                    );
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: Some(llvm),
+                        native_asm: None,
+                        regalloc,
+                        ir: empty_ir(),
+                        cache_hit: false,
+                    });
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    CompileError::LoweringError("tile GEMM module emission failed".to_owned())
+                }))
+            },
+        )
     }
 
     /// Compiles the Matrix-Core FlashAttention-2 module (`amda_flash_attn_mfma_f16` and
@@ -1672,80 +1744,80 @@ impl Compiler {
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
-                return Ok(CompiledArtifact {
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| !img.kernels.is_empty(),
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "FlashAttention module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
+                }
+                let variants: &[Option<Bf16OperandAbi>] =
+                    if tile_m8::tile_pingpong_supported(target) || tile_wmma_supported(target) {
+                        &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat)]
+                    } else {
+                        &[None]
+                    };
+                let mut last_err = None;
+                let mut compiled = None;
+                for &bf16 in variants {
+                    let Some(ir) = emit_flash_attn_module_llvm_ir_for_abi(target, bf16) else {
+                        continue;
+                    };
+                    match compile_llvm_ir_to_hsaco(&ir, target) {
+                        Ok(h) => {
+                            compiled = Some((ir, h));
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                let (llvm, llvm_hsaco) = match compiled {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(last_err.unwrap_or_else(|| {
+                            CompileError::LoweringError(
+                                "FlashAttention module emission failed".to_owned(),
+                            )
+                        }));
+                    }
+                };
+                let mut metas = flash_attn_module_kernel_metadata_list_for_target(target);
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,
-                    llvm_ir: None,
+                    llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc: Vec::new(),
+                    regalloc,
                     ir: empty_ir(),
-                    cache_hit: true,
-                });
-            }
-        }
-        if !crate::cache::tier1_has_external_llvm() {
-            return Err(CompileError::LoweringError(
-                "FlashAttention module requires external LLVM (llc + ld.lld) or AOT bundle"
-                    .to_owned(),
-            ));
-        }
-        let variants: &[Option<Bf16OperandAbi>] =
-            if tile_m8::tile_pingpong_supported(target) || tile_wmma_supported(target) {
-                &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat)]
-            } else {
-                &[None]
-            };
-        let mut last_err = None;
-        let mut compiled = None;
-        for &bf16 in variants {
-            let Some(ir) = emit_flash_attn_module_llvm_ir_for_abi(target, bf16) else {
-                continue;
-            };
-            match compile_llvm_ir_to_hsaco(&ir, target) {
-                Ok(h) => {
-                    compiled = Some((ir, h));
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                }
-            }
-        }
-        let (llvm, llvm_hsaco) = match compiled {
-            Some(pair) => pair,
-            None => {
-                return Err(last_err.unwrap_or_else(|| {
-                    CompileError::LoweringError("FlashAttention module emission failed".to_owned())
-                }));
-            }
-        };
-        let mut metas = flash_attn_module_kernel_metadata_list_for_target(target);
-        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
-        let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
-            .unwrap_or(llvm_hsaco);
-        let text_len = parse_hsaco(&hsaco)
-            .ok()
-            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
-            .unwrap_or(0);
-        let regalloc = synthesize_regalloc_from_descriptors(
-            target,
-            &descriptors,
-            text_len,
-            &empty_ir(),
-            Some(&metas),
-        );
-        self.cache.put(key, &hsaco)?;
-        Ok(CompiledArtifact {
-            tier: CompileTier::Tier1Optimizing,
-            hsaco,
-            llvm_ir: Some(llvm),
-            native_asm: None,
-            regalloc,
-            ir: empty_ir(),
-            cache_hit: false,
-        })
+                    cache_hit: false,
+                })
+            },
+        )
     }
 }
 
@@ -2296,7 +2368,14 @@ mod tests {
             .expect("cached Tier 0 compile must succeed");
         assert!(art0_hit.cache_hit);
         assert_eq!(art0_hit.tier, CompileTier::Tier0Fast);
-        assert_eq!(compiler.cache_stats(), CacheStats { hits: 1, misses: 2 });
+        assert_eq!(
+            compiler.cache_stats(),
+            CacheStats {
+                hits: 1,
+                misses: 2,
+                waited_hits: 0,
+            }
+        );
 
         // SAXPY targeting CDNA3 gfx942 under ForceTier1
         let saxpy_art = compiler
@@ -2469,7 +2548,18 @@ mod tests {
         assert!(image.amda_ir_payload.is_some());
         assert!(!artifact.cache_hit);
         assert_eq!(artifact.regalloc[0].code_bytes, 0);
-        assert!(!cache_dir.exists());
+        let disk_hsaco = cache_dir.join(format!(
+            "{}.hsaco",
+            to_hex(&ArtifactCache::compute_key(
+                target,
+                CompileTier::Tier1Optimizing,
+                ptx.as_bytes(),
+            ))
+        ));
+        assert!(
+            !disk_hsaco.exists(),
+            "IR-only fallback artifact must not be persisted to disk"
+        );
 
         let warm = compiler
             .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
@@ -2481,6 +2571,7 @@ mod tests {
         let strict = Compiler::with_cache_dir(None);
         assert!(strict.compile_module_artifact(&artifact.hsaco, target).is_err());
         assert!(compiler.compile_module_artifact(&artifact.hsaco, target).is_ok());
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     // Reconstruct the synthetic HSACO generated by earlier versions on native register exhaustion.
@@ -2548,8 +2639,8 @@ mod tests {
         assert!(warm.cache_hit);
         assert_eq!(warm.hsaco, artifact.hsaco);
         assert!(!hsaco_requires_ir_interpreter(&parse_hsaco(&warm.hsaco).unwrap()));
-        std::fs::remove_file(cache_dir.join(format!("{}.hsaco", to_hex(&key)))).unwrap();
-        std::fs::remove_dir(cache_dir).unwrap();
+        assert!(cache_dir.join(format!("{}.hsaco", to_hex(&key))).is_file());
+        std::fs::remove_dir_all(cache_dir).unwrap();
     }
 
     fn write_test_aot_bundle(name: &str, key: [u8; 32], target: IsaTarget, hsaco: Vec<u8>) -> PathBuf {
@@ -2785,7 +2876,14 @@ mod tests {
             .expect("cold Auto compile");
         assert!(!cold.cache_hit);
         assert_eq!(cold.tier, CompileTier::Tier0Fast);
-        assert_eq!(c1.cache_stats(), CacheStats { hits: 0, misses: 1 });
+        assert_eq!(
+            c1.cache_stats(),
+            CacheStats {
+                hits: 0,
+                misses: 1,
+                waited_hits: 0,
+            }
+        );
 
         // 2. Fresh compiler instance 2 (`auto_tiers` empty) probes disk cache BEFORE parsing PTX
         let c2 = Compiler::with_cache_dir(Some(tmp_dir.clone()));
@@ -2794,7 +2892,14 @@ mod tests {
             .expect("warm disk Auto compile");
         assert!(warm.cache_hit);
         assert_eq!(warm.tier, CompileTier::Tier0Fast);
-        assert_eq!(c2.cache_stats(), CacheStats { hits: 1, misses: 0 });
+        assert_eq!(
+            c2.cache_stats(),
+            CacheStats {
+                hits: 1,
+                misses: 0,
+                waited_hits: 0,
+            }
+        );
 
         // 3. `ExtractedInput::Hsaco` synthesizes `regalloc` on matching ISA and rejects mismatched ISA
         let hsaco_ok = c2
