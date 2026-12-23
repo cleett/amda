@@ -43,6 +43,19 @@ const fn iowr<T>(ty: u8, nr: u8) -> u32 {
 
 pub const KFD_IOCTL_BASE: u8 = b'K';
 
+/// Expected `/dev/kfd` UAPI major version (`KFD_IOCTL_MAJOR_VERSION` in `uapi/linux/kfd_ioctl.h`).
+pub const KFD_IOCTL_MAJOR_VERSION: u32 = 1;
+/// Linux 5.15 LTS `/dev/kfd` minor UAPI version (`KFD_IOCTL_MINOR_VERSION = 6`).
+pub const KFD_IOCTL_MINOR_LINUX_5_15: u32 = 6;
+/// Linux 6.1 LTS `/dev/kfd` minor UAPI version (`MINOR = 11`: unified CWSR memory).
+pub const KFD_IOCTL_MINOR_UNIFIED_CWSR: u32 = 11;
+/// Linux 6.2+ (`6.6 LTS`) `/dev/kfd` minor UAPI version (`MINOR = 12`: `AMDKFD_IOC_EXPORT_DMABUF`).
+pub const KFD_IOCTL_MINOR_EXPORT_DMABUF: u32 = 12;
+/// Linux 6.6 LTS / 6.8 `/dev/kfd` minor UAPI version (`MINOR = 14`: `kfd_event_data` signal age).
+pub const KFD_IOCTL_MINOR_EVENT_AGE: u32 = 14;
+/// Linux 6.12 LTS `/dev/kfd` minor UAPI version (`MINOR = 17`: 96-byte `CREATE_QUEUE` + `sdma_engine_id`).
+pub const KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE: u32 = 17;
+
 // KFD memory allocation flags (`uapi/linux/kfd_ioctl.h`)
 pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
@@ -52,16 +65,19 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC: u32 = 1 << 29;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 1 << 28;
+pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 268_435_456; // 1 << 28
 pub const KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM: u32 = 1 << 27;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_COHERENT: u32 = 1 << 26;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED: u32 = 1 << 25;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT: u32 = 1 << 24;
+pub const KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS: u32 = 1 << 23;
 
 // KFD queue types
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0;
 pub const KFD_IOC_QUEUE_TYPE_SDMA: u32 = 1;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 2;
+pub const KFD_IOC_QUEUE_TYPE_SDMA_XGMI: u32 = 3;
+pub const KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID: u32 = 4;
 
 // KFD event types, doorbell slice, amd_queue_t offsets, & signal slot limits (`uapi/linux/kfd_ioctl.h`)
 pub const PAGE_SIZE: usize = 4096;
@@ -125,15 +141,152 @@ const _: () = assert!(size_of::<HsaSignalStruct>() == 64);
 const _: () = assert!(core::mem::align_of::<HsaSignalStruct>() == 64);
 
 /// `kfd_ioctl_get_version_args`
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KfdIoctlGetVersionArgs {
     pub major_version: u32,
     pub minor_version: u32,
 }
 
-/// `kfd_ioctl_create_queue_args`
-#[derive(Debug, Clone, Copy, Default)]
+/// Negotiated `/dev/kfd` UAPI `(major, minor)` version returned by `AMDKFD_IOC_GET_VERSION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KfdAbiVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl KfdAbiVersion {
+    /// Constructs a [`KfdAbiVersion`] from `(major, minor)`.
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+
+    /// Converts raw [`KfdIoctlGetVersionArgs`] output into [`KfdAbiVersion`].
+    pub const fn from_version_args(args: KfdIoctlGetVersionArgs) -> Self {
+        Self {
+            major: args.major_version,
+            minor: args.minor_version,
+        }
+    }
+
+    /// Returns `true` when `major == KFD_IOCTL_MAJOR_VERSION` (`1`).
+    pub const fn is_supported_major(self) -> bool {
+        self.major == KFD_IOCTL_MAJOR_VERSION
+    }
+
+    /// Validates that the kernel's `/dev/kfd` major UAPI version equals `1`.
+    pub fn validate_major(self) -> Result<Self, HalError> {
+        if self.is_supported_major() {
+            Ok(self)
+        } else {
+            Err(HalError::KfdError(format!(
+                "unsupported /dev/kfd UAPI major version {} (negotiated {self}, expected v{}.x)",
+                self.major, KFD_IOCTL_MAJOR_VERSION
+            )))
+        }
+    }
+
+    /// `AMDKFD_IOC_IMPORT_DMABUF` (`0x1D`, present since `v1.1`, Linux 5.15+).
+    pub const fn supports_import_dmabuf(self) -> bool {
+        self.is_supported_major() && self.minor >= 1
+    }
+
+    /// Unified memory CWSR backing (`v1.11+`, Linux 6.1 LTS+).
+    pub const fn supports_unified_cwsr(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_UNIFIED_CWSR
+    }
+
+    /// `AMDKFD_IOC_EXPORT_DMABUF` (`0x24`, `v1.12+`, Linux 6.2+ / 6.6 LTS+).
+    pub const fn supports_export_dmabuf(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXPORT_DMABUF
+    }
+
+    /// `kfd_event_data.signal_event_data.last_event_age` (`v1.14+`, Linux 6.6 LTS / 6.8+).
+    pub const fn supports_event_age(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EVENT_AGE
+    }
+
+    /// 96-byte `kfd_ioctl_create_queue_args` (`v1.17+`, Linux 6.12 LTS+ & ROCm `amdgpu-dkms`).
+    pub const fn supports_extended_create_queue(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
+    }
+
+    /// Target SDMA engine selection via `sdma_engine_id` (`KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID`, `v1.17+`).
+    pub const fn supports_sdma_engine_id(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
+    }
+
+    /// Primary `CREATE_QUEUE` ioctl command word (`96` B on `>= v1.17`, `88` B on `< v1.17`).
+    pub const fn primary_create_queue_cmd(self) -> u32 {
+        if self.supports_extended_create_queue() {
+            AMDKFD_IOC_CREATE_QUEUE
+        } else {
+            AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        }
+    }
+}
+
+impl core::fmt::Display for KfdAbiVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "v{}.{}", self.major, self.minor)
+    }
+}
+
+/// Legacy 88-byte `kfd_ioctl_create_queue_args` (`KFD_IOCTL_MINOR_VERSION < 17`, mainline Linux 5.15–6.8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KfdIoctlCreateQueueArgsLegacy {
+    pub ring_base_address: u64,
+    pub write_pointer_address: u64,
+    pub read_pointer_address: u64,
+    pub doorbell_offset: u64,
+    pub ring_size: u32,
+    pub gpu_id: u32,
+    pub queue_type: u32,
+    pub queue_percentage: u32,
+    pub queue_priority: u32,
+    pub queue_id: u32,
+    pub eop_buffer_address: u64,
+    pub eop_buffer_size: u64,
+    pub ctx_save_restore_address: u64,
+    pub ctx_save_restore_size: u32,
+    pub ctl_stack_size: u32,
+}
+
+impl KfdIoctlCreateQueueArgsLegacy {
+    /// Projects a 96-byte [`KfdIoctlCreateQueueArgs`] down to the 88-byte pre-`v1.17` layout.
+    pub const fn from_extended(args: &KfdIoctlCreateQueueArgs) -> Self {
+        Self {
+            ring_base_address: args.ring_base_address,
+            write_pointer_address: args.write_pointer_address,
+            read_pointer_address: args.read_pointer_address,
+            doorbell_offset: args.doorbell_offset,
+            ring_size: args.ring_size,
+            gpu_id: args.gpu_id,
+            queue_type: args.queue_type,
+            queue_percentage: args.queue_percentage,
+            queue_priority: args.queue_priority,
+            queue_id: args.queue_id,
+            eop_buffer_address: args.eop_buffer_address,
+            eop_buffer_size: args.eop_buffer_size,
+            ctx_save_restore_address: args.ctx_save_restore_address,
+            ctx_save_restore_size: args.ctx_save_restore_size,
+            ctl_stack_size: args.ctl_stack_size,
+        }
+    }
+
+    /// Copies kernel-populated output fields (`doorbell_offset`, `queue_id`, and pointer addresses)
+    /// back into an extended [`KfdIoctlCreateQueueArgs`].
+    pub fn write_outputs_to(&self, args: &mut KfdIoctlCreateQueueArgs) {
+        args.write_pointer_address = self.write_pointer_address;
+        args.read_pointer_address = self.read_pointer_address;
+        args.doorbell_offset = self.doorbell_offset;
+        args.queue_id = self.queue_id;
+    }
+}
+
+/// `kfd_ioctl_create_queue_args` (96 bytes; `v1.17+` mainline Linux 6.12+ & `amdgpu-dkms`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KfdIoctlCreateQueueArgs {
     pub ring_base_address: u64,
@@ -316,6 +469,60 @@ pub struct KfdIoctlExportDmabufArgs {
     pub dmabuf_fd: u32,
 }
 
+const _: () = assert!(size_of::<KfdIoctlGetVersionArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlGetVersionArgs, major_version) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlGetVersionArgs, minor_version) == 4);
+
+const _: () = assert!(size_of::<KfdIoctlCreateQueueArgsLegacy>() == 88);
+const _: () = assert!(core::mem::align_of::<KfdIoctlCreateQueueArgsLegacy>() == 8);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ring_base_address) == 0);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, write_pointer_address) == 8);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, read_pointer_address) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, doorbell_offset) == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ring_size) == 32);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, gpu_id) == 36);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_type) == 40);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_percentage) == 44);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_priority) == 48);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_id) == 52);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, eop_buffer_address) == 56);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, eop_buffer_size) == 64);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctx_save_restore_address) == 72);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctx_save_restore_size) == 80);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctl_stack_size) == 84);
+
+const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
+const _: () = assert!(core::mem::align_of::<KfdIoctlCreateQueueArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ring_base_address) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, write_pointer_address) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, read_pointer_address) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, doorbell_offset) == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ring_size) == 32);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, gpu_id) == 36);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_type) == 40);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_percentage) == 44);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_priority) == 48);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_id) == 52);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, eop_buffer_address) == 56);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, eop_buffer_size) == 64);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctx_save_restore_address) == 72);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctx_save_restore_size) == 80);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctl_stack_size) == 84);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, sdma_engine_id) == 88);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, metadata_ring_size) == 92);
+
+const _: () = assert!(size_of::<KfdIoctlDestroyQueueArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyQueueArgs, queue_id) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyQueueArgs, pad) == 4);
+
 const _: () = assert!(size_of::<KfdIoctlCreateEventArgs>() == 32);
 const _: () = assert!(core::mem::align_of::<KfdIoctlCreateEventArgs>() == 8);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_page_offset) == 0);
@@ -326,14 +533,68 @@ const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, node_id) ==
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_id) == 24);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_slot_index) == 28);
 const _: () = assert!(size_of::<KfdIoctlDestroyEventArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyEventArgs, event_id) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyEventArgs, pad) == 4);
 const _: () = assert!(size_of::<KfdIoctlSetEventArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlSetEventArgs, event_id) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlSetEventArgs, pad) == 4);
 const _: () = assert!(size_of::<KfdEventData>() == 48);
+const _: () = assert!(core::mem::offset_of!(KfdEventData, payload) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdEventData, kfd_event_data_ext) == 32);
 const _: () = assert!(core::mem::offset_of!(KfdEventData, event_id) == 40);
+const _: () = assert!(core::mem::offset_of!(KfdEventData, pad) == 44);
 const _: () = assert!(size_of::<KfdIoctlWaitEventsArgs>() == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, events_ptr) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, num_events) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, wait_for_all) == 12);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, timeout) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, wait_result) == 20);
 const _: () = assert!(size_of::<KfdIoctlSetScratchBackingVaArgs>() == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, va_addr) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, gpu_id) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, pad) == 12);
 const _: () = assert!(size_of::<KfdProcessDeviceApertures>() == 56);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_base) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_limit) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, scratch_base) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, scratch_limit) == 24);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpuvm_base) == 32);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpuvm_limit) == 40);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpu_id) == 48);
+const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, pad) == 52);
 const _: () = assert!(size_of::<KfdIoctlGetProcessAperturesNewArgs>() == 16);
+const _: () = assert!(
+    core::mem::offset_of!(
+        KfdIoctlGetProcessAperturesNewArgs,
+        kfd_process_device_apertures_ptr
+    ) == 0
+);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlGetProcessAperturesNewArgs, num_of_nodes) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlGetProcessAperturesNewArgs, pad) == 12);
+const _: () = assert!(size_of::<KfdIoctlAcquireVmArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAcquireVmArgs, drm_fd) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAcquireVmArgs, gpu_id) == 4);
+const _: () = assert!(size_of::<KfdIoctlAllocMemoryOfGpuArgs>() == 40);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, va_addr) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, size) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, handle) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, mmap_offset) == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, gpu_id) == 32);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, flags) == 36);
+const _: () = assert!(size_of::<KfdIoctlFreeMemoryOfGpuArgs>() == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlFreeMemoryOfGpuArgs, handle) == 0);
+const _: () = assert!(size_of::<KfdIoctlMapMemoryToGpuArgs>() == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, handle) == 0);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, device_ids_array_ptr) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, n_devices) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, n_success) == 20);
 const _: () = assert!(size_of::<KfdIoctlUnmapMemoryFromGpuArgs>() == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, handle) == 0);
+const _: () =
+    assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, device_ids_array_ptr) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, n_devices) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, n_success) == 20);
 const _: () = assert!(size_of::<KfdIoctlImportDmabufArgs>() == 24);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, va_addr) == 0);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, handle) == 8);
@@ -345,6 +606,8 @@ const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, flags) == 
 const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, dmabuf_fd) == 12);
 
 pub const AMDKFD_IOC_GET_VERSION: u32 = ior::<KfdIoctlGetVersionArgs>(KFD_IOCTL_BASE, 0x01);
+pub const AMDKFD_IOC_CREATE_QUEUE_LEGACY: u32 =
+    iowr::<KfdIoctlCreateQueueArgsLegacy>(KFD_IOCTL_BASE, 0x02);
 pub const AMDKFD_IOC_CREATE_QUEUE: u32 = iowr::<KfdIoctlCreateQueueArgs>(KFD_IOCTL_BASE, 0x02);
 pub const AMDKFD_IOC_DESTROY_QUEUE: u32 = iowr::<KfdIoctlDestroyQueueArgs>(KFD_IOCTL_BASE, 0x03);
 pub const AMDKFD_IOC_CREATE_EVENT: u32 = iowr::<KfdIoctlCreateEventArgs>(KFD_IOCTL_BASE, 0x08);
@@ -666,6 +929,7 @@ pub const fn build_scratch_resource_descriptor(
     ]
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const fn scratch_descriptor_for_isa(
     isa: IsaTarget,
     address: u64,
@@ -1862,6 +2126,7 @@ pub mod linux {
     const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
     const EINVAL: i32 = 22;
+    const ENOTTY: i32 = 25;
     const ENOSPC: i32 = 28;
     const EOPNOTSUPP: i32 = 95;
 
@@ -2180,6 +2445,7 @@ pub mod linux {
     /// Direct Linux `/dev/kfd` + DRM + user-space AQL/SDMA queue + doorbell backend.
     pub struct KfdBackend {
         kfd_fd: c_int,
+        abi_version: KfdAbiVersion,
         devices: Vec<DeviceInfo>,
         dev_rt: Vec<KfdDeviceRuntime>,
         shared_va_alloc: Option<Mutex<KfdGpuVaAllocator>>,
@@ -2225,6 +2491,13 @@ pub mod linux {
                     "AMDKFD_IOC_GET_VERSION ioctl failed ({err})"
                 )));
             }
+            let abi_version = match KfdAbiVersion::from_version_args(ver).validate_major() {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe { close(fd) };
+                    return Err(e);
+                }
+            };
 
             let raw_discovered = match discover_kfd_topology_nodes() {
                 Ok(list) => list,
@@ -2477,6 +2750,7 @@ pub mod linux {
 
             Ok(Self {
                 kfd_fd: fd,
+                abi_version,
                 devices,
                 dev_rt,
                 shared_va_alloc,
@@ -2494,6 +2768,70 @@ pub mod linux {
                 next_id: AtomicU64::new(1),
                 watchdog_ms,
             })
+        }
+
+        /// Negotiated `/dev/kfd` UAPI `(major, minor)` version for this process.
+        pub const fn abi_version(&self) -> KfdAbiVersion {
+            self.abi_version
+        }
+
+        /// Issues `AMDKFD_IOC_CREATE_QUEUE` using the struct size expected by `self.abi_version`
+        /// (`96` B on `>= v1.17`, `88` B on `< v1.17`), automatically probing the alternate struct
+        /// size on `EINVAL` so enterprise distro backports and `amdgpu-dkms` kernels where minor
+        /// version and struct size diverge still succeed.
+        fn ioctl_create_queue(
+            &self,
+            create_args: &mut KfdIoctlCreateQueueArgs,
+        ) -> Result<(), std::io::Error> {
+            let try_extended = |args: &mut KfdIoctlCreateQueueArgs| -> Result<(), std::io::Error> {
+                let rc = unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
+                        args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
+                    )
+                };
+                if rc < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            };
+            let try_legacy = |args: &mut KfdIoctlCreateQueueArgs| -> Result<(), std::io::Error> {
+                let mut legacy = KfdIoctlCreateQueueArgsLegacy::from_extended(args);
+                let rc = unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_CREATE_QUEUE_LEGACY),
+                        &mut legacy as *mut KfdIoctlCreateQueueArgsLegacy as *mut c_void,
+                    )
+                };
+                if rc < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    legacy.write_outputs_to(args);
+                    Ok(())
+                }
+            };
+
+            let prefer_extended = self.abi_version.supports_extended_create_queue();
+            let primary = if prefer_extended {
+                try_extended(create_args)
+            } else {
+                try_legacy(create_args)
+            };
+            match primary {
+                Ok(()) => Ok(()),
+                Err(err) if err.raw_os_error() == Some(EINVAL) => {
+                    let fallback = if prefer_extended {
+                        try_legacy(create_args)
+                    } else {
+                        try_extended(create_args)
+                    };
+                    fallback.or(Err(err))
+                }
+                Err(err) => Err(err),
+            }
         }
 
         fn next_handle(&self) -> u64 {
@@ -3647,21 +3985,14 @@ pub mod linux {
                 ring_bytes as u32,
                 ptrs_alloc.gpu_va,
             );
-            let rc = unsafe {
-                ioctl(
-                    self.kfd_fd,
-                    c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                    &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = self.ioctl_create_queue(&mut create_args) {
                 let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(staging_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(fence_alloc.gpu_va);
                 return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_CREATE_QUEUE (SDMA) failed ({err})"
+                    "AMDKFD_IOC_CREATE_QUEUE (SDMA, KFD UAPI {}) failed ({err})",
+                    self.abi_version
                 )));
             }
 
@@ -4765,46 +5096,33 @@ pub mod linux {
                 metadata_ring_size: 0,
             };
 
-            let mut rc = unsafe {
-                ioctl(
-                    self.kfd_fd,
-                    c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                    &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                )
-            };
-            if rc < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(EINVAL)
-                && rt.num_xcc > 1
-            {
-                let alt_eop_bytes = if q_sizes.eop_bytes == PAGE_SIZE {
-                    PAGE_SIZE * rt.num_xcc
-                } else {
-                    PAGE_SIZE
-                };
-                if let Ok(alt_eop) =
-                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
-                {
-                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                    eop_alloc = alt_eop;
-                    create_args.eop_buffer_address = eop_alloc.gpu_va;
-                    create_args.eop_buffer_size = eop_alloc.map_len as u64;
-                    rc = unsafe {
-                        ioctl(
-                            self.kfd_fd,
-                            c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                            &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                        )
+            let mut create_res = self.ioctl_create_queue(&mut create_args);
+            if let Err(ref first_err) = create_res {
+                if first_err.raw_os_error() == Some(EINVAL) && rt.num_xcc > 1 {
+                    let alt_eop_bytes = if q_sizes.eop_bytes == PAGE_SIZE {
+                        PAGE_SIZE * rt.num_xcc
+                    } else {
+                        PAGE_SIZE
                     };
+                    if let Ok(alt_eop) =
+                        self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
+                    {
+                        let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                        eop_alloc = alt_eop;
+                        create_args.eop_buffer_address = eop_alloc.gpu_va;
+                        create_args.eop_buffer_size = eop_alloc.map_len as u64;
+                        create_res = self.ioctl_create_queue(&mut create_args);
+                    }
                 }
             }
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = create_res {
                 let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
                 return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_CREATE_QUEUE failed ({err})"
+                    "AMDKFD_IOC_CREATE_QUEUE (KFD UAPI {}) failed ({err})",
+                    self.abi_version
                 )));
             }
 
@@ -5923,9 +6241,14 @@ pub mod linux {
             };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_EXPORT_DMABUF failed ({err})"
-                )));
+                let errno = err.raw_os_error();
+                let _ = ENOTTY;
+                return Err(format_kfd_dmabuf_ioctl_error(
+                    "AMDKFD_IOC_EXPORT_DMABUF",
+                    self.abi_version,
+                    errno,
+                    &err,
+                ));
             }
             Ok(ExportedDmabuf {
                 dmabuf_fd: args.dmabuf_fd as i32,
@@ -5965,11 +6288,15 @@ pub mod linux {
             };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error();
                 unsafe { munmap(gpu_va as *mut c_void, map_len) };
                 self.free_gpu_va(device, gpu_va, map_len);
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_IMPORT_DMABUF failed ({err})"
-                )));
+                return Err(format_kfd_dmabuf_ioctl_error(
+                    "AMDKFD_IOC_IMPORT_DMABUF",
+                    self.abi_version,
+                    errno,
+                    &err,
+                ));
             }
 
             let mut target_gpu_ids = vec![rt.gpu_id];
@@ -6059,6 +6386,47 @@ pub mod linux {
             *guard = Some(std::sync::Arc::clone(&opened));
             Ok(Self(opened))
         }
+
+        /// Negotiated `/dev/kfd` UAPI `(major, minor)` version for this process.
+        pub fn abi_version(&self) -> KfdAbiVersion {
+            self.0.abi_version()
+        }
+    }
+
+    /// Queries `/dev/kfd` `AMDKFD_IOC_GET_VERSION` without acquiring a DRM VM or initializing topology.
+    pub fn probe_system_abi() -> Result<KfdAbiVersion, HalError> {
+        if let Some(cell) = PROCESS_KFD_BACKEND.get() {
+            if let Ok(guard) = cell.lock() {
+                if let Some(existing) = guard.as_ref() {
+                    return Ok(existing.abi_version());
+                }
+            }
+        }
+        let path = CString::new("/dev/kfd").expect("static path");
+        let fd = unsafe { open(path.as_ptr(), O_RDWR | O_CLOEXEC) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(HalError::KfdError(format!(
+                "failed to open /dev/kfd ({err})"
+            )));
+        }
+        let mut ver = KfdIoctlGetVersionArgs::default();
+        let rc = unsafe {
+            ioctl(
+                fd,
+                c_ulong::from(AMDKFD_IOC_GET_VERSION),
+                &mut ver as *mut KfdIoctlGetVersionArgs as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { close(fd) };
+            return Err(HalError::KfdError(format!(
+                "AMDKFD_IOC_GET_VERSION ioctl failed ({err})"
+            )));
+        }
+        unsafe { close(fd) };
+        Ok(KfdAbiVersion::from_version_args(ver))
     }
 
     impl DeviceBackend for SharedKfdBackend {
@@ -6401,6 +6769,103 @@ pub fn discover_kfd_topology_devices() -> Result<Vec<DeviceInfo>, HalError> {
         .collect())
 }
 
+/// Formats an actionable [`HalError::KfdError`] for `AMDKFD_IOC_EXPORT_DMABUF` /
+/// `AMDKFD_IOC_IMPORT_DMABUF` failures, naming the negotiated `KFD UAPI v<major>.<minor>` and
+/// minimum required kernel/ABI version when `EINVAL` (`22`) or `ENOTTY` (`25`) occurs on a kernel
+/// older than `v1.12` (Linux < 6.2 / 6.6 LTS).
+pub fn format_kfd_dmabuf_ioctl_error(
+    ioctl_name: &str,
+    abi_version: KfdAbiVersion,
+    raw_errno: Option<i32>,
+    err_display: &dyn core::fmt::Display,
+) -> HalError {
+    const LINUX_EINVAL: i32 = 22;
+    const LINUX_ENOTTY: i32 = 25;
+    if !abi_version.supports_export_dmabuf()
+        && matches!(raw_errno, Some(LINUX_EINVAL | LINUX_ENOTTY))
+    {
+        HalError::KfdError(format!(
+            "{ioctl_name} unsupported on negotiated KFD UAPI {abi_version} \
+             (requires KFD UAPI >= v{}.{KFD_IOCTL_MINOR_EXPORT_DMABUF}, Linux >= 6.2 / 6.6 LTS): {err_display}",
+            KFD_IOCTL_MAJOR_VERSION
+        ))
+    } else {
+        HalError::KfdError(format!(
+            "{ioctl_name} failed on KFD UAPI {abi_version} ({err_display})"
+        ))
+    }
+}
+
+/// Host Linux kernel release and `amdgpu` kernel module source (`mainline in-tree` vs `amdgpu-dkms`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKernelKfdSummary {
+    /// Linux kernel release from `/proc/sys/kernel/osrelease` (when available).
+    pub kernel_release: Option<String>,
+    /// Out-of-tree `amdgpu-dkms` module version from `/sys/module/amdgpu/version` (absent for mainline).
+    pub amdgpu_dkms_version: Option<String>,
+    /// Whether `/sys/module/amdgpu` is present in sysfs.
+    pub amdgpu_module_present: bool,
+}
+
+impl HostKernelKfdSummary {
+    /// Builds a normalized summary from raw sysfs/procfs strings.
+    pub fn from_raw(
+        osrelease: Option<&str>,
+        amdgpu_version: Option<&str>,
+        amdgpu_module_present: bool,
+    ) -> Self {
+        let clean = |s: Option<&str>| -> Option<String> {
+            let trimmed = s?.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let dkms = clean(amdgpu_version);
+        Self {
+            kernel_release: clean(osrelease),
+            amdgpu_module_present: amdgpu_module_present || dkms.is_some(),
+            amdgpu_dkms_version: dkms,
+        }
+    }
+
+    /// Probes `/proc/sys/kernel/osrelease` and `/sys/module/amdgpu` on the current host.
+    pub fn probe_host() -> Self {
+        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+        let amdgpu_ver = std::fs::read_to_string("/sys/module/amdgpu/version").ok();
+        let mod_present = std::path::Path::new("/sys/module/amdgpu").exists();
+        Self::from_raw(osrelease.as_deref(), amdgpu_ver.as_deref(), mod_present)
+    }
+
+    /// Human-readable `amdgpu` driver source label (`amdgpu-dkms <ver>`, `mainline in-tree`, or `not loaded`).
+    pub fn driver_variant_label(&self) -> String {
+        if let Some(ref ver) = self.amdgpu_dkms_version {
+            format!("amdgpu-dkms {ver}")
+        } else if self.amdgpu_module_present {
+            "mainline in-tree".to_owned()
+        } else {
+            "not loaded".to_owned()
+        }
+    }
+}
+
+/// Lightweight `/dev/kfd` `AMDKFD_IOC_GET_VERSION` probe that opens `/dev/kfd` (`O_RDWR | O_CLOEXEC`),
+/// queries the kernel's `(major, minor)` UAPI version, and closes the file descriptor without
+/// acquiring a DRM VM. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
+pub fn probe_kfd_system_abi() -> Result<KfdAbiVersion, HalError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_system_abi()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(HalError::UnsupportedOnOs(
+            "/dev/kfd is only available on Linux hosts",
+        ))
+    }
+}
+
 /// Attempts to open the native Linux `/dev/kfd` backend. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
 pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, HalError> {
     #[cfg(target_os = "linux")]
@@ -6414,8 +6879,6 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
         ))
     }
 }
-
-const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
 
 #[cfg(test)]
 mod topology_tests {
@@ -6463,5 +6926,166 @@ mod topology_tests {
         assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1100, false));
         assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1201, false));
         assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, true));
+    }
+
+    #[test]
+    fn kfd_abi_version_thresholds_and_major_validation() {
+        // Major != 1 must be rejected upfront with an explicit diagnostic.
+        for bad in [KfdAbiVersion::new(0, 17), KfdAbiVersion::new(2, 0)] {
+            assert!(!bad.is_supported_major());
+            assert!(!bad.supports_import_dmabuf());
+            assert!(!bad.supports_unified_cwsr());
+            assert!(!bad.supports_export_dmabuf());
+            assert!(!bad.supports_event_age());
+            assert!(!bad.supports_extended_create_queue());
+            assert!(!bad.supports_sdma_engine_id());
+            let err = bad.validate_major().expect_err("major != 1 must fail");
+            assert!(
+                matches!(&err, HalError::KfdError(msg) if msg.contains("unsupported /dev/kfd UAPI major version")),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Linux 5.15 LTS (`v1.6`): 88B CREATE_QUEUE, IMPORT_DMABUF present, no EXPORT_DMABUF.
+        let v5_15 = KfdAbiVersion::from_version_args(KfdIoctlGetVersionArgs {
+            major_version: 1,
+            minor_version: 6,
+        });
+        assert_eq!(v5_15.validate_major().unwrap(), v5_15);
+        assert_eq!(v5_15.to_string(), "v1.6");
+        assert!(v5_15.supports_import_dmabuf());
+        assert!(!v5_15.supports_unified_cwsr());
+        assert!(!v5_15.supports_export_dmabuf());
+        assert!(!v5_15.supports_event_age());
+        assert!(!v5_15.supports_extended_create_queue());
+        assert!(!v5_15.supports_sdma_engine_id());
+        assert_eq!(
+            v5_15.primary_create_queue_cmd(),
+            AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        );
+
+        // Linux 6.1 LTS (`v1.11`): unified CWSR, still 88B CREATE_QUEUE, no EXPORT_DMABUF.
+        let v6_1 = KfdAbiVersion::new(1, 11);
+        assert!(v6_1.supports_unified_cwsr());
+        assert!(!v6_1.supports_export_dmabuf());
+        assert!(!v6_1.supports_extended_create_queue());
+        assert_eq!(
+            v6_1.primary_create_queue_cmd(),
+            AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        );
+
+        // Linux 6.6 LTS & 6.8 (`v1.14`): EXPORT_DMABUF + event_age, mainline 88B CREATE_QUEUE.
+        let v6_6 = KfdAbiVersion::new(1, 14);
+        assert!(v6_6.supports_export_dmabuf());
+        assert!(v6_6.supports_event_age());
+        assert!(!v6_6.supports_extended_create_queue());
+        assert!(!v6_6.supports_sdma_engine_id());
+        assert_eq!(
+            v6_6.primary_create_queue_cmd(),
+            AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        );
+
+        // Linux 6.12 LTS (`v1.17`): 96B CREATE_QUEUE + target SDMA engine ID.
+        let v6_12 = KfdAbiVersion::new(1, 17);
+        assert!(v6_12.supports_export_dmabuf());
+        assert!(v6_12.supports_event_age());
+        assert!(v6_12.supports_extended_create_queue());
+        assert!(v6_12.supports_sdma_engine_id());
+        assert_eq!(v6_12.primary_create_queue_cmd(), AMDKFD_IOC_CREATE_QUEUE);
+    }
+
+    #[test]
+    fn kfd_create_queue_legacy_88b_vs_extended_96b_encoding_and_conversion() {
+        assert_eq!(size_of::<KfdIoctlCreateQueueArgsLegacy>(), 88);
+        assert_eq!(size_of::<KfdIoctlCreateQueueArgs>(), 96);
+        assert_eq!(AMDKFD_IOC_CREATE_QUEUE_LEGACY, 0xC058_4B02);
+        assert_eq!(AMDKFD_IOC_CREATE_QUEUE, 0xC060_4B02);
+
+        let mut ext = KfdIoctlCreateQueueArgs {
+            ring_base_address: 0x1000_0000,
+            write_pointer_address: 0x2000_0040,
+            read_pointer_address: 0x2000_0080,
+            doorbell_offset: 0,
+            ring_size: 65_536,
+            gpu_id: 43_855,
+            queue_type: KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
+            queue_percentage: 100,
+            queue_priority: 7,
+            queue_id: 0,
+            eop_buffer_address: 0x3000_0000,
+            eop_buffer_size: 32_768,
+            ctx_save_restore_address: 0x4000_0000,
+            ctx_save_restore_size: 23_203_840,
+            ctl_stack_size: 12_288,
+            sdma_engine_id: 3,
+            metadata_ring_size: 4096,
+        };
+        let mut legacy = KfdIoctlCreateQueueArgsLegacy::from_extended(&ext);
+        assert_eq!(legacy.ring_base_address, ext.ring_base_address);
+        assert_eq!(legacy.write_pointer_address, ext.write_pointer_address);
+        assert_eq!(legacy.read_pointer_address, ext.read_pointer_address);
+        assert_eq!(legacy.ring_size, ext.ring_size);
+        assert_eq!(legacy.gpu_id, ext.gpu_id);
+        assert_eq!(legacy.queue_type, ext.queue_type);
+        assert_eq!(legacy.eop_buffer_address, ext.eop_buffer_address);
+        assert_eq!(legacy.ctx_save_restore_size, ext.ctx_save_restore_size);
+        assert_eq!(legacy.ctl_stack_size, ext.ctl_stack_size);
+
+        // Simulate kernel writing output fields into the 88-byte struct.
+        legacy.doorbell_offset = 0x55AA_1008;
+        legacy.queue_id = 19;
+        legacy.write_outputs_to(&mut ext);
+        assert_eq!(ext.doorbell_offset, 0x55AA_1008);
+        assert_eq!(ext.queue_id, 19);
+    }
+
+    #[test]
+    fn dmabuf_error_gating_and_host_kernel_summary_formatting() {
+        let old_err = format_kfd_dmabuf_ioctl_error(
+            "AMDKFD_IOC_EXPORT_DMABUF",
+            KfdAbiVersion::new(1, 6),
+            Some(22),
+            &"Invalid argument (os error 22)",
+        );
+        assert!(
+            matches!(&old_err, HalError::KfdError(msg)
+                if msg.contains("v1.6") && msg.contains("requires KFD UAPI >= v1.12")),
+            "unexpected old kernel dmabuf error: {old_err}"
+        );
+
+        let enotty_err = format_kfd_dmabuf_ioctl_error(
+            "AMDKFD_IOC_EXPORT_DMABUF",
+            KfdAbiVersion::new(1, 11),
+            Some(25),
+            &"Inappropriate ioctl for device (os error 25)",
+        );
+        assert!(
+            matches!(&enotty_err, HalError::KfdError(msg)
+                if msg.contains("v1.11") && msg.contains("Linux >= 6.2")),
+            "unexpected ENOTTY dmabuf error: {enotty_err}"
+        );
+
+        let modern_err = format_kfd_dmabuf_ioctl_error(
+            "AMDKFD_IOC_EXPORT_DMABUF",
+            KfdAbiVersion::new(1, 14),
+            Some(22),
+            &"Invalid argument (os error 22)",
+        );
+        assert!(
+            matches!(&modern_err, HalError::KfdError(msg)
+                if msg.contains("failed on KFD UAPI v1.14") && !msg.contains("unsupported")),
+            "unexpected modern dmabuf error: {modern_err}"
+        );
+
+        let mainline = HostKernelKfdSummary::from_raw(Some("6.12.5-generic\n"), None, true);
+        assert_eq!(mainline.kernel_release.as_deref(), Some("6.12.5-generic"));
+        assert_eq!(mainline.driver_variant_label(), "mainline in-tree");
+
+        let dkms = HostKernelKfdSummary::from_raw(Some("6.8.0-51-generic\n"), Some("7.1.3\n"), true);
+        assert_eq!(dkms.amdgpu_dkms_version.as_deref(), Some("7.1.3"));
+        assert_eq!(dkms.driver_variant_label(), "amdgpu-dkms 7.1.3");
+
+        let unloaded = HostKernelKfdSummary::from_raw(None, Some("  \n"), false);
+        assert_eq!(unloaded.driver_variant_label(), "not loaded");
     }
 }

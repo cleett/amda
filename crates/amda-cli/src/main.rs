@@ -2090,6 +2090,49 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn doctor_format_kfd_abi_status(abi: amda_hal::KfdAbiVersion) -> String {
+    if !abi.is_supported_major() {
+        return format!(
+            "{abi} [ERROR: unsupported major version, expected v{}.x]",
+            amda_hal::KFD_IOCTL_MAJOR_VERSION
+        );
+    }
+    let queue_mode = if abi.supports_extended_create_queue() {
+        "96B extended, SDMA engine select=supported"
+    } else {
+        "88B legacy, SDMA engine select=n/a"
+    };
+    let dmabuf_mode = if abi.supports_export_dmabuf() {
+        "supported"
+    } else {
+        "import-only (EXPORT_DMABUF requires >= v1.12 / Linux 6.2+)"
+    };
+    format!("{abi} (CREATE_QUEUE: {queue_mode}; DMA-BUF IPC: {dmabuf_mode}) [OK]")
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_kfd_abi_status_formats_lts_baselines_and_major_mismatch() {
+    let v5_15 = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(1, 6));
+    assert!(v5_15.contains("v1.6"));
+    assert!(v5_15.contains("88B legacy"));
+    assert!(v5_15.contains("import-only"));
+
+    let v6_8 = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(1, 14));
+    assert!(v6_8.contains("v1.14"));
+    assert!(v6_8.contains("88B legacy"));
+    assert!(v6_8.contains("DMA-BUF IPC: supported"));
+
+    let v6_12 = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(1, 17));
+    assert!(v6_12.contains("v1.17"));
+    assert!(v6_12.contains("96B extended"));
+    assert!(v6_12.contains("SDMA engine select=supported"));
+    assert!(v6_12.contains("DMA-BUF IPC: supported"));
+
+    let bad = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(2, 0));
+    assert!(bad.contains("unsupported major version"));
+}
+
 fn cmd_doctor() -> Result<(), String> {
     println!("AMDA System & Cluster Readiness Diagnostics (`amda doctor`)");
     println!("===========================================================");
@@ -2100,6 +2143,12 @@ fn cmd_doctor() -> Result<(), String> {
     println!("[1] Host & Kernel Driver");
     println!("  Platform        : {os}/{arch}");
     if os == "linux" {
+        let host_kfd = amda_hal::HostKernelKfdSummary::probe_host();
+        println!(
+            "  Kernel & amdgpu : release={}, module={}",
+            host_kfd.kernel_release.as_deref().unwrap_or("unknown"),
+            host_kfd.driver_variant_label()
+        );
         let kfd_path = std::path::Path::new("/dev/kfd");
         let kfd_rw = fs::OpenOptions::new().read(true).write(true).open(kfd_path).is_ok();
         println!(
@@ -2112,6 +2161,14 @@ fn cmd_doctor() -> Result<(), String> {
                 "[HINT: add user to 'render' & 'video' groups or pass --device=/dev/kfd --device=/dev/dri]"
             }
         );
+        if kfd_rw {
+            match amda_hal::probe_kfd_system_abi() {
+                Ok(abi) => println!("  KFD UAPI        : {}", doctor_format_kfd_abi_status(abi)),
+                Err(e) => println!("  KFD UAPI        : probe failed ({e})"),
+            }
+        } else {
+            println!("  KFD UAPI        : unavailable (/dev/kfd not accessible)");
+        }
         let mut render_nodes = Vec::new();
         if let Ok(rd) = fs::read_dir("/dev/dri") {
             for ent in rd.flatten() {

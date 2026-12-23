@@ -163,6 +163,13 @@ LLC_VER="$( "${AMDA_LLC:-/nonexistent}" --version 2>/dev/null | head -1 || echo 
 CARGO_FEATURES=""
 
 AMDGPU_DKMS="$(dpkg -l amdgpu-dkms 2>/dev/null | awk '/^ii/ {print $3}' || echo 'n/a')"
+if [[ -r /sys/module/amdgpu/version ]]; then
+    AMDGPU_MODULE="amdgpu-dkms $(tr -d '[:space:]' < /sys/module/amdgpu/version)"
+elif [[ -d /sys/module/amdgpu ]]; then
+    AMDGPU_MODULE="mainline in-tree"
+else
+    AMDGPU_MODULE="not loaded"
+fi
 
 # Build CLI if not already built
 if [[ ! -x "${REPO_ROOT}/target/release/amda" ]]; then
@@ -180,6 +187,11 @@ TEST_OUTPUT="$(AMDA_BACKEND=mock RUSTFLAGS="-D warnings" cargo test --workspace 
 
 echo "Running amda info..." >&2
 INFO_OUTPUT="$(AMDA_BACKEND="${BACKEND}" "${AMDA_CLI}" info 2>&1)" || true
+
+echo "Running amda doctor..." >&2
+DOCTOR_OUTPUT="$(AMDA_BACKEND="${BACKEND}" "${AMDA_CLI}" doctor 2>&1)" || true
+KFD_UAPI_VERSION="$(printf '%s\n' "${DOCTOR_OUTPUT}" | sed -n 's/^  KFD UAPI        : //p' | head -1)"
+[[ -z "${KFD_UAPI_VERSION}" ]] && KFD_UAPI_VERSION="n/a (${BACKEND})"
 
 echo "Running bench (--iters ${BENCH_ITERS} --target ${BENCH_TARGET})..." >&2
 BENCH_ARGS=("--iters" "${BENCH_ITERS}" "--target" "${BENCH_TARGET}")
@@ -206,7 +218,9 @@ cat <<EOF
 | **CPU** | ${CPU_MODEL} |
 | **Rust** | ${RUST_VER} |
 | **llc** | ${LLC_VER} |
+| **amdgpu module** | ${AMDGPU_MODULE} |
 | **amdgpu-dkms** | ${AMDGPU_DKMS} |
+| **KFD UAPI** | ${KFD_UAPI_VERSION} |
 | **cargo test** | **${TEST_STATUS}** |
 | **amda bench** | **${BENCH_STATUS}** |
 
@@ -214,6 +228,12 @@ cat <<EOF
 
 \`\`\`
 ${INFO_OUTPUT}
+\`\`\`
+
+## amda doctor
+
+\`\`\`
+${DOCTOR_OUTPUT}
 \`\`\`
 
 ## Bench Results (--iters ${BENCH_ITERS} --target ${BENCH_TARGET})

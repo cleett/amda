@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build workspace
         run: cargo build --workspace --all-targets
+      - name: Verify multi-LTS /dev/kfd UAPI ABI (Linux 5.15–6.12)
+        run: cargo test -p amda-hal --test kfd_uapi_abi -- --nocapture
       - name: Run workspace tests
         run: cargo test --workspace
 

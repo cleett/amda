@@ -447,6 +447,7 @@ impl SdmaRingEncoder {
     // navi10_sdma_pkt_open.h. Zero base/limit select the full cache.
     // Write back dirty lines before the copy and invalidate stale lines
     // before signalling completion. Keep both requests on the same ring.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn push_gfx1030_dtod(&mut self, src: u64, dst: u64, len: usize) {
         const GL2_WB_INV: u32 = (1 << 15) | (1 << 14);
         const GL1_GLV_GLK_INV: u32 = (1 << 9) | (1 << 8) | (1 << 7);

@@ -102,3 +102,18 @@ Moving up to 20–24 GB (`RX 7900 XT/XTX`) fits 27B–32B dense models and fast 
 If you don't have a Linux desktop with a free PCIe x16 slot, a Ryzen 7 Phoenix or Hawk Point mini-PC (`gfx1103`, 12 CUs, e.g. a 24 GB unit) gives you real GFX11 ISA execution (`s_endpgm = 0xBFB00000`, Wave32, WMMA, BF16), mainline Linux `/dev/kfd` queues, and coherent `unified_memory = true` testing in a quiet box over SSH. Stock ROCm has historically needed `HSA_OVERRIDE_GFX_VERSION=11.0.0` on `gfx1103`; AMDA targets `gfx1103` directly without overrides.
 
 By default, upstream `amdgpu`/TTM caps iGPU GTT allocations at half of system RAM (~12 GB on a 24 GB box). Raising the `ttm.pages_limit` and `amdgpu.gttsize` kernel parameters opens up ~16–20 GB of unified GPU memory on 24 GB of soldered LPDDR5. Dual-channel LPDDR5 bandwidth (~102–120 GB/s) and 12 CUs keep decode around `14–18 tok/s` on 7B–8B Q4 models and `8–10 tok/s` on 14B Q4 models; if you plan to run 30B MoE models on an APU, get 32 GB+ of RAM so weights, KV cache, and the OS do not swap.
+
+## 5. Linux LTS `/dev/kfd` UAPI compatibility matrix (`5.15`–`6.12`)
+
+AMDA talks directly to `/dev/kfd` without `libhsakmt` or `ROCr`, negotiating `(major_version, minor_version)` via `AMDKFD_IOC_GET_VERSION` at initialization and verifying every struct layout, field offset, and `_IOWR('K', nr, T)` command word against vendored upstream `include/uapi/linux/kfd_ioctl.h` snapshots in CI (`cargo test -p amda-hal --test kfd_uapi_abi -- --nocapture`).
+
+| Kernel / driver baseline | Typical distros | `KFD UAPI` | `CREATE_QUEUE` layout | `EXPORT_DMABUF` IPC (`0x24`) | `IMPORT_DMABUF` (`0x1D`) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Linux 5.15 LTS** | Ubuntu 22.04 GA, RHEL 9 base | `v1.6` | `88 B` (`0xc0584b02`) | Absent | Supported | Core AQL/SDMA queues, GPUVM, `USERPTR`, and `WAIT_EVENTS` supported; cross-process DMA-BUF export gated off cleanly. |
+| **Linux 6.1 LTS** | Debian 12 Bookworm | `v1.11` | `88 B` (`0xc0584b02`) | Absent | Supported | Adds unified CWSR memory (`1.11`); `EXPORT_DMABUF` added in `v1.12` (Linux 6.2+). |
+| **Linux 6.6 LTS** | Enterprise LTS | `v1.14` | `88 B` (`0xc0584b02`) | Supported (`16 B`) | Supported | Full cross-process DMA-BUF export/import (`cuMemExportToShareableHandle` / NCCL IPC) + `kfd_event_data` signal age. |
+| **Linux 6.8** | Ubuntu 22.04 HWE, Ubuntu 24.04 GA | `v1.14` | `88 B` (`0xc0584b02`) | Supported (`16 B`) | Supported | Adds `KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT` (`1 << 24`). |
+| **Linux 6.12 LTS** | Debian 13 Trixie, current LTS | `v1.17` | `96 B` (`0xc0604b02`) | Supported (`16 B`) | Supported | Extends `kfd_ioctl_create_queue_args` to `96 B` with `sdma_engine_id` + `KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID`. |
+| **`amdgpu-dkms` (ROCm 6.x / 7.x)** | Datacenter Instinct hosts (`5.15`–`6.8`) | `v1.17+` (or backported) | `96 B` (`88 B` fallback) | Supported (`16 B`) | Supported | Detected via `/sys/module/amdgpu/version`. Queue creation automatically probes the alternate `88 B <-> 96 B` struct size on `EINVAL` if backported struct size and minor version diverge. |
+
+Run `amda doctor` on any Linux host to inspect the running kernel release (`/proc/sys/kernel/osrelease`), `amdgpu` module source (`mainline in-tree` vs. `amdgpu-dkms <ver>`), and negotiated `KFD UAPI v<major>.<minor>` capabilities.
