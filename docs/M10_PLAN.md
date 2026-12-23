@@ -6,7 +6,7 @@ Install mode: Upstream CUDA Python wheels without recompilation (`amda python-se
 
 > **Current status (`1× MI300X` verified complete; `8×` pending hardware):**  
 > - **M10a & M10b (`1× MI300X` — PASS):** Unmodified upstream `torch-2.16.0.dev20261102+cu130`, `triton-3.9.0+gitb7ddcf86`, `torchvision-0.30.0.dev20261103+cu130`, and `vllm-0.35.0` V1 (`TRITON_ATTN`) ran end-to-end on `1× MI300X` over `/dev/kfd` with `BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`, `amda doctor` `HEALTHY`, `13.86 MiB` tarball / `7.21 MiB` `.deb`, and zero failed KFD workspace tests. See [`gfx942-20261217-m10-1x.md`](hardware_reports/gfx942-20261217-m10-1x.md).  
-> - **M10c & M10d (`8× MI300X` — code-complete, pending `8×` hardware):** Multi-process DMA-BUF `amda-nccl` (`crates/amda-nccl/src/mp.rs`) and `TP=8` `vLLM` verification harness are ready; live `8× MI300X` serving and multi-node ROCm 10.2 head-to-head runs are deferred pending `8× MI300X` cloud availability.
+> - **M10c & M10d (`8× MI300X` — code-complete, pending `8×` hardware):** Multi-process DMA-BUF `amda-nccl` (`crates/amda-nccl/src/mp.rs`) and `TP=8` `vLLM` verification harness are ready, and the `Qwen4-35B-A3B` (`Q8_0` and `UD-Q4_K_M`) `llama.cpp` speedup over Stock ROCm 10.2.0 (`8/8` wins) landed on `main` in [#138](https://github.com/cleett/amda/pull/138) (with SASS-only PyPI wheel op shims tracked in M11 Track 4, [#163](https://github.com/cleett/amda/issues/163)); live `8× MI300X` serving and multi-GPU ROCm 10.2 head-to-head runs are deferred pending `8× MI300X` cloud availability.
 
 ## 1. Scope and milestone split
 

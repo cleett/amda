@@ -33,9 +33,9 @@ Report filenames use `<gfx_target>-<YYYYMMDD>-<short_sha>.md`, for example:
 
 ## GPUs we need tested
 
-Right now live `/dev/kfd` coverage is heavily concentrated on `gfx942`. Reports from any of the targets below help close that gap:
-- RDNA3 and RDNA3.5: `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151` (RX 7000 cards, Radeon 780M/890M, 128 GB Strix Halo Radeon 8060S)
-- RDNA4: `gfx1200`, `gfx1201` (RX 9060 XT, RX 9070 XT)
-- CDNA1, CDNA2, and CDNA4: `gfx908`, `gfx90a`, `gfx950` (Instinct MI100, MI210/MI250X, MI350X)
+Live `/dev/kfd` reports in this directory and community issues already cover CDNA3 (`gfx942`), CDNA4 (`gfx950`), RDNA2 (`gfx1030`), RDNA3/3.5 (`gfx1100`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151`), and RDNA4 (`gfx1201`). Reports from the remaining untested targets—or fresh workloads on consumer RDNA/APU systems—help close the rest of the matrix:
+- CDNA1 and CDNA2: `gfx908`, `gfx90a` (Instinct MI100, MI210/MI250X)
+- RDNA3 and RDNA4: `gfx1101`, `gfx1200` (RX 7700/7800 XT, RX 9060 XT)
+- Additional CDNA4 / RDNA2 boards: `gfx950` (`MI350X`), `gfx1030` (`PRO V620`, [#44](https://github.com/cleett/amda/issues/44))
 
 See [HARDWARE_TESTING.md](../HARDWARE_TESTING.md) for local card notes and cloud options.

@@ -1,6 +1,6 @@
 # AMD GPU testing and local LLM hardware guide
 
-AMDA supports two AMD GPU families in [elf64.rs](../crates/amda-elf/src/elf64.rs): RDNA3/4 (Wave32 + WMMA) and CDNA (Wave64 + MFMA). Consumer Radeon cloud instances come and go, so our regular workflow keeps daily development on macOS or Linux using `MockBackend` and LLVM Stage 0 checks, and rents a single-GPU AMD Instinct MI300X (192 GB HBM3) or MI325X (256 GB HBM3E) VM (`gfx942`, roughly `$1.99–$3.80 / GPU-hr` on AMD Developer Cloud) for Stage 1+ `/dev/kfd` silicon verification.
+AMDA supports CDNA (`gfx908`, `gfx90a`, `gfx942`, `gfx950`: Wave64 + MFMA), RDNA3/3.5/4 (`gfx11xx`, `gfx120x`: Wave32 + WMMA), and RDNA2 (`gfx1030`: Wave32 SIMT) in [elf64.rs](../crates/amda-elf/src/elf64.rs). Consumer Radeon cloud instances come and go, so our regular workflow keeps daily development on macOS or Linux using `MockBackend` and LLVM Stage 0 checks, and rents a single-GPU AMD Instinct MI300X (192 GB HBM3) or MI325X (256 GB HBM3E) VM (`gfx942`, roughly `$1.99–$3.80 / GPU-hr` on AMD Developer Cloud) for Stage 1+ `/dev/kfd` silicon verification.
 
 macOS hosts don't have `/dev/kfd`, so local runs there exercise AMDA's in-process `MockBackend` alongside `llc`, `ld.lld`, and `llvm-objdump` HSACO verification. Real hardware queues require Linux with `/dev/kfd` and `/dev/dri/renderD*`.
 
@@ -47,7 +47,7 @@ Cross-process IPC needs a separate `ncclCommInitRank` test.
 
 For datacenter CDNA3 runs, spin up an MI300X (`gpu-mi300x1-192gb-devcloud` or `gpu-mi300x8-1536gb-devcloud`, `$1.99` / `$15.92/hr` on `api.devcloud.amd.com`) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs). That lets you test AMDA back-to-back against Stock ROCm 10.2 on the exact same machine.
 
-On live MI325X (`M8.7`) and DevCloud MI300X (`M8.8`, `5/5` stress runs, `0` `dmesg` faults) over direct `/dev/kfd` with no `/opt/rocm` libraries loaded, AMDA reaches `834.11 TFLOP/s` (`1.01×` ROCm) on MI325X `4096³` BF16, `747.49 TFLOP/s` (`0.98×`) on MI300X `4096³` FP16, `1,488.50` / `1,365.62 TFLOP/s` (`0.98–0.99×`) on FP8 `E4M3×E5M2`, and `248.18 TFLOP/s` (`1.02×`) on `1024³`. On `llama.cpp`, it beats Stock ROCm across `Qwen2.5-0.5B` (`1,007.30 tok/s` `tg128` `1.28×`, `20,214 tok/s` `pp128` `1.25×`) and `Qwen2.5-7B` (`14,970–17,594 tok/s` `pp512` `1.19–1.28×`, `337.33 tok/s` `tg64` `1.12×`); see [BENCHMARKS.md](BENCHMARKS.md), [gfx942-20261215-m88.md](hardware_reports/gfx942-20261215-m88.md), and [gfx942-20261215-m87.md](hardware_reports/gfx942-20261215-m87.md).
+On live MI325X (`M8.7`) and MI300X (`M8.8` / `v36`, `5/5` stress runs, `0` `dmesg` faults) over direct `/dev/kfd` with no `/opt/rocm` libraries loaded, AMDA reaches `834.11 TFLOP/s` (`1.01×` ROCm) on MI325X `4096³` BF16, `747.49 TFLOP/s` (`0.98×`) on MI300X `4096³` FP16, `1,488.50` / `1,365.62 TFLOP/s` (`0.98–0.99×`) on FP8 `E4M3×E5M2`, and `248.18 TFLOP/s` (`1.02×`) on `1024³`. On `llama.cpp`, it beats Stock ROCm 10.2.0 across `Qwen4-35B-A3B` (`7,641.4` / `138.7 tok/s` `Q8_0` and `7,539.0` / `133.8 tok/s` `UD-Q4_K_M` on `b13603`, `+9.2%–17.7%` `pp512` and `+1.0%–1.9%` `tg128`), `Qwen2.5-0.5B` (`1,007.30 tok/s` `tg128` `1.28×`), and `Qwen2.5-7B` (`14,970–17,594 tok/s` `pp512` `1.19–1.28×`, `337.33 tok/s` `tg64` `1.12×`); see [BENCHMARKS.md](BENCHMARKS.md), [gfx942-20261215-m88.md](hardware_reports/gfx942-20261215-m88.md), and [gfx942-20261215-m87.md](hardware_reports/gfx942-20261215-m87.md).
 
 Once you SSH into the VM:
 
@@ -70,9 +70,9 @@ Other providers with on-demand MI300X instances:
 | RunPod | ~$2.39 / GPU-hr | Self-serve on-demand instances (availability varies). |
 | Hot Aisle | ~$2.99 / GPU-hr | Minute-billed bare-metal and VM nodes (`8× MI300X OAM` tested in M9). |
 
-## 3. Hardware to skip for bringup
+## 3. Older or matrix-free hardware notes
 
-- Radeon RX 6000 (`gfx1030`, RDNA2) uses older GFX10 instruction encodings (`s_endpgm = 0xBF810000` vs. `0xBFB00000` on GFX11+) and has no WMMA, BF16, or FP8 hardware.
+- Radeon RX 6000 (`gfx1030`, RDNA2) uses GFX10 instruction encodings (`s_endpgm = 0xBF810000` vs. `0xBFB00000` on GFX11+) and has no WMMA, BF16, or FP8 matrix-core hardware: SIMT Tier 0/1 codegen and `llama.cpp test-backend-ops` (`23,306 / 23,306` passing in [#83](https://github.com/cleett/amda/issues/83) / [#150](https://github.com/cleett/amda/pull/150)) work on `/dev/kfd`, though pick an RDNA3/4 (`gfx11xx`/`gfx120x`) card if you specifically want to test WMMA/BF16/FP8 matrix paths.
 - Instinct MI50 and Radeon VII (`gfx906`) predate MFMA matrix instructions (introduced in `gfx908`) and were dropped from recent ROCm driver branches.
 - macOS and eGPU setups cannot open Linux `/dev/kfd` or map user-mode AQL rings.
 

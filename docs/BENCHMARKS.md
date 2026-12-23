@@ -26,7 +26,7 @@ RUSTFLAGS="-D warnings" cargo run --release -q -p amda-cli -- bench --iters 50 -
 
 ### Physical AMD GPU on Linux (`/dev/kfd`)
 
-On an `x86_64` Linux machine with `/dev/kfd` permissions, AMD LLVM tools (`llc` and `ld.lld` in `PATH`) for Tier 1 ELF builds, and a supported AMD GPU (`gfx908`, `gfx90a`, `gfx942`, `gfx11xx`, or `gfx12xx`), `KfdBackend` submits directly to hardware AQL rings with `AMDKFD_IOC_WAIT_EVENTS` completion and 100 MHz `HsaSignalStruct` timestamps (`signal_timestamps_ns`):
+On an `x86_64` Linux machine with `/dev/kfd` permissions, AMD LLVM tools (`llc` and `ld.lld` in `PATH`) for Tier 1 ELF builds, and a supported AMD GPU (`gfx908`, `gfx90a`, `gfx942`, `gfx950`, `gfx1030`, `gfx11xx`, or `gfx12xx`), `KfdBackend` submits directly to hardware AQL rings with `AMDKFD_IOC_WAIT_EVENTS` completion and 100 MHz `HsaSignalStruct` timestamps (`signal_timestamps_ns`):
 
 ```bash
 RUSTFLAGS="-D warnings" cargo run --release -p amda-cli -- info
