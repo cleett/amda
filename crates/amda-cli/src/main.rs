@@ -1,14 +1,16 @@
 //! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`, `amda tune`).
 
+mod wheel_shims;
+
 use amda_compiler::{
     aot_bundle_summary, build_cu_target, canonical_m_bucket, default_tuning_table_path,
     enumerate_candidate_tile_configs_with_stats, estimate_tile_config_latency_ns,
-    mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx, sha256, tile_bf16_supported,
-    tile_matrix_core_supported, tuning_table_filename, verify_hsaco_zero_spill,
+    mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx, scan_fatbin_stream, sha256,
+    tile_bf16_supported, tile_matrix_core_supported, tuning_table_filename, verify_hsaco_zero_spill,
     write_tuning_table_atomic, AotBundleBuilder, AotIndex, ArtifactCache, ClangBuildOptions,
-    ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain, TierPolicy,
-    TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey, TuningRecord, MMQ_AOT_TAG,
-    NCCL_XGMI_AOT_TAG,
+    ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, FatbinScanSummary, LlvmToolchain,
+    TierPolicy, TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey, TuningRecord,
+    MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -178,7 +180,7 @@ fn print_usage() {
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
     println!("  amda tune [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,1024x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]");
-    println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--dry-run]");
+    println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--no-op-shims] [--dry-run]");
 }
 
 fn cmd_info() -> Result<(), String> {
@@ -2622,84 +2624,10 @@ fn overlay_nvidia_wheels_in_dir(
     Ok((replaced, skipped))
 }
 
-fn inspect_torch_ptx_presence(site_packages_dir: &std::path::Path) -> Option<(usize, usize)> {
-    use std::io::Read;
+fn inspect_torch_ptx_presence(site_packages_dir: &std::path::Path) -> Option<FatbinScanSummary> {
     let libtorch_cuda = site_packages_dir.join("torch/lib/libtorch_cuda.so");
-    let mut file = fs::File::open(&libtorch_cuda).ok()?;
-    let magic = 0xBA55_ED50u32.to_le_bytes();
-    let mut fatbins = 0usize;
-    let mut ptx = 0usize;
-    let mut buf = Vec::with_capacity(4 * 1024 * 1024);
-    let mut chunk = vec![0u8; 2 * 1024 * 1024];
-    loop {
-        let n = file.read(&mut chunk).ok()?;
-        if n == 0 && buf.is_empty() {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        let mut pos = 0usize;
-        let mut need_more = false;
-        while let Some(rel) = buf[pos..].windows(4).position(|w| w == magic) {
-            let idx = pos + rel;
-            if idx + 16 > buf.len() {
-                if n > 0 {
-                    buf.drain(..idx);
-                    need_more = true;
-                }
-                break;
-            }
-            let ver = u16::from_le_bytes([buf[idx + 4], buf[idx + 5]]);
-            let hsz = u16::from_le_bytes([buf[idx + 6], buf[idx + 7]]) as usize;
-            let fsz = u32::from_le_bytes([buf[idx + 8], buf[idx + 9], buf[idx + 10], buf[idx + 11]])
-                as usize;
-            if ver != 1 || hsz != 16 || fsz == 0 || fsz > 256 * 1024 * 1024 {
-                pos = idx + 4;
-                continue;
-            }
-            if idx + 16 + fsz > buf.len() {
-                if n > 0 {
-                    buf.drain(..idx);
-                    need_more = true;
-                }
-                break;
-            }
-            fatbins += 1;
-            let mut ep = idx + 16;
-            let end = ep + fsz;
-            while ep + 48 <= end {
-                let kind = u16::from_le_bytes([buf[ep], buf[ep + 1]]);
-                let ehdr =
-                    u32::from_le_bytes([buf[ep + 4], buf[ep + 5], buf[ep + 6], buf[ep + 7]])
-                        as usize;
-                let padded = u64::from_le_bytes([
-                    buf[ep + 8],
-                    buf[ep + 9],
-                    buf[ep + 10],
-                    buf[ep + 11],
-                    buf[ep + 12],
-                    buf[ep + 13],
-                    buf[ep + 14],
-                    buf[ep + 15],
-                ]) as usize;
-                if ehdr < 48 || ep + ehdr + padded > end {
-                    break;
-                }
-                if kind == 1 {
-                    ptx += 1;
-                }
-                ep += ehdr + padded;
-            }
-            pos = end;
-        }
-        if !need_more {
-            if n == 0 {
-                break;
-            }
-            let keep = buf.len().saturating_sub(16);
-            buf.drain(..keep);
-        }
-    }
-    Some((fatbins, ptx))
+    let file = fs::File::open(&libtorch_cuda).ok()?;
+    scan_fatbin_stream(file).ok()
 }
 
 fn resolve_ptxas_target() -> Result<IsaTarget, String> {
@@ -2853,6 +2781,7 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     let mut venv: Option<std::path::PathBuf> = None;
     let mut lib_dir: Option<std::path::PathBuf> = None;
     let mut dry_run = false;
+    let mut no_op_shims = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2869,6 +2798,7 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
                 ));
             }
             "--dry-run" => dry_run = true,
+            "--no-op-shims" => no_op_shims = true,
             other => return Err(format!("unknown python-setup option '{other}'")),
         }
         i += 1;
@@ -2886,6 +2816,8 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     let mut total_replaced = 0usize;
     let mut total_ptxas = 0usize;
     let mut total_skipped = 0usize;
+    let mut total_op_shim_hooks = 0usize;
+    let mut total_stripped_wheels = 0usize;
     for sp in &site_dirs {
         let (rep, skip) = overlay_nvidia_wheels_in_dir(sp, &resolved_lib, dry_run)?;
         let ptxas_rep = if let Some(bin_path) = &resolved_bin {
@@ -2893,9 +2825,15 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
         } else {
             0
         };
+        let shim_summary =
+            wheel_shims::install_python_wheel_op_shims(sp, &resolved_lib, dry_run, no_op_shims)?;
         total_replaced += rep;
         total_ptxas += ptxas_rep;
         total_skipped += skip;
+        total_stripped_wheels += shim_summary.stripped_wheels;
+        if shim_summary.hook_installed {
+            total_op_shim_hooks += 1;
+        }
         println!(
             "AMDA python-setup{}: scanned {} -> overlaid {} NVIDIA/CUDA libs + {} Triton ptxas tool(s) ({} unrelated files kept)",
             if dry_run { " [dry-run]" } else { "" },
@@ -2904,25 +2842,64 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
             ptxas_rep,
             skip
         );
-        if let Some((fatbins, ptx)) = inspect_torch_ptx_presence(sp) {
-            if ptx == 0 && fatbins > 0 {
+        if let Some(torch_scan) = inspect_torch_ptx_presence(sp) {
+            if torch_scan.ptx_entries == 0 && torch_scan.fatbins > 0 {
+                let archs = torch_scan.format_cubin_archs();
                 eprintln!(
-                    "WARNING: {}/torch/lib/libtorch_cuda.so has 0 PTX entries across {} fatbins (SASS-only PyPI wheel). Install PyTorch nightly/cu130 (+PTX) or build with TORCH_CUDA_ARCH_LIST=\"8.9+PTX\".",
+                    "WARNING: {}/torch/lib/libtorch_cuda.so has 0 PTX entries across {} fatbins (SASS-only PyPI wheel{}). Install PyTorch nightly/cu130 (+PTX) or build with TORCH_CUDA_ARCH_LIST=\"8.9+PTX\".",
                     sp.display(),
-                    fatbins
+                    torch_scan.fatbins,
+                    if archs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": [{archs}]")
+                    }
                 );
             } else {
                 println!(
                     "  Verified torch/lib/libtorch_cuda.so: {} fatbins, {} PTX entries ready.",
-                    fatbins, ptx
+                    torch_scan.fatbins, torch_scan.ptx_entries
                 );
             }
         }
+        for ext in &shim_summary.detected {
+            if ext.has_stripped_ptx() {
+                let archs = ext.scan.format_cubin_archs();
+                println!(
+                    "  Detected stripped-PTX {} wheel ({}): {} fatbins, {} PTX, {} SASS cubins [{}] -> ops ({}) routed via {}",
+                    ext.family.label(),
+                    ext.path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("extension.so"),
+                    ext.scan.fatbins,
+                    ext.scan.ptx_entries,
+                    ext.scan.cubin_entries,
+                    if archs.is_empty() { "unknown" } else { &archs },
+                    ext.family.routed_ops_summary(),
+                    if shim_summary.disabled_by_flag_or_env {
+                        "disabled (AMDA_DISABLE_PYTHON_OP_SHIMS=1 / --no-op-shims)"
+                    } else {
+                        wheel_shims::WHEEL_SHIM_PTH_FILENAME
+                    }
+                );
+            }
+        }
+        if shim_summary.hook_installed {
+            println!(
+                "  {} clean-room wheel op-shim hook: {}/{} (opt-out: AMDA_DISABLE_PYTHON_OP_SHIMS=1)",
+                if dry_run { "Would install" } else { "Installed" },
+                sp.display(),
+                wheel_shims::WHEEL_SHIM_PTH_FILENAME
+            );
+        }
     }
     println!(
-        "Done (total overlaid={}, triton_ptxas={}, unrelated={}, amda_lib_dir={})",
+        "Done (total overlaid={}, triton_ptxas={}, op_shim_hooks={}, stripped_wheels={}, unrelated={}, amda_lib_dir={})",
         total_replaced,
         total_ptxas,
+        total_op_shim_hooks,
+        total_stripped_wheels,
         total_skipped,
         resolved_lib.display()
     );
@@ -4304,6 +4281,153 @@ mod tests {
         match prev_tune {
             Some(v) => env::set_var("AMDA_TUNE_DIR", v),
             None => env::remove_var("AMDA_TUNE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_synthetic_sass_only_so(archs: &[u32]) -> Vec<u8> {
+        let mut out = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        out.resize(64, 0);
+        let mut entries = Vec::new();
+        for &arch in archs {
+            let payload = [0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            entries.extend_from_slice(&2u16.to_le_bytes()); // FATBIN_KIND_ELF (SASS cubin)
+            entries.extend_from_slice(&0x0101u16.to_le_bytes());
+            entries.extend_from_slice(&64u32.to_le_bytes()); // entry header size
+            entries.extend_from_slice(&(payload.len() as u64).to_le_bytes()); // padded payload
+            entries.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // payload size
+            entries.extend_from_slice(&0u32.to_le_bytes());
+            entries.extend_from_slice(&0u32.to_le_bytes());
+            entries.extend_from_slice(&arch.to_le_bytes()); // sm_* arch
+            entries.extend_from_slice(&[0u8; 32]); // remainder of 64B header
+            entries.extend_from_slice(&payload);
+        }
+        out.extend_from_slice(&0xBA55_ED50u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&entries);
+        out
+    }
+
+    #[test]
+    fn cli_python_setup_detects_sass_only_wheels_respects_dry_run_and_executes_python_hook() {
+        let tmp = env::temp_dir().join(format!("amda_cli_wheel_shims_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        fs::create_dir_all(sp.join("vllm")).unwrap();
+        fs::create_dir_all(sp.join("bitsandbytes")).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+
+        fs::write(
+            sp.join("flash_attn_2_cuda.cpython-312-x86_64-linux-gnu.so"),
+            build_synthetic_sass_only_so(&[80, 90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("vllm/_C.abi3.so"),
+            build_synthetic_sass_only_so(&[80, 89, 90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("bitsandbytes/libbitsandbytes_cuda128.so"),
+            build_synthetic_sass_only_so(&[75, 80, 86, 89]),
+        )
+        .unwrap();
+
+        let detected = wheel_shims::detect_wheel_extensions(&sp).expect("detect wheel extensions");
+        assert_eq!(detected.len(), 3);
+        assert!(detected.iter().all(|d| d.has_stripped_ptx()));
+
+        let prev_disable = env::var_os("AMDA_DISABLE_PYTHON_OP_SHIMS");
+        env::remove_var("AMDA_DISABLE_PYTHON_OP_SHIMS");
+
+        // 1. `--dry-run` must not write `.py` or `.pth` files.
+        cmd_python_setup(&[
+            "--venv".to_owned(),
+            venv.to_string_lossy().into_owned(),
+            "--lib-dir".to_owned(),
+            amda_lib.to_string_lossy().into_owned(),
+            "--dry-run".to_owned(),
+        ])
+        .expect("python-setup --dry-run");
+        assert!(!sp.join(wheel_shims::WHEEL_SHIM_MODULE_FILENAME).exists());
+        assert!(!sp.join(wheel_shims::WHEEL_SHIM_PTH_FILENAME).exists());
+
+        // 2. Real `python-setup` writes `amda_wheel_shims.py` + `amda_wheel_shims.pth` idempotently.
+        for _ in 0..2 {
+            cmd_python_setup(&[
+                "--venv".to_owned(),
+                venv.to_string_lossy().into_owned(),
+                "--lib-dir".to_owned(),
+                amda_lib.to_string_lossy().into_owned(),
+            ])
+            .expect("python-setup install");
+        }
+        let py_path = sp.join(wheel_shims::WHEEL_SHIM_MODULE_FILENAME);
+        let pth_path = sp.join(wheel_shims::WHEEL_SHIM_PTH_FILENAME);
+        assert!(py_path.is_file());
+        assert!(pth_path.is_file());
+
+        // 3. If `python3` is installed on the host, exercise runtime opt-out and synthetic module hooks.
+        if process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let out_optout = process::Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env("AMDA_DISABLE_PYTHON_OP_SHIMS", "1")
+                .args([
+                    "-c",
+                    "import amda_wheel_shims as s; assert s.install() is False",
+                ])
+                .output()
+                .expect("spawn python3 opt-out check");
+            assert!(
+                out_optout.status.success(),
+                "python3 opt-out check failed: {}",
+                String::from_utf8_lossy(&out_optout.stderr)
+            );
+
+            let out_hook = process::Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .args([
+                    "-c",
+                    "import amda_wheel_shims as s; \
+                     assert s.install() is True; \
+                     assert s.install() is False; \
+                     import flash_attn_2_cuda as fa; \
+                     assert getattr(fa, '__amda_shimmed__', False) is True; \
+                     assert callable(fa.fwd) and callable(fa.varlen_fwd) and callable(fa.fwd_kvcache)",
+                ])
+                .output()
+                .expect("spawn python3 hook check");
+            assert!(
+                out_hook.status.success(),
+                "python3 hook check failed: {}",
+                String::from_utf8_lossy(&out_hook.stderr)
+            );
+        }
+
+        // 4. `--no-op-shims` cleans up installed `.py` / `.pth` files.
+        cmd_python_setup(&[
+            "--venv".to_owned(),
+            venv.to_string_lossy().into_owned(),
+            "--lib-dir".to_owned(),
+            amda_lib.to_string_lossy().into_owned(),
+            "--no-op-shims".to_owned(),
+        ])
+        .expect("python-setup --no-op-shims");
+        assert!(!py_path.exists());
+        assert!(!pth_path.exists());
+
+        match prev_disable {
+            Some(v) => env::set_var("AMDA_DISABLE_PYTHON_OP_SHIMS", v),
+            None => env::remove_var("AMDA_DISABLE_PYTHON_OP_SHIMS"),
         }
         let _ = fs::remove_dir_all(&tmp);
     }

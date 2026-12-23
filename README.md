@@ -146,9 +146,9 @@ cargo build --release --workspace
 The workspace is split across 11 `std`-only crates: [`amda-elf`](crates/amda-elf), [`amda-compiler`](crates/amda-compiler), [`amda-hal`](crates/amda-hal), [`amda-runtime`](crates/amda-runtime), [`amda-cuda`](crates/amda-cuda), [`amda-cublas`](crates/amda-cublas), [`amda-nccl`](crates/amda-nccl), [`amda-nvml`](crates/amda-nvml), [`amda-nvrtc`](crates/amda-nvrtc), [`amda-compat`](crates/amda-compat), and [`amda-cli`](crates/amda-cli).
 
 - [Architecture](docs/ARCHITECTURE.md): 5-layer stack, Tier 0/1 JIT, single-flight cache, IR-first fingerprinting, and KFD AQL rings
-- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9` and Post-M9, `M10` `1× MI300X` verification (`8×` pending), `M11` Tracks 1–3, and community `M9.5` bringup
+- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9`, Post-M9, `M11`, `M10` `1× MI300X` verification (`8×` pending), and community `M9.5` bringup
 - [M10 plan](docs/M10_PLAN.md): unmodified PyTorch, Triton, and vLLM serving (`1× MI300X` verified; `8×` pending hardware)
-- [M11 plan](docs/M11_PLAN.md): single-flight `flock` cache and workload AOT packs, per-SKU `amda tune` and IR-first fingerprinting, Linux `5.15`–`6.12` `/dev/kfd` UAPI matrix (`Tracks 1–3` live on `main`), and SASS-only PyPI wheel op shims ([#163](https://github.com/cleett/amda/issues/163))
+- [M11 plan](docs/M11_PLAN.md): single-flight `flock` cache and workload AOT packs, per-SKU `amda tune` and IR-first fingerprinting, Linux `5.15`–`6.12` `/dev/kfd` UAPI matrix, and clean-room PyPI wheel op shims (`flash-attn`, `vllm._C`, `bitsandbytes`)
 - [Benchmarks](docs/BENCHMARKS.md): reproducible Tier 0/1, AQL graph, `cublasLt`, `MMQ`, `llama.cpp`, and PyTorch/vLLM measurements
 - [M10 1× MI300X report](docs/hardware_reports/gfx942-20261217-m10-1x.md): unmodified PyTorch 2.16, Triton 3.9, and vLLM 0.35.0 V1 verification data
 - [M9 8× MI300X report](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md): bare-metal 8-GPU xGMI4 and LLM verification data

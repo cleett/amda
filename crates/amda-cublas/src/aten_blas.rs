@@ -2328,7 +2328,7 @@ fn validate_int8_gemm_dims(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_int8_dp4a_kernel(
+pub(crate) fn launch_int8_dp4a_kernel(
     stream: CudaStreamT,
     transa: CublasOperationT,
     transb: CublasOperationT,

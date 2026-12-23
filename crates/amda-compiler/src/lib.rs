@@ -97,7 +97,7 @@ pub use fatbin::{
     build_uncompressed_ptx_fatbin, build_zlib_ptx_fatbin, build_zstd_ptx_fatbin,
     extract_and_link_rdc_ptx_from_nv_fatbin_section, fatbin_has_ptx, inspect_module_bytes,
     inspect_module_bytes_for_target, link_ptx_modules, lz4_compress_block, lz4_decompress_block,
-    unpack_fatbin, ExtractedInput, FATBIN_KIND_AMDGPU_ELF,
+    scan_fatbin_stream, unpack_fatbin, ExtractedInput, FatbinScanSummary, FATBIN_KIND_AMDGPU_ELF,
 };
 pub use fusion::{
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,

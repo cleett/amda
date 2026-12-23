@@ -11,6 +11,7 @@ pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 pub const FATBIN_WRAPPER_MAGIC: u32 = 0x4662_43B1;
 
 const FATBIN_KIND_PTX: u16 = 1;
+const FATBIN_KIND_ELF: u16 = 2;
 /// AMDA extension entry kind (`"AM"` = `0x414D`) storing native `EM_AMDGPU` ELF64 HSACOs
 /// inside a `0xBA55ED50` fatbin without colliding with NVIDIA SASS cubin (`kind = 2`).
 pub const FATBIN_KIND_AMDGPU_ELF: u16 = 0x414D;
@@ -378,6 +379,7 @@ fn extract_module_from_fatbin<'a>(
     let mut matched_hsaco: Option<Vec<u8>> = None;
     let mut first_hsaco: Option<Vec<u8>> = None;
     let mut best_ptx: Option<((bool, u8), String)> = None;
+    let mut cubin_archs: Vec<u32> = Vec::new();
 
     let mut pos = header_size;
     while pos + 48 <= end {
@@ -449,6 +451,8 @@ fn extract_module_from_fatbin<'a>(
                 };
                 best_ptx = Some((rank, ptx));
             }
+        } else if kind == FATBIN_KIND_ELF {
+            cubin_archs.push(arch_code);
         }
 
         pos = payload_end;
@@ -471,12 +475,163 @@ fn extract_module_from_fatbin<'a>(
         return Ok(ExtractedInput::FatbinHsaco(h));
     }
 
-    Err(CompileError::InvalidFatbin(
-        "fatbin has no PTX or AMDGPU ELF entries (raw NVIDIA SASS cubin without embedded PTX is unsupported by design): \
+    cubin_archs.sort_unstable();
+    cubin_archs.dedup();
+    let arch_detail = if cubin_archs.is_empty() {
+        "fatbin has no PTX or AMDGPU ELF entries".to_owned()
+    } else {
+        let sm_list: Vec<String> = cubin_archs
+            .iter()
+            .map(|arch| format!("sm_{arch}"))
+            .collect();
+        format!(
+            "fatbin contains only NVIDIA SASS cubin entries ([{}]) and no PTX or AMDGPU ELF entries",
+            sm_list.join(", ")
+        )
+    };
+
+    Err(CompileError::InvalidFatbin(format!(
+        "{arch_detail} (raw NVIDIA SASS cubin without embedded PTX is unsupported by design): \
          for stripped-PTX Python wheels (flash-attn, vllm, bitsandbytes), run `amda python-setup`; \
-         for custom CUDA builds, compile with PTX enabled (`nvcc -gencode arch=compute_80,code=[sm_80,compute_80]` or `amda cc`)"
-            .to_owned(),
-    ))
+         for PyTorch C++ extensions, build with `TORCH_CUDA_ARCH_LIST=\"8.9+PTX\"`; \
+         for custom CUDA builds, compile with `CMAKE_CUDA_COMPILER=amda-nvcc` (`amda cc`) or `nvcc -gencode arch=compute_80,code=[sm_80,compute_80]`"
+    )))
+}
+
+/// Summary of `0xBA55ED50` fatbin containers discovered when stream-scanning an ELF shared library.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FatbinScanSummary {
+    /// Total valid `0xBA55ED50` fatbin containers visited.
+    pub fatbins: usize,
+    /// Number of `FATBIN_KIND_PTX` (`kind = 1`) entries across all fatbins.
+    pub ptx_entries: usize,
+    /// Number of `FATBIN_KIND_AMDGPU_ELF` (`0x414D`) entries across all fatbins.
+    pub amdgpu_elf_entries: usize,
+    /// Number of `FATBIN_KIND_ELF` (`kind = 2`, NVIDIA SASS `cubin`) entries across all fatbins.
+    pub cubin_entries: usize,
+    /// Sorted, deduplicated `sm_*` numeric architecture codes seen across `cubin` entries.
+    pub cubin_archs: Vec<u32>,
+}
+
+impl FatbinScanSummary {
+    /// Formats `cubin_archs` as `sm_80, sm_89, ...`.
+    pub fn format_cubin_archs(&self) -> String {
+        self.cubin_archs
+            .iter()
+            .map(|a| format!("sm_{a}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Stream-scans an arbitrary binary or `.so` reader for `0xBA55ED50` fatbin containers without
+/// buffering the entire file in memory or decompressing entry payloads.
+pub fn scan_fatbin_stream<R: std::io::Read>(mut reader: R) -> std::io::Result<FatbinScanSummary> {
+    let magic = FATBIN_MAGIC.to_le_bytes();
+    let mut summary = FatbinScanSummary::default();
+    let mut buf = Vec::with_capacity(4 * 1024 * 1024);
+    let mut chunk = vec![0u8; 2 * 1024 * 1024];
+
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 && buf.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let mut pos = 0usize;
+        let mut need_more = false;
+
+        while let Some(rel) = buf[pos..].windows(4).position(|w| w == magic) {
+            let idx = pos + rel;
+            if idx + 16 > buf.len() {
+                if n > 0 {
+                    buf.drain(..idx);
+                    need_more = true;
+                }
+                break;
+            }
+            let ver = u16::from_le_bytes([buf[idx + 4], buf[idx + 5]]);
+            let hsz = usize::from(u16::from_le_bytes([buf[idx + 6], buf[idx + 7]]));
+            let fsz_u64 = u64::from_le_bytes([
+                buf[idx + 8],
+                buf[idx + 9],
+                buf[idx + 10],
+                buf[idx + 11],
+                buf[idx + 12],
+                buf[idx + 13],
+                buf[idx + 14],
+                buf[idx + 15],
+            ]);
+            if ver != 1 || hsz < 16 || fsz_u64 == 0 || fsz_u64 > 256 * 1024 * 1024 {
+                pos = idx + 4;
+                continue;
+            }
+            let fsz = fsz_u64 as usize;
+            if idx + hsz + fsz > buf.len() {
+                if n > 0 {
+                    buf.drain(..idx);
+                    need_more = true;
+                }
+                break;
+            }
+
+            let mut valid_entries = 0usize;
+            let mut ep = idx + hsz;
+            let end = ep + fsz;
+            while ep + 48 <= end {
+                let kind = u16::from_le_bytes([buf[ep], buf[ep + 1]]);
+                let ehdr =
+                    u32::from_le_bytes([buf[ep + 4], buf[ep + 5], buf[ep + 6], buf[ep + 7]])
+                        as usize;
+                let padded = u64::from_le_bytes([
+                    buf[ep + 8],
+                    buf[ep + 9],
+                    buf[ep + 10],
+                    buf[ep + 11],
+                    buf[ep + 12],
+                    buf[ep + 13],
+                    buf[ep + 14],
+                    buf[ep + 15],
+                ]) as usize;
+                let arch_code =
+                    u32::from_le_bytes([buf[ep + 28], buf[ep + 29], buf[ep + 30], buf[ep + 31]]);
+                if ehdr < 48 || ep.saturating_add(ehdr).saturating_add(padded) > end {
+                    break;
+                }
+                valid_entries += 1;
+                match kind {
+                    FATBIN_KIND_PTX => summary.ptx_entries += 1,
+                    FATBIN_KIND_AMDGPU_ELF => summary.amdgpu_elf_entries += 1,
+                    FATBIN_KIND_ELF => {
+                        summary.cubin_entries += 1;
+                        if arch_code > 0 {
+                            summary.cubin_archs.push(arch_code);
+                        }
+                    }
+                    _ => {}
+                }
+                ep += ehdr + padded;
+            }
+            if valid_entries > 0 {
+                summary.fatbins += 1;
+                pos = end;
+            } else {
+                pos = idx + 4;
+            }
+        }
+
+        if !need_more {
+            if n == 0 {
+                break;
+            }
+            let keep = buf.len().saturating_sub(16);
+            buf.drain(..keep);
+        }
+    }
+
+    summary.cubin_archs.sort_unstable();
+    summary.cubin_archs.dedup();
+    Ok(summary)
 }
 
 /// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
@@ -1274,20 +1429,29 @@ mod tests {
     #[test]
     fn sass_only_cubin_fatbin_returns_actionable_diagnostic() {
         let mut entries = Vec::new();
-        append_fatbin_entry(
-            &mut entries,
-            2, // SASS cubin (kind = 2)
-            80,
-            &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0],
-            0,
-            8,
-        );
+        for arch in [90u32, 80, 89, 80] {
+            append_fatbin_entry(
+                &mut entries,
+                2, // SASS cubin (kind = 2)
+                arch,
+                &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0],
+                0,
+                8,
+            );
+        }
         let mut sass_fb = Vec::with_capacity(16 + entries.len());
         sass_fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
         sass_fb.extend_from_slice(&1u16.to_le_bytes());
         sass_fb.extend_from_slice(&16u16.to_le_bytes());
         sass_fb.extend_from_slice(&(entries.len() as u64).to_le_bytes());
         sass_fb.extend_from_slice(&entries);
+
+        let scan = scan_fatbin_stream(std::io::Cursor::new(&sass_fb)).expect("scan fatbin stream");
+        assert_eq!(scan.fatbins, 1);
+        assert_eq!(scan.ptx_entries, 0);
+        assert_eq!(scan.cubin_entries, 4);
+        assert_eq!(scan.cubin_archs, vec![80, 89, 90]);
+        assert_eq!(scan.format_cubin_archs(), "sm_80, sm_89, sm_90");
 
         for res in [
             inspect_module_bytes(&sass_fb).map(|_| ()),
@@ -1298,10 +1462,19 @@ mod tests {
                 panic!("expected CompileError::InvalidFatbin, got {err:?}");
             };
             assert!(msg.contains("no PTX"), "missing 'no PTX' in: {msg}");
+            assert!(
+                msg.contains("[sm_80, sm_89, sm_90]"),
+                "missing detected sm_* list in: {msg}"
+            );
             assert!(msg.contains("SASS") && msg.contains("cubin"), "missing SASS/cubin explanation in: {msg}");
             assert!(msg.contains("amda python-setup"), "missing wheel guidance in: {msg}");
             assert!(
-                msg.contains("nvcc -gencode arch=compute_80,code=[sm_80,compute_80]")
+                msg.contains("TORCH_CUDA_ARCH_LIST=\"8.9+PTX\""),
+                "missing TORCH_CUDA_ARCH_LIST guidance in: {msg}"
+            );
+            assert!(
+                msg.contains("CMAKE_CUDA_COMPILER=amda-nvcc")
+                    && msg.contains("nvcc -gencode arch=compute_80,code=[sm_80,compute_80]")
                     && msg.contains("amda cc"),
                 "missing custom build guidance in: {msg}"
             );
