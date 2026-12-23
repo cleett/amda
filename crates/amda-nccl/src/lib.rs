@@ -13,6 +13,13 @@
 
 pub mod kernels;
 mod mp;
+pub mod net;
+
+pub use net::{
+    register_nccl_external_transport, register_nccl_net_plugin_v1, AmdaDmabufSlice,
+    AmdaNcclNetPluginV1, NcclExternalComm, NcclExternalTransport, NetCommHandle, NetMrHandle,
+    NetPoll, NetRequest, AMDA_NCCL_NET_ABI_V1,
+};
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::cell::{Cell, RefCell};
@@ -203,6 +210,8 @@ pub struct NcclCudaDispatchTable {
     pub cu_ipc_get_mem_handle: Option<extern "C" fn(*mut NcclIpcMemHandle, u64) -> c_int>,
     pub cu_ipc_open_mem_handle: Option<extern "C" fn(*mut u64, NcclIpcMemHandle, c_uint) -> c_int>,
     pub cu_ipc_close_mem_handle: Option<extern "C" fn(u64) -> c_int>,
+    pub amda_export_dmabuf:
+        Option<extern "C" fn(*const c_void, usize, *mut c_int, *mut usize, *mut usize) -> c_int>,
 }
 
 static NCCL_CUDA_DISPATCH: OnceLock<NcclCudaDispatchTable> = OnceLock::new();
@@ -422,6 +431,9 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
                 cu_ipc_close_mem_handle: resolve_dyn_symbol::<extern "C" fn(u64) -> c_int>(
                     c"cuIpcCloseMemHandle",
                 ),
+                amda_export_dmabuf: resolve_dyn_symbol::<
+                    extern "C" fn(*const c_void, usize, *mut c_int, *mut usize, *mut usize) -> c_int,
+                >(c"amda_export_dmabuf"),
             });
             return NCCL_CUDA_DISPATCH
                 .get()
@@ -561,6 +573,15 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
         extern "C" fn w_ipc_close(ptr: u64) -> c_int {
             amda_cuda::cuIpcCloseMemHandle(ptr) as c_int
         }
+        extern "C" fn w_export_dmabuf(
+            ptr: *const c_void,
+            len: usize,
+            out_fd: *mut c_int,
+            out_offset: *mut usize,
+            out_bo_size: *mut usize,
+        ) -> c_int {
+            amda_cuda::amda_export_dmabuf(ptr, len, out_fd, out_offset, out_bo_size)
+        }
         let _ = NCCL_CUDA_DISPATCH.set(NcclCudaDispatchTable {
             cuda_get_device_count: w_cnt,
             cuda_get_device: w_gdev,
@@ -585,6 +606,7 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
             cu_ipc_get_mem_handle: Some(w_ipc_get),
             cu_ipc_open_mem_handle: Some(w_ipc_open),
             cu_ipc_close_mem_handle: Some(w_ipc_close),
+            amda_export_dmabuf: Some(w_export_dmabuf),
         });
         NCCL_CUDA_DISPATCH
             .get()
@@ -809,6 +831,7 @@ struct CommEntry {
     clique_key: [u8; 32],
     clique: Arc<Clique>,
     mp: Option<Arc<mp::MpCommState>>,
+    net: Option<Arc<net::NetCommHandle>>,
     rank: usize,
     nranks: usize,
     cuda_dev: c_int,
@@ -2225,6 +2248,7 @@ fn register_rank_in_clique_or_mp(
                         clique_key: key,
                         clique: dummy_clique,
                         mp: Some(mp_arc),
+                        net: None,
                         rank,
                         nranks,
                         cuda_dev,
@@ -2284,6 +2308,7 @@ fn register_rank_in_clique(
                 clique_key: key,
                 clique: Arc::clone(&clique),
                 mp: None,
+                net: None,
                 rank,
                 nranks,
                 cuda_dev,
@@ -2591,6 +2616,10 @@ pub extern "C" fn ncclCommInitRank(
             return Err(NcclResultT::ncclUnhandledCudaError);
         }
         let key = unique_id_key(&commId);
+        let mut uid_bytes = [0u8; NCCL_UNIQUE_ID_BYTES];
+        for (dst, &src) in uid_bytes.iter_mut().zip(commId.internal.iter()) {
+            *dst = src as u8;
+        }
         if GROUP_DEPTH.with(Cell::get) > 0 {
             GROUP_QUEUE.with(|q| {
                 q.borrow_mut().push(GroupedOp::InitRank {
@@ -2602,6 +2631,40 @@ pub extern "C" fn ncclCommInitRank(
                 });
             });
             return Ok(());
+        }
+        if let Some(plugin) = net::resolve_nccl_net_plugin()? {
+            if (plugin.claims_comm)(uid_bytes.as_ptr(), rank as usize, nranks as usize) == 1 {
+                let net_handle = Arc::new(net::NetCommHandle::init(
+                    plugin,
+                    &uid_bytes,
+                    rank as usize,
+                    nranks as usize,
+                    cur_dev,
+                )?);
+                let dummy_clique = Clique::new(key, nranks as usize);
+                let comm_handle = {
+                    let mut st = nccl_state().lock().expect("nccl state lock");
+                    let h = st.alloc_handle();
+                    st.comms.insert(
+                        h,
+                        CommEntry {
+                            clique_key: key,
+                            clique: dummy_clique,
+                            mp: None,
+                            net: Some(net_handle),
+                            rank: rank as usize,
+                            nranks: nranks as usize,
+                            cuda_dev: cur_dev,
+                            async_err: NcclResultT::ncclSuccess,
+                        },
+                    );
+                    h
+                };
+                unsafe {
+                    *comm = comm_handle as NcclCommT;
+                }
+                return Ok(());
+            }
         }
         register_rank_in_clique_or_mp(
             api,
@@ -2766,8 +2829,17 @@ pub extern "C" fn ncclGetErrorString(result: NcclResultT) -> *const c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ncclGetLastError(_comm: NcclCommT) -> *const c_char {
-    c"".as_ptr()
+pub extern "C" fn ncclGetLastError(comm: NcclCommT) -> *const c_char {
+    if !comm.is_null() {
+        let maybe_net = {
+            let st = nccl_state().lock().expect("nccl state lock");
+            st.comms.get(&(comm as usize)).and_then(|e| e.net.clone())
+        };
+        if let Some(net_handle) = maybe_net {
+            return net_handle.last_error_ptr();
+        }
+    }
+    net::get_last_net_error_ptr()
 }
 
 #[no_mangle]
