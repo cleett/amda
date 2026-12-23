@@ -1040,6 +1040,8 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             91
         } else if amda_compiler::tile_pingpong_supported(target) {
             67
+        } else if target == IsaTarget::Gfx1201 {
+            20
         } else {
             18
         };
@@ -1508,6 +1510,50 @@ fn m7_ptx_mma_sync_lowers_to_hardware_mfma_and_wmma() {
                     "expected v_wmma_i32_16x16x16_iu8 on {target}:\n{dis}"
                 );
             }
+        }
+    }
+
+    // Keep the packed case in a separate module so the F32-output test above
+    // cannot satisfy its instruction check. C and D share both registers.
+    let packed = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry mma_packed(.param .u64 ptr) {
+    .reg .u64 %rd;
+    .reg .b32 %r<8>;
+    ld.param.u64 %rd, [ptr];
+    ld.global.b32 %r0, [%rd];
+    ld.global.b32 %r1, [%rd+4];
+    ld.global.b32 %r2, [%rd+8];
+    ld.global.b32 %r3, [%rd+12];
+    ld.global.b32 %r4, [%rd+16];
+    ld.global.b32 %r5, [%rd+20];
+    ld.global.b32 %r6, [%rd+24];
+    ld.global.b32 %r7, [%rd+28];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r6,%r7}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%r6,%r7};
+    st.global.b32 [%rd], %r6;
+    st.global.b32 [%rd+4], %r7;
+    ret;
+}
+"#;
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200, IsaTarget::Gfx1201] {
+        let art = compiler
+            .compile_ptx_with_policy(packed, target, amda_compiler::TierPolicy::Auto)
+            .unwrap_or_else(|e| panic!("compile packed MMA failed for {target}: {e}"));
+        assert_eq!(art.tier, amda_compiler::CompileTier::Tier1Optimizing);
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse packed MMA HSACO");
+        assert!(parsed.kernels.iter().any(|k| k.name == "mma_packed"));
+        for k in &parsed.kernels {
+            assert_eq!(k.private_segment_fixed_size, 0, "packed MMA spilled on {target}");
+        }
+        if let Some(dis) = disassemble_hsaco_with_objdump(&art.hsaco, target).expect("objdump") {
+            let found = if target == IsaTarget::Gfx942 {
+                dis.contains("v_mfma_f32_16x16x16_f16") || dis.contains("v_mfma_f32_16x16x16f16")
+            } else {
+                dis.contains("v_wmma_f32_16x16x16_f16")
+            };
+            assert!(found, "packed MMA did not use matrix instructions on {target}:\n{dis}");
         }
     }
 
