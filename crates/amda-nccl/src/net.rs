@@ -210,6 +210,7 @@ static DL_PLUGIN: OnceLock<Result<Option<&'static AmdaNcclNetPluginV1>, NcclResu
 
 thread_local! {
     static LAST_NET_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static RUST_ADAPTER_LAST_ERR: RefCell<CString> = RefCell::new(CString::default());
 }
 
 pub(crate) fn set_last_net_error(msg: &str) {
@@ -455,12 +456,19 @@ extern "C" fn rust_adapter_last_error(comm: *mut c_void) -> *const c_char {
     }
     let c = unsafe { &*(comm as *const RustCommBox) };
     c.capture_err();
-    let g = c.last_err.lock().expect("rust comm last_err lock");
-    if g.is_empty() {
-        core::ptr::null()
-    } else {
-        g.as_ptr()
-    }
+    let snapshot = {
+        let g = c.last_err.lock().expect("rust comm last_err lock");
+        if g.is_empty() {
+            return core::ptr::null();
+        }
+        g.clone()
+    };
+    // Store in thread-local storage before returning so concurrent `capture_err`
+    // updates on other threads cannot free the buffer backing the returned pointer.
+    RUST_ADAPTER_LAST_ERR.with(|slot| {
+        *slot.borrow_mut() = snapshot;
+        slot.borrow().as_ptr()
+    })
 }
 
 /// Registers a safe Rust transport adapter for static binaries and tests.
@@ -499,10 +507,14 @@ fn load_plugin_from_cstr(
     lib_name: &CStr,
     strict: bool,
 ) -> Result<Option<&'static AmdaNcclNetPluginV1>, NcclResultT> {
-    const RTLD_LAZY_OR_NOW: c_int = 2; // RTLD_NOW on Linux/macOS
-    const RTLD_LOCAL: c_int = 0; // RTLD_LOCAL on Linux
+    const RTLD_NOW: c_int = 0x2;
+    #[cfg(target_os = "macos")]
+    const RTLD_LOCAL: c_int = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_LOCAL: c_int = 0;
     unsafe {
-        let handle = crate::dlopen(lib_name.as_ptr(), RTLD_LAZY_OR_NOW | RTLD_LOCAL);
+        // Intentionally kept open for process lifetime to back `&'static AmdaNcclNetPluginV1`.
+        let handle = crate::dlopen(lib_name.as_ptr(), RTLD_NOW | RTLD_LOCAL);
         if handle.is_null() {
             return if strict {
                 set_last_net_error(&format!(
@@ -742,11 +754,13 @@ impl NetCommHandle {
 
     pub fn last_error_ptr(&self) -> *const c_char {
         let ptr = (self.plugin.last_error)(self.raw);
-        if ptr.is_null() {
-            c"".as_ptr()
-        } else {
-            ptr
+        if !ptr.is_null() {
+            let msg = unsafe { CStr::from_ptr(ptr) };
+            if !msg.is_empty() {
+                set_last_net_error(&msg.to_string_lossy());
+            }
         }
+        get_last_net_error_ptr()
     }
 
     fn capture_last_error(&self) {
@@ -941,6 +955,21 @@ mod tests {
                 .to_string_lossy()
                 .into_owned();
             assert_eq!(msg, "mock transport error");
+
+            // Concurrent `last_error_ptr` / `rust_adapter_last_error` calls across threads
+            // must return thread-local snapshots without racing on `RustCommBox::last_err`.
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let comm_ref = &comm;
+                    s.spawn(move || {
+                        for _ in 0..32 {
+                            let p = comm_ref.last_error_ptr();
+                            let got = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
+                            assert_eq!(got, "mock transport error");
+                        }
+                    });
+                }
+            });
             assert!(comm.dereg_mr(NetMrHandle(42)).is_ok());
             assert_eq!(
                 comm.dereg_mr(NetMrHandle(1)),
@@ -1081,5 +1110,72 @@ mod tests {
             }
         }
         assert!(TEST_CLOSED.load(Ordering::SeqCst));
+
+        // Grouped `ncclGroupStart`..`ncclCommInitRank`..`ncclGroupEnd` must consult
+        // the external transport plugin, and unrouted collectives/P2P/split on a
+        // plugin-claimed communicator must fail fast instead of deadlocking.
+        let _guard = crate::tests::NCCL_TEST_LOCK.lock().expect("nccl test lock");
+        let backend = std::sync::Arc::new(amda_hal::MockBackend::with_device_count(
+            2,
+            amda_elf::IsaTarget::Gfx942,
+        ));
+        let rt = std::sync::Arc::new(amda_runtime::Runtime::with_backend(backend));
+        amda_cuda::install_cuda_runtime_override(Some(rt));
+        assert_eq!(amda_cuda::cudaSetDevice(0), amda_cuda::CudaErrorT::CudaSuccess);
+
+        let mut fleet_uid = crate::NcclUniqueId::default();
+        for (dst, &b) in fleet_uid.internal.iter_mut().zip(b"AMDAFLT1".iter()) {
+            *dst = b as c_char;
+        }
+        let mut gcomm: crate::NcclCommT = core::ptr::null_mut();
+        assert_eq!(crate::ncclGroupStart(), NcclResultT::ncclSuccess);
+        assert_eq!(
+            crate::ncclCommInitRank(&mut gcomm, 2, fleet_uid, 0),
+            NcclResultT::ncclSuccess
+        );
+        assert_eq!(crate::ncclGroupEnd(), NcclResultT::ncclSuccess);
+        assert!(!gcomm.is_null());
+
+        let dummy_buf = 0x1000usize as *mut c_void;
+        assert_eq!(
+            crate::ncclAllReduce(
+                dummy_buf,
+                dummy_buf,
+                4,
+                crate::NcclDataTypeT::ncclFloat32 as c_int,
+                crate::NcclRedOpT::ncclSum as c_int,
+                gcomm,
+                core::ptr::null_mut(),
+            ),
+            NcclResultT::ncclInvalidUsage
+        );
+        assert_eq!(
+            crate::ncclSend(
+                dummy_buf,
+                4,
+                crate::NcclDataTypeT::ncclFloat32 as c_int,
+                1,
+                gcomm,
+                core::ptr::null_mut(),
+            ),
+            NcclResultT::ncclInvalidUsage
+        );
+        assert_eq!(
+            crate::ncclRecv(
+                dummy_buf,
+                4,
+                crate::NcclDataTypeT::ncclFloat32 as c_int,
+                1,
+                gcomm,
+                core::ptr::null_mut(),
+            ),
+            NcclResultT::ncclInvalidUsage
+        );
+        let mut sub_comm: crate::NcclCommT = core::ptr::null_mut();
+        assert_eq!(
+            crate::ncclCommSplit(gcomm, 0, 0, &mut sub_comm, core::ptr::null()),
+            NcclResultT::ncclInvalidUsage
+        );
+        assert_eq!(crate::ncclCommDestroy(gcomm), NcclResultT::ncclSuccess);
     }
 }

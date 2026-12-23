@@ -634,9 +634,10 @@ pub extern "C" fn amda_alloc_coherent_peer_vram(
 
 /// Exports a mainline KFD DMA-BUF descriptor + slice metadata for `[ptr, ptr + len)`.
 ///
-/// Marks `ptr` as IPC-exported so the VRAM slab allocator will not split or recycle
-/// the backing buffer prematurely. Callers (such as `amda-nccl` external net plugins)
-/// own closing `*out_fd` promptly after memory registration.
+/// On `gfx1201`, marks `ptr` as IPC-exported so internal DtoD copies publish writes
+/// for peer/NIC DMA-BUF readers. Callers (such as `amda-nccl` external net plugins)
+/// must deregister memory regions before `cudaFree(ptr)` and close `*out_fd` promptly
+/// after memory registration.
 #[no_mangle]
 pub extern "C" fn amda_export_dmabuf(
     ptr: *const c_void,
@@ -653,7 +654,11 @@ pub extern "C" fn amda_export_dmabuf(
             .backend()
             .export_dmabuf(ctx.device_index(), ptr as u64)
             .map_err(|e| map_runtime_err(amda_runtime::RuntimeError::Hal(e)))?;
-        if exported.offset.saturating_add(len) > exported.bo_size {
+        if exported
+            .offset
+            .checked_add(len)
+            .is_none_or(|end| end > exported.bo_size)
+        {
             #[cfg(unix)]
             unsafe {
                 extern "C" {

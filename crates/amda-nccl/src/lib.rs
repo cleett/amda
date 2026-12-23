@@ -878,6 +878,7 @@ enum GroupedOp {
     InitRank {
         out_comm: usize,
         nranks: usize,
+        uid_bytes: [u8; NCCL_UNIQUE_ID_BYTES],
         key: [u8; 32],
         rank: usize,
         cuda_dev: c_int,
@@ -2132,7 +2133,7 @@ fn submit_collective_op(
         return Err(NcclResultT::ncclInvalidArgument);
     }
     let comm_handle = comm as usize;
-    let (clique, mp, rank, nranks) = {
+    let (clique, mp, has_net, rank, nranks) = {
         let st = nccl_state().lock().expect("nccl state lock");
         let entry = st
             .comms
@@ -2141,10 +2142,17 @@ fn submit_collective_op(
         (
             Arc::clone(&entry.clique),
             entry.mp.clone(),
+            entry.net.is_some(),
             entry.rank,
             entry.nranks,
         )
     };
+    if has_net {
+        net::set_last_net_error(
+            "collectives on external net plugin communicators are not yet wired",
+        );
+        return Err(NcclResultT::ncclInvalidUsage);
+    }
 
     let sub = RankSubmission {
         rank,
@@ -2335,6 +2343,48 @@ fn register_rank_in_clique(
     Ok(())
 }
 
+fn try_init_net_plugin_comm(
+    uid_bytes: &[u8; NCCL_UNIQUE_ID_BYTES],
+    key: [u8; 32],
+    rank: usize,
+    nranks: usize,
+    cuda_dev: c_int,
+    out_comm: *mut NcclCommT,
+) -> Result<bool, NcclResultT> {
+    let Some(plugin) = net::resolve_nccl_net_plugin()? else {
+        return Ok(false);
+    };
+    if (plugin.claims_comm)(uid_bytes.as_ptr(), rank, nranks) != 1 {
+        return Ok(false);
+    }
+    let net_handle = Arc::new(net::NetCommHandle::init(
+        plugin, uid_bytes, rank, nranks, cuda_dev,
+    )?);
+    let dummy_clique = Clique::new(key, nranks);
+    let comm_handle = {
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        let h = st.alloc_handle();
+        st.comms.insert(
+            h,
+            CommEntry {
+                clique_key: key,
+                clique: dummy_clique,
+                mp: None,
+                net: Some(net_handle),
+                rank,
+                nranks,
+                cuda_dev,
+                async_err: NcclResultT::ncclSuccess,
+            },
+        );
+        h
+    };
+    unsafe {
+        *out_comm = comm_handle as NcclCommT;
+    }
+    Ok(true)
+}
+
 fn flush_grouped_ops() -> Result<(), NcclResultT> {
     let ops = GROUP_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if ops.is_empty() {
@@ -2361,10 +2411,21 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
             GroupedOp::InitRank {
                 out_comm,
                 nranks,
+                uid_bytes,
                 key,
                 rank,
                 cuda_dev,
             } => {
+                if try_init_net_plugin_comm(
+                    &uid_bytes,
+                    key,
+                    rank,
+                    nranks,
+                    cuda_dev,
+                    out_comm as *mut NcclCommT,
+                )? {
+                    continue;
+                }
                 let all_local = init_counts.get(&key).copied().unwrap_or(0) == nranks
                     && std::env::var("AMDA_NCCL_FORCE_MP").as_deref() != Ok("1");
                 if all_local {
@@ -2625,6 +2686,7 @@ pub extern "C" fn ncclCommInitRank(
                 q.borrow_mut().push(GroupedOp::InitRank {
                     out_comm: comm as usize,
                     nranks: nranks as usize,
+                    uid_bytes,
                     key,
                     rank: rank as usize,
                     cuda_dev: cur_dev,
@@ -2632,39 +2694,15 @@ pub extern "C" fn ncclCommInitRank(
             });
             return Ok(());
         }
-        if let Some(plugin) = net::resolve_nccl_net_plugin()? {
-            if (plugin.claims_comm)(uid_bytes.as_ptr(), rank as usize, nranks as usize) == 1 {
-                let net_handle = Arc::new(net::NetCommHandle::init(
-                    plugin,
-                    &uid_bytes,
-                    rank as usize,
-                    nranks as usize,
-                    cur_dev,
-                )?);
-                let dummy_clique = Clique::new(key, nranks as usize);
-                let comm_handle = {
-                    let mut st = nccl_state().lock().expect("nccl state lock");
-                    let h = st.alloc_handle();
-                    st.comms.insert(
-                        h,
-                        CommEntry {
-                            clique_key: key,
-                            clique: dummy_clique,
-                            mp: None,
-                            net: Some(net_handle),
-                            rank: rank as usize,
-                            nranks: nranks as usize,
-                            cuda_dev: cur_dev,
-                            async_err: NcclResultT::ncclSuccess,
-                        },
-                    );
-                    h
-                };
-                unsafe {
-                    *comm = comm_handle as NcclCommT;
-                }
-                return Ok(());
-            }
+        if try_init_net_plugin_comm(
+            &uid_bytes,
+            key,
+            rank as usize,
+            nranks as usize,
+            cur_dev,
+            comm,
+        )? {
+            return Ok(());
         }
         register_rank_in_clique_or_mp(
             api,
@@ -3118,16 +3156,22 @@ pub extern "C" fn ncclSend(
         if bytes > 0 && sendbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let (nranks, mp_opt) = {
+        let (nranks, mp_opt, has_net) = {
             let st = nccl_state().lock().expect("nccl state lock");
             let e = st
                 .comms
                 .get(&(comm as usize))
                 .ok_or(NcclResultT::ncclInvalidArgument)?;
-            (e.nranks, e.mp.clone())
+            (e.nranks, e.mp.clone(), e.net.is_some())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
+        }
+        if has_net {
+            net::set_last_net_error(
+                "ncclSend on external net plugin communicators is not yet wired",
+            );
+            return Err(NcclResultT::ncclInvalidUsage);
         }
         if GROUP_DEPTH.with(Cell::get) == 0 {
             if let Some(mp_st) = mp_opt {
@@ -3178,16 +3222,22 @@ pub extern "C" fn ncclRecv(
         if bytes > 0 && recvbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let (nranks, mp_opt) = {
+        let (nranks, mp_opt, has_net) = {
             let st = nccl_state().lock().expect("nccl state lock");
             let e = st
                 .comms
                 .get(&(comm as usize))
                 .ok_or(NcclResultT::ncclInvalidArgument)?;
-            (e.nranks, e.mp.clone())
+            (e.nranks, e.mp.clone(), e.net.is_some())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
+        }
+        if has_net {
+            net::set_last_net_error(
+                "ncclRecv on external net plugin communicators is not yet wired",
+            );
+            return Err(NcclResultT::ncclInvalidUsage);
         }
         if GROUP_DEPTH.with(Cell::get) == 0 {
             if let Some(mp_st) = mp_opt {
@@ -3289,7 +3339,7 @@ pub extern "C" fn ncclCommSplit(
     unsafe {
         *newcomm = core::ptr::null_mut();
     }
-    let (clique, mp_opt, rank, nranks) = {
+    let (clique, mp_opt, has_net, rank, nranks) = {
         let st = nccl_state().lock().expect("nccl state lock");
         let Some(e) = st.comms.get(&(comm as usize)) else {
             return NcclResultT::ncclInvalidArgument;
@@ -3297,10 +3347,17 @@ pub extern "C" fn ncclCommSplit(
         (
             Arc::clone(&e.clique),
             e.mp.clone(),
+            e.net.is_some(),
             e.rank,
             e.nranks,
         )
     };
+    if has_net {
+        net::set_last_net_error(
+            "ncclCommSplit on external net plugin communicators is not yet wired",
+        );
+        return NcclResultT::ncclInvalidUsage;
+    }
 
     let split_target = if let Some(mp_st) = mp_opt {
         match mp_st.exchange_split(color, key) {
@@ -3770,7 +3827,7 @@ pub extern "C" fn ncclWaitSignal() -> NcclResultT {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use amda_cuda::{
         cudaDeviceCanAccessPeer, cudaFree, cudaGetDeviceCount, cudaMalloc, cudaMemcpy,
@@ -3780,7 +3837,7 @@ mod tests {
     use amda_hal::{DeviceBackend, MockBackend};
     use amda_runtime::Runtime;
 
-    static NCCL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static NCCL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn eight_gpu_mi300x_1536gb_cluster_nccl_collectives_and_p2p() {
