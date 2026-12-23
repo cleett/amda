@@ -4907,6 +4907,9 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         for qtype in GgmlMmQuantType::ALL {
             let attr_idx = match width {
                 MmvqWaveWidth::W64 => 4,
+                // Under `opt -O3 -mcpu=gfx942`, `Q5_K` needs slightly >128 VGPRs; avoid forcing
+                // `waves-per-eu="4,4"` (`#8`) which causes a 20 B scratch spill on CDNA.
+                MmvqWaveWidth::W256 if qtype == GgmlMmQuantType::Q5K && target.is_cdna() => 5,
                 MmvqWaveWidth::W256 if qtype.qk() == 256 => 8,
                 MmvqWaveWidth::W256 => 5,
             };
@@ -4914,11 +4917,12 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         }
     }
     for width in MmvqWaveWidth::ALL {
-        let attr_idx = match width {
-            MmvqWaveWidth::W64 => 4,
-            MmvqWaveWidth::W256 => 9,
-        };
         for qtype in GgmlMmQuantType::ALL {
+            let attr_idx = match width {
+                MmvqWaveWidth::W64 => 4,
+                MmvqWaveWidth::W256 if qtype == GgmlMmQuantType::Q5K && target.is_cdna() => 5,
+                MmvqWaveWidth::W256 => 9,
+            };
             emit_mmvq_qkv3_kernel(&mut out, target, width, qtype, attr_idx);
         }
     }
@@ -6371,7 +6375,12 @@ mod tests {
                         "missing {s_name} in {target} IR"
                     );
                     if width == MmvqWaveWidth::W256 {
-                        let expected_attr = if qtype.qk() == 256 { ") #8 {" } else { ") #5 {" };
+                        let expected_attr =
+                            if qtype.qk() == 256 && !(target.is_cdna() && qtype == GgmlMmQuantType::Q5K) {
+                                ") #8 {"
+                            } else {
+                                ") #5 {"
+                            };
                         let def_start = ir.find(&format!("define amdgpu_kernel void @{s_name}(")).unwrap();
                         let def_line_end = ir[def_start..].find('\n').unwrap() + def_start;
                         assert!(
