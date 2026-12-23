@@ -1,6 +1,6 @@
 # M11 plan: single-flight cache, per-SKU tile autotuning, and Linux LTS KFD ABI matrix
 
-Scope: Multi-process cold-start scaling (`8×` `torchrun` / `vLLM TP=8`), cross-SKU matrix-core autotuning (`gfx942`, `gfx950`, `gfx1201`, `gfx11xx`, `gfx1030`) with IR-first kernel fingerprinting, and multi-LTS Linux `/dev/kfd` UAPI verification (`5.15` through `6.12`)  
+Scope: Multi-process cold-start scaling (`8×` `torchrun` / `vLLM TP=8`), cross-SKU matrix-core autotuning (`gfx942`, `gfx950`, `gfx1201`, `gfx11xx`, `gfx1030`) with IR-first kernel fingerprinting, multi-LTS Linux `/dev/kfd` UAPI verification (`5.15` through `6.12`), and clean-room Python/C-ABI op shims for SASS-only PyPI wheels ([#163](https://github.com/cleett/amda/issues/163))
 Invariants preserved: `std`-only Rust (Edition 2021, zero external crates), zero `/opt/rocm` userspace dependencies, zero background daemon processes, `< 20 MiB` standalone core runtime tarball (`core_builtin.amda-aot` `< 10 MiB`), and linear `main` history
 
 ## 1. Problem statement and explicit non-goals
@@ -17,13 +17,14 @@ Running unmodified `llama.cpp`, `PyTorch 2.16`, `Triton 3.9`, and `vLLM 0.35` ac
 3. **Direct `/dev/kfd` ioctl ABI coupling across Linux kernel versions**:
    - Talking straight to `/dev/kfd` in [`crates/amda-hal/src/kfd.rs`](../crates/amda-hal/src/kfd.rs) eliminates `libhsakmt` and `ROCr`, but binds AMDA directly to `include/uapi/linux/kfd_ioctl.h`.
    - `KfdBackend::open_system` already calls `AMDKFD_IOC_GET_VERSION`, yet currently discards `(major_version, minor_version)` without recording the kernel's minor ABI level.
-   - Struct-size drift across kernel versions changes the `_IOWR('K', nr, T)` command word itself: before `sdma_engine_id` and `metadata_ring_size` (`pad`) extended `struct kfd_ioctl_create_queue_args` from `88` bytes to `96` bytes (`KFD_IOCTL_MINOR_VERSION` 11), `kfd_ioctl` in `kfd_chardev.c` rejected larger `usize > asize` commands with `-EINVAL`, whereas sending an `88`-byte struct to a `96`-byte kernel left trailing fields uncopied (documented on `KfdIoctlCreateQueueArgs::metadata_ring_size` in [`kfd.rs`](../crates/amda-hal/src/kfd.rs)).
+   - Struct-size drift across kernel versions changes the `_IOWR('K', nr, T)` command word itself: before `sdma_engine_id` and `metadata_ring_size` extended `struct kfd_ioctl_create_queue_args` from `88` bytes to `96` bytes in mainline Linux 6.12 (`KFD_IOCTL_MINOR_VERSION = 17`, with out-of-tree `amdgpu-dkms` sometimes diverging in either direction), `kfd_ioctl` in `kfd_chardev.c` rejected larger `usize > asize` commands with `-EINVAL`, whereas sending an `88`-byte struct to a `96`-byte kernel left trailing fields uncopied (documented on `KfdIoctlCreateQueueArgs::metadata_ring_size` in [`kfd.rs`](../crates/amda-hal/src/kfd.rs)).
 
 ### What M11 explicitly skips
 
 - **No background compilation daemon**: Resident compile servers add Unix/TCP socket lifecycle bugs, stale PID cleanup, rootless container / Slurm UID mismatches, and crash-recovery races. Per-key advisory `flock(2)` locks plus atomic `rename(2)` achieve single-flight cross-process deduplication and automatic kernel lock release on `SIGKILL` with zero daemon processes.
 - **No MLIR, Polygeist, or external Rust/C++ crate dependencies**: Pulling MLIR or external crates breaks AMDA's zero-dependency `std`-only build and `< 20 MiB` package footprint. Parameterizing AMDA's existing Rust `.s` (`SIA3` / `CDNA4`) and LLVM-IR (`tile.rs`, `attention.rs`) generators and searching valid configurations with 100 MHz AQL hardware timestamps keeps autotuning self-contained.
-- **No out-of-tree `amdgpu-dkms`-only ioctls on default paths**: Default `/dev/kfd` execution targets mainline Linux UAPI (`5.15` through `6.12+`), gating newer ioctl capabilities on `(major_version, minor_version)`.
+- **No out-of-tree `amdgpu-dkms`-only ioctls on default paths**: Default `/dev/kfd` execution targets mainline Linux UAPI (`5.15` through `6.12+`), gating newer ioctl capabilities on `(major_version, minor_version)` with runtime `88 B <-> 96 B` fallback for `amdgpu-dkms`.
+- **No raw NVIDIA SASS (`cubin`) disassembly or binary translation**: AMDA never disassembles, lifts, or binary-translates proprietary NVIDIA SASS (`cubin`) machine code—preserving clean-room Apache-2.0 compliance and avoiding brittle, undocumented per-SM SASS encoding churn. Arbitrary closed-source `cubin`-only binaries without embedded PTX remain an explicit non-goal and surface an actionable `CompileError::MissingPtxInFatbin` diagnostic in [`crates/amda-compiler/src/fatbin.rs`](../crates/amda-compiler/src/fatbin.rs); the 3 specific PyPI wheels that strip `+PTX` purely for PyPI's 100 MB file-size cap are handled cleanly at the Python / C-ABI operator boundary in Track 4 (§5, [#163](https://github.com/cleett/amda/issues/163)).
 
 ---
 
@@ -166,15 +167,15 @@ Target files:
 To catch struct padding, field offset, and `_IOC_SIZE` mismatches on every pull request without needing dedicated GPU runners:
 
 1. **Vendored mainline UAPI snapshots (`crates/amda-hal/tests/uapi/`)**:
-   - Check in minimal, SPDX-marked (`GPL-2.0 WITH Linux-syscall-note`) upstream `include/uapi/linux/kfd_ioctl.h` headers from five Linux LTS / enterprise kernel baselines:
-     - **Linux 5.15 LTS** (`KFD_IOCTL_MAJOR_VERSION = 1, MINOR = 7`; Ubuntu 22.04 GA / RHEL 9 baseline; 88-byte `kfd_ioctl_create_queue_args`)
-     - **Linux 6.1 LTS** (`MINOR = 11`; Debian 12 Bookworm; 96-byte `kfd_ioctl_create_queue_args` adding `sdma_engine_id` + `pad`)
-     - **Linux 6.6 LTS** (`MINOR = 14`; enterprise LTS baseline; `AMDKFD_IOC_EXPORT_DMABUF` / `IMPORT_DMABUF` mainline)
-     - **Linux 6.8** (`MINOR = 14+`; Ubuntu 22.04 HWE / Ubuntu 24.04 GA; `pad` renamed to `metadata_ring_size`)
-     - **Linux 6.12 LTS** (`MINOR = 17+`; Debian 13 / current mainline LTS)
+   - Check in minimal, SPDX-marked (`GPL-2.0 WITH Linux-syscall-note`) upstream `include/uapi/linux/kfd_ioctl.h` headers from five Linux LTS / enterprise kernel baselines (verified in [#160](https://github.com/cleett/amda/issues/160) / [#161](https://github.com/cleett/amda/pull/161)):
+     - **Linux 5.15 LTS** (`KFD_IOCTL_MAJOR_VERSION = 1, MINOR = 6`; Ubuntu 22.04 GA / RHEL 9 baseline; `88`-byte `kfd_ioctl_create_queue_args`)
+     - **Linux 6.1 LTS** (`v1.11`; Debian 12 Bookworm; `88`-byte `kfd_ioctl_create_queue_args`, unified CWSR)
+     - **Linux 6.6 LTS** (`v1.14`; enterprise LTS baseline; `88`-byte `kfd_ioctl_create_queue_args` + mainline `AMDKFD_IOC_EXPORT_DMABUF` / `IMPORT_DMABUF`)
+     - **Linux 6.8** (`v1.14`; Ubuntu 22.04 HWE / Ubuntu 24.04 GA; `88`-byte `kfd_ioctl_create_queue_args` + `KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT`)
+     - **Linux 6.12 LTS** (`v1.17`; Debian 13 / current mainline LTS; `96`-byte `kfd_ioctl_create_queue_args` adding `sdma_engine_id` + `metadata_ring_size`, plus `KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS`)
 2. **C-compiler vs. Rust `#[repr(C)]` cross-check (`kfd_uapi_abi.rs`)**:
    - During `cargo test -p amda-hal` on Linux CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)), invoke host `cc` against each of the 5 vendored `kfd_ioctl.h` snapshots to emit `sizeof`, every field's `offsetof`, and the evaluated `AMDKFD_IOC_*` numeric constants.
-   - Assert exact byte-for-byte equality against Rust's `size_of`, `offset_of!`, and `AMDKFD_IOC_*` constants (including explicit assertions for both the legacy `88`-byte `< 1.11` and modern `96`-byte `>= 1.11` `CREATE_QUEUE` encodings).
+   - Assert exact byte-for-byte equality against Rust's `size_of`, `offset_of!`, and `AMDKFD_IOC_*` constants (including explicit assertions for both the legacy `88`-byte `< 1.17` and extended `96`-byte `>= 1.17` `CREATE_QUEUE` encodings).
 
 ### 4.2 Tier 2: Runtime `AMDKFD_IOC_GET_VERSION` negotiation in `amda-hal`
 
@@ -182,9 +183,9 @@ To catch struct padding, field offset, and `_IOC_SIZE` mismatches on every pull 
    - Persist `KfdAbiVersion { major: ver.major_version, minor: ver.minor_version }` on `KfdBackend` during `open_system()` ([`kfd.rs`](../crates/amda-hal/src/kfd.rs)).
    - Reject incompatible future major breaks (`major != 1`) up front with a clear `HalError::KfdError` diagnostic rather than issuing raw ioctls against an unknown major ABI.
 2. **Minor-version capability gating**:
-   - `minor < 11` (e.g., unpatched Linux 5.15 LTS): dispatch `AMDKFD_IOC_CREATE_QUEUE` using the 88-byte legacy `KfdIoctlCreateQueueArgsV1` command word so `kfd_chardev.c` (`if (usize > asize) return -EINVAL`) does not reject queue creation, and disable SDMA engine pinning (`sdma_engine_id`).
-   - `minor >= 11` (Linux 6.1+): dispatch the full 96-byte `KfdIoctlCreateQueueArgs` (`sdma_engine_id` + `metadata_ring_size`).
-   - Gate `AMDKFD_IOC_EXPORT_DMABUF` (`0x24`) / `AMDKFD_IOC_IMPORT_DMABUF` (`0x1D`) cross-process IPC and multi-XCC queue sizing fallbacks cleanly on the negotiated minor version + `ENOTTY`/`EINVAL` probe, surfacing actionable status lines in `amda doctor` (`Kernel: 6.8.0-..., KFD UAPI: v1.14, DMA-BUF IPC: supported, SDMA engine select: supported`).
+   - `minor < 17` (mainline Linux `5.15` `v1.6`, `6.1` `v1.11`, `6.6`/`6.8` `v1.14`): dispatch `AMDKFD_IOC_CREATE_QUEUE` using the `88`-byte legacy `KfdIoctlCreateQueueArgsLegacy` command word first so `kfd_chardev.c` (`if (usize > asize) return -EINVAL`) does not reject queue creation, and disable `SDMA_BY_ENG_ID` pinning (`sdma_engine_id`).
+   - `minor >= 17` (Linux `6.12` `v1.17+`): dispatch the `96`-byte extended `KfdIoctlCreateQueueArgs` (`sdma_engine_id` + `metadata_ring_size`), retaining bidirectional `88 B <-> 96 B` `-EINVAL` retry fallback for out-of-tree `amdgpu-dkms` modules whose backported struct size differs from their reported mainline minor number.
+   - Gate `AMDKFD_IOC_EXPORT_DMABUF` (`0x24`, `>= v1.12` / Linux `6.6` `v1.14` LTS) / `AMDKFD_IOC_IMPORT_DMABUF` (`0x1D`) cross-process IPC and multi-XCC queue sizing fallbacks cleanly on the negotiated minor version + `ENOTTY`/`EINVAL` probe, surfacing actionable status lines in `amda doctor` (`Kernel: 6.8.0-..., KFD UAPI: v1.14 (CREATE_QUEUE: 88B legacy, SDMA engine select=n/a; DMA-BUF IPC: supported)`).
 
 ### 4.3 Tier 3: Pre-release live `/dev/kfd` kernel smoke matrix
 
@@ -193,10 +194,42 @@ To catch struct padding, field offset, and `_IOC_SIZE` mismatches on every pull 
 
 ---
 
-## 5. Rollout order
+## 5. Track 4: Clean-room Python/C-ABI op shims for SASS-only PyPI wheels
+
+Reference: [#163](https://github.com/cleett/amda/issues/163)
+
+Target files:
+- [`crates/amda-cli/src/main.rs`](../crates/amda-cli/src/main.rs) (`amda python-setup` wheel detection and clean-room shim installation)
+- [`crates/amda-cublas/src/lib.rs`](../crates/amda-cublas/src/lib.rs) & [`crates/amda-cublas/src/aten_blas.rs`](../crates/amda-cublas/src/aten_blas.rs) (C-ABI entry points backed by native MFMA/WMMA FlashAttention-2, paged KV attention, and INT8/quantized GEMM)
+
+### 5.1 Why 3 specific PyPI wheels ship SASS-only fatbins
+
+While PyTorch `cu130` (`libtorch_cuda.so`, `477` PTX entries) and Triton (`ptxas` / `ptxas-blackwell` overlaid onto `amda`) retain PTX or emit PTX at runtime, three popular Python ML extension wheels strip `+PTX` from their prebuilt binaries solely to stay under PyPI's `100 MB` per-wheel upload cap after embedding multi-SM SASS (`sm_80`, `sm_86`, `sm_89`, `sm_90`):
+
+| PyPI wheel | Stripped native artifact | Public ops invoked by inference workloads (~10 ops total) | Native AMDA kernel target |
+| :--- | :--- | :--- | :--- |
+| **`flash-attn`** | `flash_attn_2_cuda*.so` | `fwd`, `varlen_fwd`, `fwd_kvcache` | `amda-cublas` MFMA/WMMA FlashAttention-2, varlen ragged prefill, and paged/split-KV decode (`attention.rs`) |
+| **`vllm._C`** | `vllm/_C.abi3.so` | `rms_norm`, `fused_add_rms_norm`, `rotary_embedding`, `silu_and_mul`, `reshape_and_cache_flash` | Native Wave64/Wave32 RMSNorm, RoPE, SwiGLU (`hybrid_ops.rs` / `q4_gemv.rs`), and paged KV cache scatter |
+| **`bitsandbytes`** | `libbitsandbytes_cuda*.so` | `igemmlt`, `dequantize_blockwise` | `amda-cublas` INT8 / quantized matrix-core GEMM and vectorized blockwise NF4/FP4/INT8 dequantization |
+
+### 5.2 `amda python-setup` clean-room op-shim routing
+
+Instead of disassembling or translating closed NVIDIA SASS `cubin`s (an explicit non-goal in §1), `amda python-setup` intercepts those ~10 public operator boundaries cleanly in userspace:
+
+1. **Zero-SASS operator-level interception**:
+   - Inspect installed `site-packages` during `amda python-setup` for `flash_attn`, `vllm`, and `bitsandbytes` wheels whose `.nv_fatbin` sections carry `0` PTX entries.
+   - Install lightweight, Apache-2.0 clean-room Python/`ctypes` (`torch.library` / module-attribute) and C-ABI (`libbitsandbytes_cuda*.so` symlink/shim) adapters that unpack raw `torch.Tensor` device pointers, strides, and stream handles (`torch.cuda.current_stream().cuda_stream`) and call straight into `libamda_cublas.so` C-ABI entry points.
+2. **Footprint & compatibility invariants**:
+   - Adds `< 100 KiB` to `amda-core` (reusing the native MFMA/WMMA FlashAttention-2, RMSNorm, RoPE, SwiGLU, and quantized GEMM kernels already embedded in `core_builtin.amda-aot`).
+   - Preserves `CUDAGraph` capture/replay compatibility because all shim dispatches enqueue onto the caller's active `CUstream`.
+
+---
+
+## 6. Rollout order
 
 | Order | Track | Why this sequence |
 | :---: | :--- | :--- |
-| 1 | **Track 1** (Single-flight cache & AOT packs) | Smallest blast radius (`cache.rs`, `amda-nvrtc`), immediately eliminates `8×` multi-process race conditions, and provides the atomic disk-persistence helper reused by Track 2's tuning tables. |
-| 2 | **Track 3** (Multi-LTS `/dev/kfd` UAPI CI & version gating) | Zero-GPU CI guardrails land in `.github/workflows/ci.yml` and `kfd.rs` right away, protecting both datacenter and community RDNA/APU testers across distros. |
-| 3 | **Track 2** (IR-first fingerprinting & per-SKU tile autotuner) | Builds on Track 1's atomic cache and unblocks `gfx950` ([#25](https://github.com/cleett/amda/issues/25)), `gfx1201`, and `gfx1030` ([#44](https://github.com/cleett/amda/issues/44)) performance tuning while insulating `ExecutionGraph` from upstream framework symbol churn ([#47](https://github.com/cleett/amda/issues/47), [#143](https://github.com/cleett/amda/issues/143)). |
+| 1 | **Track 1** (Single-flight cache & AOT packs, [#158](https://github.com/cleett/amda/issues/158)) | Smallest blast radius (`cache.rs`, `amda-nvrtc`), immediately eliminates `8×` multi-process race conditions, and provides the atomic disk-persistence helper reused by Track 2's tuning tables. |
+| 2 | **Track 3** (Multi-LTS `/dev/kfd` UAPI CI & version gating, [#160](https://github.com/cleett/amda/issues/160)) | Zero-GPU CI guardrails land in `.github/workflows/ci.yml` and `kfd.rs` right away (`5.15`=`v1.6` 88B through `6.12`=`v1.17` 96B + `amdgpu-dkms` `88B <-> 96B` fallback), protecting both datacenter and community RDNA/APU testers across distros. |
+| 3 | **Track 2** (IR-first fingerprinting & per-SKU tile autotuner, [#159](https://github.com/cleett/amda/issues/159)) | Builds on Track 1's atomic cache and unblocks `gfx950` ([#25](https://github.com/cleett/amda/issues/25)), `gfx1201`, and `gfx1030` ([#44](https://github.com/cleett/amda/issues/44)) performance tuning (`amda tune`) while insulating `ExecutionGraph` from upstream framework symbol churn ([#47](https://github.com/cleett/amda/issues/47), [#143](https://github.com/cleett/amda/issues/143)). |
+| 4 | **Track 4** (Clean-room op shims for SASS-only PyPI wheels, [#163](https://github.com/cleett/amda/issues/163)) | Routes the ~10 public ops across `flash-attn`, `vllm._C`, and `bitsandbytes` through `amda python-setup` straight to Track 2's tuned native MFMA/WMMA kernels without ever touching raw NVIDIA SASS. |

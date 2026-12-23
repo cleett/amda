@@ -5,6 +5,7 @@
 pub mod aten_blas;
 pub mod fast_kernels;
 pub mod kernels;
+mod tune_table;
 
 pub use aten_blas::*;
 
@@ -680,6 +681,7 @@ struct CachedKernels {
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
     cu_count: u32,
+    isa_tag: &'static str,
     r9700: bool,
     /// `true` on CDNA3 (`gfx942`, FNUZ FP8 requiring `alpha * 4.0`); `false` on CDNA4 (`gfx950`, OCP FP8).
     is_fnuz_fp8: bool,
@@ -770,31 +772,40 @@ const STREAMK_MAX_WGS: u32 = 608;
 const Q4_SK_WS_PARTIAL_BYTES: usize = 48 * 1024 * 1024;
 const TILE_GEMV_ROWS: u32 = 4;
 
-// Test the device once when the handle's kernel cache is populated. CU count
-// alone would also match unrelated hardware. Keep the default on lookup errors.
-fn is_r9700(ext: &ExtendedCudaApi, cu_count: u32) -> bool {
-    if cu_count != 64 {
-        return false;
-    }
+// Detect the active device's canonical AMDGPU ISA tag once when the handle's
+// kernel cache is populated. Keep safe CDNA defaults on lookup errors so
+// SKU-specific paths (`r9700`) never trigger on unrelated hardware.
+fn detect_device_isa_tag(ext: &ExtendedCudaApi, is_fnuz_fp8: bool) -> (&'static str, bool) {
     type GetName = extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
-    let Some(get_name) = (unsafe { resolve_dyn_symbol::<GetName>(c"cuDeviceGetName") }) else {
-        return false;
+    #[allow(unused_mut)]
+    let mut get_name = unsafe { resolve_dyn_symbol::<GetName>(c"cuDeviceGetName") };
+    #[cfg(test)]
+    if get_name.is_none() {
+        extern "C" fn wrap_get_name(buf: *mut c_char, len: c_int, dev: c_int) -> c_int {
+            amda_cuda::cuDeviceGetName(buf, len, dev) as c_int
+        }
+        get_name = Some(wrap_get_name);
+    }
+    let Some(get_name) = get_name else {
+        return (if is_fnuz_fp8 { "gfx942" } else { "gfx950" }, false);
     };
     let Some(get_device) = ext.cu_ctx_get_device else {
-        return false;
+        return (if is_fnuz_fp8 { "gfx942" } else { "gfx950" }, false);
     };
     let mut device = 0;
     let mut name = [0u8; 256];
     if get_device(&mut device) != CUDA_SUCCESS
         || get_name(name.as_mut_ptr().cast(), name.len() as c_int, device) != CUDA_SUCCESS
     {
-        return false;
+        return (if is_fnuz_fp8 { "gfx942" } else { "gfx950" }, false);
     }
     let Ok(name) = core::ffi::CStr::from_bytes_until_nul(&name) else {
-        return false;
+        return (if is_fnuz_fp8 { "gfx942" } else { "gfx950" }, false);
     };
     let name = name.to_string_lossy();
-    name.contains("gfx1201") || name.contains("R9700")
+    let isa_tag = tune_table::parse_isa_tag_from_device_name(&name, is_fnuz_fp8);
+    let named_r9700 = name.contains("gfx1201") || name.contains("R9700");
+    (isa_tag, named_r9700)
 }
 
 fn use_tile128(m: u32, n: u32, k: u32, batch: u32, r9700_tn: bool, mode: Option<&str>) -> bool {
@@ -1560,18 +1571,57 @@ fn compute_streamk_split_k(m: u32, n: u32, k: u32, bk: u32, max_wgs: u32) -> (u3
     (n_tiles, sk)
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct AutotuneKey {
-    prec_tag: u8,
-    m: u32,
-    n: u32,
-    k: u32,
-    ta: u32,
-    tb: u32,
-    batch: u32,
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AutotuneKey {
+    pub isa_tag: &'static str,
+    pub cu_count: u32,
+    pub prec_tag: u8,
+    pub ta: u32,
+    pub tb: u32,
+    pub m_bucket: u32,
+    pub n: u32,
+    pub k: u32,
 }
 
 static AUTOTUNE_CACHE: OnceLock<Mutex<HashMap<AutotuneKey, GemmStrategy>>> = OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+fn select_tuned_gemm_strategy(
+    key: AutotuneKey,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+    caps: GemmKernelCaps,
+    include_tile64: bool,
+) -> GemmStrategy {
+    if tune_table::has_explicit_strategy_env_override() {
+        return select_gemm_strategy(m, n, k, batch, key.cu_count, caps);
+    }
+    if batch.max(1) == 1 {
+        if let Some(hit) = AUTOTUNE_CACHE
+            .get()
+            .and_then(|m_lock| m_lock.lock().ok())
+            .and_then(|g| g.get(&key).copied())
+        {
+            if tune_table::strategy_supported_for_call(hit, m, n, batch, caps, include_tile64) {
+                return hit;
+            }
+        }
+        if let Some(persisted) = tune_table::lookup_persisted_strategy(key) {
+            if tune_table::strategy_supported_for_call(persisted, m, n, batch, caps, include_tile64)
+            {
+                return persisted;
+            }
+        }
+    }
+    if let Some(curated) =
+        tune_table::lookup_curated_sku_strategy(key, m, n, k, batch, caps, include_tile64)
+    {
+        return curated;
+    }
+    select_gemm_strategy(m, n, k, batch, key.cu_count, caps)
+}
 
 #[derive(Clone, Copy, Default)]
 struct LoadedTileKernels {
@@ -2757,16 +2807,29 @@ where
     F: FnMut(GemmStrategy) -> Result<(), CublasStatusT>,
 {
     if !allow_autotune
-        || std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() != Ok("1")
+        || !tune_table::is_online_autotune_enabled()
         || candidates.len() <= 1
         || is_stream_capturing(ext, stream)
     {
         return default_strat;
     }
     let cache = AUTOTUNE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&hit) = cache.lock().expect("autotune lock").get(&key) {
+    if let Some(&hit) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
         if candidates.contains(&hit) {
             return hit;
+        }
+    }
+    if let Some(persisted) = tune_table::lookup_persisted_strategy(key) {
+        if candidates.contains(&persisted) {
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, persisted);
+            return persisted;
         }
     }
     let (Some(ev_cr), Some(ev_dt), Some(ev_rec), Some(ev_sync), Some(ev_ms)) = (
@@ -2786,30 +2849,58 @@ where
         }
         return default_strat;
     }
+    const AUTOTUNE_WARMUP: usize = 3;
+    const AUTOTUNE_ITERS: usize = 9;
     let mut best = default_strat;
-    let mut best_ms = f32::INFINITY;
+    let mut best_median_ns = u64::MAX;
+    let mut samples_ns = [0u64; AUTOTUNE_ITERS];
     for &cand in candidates {
-        if launch_fn(cand).is_err() {
+        let mut warmup_ok = true;
+        for _ in 0..AUTOTUNE_WARMUP {
+            if launch_fn(cand).is_err() {
+                warmup_ok = false;
+                break;
+            }
+        }
+        if !warmup_ok {
             continue;
         }
-        if ev_rec(ev0, stream) != CUDA_SUCCESS {
+        let mut timed_ok = true;
+        for slot in &mut samples_ns {
+            if ev_rec(ev0, stream) != CUDA_SUCCESS
+                || launch_fn(cand).is_err()
+                || ev_rec(ev1, stream) != CUDA_SUCCESS
+                || ev_sync(ev1) != CUDA_SUCCESS
+            {
+                timed_ok = false;
+                break;
+            }
+            let mut ms = 0.0f32;
+            if ev_ms(&mut ms, ev0, ev1) != CUDA_SUCCESS || !ms.is_finite() || ms < 0.0 {
+                timed_ok = false;
+                break;
+            }
+            *slot = (f64::from(ms) * 1_000_000.0).round() as u64;
+        }
+        if !timed_ok {
             continue;
         }
-        if launch_fn(cand).is_err() {
-            continue;
-        }
-        if ev_rec(ev1, stream) != CUDA_SUCCESS || ev_sync(ev1) != CUDA_SUCCESS {
-            continue;
-        }
-        let mut ms = 0.0f32;
-        if ev_ms(&mut ms, ev0, ev1) == CUDA_SUCCESS && ms.is_finite() && ms >= 0.0 && ms < best_ms {
-            best_ms = ms;
+        samples_ns.sort_unstable();
+        let median_ns = samples_ns[AUTOTUNE_ITERS / 2];
+        if median_ns < best_median_ns {
+            best_median_ns = median_ns;
             best = cand;
         }
     }
     let _ = ev_dt(ev0);
     let _ = ev_dt(ev1);
-    cache.lock().expect("autotune lock").insert(key, best);
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, best);
+    if best_median_ns < u64::MAX {
+        tune_table::record_and_persist_strategy(key, best, best_median_ns);
+    }
     best
 }
 
@@ -2862,6 +2953,7 @@ fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
     let ext_api = resolve_extended_cuda_api();
     let cu_count = device_cu_count(ext_api);
     let is_fnuz_fp8 = device_is_fnuz_fp8(ext_api);
+    let (isa_tag, named_r9700) = detect_device_isa_tag(ext_api, is_fnuz_fp8);
     let mut module: CUmodule = core::ptr::null_mut();
     let rc = (api.cu_module_load_data)(&mut module, GEMM_KERNELS_PTX.as_ptr() as *const c_void);
     if rc != CUDA_SUCCESS {
@@ -2907,7 +2999,8 @@ fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
             fn_sgemv_strided,
             fn_strsm_f32,
             cu_count,
-            r9700: is_r9700(ext_api, cu_count),
+            isa_tag,
+            r9700: cu_count == 64 && named_r9700,
             is_fnuz_fp8,
             fast: FastKernels::load(api),
         },
@@ -3980,19 +4073,21 @@ fn dispatch_gemm(
         has_sk: fn_sk != 0 && sk_ws.is_some(),
         has_128: fn128 != 0,
     };
-    let strat = select_gemm_strategy(m as u32, n as u32, k as u32, gz, cu_count, caps);
-    let chosen = if beta == 0.0 && std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1") {
+    let at_key = AutotuneKey {
+        isa_tag: kernels.isa_tag,
+        cu_count,
+        prec_tag,
+        ta: ta_flag,
+        tb: tb_flag,
+        m_bucket: tune_table::canonical_m_bucket(m as u32),
+        n: n as u32,
+        k: k as u32,
+    };
+    let strat = select_tuned_gemm_strategy(at_key, m as u32, n as u32, k as u32, gz, caps, true);
+    let chosen = if beta == 0.0 && gz == 1 && tune_table::is_online_autotune_enabled() {
         let cands = collect_gemm_candidates(m as u32, n as u32, gz, caps, true);
         measure_or_cached_gemm_strategy(
-            AutotuneKey {
-                prec_tag,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                ta: ta_flag,
-                tb: tb_flag,
-                batch: gz,
-            },
+            at_key,
             strat,
             &cands,
             ext,
@@ -6898,7 +6993,7 @@ fn dispatch_gemm_lt(
     let ta_imm = ta;
     let tb_imm = tb;
     let caps = GemmKernelCaps {
-        r9700_tn: false,
+        r9700_tn: kernels.r9700 && ta_imm == 1 && tb_imm == 0,
         has_asm_256x256,
         has_asm_256,
         has_asm_256x128,
@@ -6912,7 +7007,33 @@ fn dispatch_gemm_lt(
         has_sk: fn_sk != 0 && sk_ws.is_some(),
         has_128: fn128 != 0,
     };
-    let strat = select_gemm_strategy(m_imm, n_imm, k_imm, args.batch_count as u32, cu_count, caps);
+    let has_lt_epilogue = args.bias_ptr != 0 || (args.flags & 0xFF) != 0;
+    let base_lt_prec = lt_pair_index(args.a_elem, args.b_elem).unwrap_or(0) as u8;
+    let lt_prec_tag = if has_lt_epilogue {
+        16u8.saturating_add(base_lt_prec)
+    } else {
+        base_lt_prec
+    };
+    let lt_has_tile64 = fn64 != 0 || fn_ptx != 0;
+    let lt_at_key = AutotuneKey {
+        isa_tag: kernels.isa_tag,
+        cu_count,
+        prec_tag: lt_prec_tag,
+        ta: ta_imm,
+        tb: tb_imm,
+        m_bucket: tune_table::canonical_m_bucket(m_imm),
+        n: n_imm,
+        k: k_imm,
+    };
+    let strat = select_tuned_gemm_strategy(
+        lt_at_key,
+        m_imm,
+        n_imm,
+        k_imm,
+        args.batch_count as u32,
+        caps,
+        lt_has_tile64,
+    );
 
     let mut launch_lt = |strat: GemmStrategy| -> Result<(), CublasStatusT> {
         if let Some(shape) = strat.as_asm_shape() {
@@ -7112,26 +7233,19 @@ fn dispatch_gemm_lt(
         Ok(())
     };
 
-    let chosen = if args.beta == 0.0 && std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1") {
-        let prec_tag = 10u8 + (args.a_elem as u8) * 4 + (args.b_elem as u8);
-        let at_key = AutotuneKey {
-            prec_tag,
-            m: m_imm,
-            n: n_imm,
-            k: k_imm,
-            ta: ta_imm,
-            tb: tb_imm,
-            batch: args.batch_count as u32,
-        };
+    let chosen = if args.beta == 0.0
+        && args.batch_count == 1
+        && tune_table::is_online_autotune_enabled()
+    {
         let cands = collect_gemm_candidates(
             m_imm,
             n_imm,
             args.batch_count as u32,
             caps,
-            fn64 != 0 || fn_ptx != 0,
+            lt_has_tile64,
         );
         measure_or_cached_gemm_strategy(
-            at_key,
+            lt_at_key,
             strat,
             &cands,
             ext,
@@ -11598,6 +11712,304 @@ mod tests {
         assert_eq!(f32_to_f16_bits(min_norm - min_sub * 0.5), 0x0400);
         assert_eq!(f32_to_f16_bits(min_norm - min_sub), 0x03FF);
         assert_eq!(f32_to_f16_bits(f32::exp2(-30.0)), 0x0000);
+    }
+
+    #[test]
+    fn cross_crate_tuning_tsv_roundtrip_matches_amda_compiler() {
+        use amda_compiler::tile_tuner::{
+            canonical_m_bucket as compiler_m_bucket, format_tuning_tsv, parse_tuning_tsv,
+            TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey, TuningRecord,
+        };
+
+        for sample_m in [
+            0u32, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 128, 129, 255, 256, 500, 512,
+            1024, 1200, 1536, 1800, 2048, 2500, 3072, 3584, 4096, 6000, 8192, 14336, 16384, 18944,
+            65536, u32::MAX,
+        ] {
+            assert_eq!(
+                tune_table::canonical_m_bucket(sample_m),
+                compiler_m_bucket(sample_m),
+                "m_bucket mismatch at m={sample_m}"
+            );
+        }
+
+        let compiler_records = vec![
+            TuningRecord {
+                key: TuningKey::new("gfx942", 304, TuneDtype::Bf16, 1, 0, 4096, 4096, 4096),
+                config: TileConfig::new(
+                    TileStrategyKind::Asm256x224,
+                    256,
+                    224,
+                    64,
+                    4,
+                    2,
+                    64,
+                    1,
+                    0,
+                    TileGridPolicy::XcdRemap(8),
+                    2,
+                ),
+                median_ns: 118_400,
+            },
+            TuningRecord {
+                key: TuningKey::new("gfx950", 256, TuneDtype::Fp8E4m3, 1, 0, 4096, 4096, 4096),
+                config: TileConfig::new(
+                    TileStrategyKind::Asm256x256,
+                    256,
+                    256,
+                    64,
+                    4,
+                    2,
+                    64,
+                    2,
+                    0,
+                    TileGridPolicy::XcdRemap(8),
+                    1,
+                ),
+                median_ns: 52_900,
+            },
+            TuningRecord {
+                key: TuningKey::new("gfx1201", 64, TuneDtype::F16, 1, 0, 500, 4096, 4096),
+                config: TileConfig::new(
+                    TileStrategyKind::Tile128,
+                    128,
+                    128,
+                    32,
+                    4,
+                    2,
+                    32,
+                    2,
+                    4,
+                    TileGridPolicy::DataParallel,
+                    2,
+                ),
+                median_ns: 340_100,
+            },
+            TuningRecord {
+                key: TuningKey::new("gfx1151", 40, TuneDtype::Bf16, 1, 0, 2048, 4096, 4096),
+                config: TileConfig::new(
+                    TileStrategyKind::Tile128,
+                    128,
+                    128,
+                    32,
+                    4,
+                    2,
+                    32,
+                    2,
+                    4,
+                    TileGridPolicy::DataParallel,
+                    2,
+                ),
+                median_ns: 910_000,
+            },
+        ];
+
+        // 1. Compiler -> TSV -> cuBLAS parser
+        let compiler_tsv = format_tuning_tsv(&compiler_records);
+        let cublas_rows =
+            tune_table::parse_cublas_tuning_tsv(&compiler_tsv).expect("cuBLAS must parse compiler TSV");
+        assert_eq!(cublas_rows.len(), compiler_records.len());
+
+        // 2. cuBLAS formatter -> TSV -> Compiler parser
+        let cublas_tsv = tune_table::format_cublas_tuning_tsv(&cublas_rows);
+        let reparsed =
+            parse_tuning_tsv(&cublas_tsv).expect("compiler must parse cuBLAS-formatted TSV");
+        assert_eq!(reparsed.len(), compiler_records.len());
+        for rec in &compiler_records {
+            let found = reparsed
+                .iter()
+                .find(|r| r.key == rec.key)
+                .expect("every TuningKey must roundtrip across amda-compiler and amda-cublas");
+            assert_eq!(found.config.strategy.as_str(), rec.config.strategy.as_str());
+            assert_eq!(found.median_ns, rec.median_ns);
+        }
+    }
+
+    #[test]
+    fn curated_sku_defaults_and_persistent_tsv_override_selection() {
+        use amda_compiler::tile_tuner::{
+            write_tuning_table_atomic, TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype,
+            TuningKey, TuningRecord,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let rdna_caps = GemmKernelCaps {
+            r9700_tn: true,
+            has_128: true,
+            ..Default::default()
+        };
+        // gfx1201 (64 CU R9700): 512x4096x4096 produces 4x32 = 128 tiles (< 256 old threshold,
+        // = 2.0 full waves on 64 CUs) -> curated table selects Tile128 instead of underfilling Tile64!
+        let k_1201 = AutotuneKey {
+            isa_tag: "gfx1201",
+            cu_count: 64,
+            prec_tag: 1,
+            ta: 1,
+            tb: 0,
+            m_bucket: 512,
+            n: 4096,
+            k: 4096,
+        };
+        assert_eq!(
+            tune_table::lookup_curated_sku_strategy(k_1201, 512, 4096, 4096, 1, rdna_caps, true),
+            Some(GemmStrategy::Tile128)
+        );
+        // When Tile256 is available on gfx1201 4096^3, curated table prefers Tile256 over Tile128/Tile64.
+        let rdna_256_caps = GemmKernelCaps {
+            has_256: true,
+            has_128: true,
+            ..Default::default()
+        };
+        let k_1201_4k = AutotuneKey {
+            m_bucket: 4096,
+            ..k_1201
+        };
+        assert_eq!(
+            tune_table::lookup_curated_sku_strategy(
+                k_1201_4k,
+                4096,
+                4096,
+                4096,
+                1,
+                rdna_256_caps,
+                true
+            ),
+            Some(GemmStrategy::Tile256)
+        );
+
+        // gfx950 (288 CU MI355X variant): curated table selects Asm256x256 on 4096^3 (avoiding 304-WG tail wave).
+        let cdna_caps = GemmKernelCaps {
+            has_asm_256x256: true,
+            has_asm_256: true,
+            has_asm_256x128: true,
+            has_asm_128: true,
+            has_asm_128x64: true,
+            has_asm_64x64: true,
+            has_256: true,
+            has_128: true,
+            ..Default::default()
+        };
+        let k_950_288 = AutotuneKey {
+            isa_tag: "gfx950",
+            cu_count: 288,
+            prec_tag: 2,
+            ta: 1,
+            tb: 0,
+            m_bucket: 4096,
+            n: 4096,
+            k: 4096,
+        };
+        assert_eq!(
+            tune_table::lookup_curated_sku_strategy(
+                k_950_288,
+                4096,
+                4096,
+                4096,
+                1,
+                cdna_caps,
+                true
+            ),
+            Some(GemmStrategy::Asm256x256)
+        );
+
+        // gfx1151 (40 CU Strix Halo) and gfx1100 (96 CU RX 7900 XTX) select Tile128 on 512x4096x4096 (128 WGs).
+        for (isa, cu) in [("gfx1151", 40u32), ("gfx1100", 96u32)] {
+            let k_rdna = AutotuneKey {
+                isa_tag: isa,
+                cu_count: cu,
+                prec_tag: 1,
+                ta: 1,
+                tb: 0,
+                m_bucket: 512,
+                n: 4096,
+                k: 4096,
+            };
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(
+                    k_rdna,
+                    512,
+                    4096,
+                    4096,
+                    1,
+                    rdna_caps,
+                    true
+                ),
+                Some(GemmStrategy::Tile128)
+            );
+        }
+
+        // Persisted user `.tsv` override in AMDA_TUNE_DIR must override curated defaults automatically.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_tune = std::env::temp_dir().join(format!(
+            "amda_cublas_tune_dir_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_tune).unwrap();
+        let override_path = tmp_tune.join("gfx942_304cu_v1.tsv");
+        let user_rec = TuningRecord {
+            key: TuningKey::new("gfx942", 304, TuneDtype::Bf16, 1, 0, 4096, 4096, 4096),
+            config: TileConfig::new(
+                TileStrategyKind::Asm256x256,
+                256,
+                256,
+                64,
+                4,
+                2,
+                64,
+                1,
+                0,
+                TileGridPolicy::XcdRemap(8),
+                2,
+            ),
+            median_ns: 101_000,
+        };
+        write_tuning_table_atomic(&override_path, &[user_rec]).unwrap();
+
+        let prev_tune_dir = std::env::var_os("AMDA_TUNE_DIR");
+        std::env::set_var("AMDA_TUNE_DIR", &tmp_tune);
+
+        let k_942_user = AutotuneKey {
+            isa_tag: "gfx942",
+            cu_count: 304,
+            prec_tag: 2,
+            ta: 1,
+            tb: 0,
+            m_bucket: 4096,
+            n: 4096,
+            k: 4096,
+        };
+        assert_eq!(
+            select_tuned_gemm_strategy(k_942_user, 4096, 4096, 4096, 1, cdna_caps, true),
+            GemmStrategy::Asm256x256
+        );
+
+        // Online persistence roundtrip via `record_and_persist_strategy`.
+        let online_key = AutotuneKey {
+            isa_tag: "gfx1201",
+            cu_count: 64,
+            prec_tag: 1,
+            ta: 1,
+            tb: 0,
+            m_bucket: 2048,
+            n: 4096,
+            k: 4096,
+        };
+        tune_table::record_and_persist_strategy(online_key, GemmStrategy::Tile128, 412_500);
+        let written_1201 = std::fs::read_to_string(tmp_tune.join("gfx1201_64cu_v1.tsv")).unwrap();
+        let parsed_back = amda_compiler::tile_tuner::parse_tuning_tsv(&written_1201).unwrap();
+        assert_eq!(parsed_back.len(), 1);
+        assert_eq!(parsed_back[0].key.m_bucket, 2048);
+        assert_eq!(parsed_back[0].config.strategy, TileStrategyKind::Tile128);
+        assert_eq!(parsed_back[0].median_ns, 412_500);
+
+        match prev_tune_dir {
+            Some(v) => std::env::set_var("AMDA_TUNE_DIR", v),
+            None => std::env::remove_var("AMDA_TUNE_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp_tune);
     }
 }
 

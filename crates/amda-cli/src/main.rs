@@ -1,10 +1,14 @@
-//! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
+//! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`, `amda tune`).
 
 use amda_compiler::{
-    aot_bundle_summary, build_cu_target, mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx,
-    sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache,
-    ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain,
-    TierPolicy, MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
+    aot_bundle_summary, build_cu_target, canonical_m_bucket, default_tuning_table_path,
+    enumerate_candidate_tile_configs_with_stats, estimate_tile_config_latency_ns,
+    mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx, sha256, tile_bf16_supported,
+    tile_matrix_core_supported, tuning_table_filename, verify_hsaco_zero_spill,
+    write_tuning_table_atomic, AotBundleBuilder, AotIndex, ArtifactCache, ClangBuildOptions,
+    ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain, TierPolicy,
+    TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey, TuningRecord, MMQ_AOT_TAG,
+    NCCL_XGMI_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -149,6 +153,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("demo") => cmd_demo(),
         Some("diff") => cmd_diff(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("tune") => cmd_tune(&args[1..]),
         Some("python-setup") => cmd_python_setup(&args[1..]),
         Some("--help" | "-h") | None => {
             print_usage();
@@ -172,6 +177,7 @@ fn print_usage() {
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
+    println!("  amda tune [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,1024x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]");
     println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--dry-run]");
 }
 
@@ -2923,6 +2929,1031 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const DEFAULT_TUNE_SHAPES: &[(u32, u32, u32)] = &[
+    (128, 4096, 4096),
+    (512, 4096, 4096),
+    (512, 14336, 4096),
+    (2048, 4096, 4096),
+    (4096, 4096, 4096),
+];
+
+const fn default_sku_cu_count(isa: IsaTarget) -> u32 {
+    match isa {
+        IsaTarget::Gfx942 => 304,
+        IsaTarget::Gfx950 => 256,
+        IsaTarget::Gfx90a => 110,
+        IsaTarget::Gfx908 => 120,
+        IsaTarget::Gfx1201 => 64,
+        IsaTarget::Gfx1200 => 32,
+        IsaTarget::Gfx1151 => 40,
+        IsaTarget::Gfx1150 => 16,
+        IsaTarget::Gfx1100 => 96,
+        IsaTarget::Gfx1101 => 60,
+        IsaTarget::Gfx1102 => 32,
+        IsaTarget::Gfx1103 => 12,
+        IsaTarget::Gfx1030 => 80,
+    }
+}
+
+fn parse_tune_shapes_csv(csv: &str) -> Result<Vec<(u32, u32, u32)>, String> {
+    let mut out = Vec::new();
+    for raw_item in csv.split(',') {
+        let tok = raw_item.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let dims: Vec<&str> = tok.split(['x', 'X']).collect();
+        if dims.len() != 3 {
+            return Err(format!(
+                "invalid --shapes item '{tok}' (expected MxNxK, e.g. 4096x4096x4096)"
+            ));
+        }
+        let m = dims[0]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid M dimension in '{tok}'"))?;
+        let n = dims[1]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid N dimension in '{tok}'"))?;
+        let k = dims[2]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid K dimension in '{tok}'"))?;
+        out.push((m, n, k));
+    }
+    if out.is_empty() {
+        return Err("empty --shapes list".to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_tune_dtypes_csv(csv: &str) -> Result<Vec<TuneDtype>, String> {
+    let mut out = Vec::new();
+    for raw_item in csv.split(',') {
+        let tok = raw_item.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let dt = TuneDtype::parse(tok).ok_or_else(|| {
+            format!("unknown --dtypes token '{tok}' (expected f16, bf16, fp8/e4m3, e5m2, e4m3_e5m2, e5m2_e4m3)")
+        })?;
+        if dt == TuneDtype::F32 {
+            return Err("amda tune targets matrix-core f16, bf16, and fp8 dtypes".to_owned());
+        }
+        if !out.contains(&dt) {
+            out.push(dt);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --dtypes list".to_owned());
+    }
+    Ok(out)
+}
+
+fn tune_f32_to_f16_bits(v: f32) -> u16 {
+    // Inputs used during live parity checks come from `{-0.5, -0.25, 0.0, 0.125, 0.25, 0.5}`,
+    // all exact powers of two in IEEE FP16, BF16, E4M3, and E5M2.
+    let bits = v.to_bits();
+    if (bits & 0x7FFF_FFFF) == 0 {
+        return ((bits >> 16) & 0x8000) as u16;
+    }
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = ((bits >> 13) & 0x03FF) as u16;
+    sign | ((exp.clamp(1, 30) as u16) << 10) | mant
+}
+
+fn tune_f32_to_bf16_bits(v: f32) -> u16 {
+    (v.to_bits() >> 16) as u16
+}
+
+fn tune_f32_to_e4m3_byte(v: f32) -> u8 {
+    if v == 0.0 {
+        return 0;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let bits = v.abs().to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 7;
+    let mant = ((bits >> 20) & 0x07) as u8;
+    sign | ((exp.clamp(1, 14) as u8) << 3) | mant
+}
+
+fn tune_f32_to_e5m2_byte(v: f32) -> u8 {
+    if v == 0.0 {
+        return 0;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let bits = v.abs().to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = ((bits >> 21) & 0x03) as u8;
+    sign | ((exp.clamp(1, 30) as u8) << 2) | mant
+}
+
+fn encode_tune_matrix_bytes(vals: &[f32], dtype: TuneDtype, is_rhs: bool) -> Vec<u8> {
+    let use_e5m2 = match dtype {
+        TuneDtype::Fp8E5m2 => true,
+        TuneDtype::Fp8E4m3E5m2 => is_rhs,
+        TuneDtype::Fp8E5m2E4m3 => !is_rhs,
+        _ => false,
+    };
+    match dtype {
+        TuneDtype::F16 => vals
+            .iter()
+            .flat_map(|&v| tune_f32_to_f16_bits(v).to_le_bytes())
+            .collect(),
+        TuneDtype::Bf16 => vals
+            .iter()
+            .flat_map(|&v| tune_f32_to_bf16_bits(v).to_le_bytes())
+            .collect(),
+        TuneDtype::Fp8E4m3
+        | TuneDtype::Fp8E4m3E5m2
+        | TuneDtype::Fp8E5m2E4m3
+        | TuneDtype::Fp8E5m2 => vals
+            .iter()
+            .map(|&v| {
+                if use_e5m2 {
+                    tune_f32_to_e5m2_byte(v)
+                } else {
+                    tune_f32_to_e4m3_byte(v)
+                }
+            })
+            .collect(),
+        TuneDtype::F32 => vals.iter().flat_map(|&v| v.to_le_bytes()).collect(),
+    }
+}
+
+fn build_stratified_check_coords(m: u32, n: u32) -> Vec<(u32, u32)> {
+    let mut rows = vec![0, m.saturating_sub(1), m / 2];
+    for edge in [1u32, 31, 32, 63, 64, 127, 128, 223, 224, 255, 256, 511] {
+        if edge < m {
+            rows.push(edge);
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+
+    let mut cols = vec![0, n.saturating_sub(1), n / 2];
+    for edge in [1u32, 31, 32, 63, 64, 127, 128, 223, 224, 255, 256, 511] {
+        if edge < n {
+            cols.push(edge);
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+
+    let mut coords = Vec::with_capacity(rows.len() * cols.len());
+    for &r in rows.iter().take(12) {
+        for &c in cols.iter().take(12) {
+            coords.push((r, c));
+        }
+    }
+    coords
+}
+
+fn verify_gemm_f32_output_parity(
+    a_col_km: &[f32],
+    b_col_kn: &[f32],
+    c_raw_bytes: &[u8],
+    m: u32,
+    n: u32,
+    k: u32,
+    max_allowed_rel_err: f32,
+) -> Result<f32, String> {
+    let expected_bytes = (m as usize)
+        .checked_mul(n as usize)
+        .and_then(|e| e.checked_mul(4))
+        .ok_or_else(|| "output matrix byte count overflow".to_owned())?;
+    if c_raw_bytes.len() < expected_bytes {
+        return Err("short output matrix readback".to_owned());
+    }
+    for chunk in c_raw_bytes[..expected_bytes].chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return Err(format!("non-finite output element detected: {v}"));
+        }
+    }
+
+    let k_us = k as usize;
+    let m_us = m as usize;
+    let mut max_rel_err = 0.0f32;
+    for (r, c) in build_stratified_check_coords(m, n) {
+        let a_off = (r as usize) * k_us;
+        let b_off = (c as usize) * k_us;
+        let mut acc = 0.0f64;
+        for p in 0..k_us {
+            acc += f64::from(a_col_km[a_off + p]) * f64::from(b_col_kn[b_off + p]);
+        }
+        let ref_v = acc as f32;
+        let c_idx = ((c as usize) * m_us + (r as usize)) * 4;
+        let got_v = f32::from_le_bytes([
+            c_raw_bytes[c_idx],
+            c_raw_bytes[c_idx + 1],
+            c_raw_bytes[c_idx + 2],
+            c_raw_bytes[c_idx + 3],
+        ]);
+        let abs_err = (got_v - ref_v).abs();
+        let denom = ref_v.abs().max(1e-2);
+        let rel_err = abs_err / denom;
+        if rel_err > max_rel_err {
+            max_rel_err = rel_err;
+        }
+    }
+    if max_rel_err > max_allowed_rel_err {
+        return Err(format!(
+            "max_rel_err {max_rel_err:.4e} > {max_allowed_rel_err:.2e}"
+        ));
+    }
+    Ok(max_rel_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_live_tune_candidate(
+    ctx: &amda_runtime::Context,
+    loaded_mod: &amda_runtime::LoadedModule,
+    isa: IsaTarget,
+    cu_count: u32,
+    cfg: &TileConfig,
+    dtype: TuneDtype,
+    d_a: u64,
+    d_b: u64,
+    d_c: u64,
+    d_ws_partials: u64,
+    d_ws_flags: u64,
+    ws_partial_bytes: usize,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> Result<(), String> {
+    let sym = cfg
+        .kernel_symbol_for_dtype(dtype)
+        .ok_or_else(|| format!("no kernel symbol for {} ({dtype})", cfg.strategy))?;
+    let kfn = loaded_mod
+        .get_function(&sym)
+        .map_err(|e| format!("lookup '{sym}': {e}"))?;
+
+    let elem_b = u32::from(dtype.elem_bytes());
+    let lda = k;
+    let ldb = k;
+    let ldc = m;
+    let sa = u64::from(m).saturating_mul(u64::from(lda));
+    let sb = u64::from(n).saturating_mul(u64::from(ldb));
+    let sc = u64::from(m).saturating_mul(u64::from(n));
+
+    if cfg.strategy.is_asm() {
+        if !m.is_multiple_of(4)
+            || !(u64::from(lda) * u64::from(elem_b)).is_multiple_of(16)
+            || !k.is_multiple_of(cfg.bk)
+        {
+            return Err("shape alignment ineligible for .s microkernel".to_owned());
+        }
+        let n_tiles = m.div_ceil(cfg.bm).saturating_mul(n.div_ceil(cfg.bn)).max(1);
+        let req_sk = match cfg.grid_policy {
+            TileGridPolicy::SplitK(sk) => u32::from(sk.max(1)),
+            _ => 1,
+        };
+        let sp_slice_bytes = (n_tiles as usize)
+            .saturating_mul(cfg.bm as usize)
+            .saturating_mul(cfg.bn as usize)
+            .saturating_mul(4);
+        let can_sp = n_tiles <= 4096
+            && sp_slice_bytes > 0
+            && ws_partial_bytes >= sp_slice_bytes.saturating_mul(req_sk as usize);
+        let split_k = if req_sk > 1 && can_sp { req_sk } else { 1 };
+        let ws_p = if split_k > 1 { d_ws_partials } else { 0 };
+        let ws_f = if split_k > 1 { d_ws_flags } else { 0 };
+
+        let lda_bytes = lda.saturating_mul(elem_b);
+        let ldb_bytes = ldb.saturating_mul(elem_b);
+        let sa_bytes = sa.saturating_mul(u64::from(elem_b));
+        let sb_bytes = sb.saturating_mul(u64::from(elem_b));
+        let alpha_eff: f32 = if isa == IsaTarget::Gfx942 && dtype.is_fp8() {
+            4.0
+        } else {
+            1.0
+        };
+        let zero_u64 = 0u64.to_le_bytes();
+        let zero_u32 = 0u32.to_le_bytes();
+        let one_u32 = 1u32.to_le_bytes();
+        let da_b = d_a.to_le_bytes();
+        let db_b = d_b.to_le_bytes();
+        let dc_b = d_c.to_le_bytes();
+        let wsp_b = ws_p.to_le_bytes();
+        let wsf_b = ws_f.to_le_bytes();
+        let m_b = m.to_le_bytes();
+        let n_b = n.to_le_bytes();
+        let k_b = k.to_le_bytes();
+        let ldab_b = lda_bytes.to_le_bytes();
+        let ldbb_b = ldb_bytes.to_le_bytes();
+        let ldc_b = ldc.to_le_bytes();
+        let alpha_b = alpha_eff.to_le_bytes();
+        let sk_b = split_k.to_le_bytes();
+        let sab_b = sa_bytes.to_le_bytes();
+        let sbb_b = sb_bytes.to_le_bytes();
+        let sc_b = sc.to_le_bytes();
+
+        ctx.launch_kernel(
+            &kfn,
+            [n_tiles, split_k, 1],
+            [512, 1, 1],
+            0,
+            None,
+            &[
+                &da_b, &db_b, &dc_b, &wsp_b, &zero_u64, &zero_u64, &m_b, &n_b, &k_b, &ldab_b,
+                &ldbb_b, &ldc_b, &alpha_b, &one_u32, &sk_b, &zero_u32, &sab_b, &sbb_b, &sc_b,
+                &wsf_b,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let da_b = d_a.to_le_bytes();
+    let db_b = d_b.to_le_bytes();
+    let dc_b = d_c.to_le_bytes();
+    let m_b = m.to_le_bytes();
+    let n_b = n.to_le_bytes();
+    let k_b = k.to_le_bytes();
+    let lda_b = lda.to_le_bytes();
+    let ldb_b = ldb.to_le_bytes();
+    let ldc_b = ldc.to_le_bytes();
+    let sa_b = sa.to_le_bytes();
+    let sb_b = sb.to_le_bytes();
+    let sc_b = sc.to_le_bytes();
+    let ta_b = 1u32.to_le_bytes();
+    let tb_b = 0u32.to_le_bytes();
+    let alpha_b = 1.0f32.to_le_bytes();
+    let beta_b = 0.0f32.to_le_bytes();
+    let out_f32_b = 1u32.to_le_bytes();
+    let zero_u64 = 0u64.to_le_bytes();
+    let zero_u32 = 0u32.to_le_bytes();
+    let is_lt = dtype.is_fp8();
+
+    let (grid, block, use_streamk_ws, pass2_split_k) = match cfg.strategy {
+        TileStrategyKind::PersistStreamK => {
+            let bk_ps = if is_lt { 128u32 } else { 64u32 };
+            let units = u64::from(m.div_ceil(128).max(1))
+                .saturating_mul(u64::from(n.div_ceil(64).max(1)))
+                .saturating_mul(u64::from(k.div_ceil(bk_ps).max(1)));
+            let w_launch = u32::try_from(units.min(u64::from(cu_count.max(1))))
+                .unwrap_or(cu_count.max(1))
+                .max(1);
+            ([w_launch, 1, 1], [256, 1, 1], Some(w_launch), 1u32)
+        }
+        TileStrategyKind::StreamK => {
+            let n_tiles = m.div_ceil(128).saturating_mul(n.div_ceil(128)).max(1);
+            let max_wgs = cu_count.max(1).saturating_mul(2).min(608);
+            let sk = if n_tiles < max_wgs && k >= 256 {
+                (max_wgs / n_tiles).min(k.div_ceil(64) / 4).clamp(1, 8)
+            } else {
+                1
+            };
+            ([n_tiles, sk, 1], [256, 1, 1], Some(sk), sk)
+        }
+        TileStrategyKind::Tile256 => ([m.div_ceil(256), n.div_ceil(224), 1], [512, 1, 1], None, 1),
+        TileStrategyKind::Skinny128x64 => {
+            ([m.div_ceil(128), n.div_ceil(64), 1], [256, 1, 1], None, 1)
+        }
+        TileStrategyKind::Skinny64x64 => {
+            ([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1)
+        }
+        TileStrategyKind::Tile128 => ([m.div_ceil(128), n.div_ceil(128), 1], [256, 1, 1], None, 1),
+        TileStrategyKind::Tile64 => ([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1),
+        _ => return Err(format!("unsupported runtime strategy {}", cfg.strategy)),
+    };
+
+    if let Some(ws_num) = use_streamk_ws {
+        let wsp_b = d_ws_partials.to_le_bytes();
+        let wsf_b = d_ws_flags.to_le_bytes();
+        let wsn_b = ws_num.to_le_bytes();
+        if is_lt {
+            ctx.launch_kernel(
+                &kfn,
+                grid,
+                block,
+                0,
+                None,
+                &[
+                    &da_b, &db_b, &dc_b, &m_b, &n_b, &k_b, &lda_b, &ldb_b, &ldc_b, &sa_b, &sb_b,
+                    &sc_b, &ta_b, &tb_b, &alpha_b, &beta_b, &out_f32_b, &zero_u64, &zero_u64,
+                    &zero_u64, &zero_u32, &wsp_b, &wsf_b, &wsn_b,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            ctx.launch_kernel(
+                &kfn,
+                grid,
+                block,
+                0,
+                None,
+                &[
+                    &da_b, &db_b, &dc_b, &m_b, &n_b, &k_b, &lda_b, &ldb_b, &ldc_b, &sa_b, &sb_b,
+                    &sc_b, &ta_b, &tb_b, &alpha_b, &beta_b, &out_f32_b, &wsp_b, &wsf_b, &wsn_b,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if cfg.strategy == TileStrategyKind::StreamK && pass2_split_k > 1 {
+            let sk_b = pass2_split_k.to_le_bytes();
+            if is_lt {
+                let red_fn = loaded_mod
+                    .get_function(amda_compiler::TILE_SPLITK_REDUCE_LT)
+                    .map_err(|e| e.to_string())?;
+                ctx.launch_kernel(
+                    &red_fn,
+                    [grid[0], 1, 1],
+                    [256, 1, 1],
+                    0,
+                    None,
+                    &[
+                        &wsp_b, &dc_b, &zero_u64, &zero_u64, &zero_u64, &sc_b, &m_b, &n_b, &ldc_b,
+                        &sk_b, &alpha_b, &beta_b, &out_f32_b, &zero_u32,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                let red_fn = loaded_mod
+                    .get_function(amda_compiler::TILE_SPLITK_REDUCE)
+                    .map_err(|e| e.to_string())?;
+                let is_bf16_b = u32::from(dtype.is_bf16()).to_le_bytes();
+                ctx.launch_kernel(
+                    &red_fn,
+                    [grid[0], 1, 1],
+                    [256, 1, 1],
+                    0,
+                    None,
+                    &[
+                        &wsp_b, &dc_b, &m_b, &n_b, &ldc_b, &sk_b, &sc_b, &alpha_b, &beta_b,
+                        &out_f32_b, &is_bf16_b,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    } else if is_lt {
+        ctx.launch_kernel(
+            &kfn,
+            grid,
+            block,
+            0,
+            None,
+            &[
+                &da_b, &db_b, &dc_b, &m_b, &n_b, &k_b, &lda_b, &ldb_b, &ldc_b, &sa_b, &sb_b,
+                &sc_b, &ta_b, &tb_b, &alpha_b, &beta_b, &out_f32_b, &zero_u64, &zero_u64,
+                &zero_u64, &zero_u32,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        ctx.launch_kernel(
+            &kfn,
+            grid,
+            block,
+            0,
+            None,
+            &[
+                &da_b, &db_b, &dc_b, &m_b, &n_b, &k_b, &lda_b, &ldb_b, &ldc_b, &sa_b, &sb_b,
+                &sc_b, &ta_b, &tb_b, &alpha_b, &beta_b, &out_f32_b,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn measure_event_pair_ns(
+    backend: &dyn amda_hal::DeviceBackend,
+    ev0: &amda_runtime::Event,
+    ev1: &amda_runtime::Event,
+) -> Option<u64> {
+    if let (Some(sig0), Some(sig1)) = (ev0.current_signal_id(), ev1.current_signal_id()) {
+        if let (Ok(Some((_, end0))), Ok(Some((_, end1)))) = (
+            backend.signal_timestamps_ns(sig0),
+            backend.signal_timestamps_ns(sig1),
+        ) {
+            if end1 >= end0 {
+                return Some(end1 - end0);
+            }
+        }
+    }
+    amda_runtime::Event::elapsed_ms_with_backend(ev0, ev1, backend)
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| (f64::from(ms) * 1_000_000.0).round() as u64)
+}
+
+fn resolve_default_tune_output_path(isa: IsaTarget, cu_count: u32) -> Option<std::path::PathBuf> {
+    if let Some(tune_dir) = env::var_os("AMDA_TUNE_DIR").filter(|v| !v.is_empty()) {
+        return Some(
+            std::path::PathBuf::from(tune_dir).join(tuning_table_filename(isa.as_str(), cu_count)),
+        );
+    }
+    env::var_os("AMDA_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|cache_dir| {
+            default_tuning_table_path(&std::path::PathBuf::from(cache_dir), isa.as_str(), cu_count)
+        })
+}
+
+fn cmd_tune(args: &[String]) -> Result<(), String> {
+    let mut target_override: Option<IsaTarget> = None;
+    let mut cu_override: Option<u32> = None;
+    let mut shapes: Vec<(u32, u32, u32)> = DEFAULT_TUNE_SHAPES.to_vec();
+    let mut explicit_dtypes: Option<Vec<TuneDtype>> = None;
+    let mut warmup: usize = 3;
+    let mut iters: usize = 9;
+    let mut mock_flag = false;
+    let mut output_override: Option<std::path::PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing ISA after --target")?;
+                target_override = Some(IsaTarget::from_str(s).map_err(|e| e.to_string())?);
+            }
+            "--cu" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing integer after --cu")?;
+                let cu = s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --cu '{s}'"))?;
+                cu_override = Some(cu);
+            }
+            "--shapes" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing MxNxK CSV after --shapes")?;
+                shapes = parse_tune_shapes_csv(s)?;
+            }
+            "--dtypes" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing dtype CSV after --dtypes")?;
+                explicit_dtypes = Some(parse_tune_dtypes_csv(s)?);
+            }
+            "--warmup" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing integer after --warmup")?;
+                warmup = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warmup '{s}'"))?;
+            }
+            "--iters" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing integer after --iters")?;
+                iters = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --iters '{s}' (must be >= 1)"))?;
+            }
+            "--mock" => mock_flag = true,
+            "-o" | "--output" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing path after -o/--output")?;
+                output_override = Some(std::path::PathBuf::from(s));
+            }
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: amda tune [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown tune option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let host_rt = if mock_flag { None } else { Runtime::new().ok() };
+    let (live_rt, isa, cu_count, features) = match host_rt {
+        Some(rt)
+            if !rt.devices().is_empty()
+                && rt.devices()[0].backend_name != "mock-virtual-gpu"
+                && target_override.is_none_or(|req| rt.devices()[0].isa == req) =>
+        {
+            let dev = &rt.devices()[0];
+            let resolved_isa = dev.isa;
+            let resolved_cu = cu_override.unwrap_or(dev.features.compute_units);
+            let mut feat = dev.features;
+            feat.compute_units = resolved_cu;
+            (Some(rt), resolved_isa, resolved_cu, feat)
+        }
+        _ => {
+            let resolved_isa = target_override.unwrap_or(IsaTarget::Gfx942);
+            let resolved_cu = cu_override.unwrap_or_else(|| default_sku_cu_count(resolved_isa));
+            let unified = matches!(
+                resolved_isa,
+                IsaTarget::Gfx1103 | IsaTarget::Gfx1150 | IsaTarget::Gfx1151
+            );
+            let feat =
+                amda_hal::HardwareFeatures::from_isa(resolved_isa, resolved_cu, unified);
+            (None, resolved_isa, resolved_cu, feat)
+        }
+    };
+
+    let dtypes = match explicit_dtypes {
+        Some(list) => list,
+        None if tile_bf16_supported(isa) => vec![TuneDtype::F16, TuneDtype::Bf16],
+        None => vec![TuneDtype::F16],
+    };
+
+    // Load or compile the active target's GEMM HSACO and enforce zero VGPR/AGPR scratch spill
+    // (`private_segment_fixed_size == 0`) + LDS <= `features.lds_bytes_per_cu`.
+    let compiler = Compiler::new();
+    let (verified_hsaco, exported_kernels, is_tile_hsaco) = if tile_matrix_core_supported(isa) {
+        match compiler.compile_tile_gemm_module(isa) {
+            Ok(art) => {
+                verify_hsaco_zero_spill(&art.hsaco)
+                    .map_err(|e| format!("zero-spill HSACO check ({isa}): {e}"))?;
+                let parsed = parse_hsaco(&art.hsaco).map_err(|e| e.to_string())?;
+                let syms: std::collections::HashSet<String> =
+                    parsed.kernels.into_iter().map(|k| k.name).collect();
+                (art.hsaco, syms, true)
+            }
+            Err(_) if live_rt.is_none() => {
+                let ptx =
+                    amda_cublas::fast_kernels::fast_gemm_kernels_ptx().trim_end_matches('\0');
+                let art = compiler
+                    .compile_ptx_with_policy(ptx, isa, TierPolicy::ForceTier0)
+                    .map_err(|e| format!("fallback Tier 0 GEMM compile ({isa}): {e}"))?;
+                verify_hsaco_zero_spill(&art.hsaco)
+                    .map_err(|e| format!("zero-spill HSACO check ({isa}): {e}"))?;
+                (art.hsaco, std::collections::HashSet::new(), false)
+            }
+            Err(e) => return Err(format!("compile tile GEMM module for {isa}: {e}")),
+        }
+    } else {
+        let ptx = amda_cublas::fast_kernels::fast_gemm_kernels_ptx().trim_end_matches('\0');
+        let art = compiler
+            .compile_ptx_with_policy(ptx, isa, TierPolicy::ForceTier0)
+            .map_err(|e| format!("compile Tier 0 PTX GEMM module for {isa}: {e}"))?;
+        verify_hsaco_zero_spill(&art.hsaco)
+            .map_err(|e| format!("zero-spill HSACO check ({isa}): {e}"))?;
+        (art.hsaco, std::collections::HashSet::new(), false)
+    };
+
+    let mode_label = if live_rt.is_some() {
+        "live-/dev/kfd-aql-100mhz"
+    } else {
+        "mock-analytical-zero-spill"
+    };
+    println!("AMDA Per-SKU Matrix-Core Tile Autotuner (`amda tune`)");
+    println!("=====================================================");
+    println!(
+        "Target SKU      : {} ({} CUs, wave{}, LDS={} KiB/CU, mode={})",
+        isa,
+        cu_count,
+        isa.native_wave_size(),
+        features.lds_bytes_per_cu / 1024,
+        mode_label
+    );
+    println!(
+        "HSACO Check     : PASS (0 B private scratch spill, {} bytes ELF64, warmup={}, iters={})",
+        verified_hsaco.len(),
+        warmup,
+        iters
+    );
+    println!();
+    println!(
+        "{:<10} {:<18} {:>6} {:>7} {:>7} {:<15} {:<14} {:>7} {:>11} {:>9}",
+        "DTYPE", "SHAPE(MxNxK)", "M_BKT", "PRUNED", "SURV", "WINNER", "TILE(BMxBNxBK)", "STAGES", "MEDIAN_US", "TFLOP/S"
+    );
+    println!("{}", "-".repeat(114));
+
+    let live_ctx_and_mod = if let Some(ref rt) = live_rt {
+        if is_tile_hsaco {
+            let ctx = rt.create_context(0).map_err(|e| e.to_string())?;
+            let lmod = ctx
+                .load_module(&verified_hsaco)
+                .map_err(|e| format!("load tile HSACO onto GPU: {e}"))?;
+            Some((rt, ctx, lmod))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut records = Vec::with_capacity(dtypes.len() * shapes.len());
+
+    for &dtype in &dtypes {
+        for &(m, n, k) in &shapes {
+            let (surviving, pruned_cnt) = enumerate_candidate_tile_configs_with_stats(
+                isa,
+                cu_count,
+                features.lds_bytes_per_cu,
+                dtype,
+                m,
+                n,
+                k,
+            );
+            let m_bkt = canonical_m_bucket(m);
+
+            let (winner_cfg, median_ns) = if surviving.is_empty() {
+                if !tile_matrix_core_supported(isa) {
+                    // Non-matrix-core target (e.g. RDNA2 gfx1030): record padded-LDS 64x64 PTX fallback.
+                    let fb = TileConfig::new(
+                        TileStrategyKind::Tile64,
+                        64,
+                        64,
+                        16,
+                        4,
+                        2,
+                        isa.native_wave_size() as u8,
+                        1,
+                        4,
+                        TileGridPolicy::DataParallel,
+                        dtype.elem_bytes(),
+                    );
+                    let ns = estimate_tile_config_latency_ns(
+                        &fb,
+                        isa,
+                        cu_count,
+                        features.lds_bytes_per_cu,
+                        dtype,
+                        m,
+                        n,
+                        k,
+                    );
+                    (fb, ns)
+                } else {
+                    println!(
+                        "{:<10} {:<18} {:>6} {:>7} {:>7} {:<15}",
+                        dtype.as_str(),
+                        format!("{m}x{n}x{k}"),
+                        m_bkt,
+                        pruned_cnt,
+                        0,
+                        "SKIPPED(unsupported)"
+                    );
+                    continue;
+                }
+            } else if let Some((rt, ref ctx, ref lmod)) = live_ctx_and_mod {
+                // Deduplicate surviving configs by concrete runnable `(strategy, grid_policy)`.
+                let mut runnable: Vec<TileConfig> = Vec::new();
+                for &cand in &surviving {
+                    if cand.strategy == TileStrategyKind::CustomTileSpec {
+                        continue;
+                    }
+                    let Some(sym) = cand.kernel_symbol_for_dtype(dtype) else {
+                        continue;
+                    };
+                    if !exported_kernels.contains(&sym) {
+                        continue;
+                    }
+                    if !runnable
+                        .iter()
+                        .any(|r| r.strategy == cand.strategy && r.grid_policy == cand.grid_policy)
+                    {
+                        runnable.push(cand);
+                    }
+                }
+                if runnable.is_empty() {
+                    return Err(format!(
+                        "no runnable kernel entry points in tile HSACO for {isa} {dtype} {m}x{n}x{k}"
+                    ));
+                }
+
+                // Allocate device buffers & exact-representable power-of-two test inputs.
+                const PATTERN: [f32; 8] = [-0.5, -0.25, 0.125, 0.25, 0.5, -0.125, 0.25, -0.25];
+                let a_elems = (k as usize).saturating_mul(m as usize);
+                let b_elems = (k as usize).saturating_mul(n as usize);
+                let c_bytes = (m as usize)
+                    .saturating_mul(n as usize)
+                    .saturating_mul(4);
+                let h_a_f32: Vec<f32> = (0..a_elems)
+                    .map(|idx| PATTERN[(idx.wrapping_mul(7) ^ (idx >> 5)) & 7])
+                    .collect();
+                let h_b_f32: Vec<f32> = (0..b_elems)
+                    .map(|idx| PATTERN[(idx.wrapping_mul(11) ^ (idx >> 4)) & 7])
+                    .collect();
+                let h_a_raw = encode_tune_matrix_bytes(&h_a_f32, dtype, false);
+                let h_b_raw = encode_tune_matrix_bytes(&h_b_f32, dtype, true);
+
+                let ws_wgs = cu_count.max(1).saturating_mul(2).min(608) as usize;
+                let ws_partial_bytes = (ws_wgs * 128 * 128 * 4).max(64 * 1024 * 1024);
+                let ws_flag_bytes = ws_wgs.max(4096) * 4;
+
+                let d_a = ctx.alloc(h_a_raw.len().max(256)).map_err(|e| e.to_string())?;
+                let d_b = ctx.alloc(h_b_raw.len().max(256)).map_err(|e| e.to_string())?;
+                let d_c = ctx.alloc(c_bytes.max(256)).map_err(|e| e.to_string())?;
+                let d_wsp = ctx.alloc(ws_partial_bytes).map_err(|e| e.to_string())?;
+                let d_wsf = ctx.alloc(ws_flag_bytes).map_err(|e| e.to_string())?;
+                let zero_flags = vec![0u8; ws_flag_bytes];
+
+                let bench_res = (|| -> Result<(TileConfig, u64), String> {
+                    ctx.copy_htod(d_a, &h_a_raw).map_err(|e| e.to_string())?;
+                    ctx.copy_htod(d_b, &h_b_raw).map_err(|e| e.to_string())?;
+                    ctx.copy_htod(d_wsf, &zero_flags).map_err(|e| e.to_string())?;
+
+                    let ev0 = ctx.create_event(0).map_err(|e| e.to_string())?;
+                    let ev1 = ctx.create_event(0).map_err(|e| e.to_string())?;
+                    let mut h_c_raw = vec![0u8; c_bytes];
+                    let mut best: Option<(TileConfig, u64)> = None;
+
+                    for &cand in &runnable {
+                        if launch_live_tune_candidate(
+                            ctx,
+                            lmod,
+                            isa,
+                            cu_count,
+                            &cand,
+                            dtype,
+                            d_a,
+                            d_b,
+                            d_c,
+                            d_wsp,
+                            d_wsf,
+                            ws_partial_bytes,
+                            m,
+                            n,
+                            k,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        ctx.synchronize().map_err(|e| e.to_string())?;
+                        ctx.copy_dtoh(&mut h_c_raw, d_c).map_err(|e| e.to_string())?;
+                        if verify_gemm_f32_output_parity(&h_a_f32, &h_b_f32, &h_c_raw, m, n, k, 1e-2)
+                            .is_err()
+                        {
+                            continue;
+                        }
+
+                        let mut warmup_ok = true;
+                        for _ in 0..warmup {
+                            if launch_live_tune_candidate(
+                                ctx,
+                                lmod,
+                                isa,
+                                cu_count,
+                                &cand,
+                                dtype,
+                                d_a,
+                                d_b,
+                                d_c,
+                                d_wsp,
+                                d_wsf,
+                                ws_partial_bytes,
+                                m,
+                                n,
+                                k,
+                            )
+                            .is_err()
+                            {
+                                warmup_ok = false;
+                                break;
+                            }
+                        }
+                        if !warmup_ok {
+                            continue;
+                        }
+                        ctx.synchronize().map_err(|e| e.to_string())?;
+
+                        let mut samples = Vec::with_capacity(iters);
+                        for _ in 0..iters {
+                            ctx.record_event(&ev0, None).map_err(|e| e.to_string())?;
+                            if launch_live_tune_candidate(
+                                ctx,
+                                lmod,
+                                isa,
+                                cu_count,
+                                &cand,
+                                dtype,
+                                d_a,
+                                d_b,
+                                d_c,
+                                d_wsp,
+                                d_wsf,
+                                ws_partial_bytes,
+                                m,
+                                n,
+                                k,
+                            )
+                            .is_err()
+                            {
+                                samples.clear();
+                                break;
+                            }
+                            ctx.record_event(&ev1, None).map_err(|e| e.to_string())?;
+                            ctx.synchronize_event(&ev1).map_err(|e| e.to_string())?;
+                            if let Some(ns) = measure_event_pair_ns(rt.backend().as_ref(), &ev0, &ev1)
+                            {
+                                samples.push(ns);
+                            }
+                        }
+                        if samples.len() == iters {
+                            samples.sort_unstable();
+                            let med = samples[iters / 2];
+                            if best.is_none_or(|(_, b_ns)| med < b_ns) {
+                                best = Some((cand, med));
+                            }
+                        }
+                    }
+                    let _ = ctx.destroy_event(ev0);
+                    let _ = ctx.destroy_event(ev1);
+                    best.ok_or_else(|| {
+                        format!("all candidates failed parity or execution for {dtype} {m}x{n}x{k}")
+                    })
+                })();
+
+                let _ = ctx.free(d_wsf);
+                let _ = ctx.free(d_wsp);
+                let _ = ctx.free(d_c);
+                let _ = ctx.free(d_b);
+                let _ = ctx.free(d_a);
+                bench_res?
+            } else {
+                // Offline / `--mock` deterministic scoring across surviving runtime strategies.
+                let dispatchable: Vec<TileConfig> = surviving
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        c.strategy != TileStrategyKind::CustomTileSpec
+                            && (exported_kernels.is_empty()
+                                || c.kernel_symbol_for_dtype(dtype)
+                                    .is_some_and(|sym| exported_kernels.contains(&sym)))
+                    })
+                    .collect();
+                let pool = if dispatchable.is_empty() {
+                    &surviving
+                } else {
+                    &dispatchable
+                };
+                let mut best_cfg = pool[0];
+                let mut best_ns = u64::MAX;
+                for &cand in pool {
+                    let ns = estimate_tile_config_latency_ns(
+                        &cand,
+                        isa,
+                        cu_count,
+                        features.lds_bytes_per_cu,
+                        dtype,
+                        m,
+                        n,
+                        k,
+                    );
+                    if ns < best_ns {
+                        best_ns = ns;
+                        best_cfg = cand;
+                    }
+                }
+                (best_cfg, best_ns)
+            };
+
+            let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+            let tflops = flops / ((median_ns.max(1) as f64) * 1e3);
+            println!(
+                "{:<10} {:<18} {:>6} {:>7} {:>7} {:<15} {:<14} {:>7} {:>11.2} {:>9.2}",
+                dtype.as_str(),
+                format!("{m}x{n}x{k}"),
+                m_bkt,
+                pruned_cnt,
+                surviving.len(),
+                winner_cfg.strategy.as_str(),
+                format!("{}x{}x{}", winner_cfg.bm, winner_cfg.bn, winner_cfg.bk),
+                winner_cfg.lds_stages,
+                (median_ns as f64) / 1_000.0,
+                tflops,
+            );
+
+            records.push(TuningRecord {
+                key: TuningKey::new(isa.as_str(), cu_count, dtype, 1, 0, m, n, k),
+                config: winner_cfg,
+                median_ns,
+            });
+        }
+    }
+
+    if let Some(out_path) =
+        output_override.or_else(|| resolve_default_tune_output_path(isa, cu_count))
+    {
+        write_tuning_table_atomic(&out_path, &records)
+            .map_err(|e| format!("persist tuning table '{}': {e}", out_path.display()))?;
+        println!(
+            "\nPersisted {} `# amda-tune-v1` record(s) atomically to {}",
+            records.len(),
+            out_path.display()
+        );
+    } else {
+        println!(
+            "\nEvaluated {} record(s) (pass `-o <file.tsv>` or set `AMDA_CACHE_DIR` / `AMDA_TUNE_DIR` to persist)",
+            records.len()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3202,6 +4233,78 @@ mod tests {
         let parsed = parse_hsaco(&hsaco).expect("ptxas output must be valid HSACO ELF64");
         assert!(!parsed.kernels.is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_tune_mock_exercises_pruning_zero_spill_and_atomic_tsv_export() {
+        let tmp = env::temp_dir().join(format!("amda_cli_tune_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        for (target_str, cu_str, expected_min_rows) in [
+            ("gfx950", "256", 4usize),
+            ("gfx942", "304", 4usize),
+            ("gfx1201", "64", 4usize),
+            ("gfx1151", "40", 4usize),
+            ("gfx1030", "80", 2usize),
+        ] {
+            let out_tsv = tmp.join(format!("{target_str}_{cu_str}cu_v1.tsv"));
+            let dtypes_arg = if target_str == "gfx1030" {
+                "f16"
+            } else {
+                "f16,bf16"
+            };
+            cmd_tune(&[
+                "--target".to_owned(),
+                target_str.to_owned(),
+                "--cu".to_owned(),
+                cu_str.to_owned(),
+                "--shapes".to_owned(),
+                "512x4096x4096,4096x4096x4096".to_owned(),
+                "--dtypes".to_owned(),
+                dtypes_arg.to_owned(),
+                "--mock".to_owned(),
+                "-o".to_owned(),
+                out_tsv.to_string_lossy().into_owned(),
+            ])
+            .unwrap_or_else(|e| panic!("amda tune --target {target_str} --mock failed: {e}"));
+
+            let raw = fs::read_to_string(&out_tsv).expect("read generated TSV");
+            let parsed = amda_compiler::parse_tuning_tsv(&raw).expect("parse generated TSV");
+            assert_eq!(parsed.len(), expected_min_rows);
+            assert!(parsed.iter().all(|r| r.key.isa == target_str && r.median_ns > 0));
+        }
+
+        // Also verify default `<AMDA_CACHE_DIR>/tune/<isa>_<cu>cu_v1.tsv` persistence when `-o` is omitted.
+        let cache_dir = tmp.join("cache_root");
+        let prev_cache = env::var_os("AMDA_CACHE_DIR");
+        let prev_tune = env::var_os("AMDA_TUNE_DIR");
+        env::remove_var("AMDA_TUNE_DIR");
+        env::set_var("AMDA_CACHE_DIR", &cache_dir);
+        cmd_tune(&[
+            "--target".to_owned(),
+            "gfx1201".to_owned(),
+            "--cu".to_owned(),
+            "64".to_owned(),
+            "--shapes".to_owned(),
+            "4096x4096x4096".to_owned(),
+            "--dtypes".to_owned(),
+            "f16".to_owned(),
+            "--mock".to_owned(),
+        ])
+        .expect("amda tune with AMDA_CACHE_DIR should persist to <cache>/tune/");
+        let auto_path = cache_dir.join("tune/gfx1201_64cu_v1.tsv");
+        assert!(auto_path.is_file(), "expected {}", auto_path.display());
+
+        match prev_cache {
+            Some(v) => env::set_var("AMDA_CACHE_DIR", v),
+            None => env::remove_var("AMDA_CACHE_DIR"),
+        }
+        match prev_tune {
+            Some(v) => env::set_var("AMDA_TUNE_DIR", v),
+            None => env::remove_var("AMDA_TUNE_DIR"),
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

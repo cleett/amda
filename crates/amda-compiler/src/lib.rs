@@ -26,6 +26,7 @@ pub mod q4_gemv;
 pub mod tier;
 pub mod tile;
 pub mod tile_m8;
+pub mod tile_tuner;
 pub mod zstd_dec;
 
 pub use aot::{
@@ -267,6 +268,7 @@ pub use tile_m8::{
     TILE_STREAMK_GEMM_F16, TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES,
     TILE_STREAMK_LT_KERNARG_BYTES, TILE_STREAMK_PARTIAL_ELEMS,
 };
+pub use tile_tuner::*;
 
 use amda_elf::{
     build_hsaco_with_rodata, parse_hsaco, AmdhsaKernelDescriptor, HsacoImage, IsaTarget,
