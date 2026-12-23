@@ -105,10 +105,11 @@ pub use fusion::{
     GemmEpilogueMatch,
 };
 pub use ggml_fingerprint::{
-    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few,
+    classify_ir_param_roles, compute_ir_signature, fingerprint_ggml_fattn_tile,
+    fingerprint_ggml_mmq, fingerprint_ggml_mmq_few, fingerprint_ggml_mmq_few_with_ir,
     fingerprint_ggml_mmvq, fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32,
-    parse_itanium_template, ItaniumTemplateArg, ItaniumTemplateInfo, ParsedGgmlMmqFewSymbol,
-    QuantizeQ8ArgMap, RmsNormArgMap,
+    parse_itanium_template, IrSignature, ItaniumTemplateArg, ItaniumTemplateInfo, ParamRole,
+    ParsedGgmlMmqFewSymbol, QuantizeQ8ArgMap, RmsNormArgMap,
 };
 pub use hybrid_ops::{
     decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,

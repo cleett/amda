@@ -1,8 +1,9 @@
 //! Module loader, kernel descriptor wrapper, and kernarg buffer packing.
 
 use crate::error::RuntimeError;
+use amda_compiler::ggml_fingerprint::fingerprint_ggml_mmq_few_with_ir;
 use amda_compiler::{
-    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few,
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq,
     fingerprint_ggml_mmvq, ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name,
     ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target,
     is_ggml_concat_non_cont_u32_symbol, is_ggml_cvt_f16_to_f32_v4_symbol,
@@ -644,7 +645,11 @@ impl LoadedModule {
                 &resolved_meta,
                 ir_kernel.as_deref(),
             );
-            let mmq_few_symbol = fingerprint_ggml_mmq_few(&resolved_meta.name, &resolved_meta);
+            let mmq_few_symbol = fingerprint_ggml_mmq_few_with_ir(
+                &resolved_meta.name,
+                &resolved_meta,
+                ir_kernel.as_deref(),
+            );
             let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
             let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
                 &resolved_meta.name,
@@ -825,7 +830,11 @@ impl LoadedModule {
             &resolved_meta,
             ir_kernel.as_deref(),
         );
-        let mmq_few_symbol = fingerprint_ggml_mmq_few(&resolved_meta.name, &resolved_meta);
+        let mmq_few_symbol = fingerprint_ggml_mmq_few_with_ir(
+            &resolved_meta.name,
+            &resolved_meta,
+            ir_kernel.as_deref(),
+        );
         let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
         let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
             &resolved_meta.name,

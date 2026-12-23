@@ -5192,6 +5192,7 @@ impl ExecutionGraph {
                         fattn_tile_symbol,
                         is_fattn_stream_k,
                         metadata,
+                        ir_kernel,
                         grid_dim,
                         block_dim,
                         kernarg_bytes,
@@ -5220,9 +5221,12 @@ impl ExecutionGraph {
                             (*fattn_tile_symbol, fattn_table.as_deref())
                         {
                             let is_stream_k = *is_fattn_stream_k;
-                            if let Some(mut dec) =
-                                decode_ggml_fattn_tile_launch(parsed_ft, metadata, kernarg_bytes)
-                            {
+                            if let Some(mut dec) = decode_graph_fattn_tile_launch(
+                                parsed_ft,
+                                metadata,
+                                ir_kernel.as_deref(),
+                                kernarg_bytes,
+                            ) {
                                 if let Some((entry, sel_grid, sel_block, ka_len)) =
                                     table.select_for_launch(&dec)
                                 {
@@ -5403,9 +5407,10 @@ impl ExecutionGraph {
                         if let (Some(parsed_few), Some(table)) =
                             (*mmq_few_symbol, mmq_table.as_deref())
                         {
-                            if let Some(dec) = decode_ggml_mmq_few_launch_for_target(
+                            if let Some(dec) = decode_graph_mmq_few_launch_for_target(
                                 parsed_few,
                                 metadata,
+                                ir_kernel.as_deref(),
                                 *grid_dim,
                                 kernarg_bytes,
                                 compute_units,
@@ -5449,17 +5454,14 @@ impl ExecutionGraph {
 
                         if let (Some(parsed_mmq), Some(table)) = (*mmq_symbol, mmq_table.as_deref())
                         {
-                            let decoded_mmq = if compute_units > 0 || isa.is_cdna() {
-                                decode_ggml_mmq_launch_for_target(
-                                    parsed_mmq,
-                                    metadata,
-                                    kernarg_bytes,
-                                    compute_units,
-                                    isa.is_cdna(),
-                                )
-                            } else {
-                                decode_ggml_mmq_launch(parsed_mmq, metadata, kernarg_bytes)
-                            };
+                            let decoded_mmq = decode_graph_mmq_launch_for_target(
+                                parsed_mmq,
+                                metadata,
+                                ir_kernel.as_deref(),
+                                kernarg_bytes,
+                                compute_units,
+                                isa.is_cdna(),
+                            );
                             if let Some(dec) = decoded_mmq {
                                 if let Some(entry) = table.get_with_fallback(dec.variant, dec.qtype)
                                 {
@@ -7039,24 +7041,45 @@ fn decode_cub_topk_chain_nodes(
     Some(([*h0, *h1, *h2, *h3], dec))
 }
 
+fn trim_bin_bcast_trailing_dead_args<'a>(
+    metadata: &'a KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+) -> &'a [amda_elf::KernelArgMetadata] {
+    let mut len = metadata.args.len();
+    if len > 22 {
+        if let Some(k) = ir_kernel {
+            let roles = amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, metadata);
+            while len > 22
+                && roles.get(len - 1)
+                    == Some(&amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored)
+                && (metadata.args[len - 1].size != 8 || len > 26)
+            {
+                len -= 1;
+            }
+        }
+    }
+    &metadata.args[..len]
+}
+
 fn decode_ggml_bin_bcast_moe_mul_node(node: &GraphNode) -> Option<DecodedMoeBinBcast> {
     let GraphNode::KernelLaunch {
         metadata,
+        ir_kernel,
         kernarg_bytes,
         ..
     } = node
     else {
         return None;
     };
+    let a = trim_bin_bcast_trailing_dead_args(metadata, ir_kernel.as_deref());
     if !metadata.name.starts_with("_Z11k_bin_bcastI")
         || !metadata.name.contains("op_mul")
         || metadata.name.contains("half")
         || metadata.name.contains("bf16")
-        || !(22..=23).contains(&metadata.args.len())
+        || !(22..=23).contains(&a.len())
     {
         return None;
     }
-    let a = &metadata.args;
     if a[0..3].iter().any(|arg| arg.size != 8)
         || a[3..6].iter().any(|arg| arg.size != 4)
         || a[6..11].iter().any(|arg| arg.size != 12)
@@ -7120,17 +7143,16 @@ fn decode_ggml_bin_bcast_moe_mul_node(node: &GraphNode) -> Option<DecodedMoeBinB
 fn decode_ggml_bin_bcast_moe_add_node(node: &GraphNode) -> Option<DecodedMoeBinBcast> {
     let GraphNode::KernelLaunch {
         metadata,
+        ir_kernel,
         kernarg_bytes,
         ..
     } = node
     else {
         return None;
     };
-    let bb = decode_ggml_bin_bcast_f32_params(metadata, kernarg_bytes)?;
-    if !bb.is_add_contiguous_same_shape
-        || bb.extra_src1_len > 1
-        || !(22..=23).contains(&metadata.args.len())
-    {
+    let a = trim_bin_bcast_trailing_dead_args(metadata, ir_kernel.as_deref());
+    let bb = decode_ggml_bin_bcast_f32_params_with_ir(metadata, ir_kernel.as_deref(), kernarg_bytes)?;
+    if !bb.is_add_contiguous_same_shape || bb.extra_src1_len > 1 || !(22..=23).contains(&a.len()) {
         return None;
     }
     let src1_ptr = if bb.extra_src1_len == 1 {
@@ -8858,7 +8880,9 @@ impl DecodedFattnTile {
 
 fn decode_ggml_fattn_tile_node(node: &GraphNode) -> Option<DecodedFattnTile> {
     let GraphNode::KernelLaunch {
+        fattn_tile_symbol,
         metadata,
+        ir_kernel,
         grid_dim,
         kernarg_bytes,
         ..
@@ -8866,18 +8890,40 @@ fn decode_ggml_fattn_tile_node(node: &GraphNode) -> Option<DecodedFattnTile> {
     else {
         return None;
     };
-    let rest = metadata.name.strip_prefix("_Z15flash_attn_tileILi")?;
-    let dkq_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if dkq_digits == 0 {
-        return None;
-    }
-    let after_dkq = rest.get(dkq_digits..)?.strip_prefix("ELi")?;
-    let dv_digits = after_dkq.bytes().take_while(u8::is_ascii_digit).count();
-    if dv_digits == 0 || !after_dkq.get(dv_digits..).is_some_and(|s| s.starts_with('E')) {
-        return None;
-    }
-    let d_v: u32 = after_dkq[..dv_digits].parse().ok()?;
+    let parse_dv_from_tile_prefix = |name: &str| -> Option<u32> {
+        let rest = name.strip_prefix("_Z15flash_attn_tileILi")?;
+        let dkq_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if dkq_digits == 0 {
+            return None;
+        }
+        let after_dkq = rest.get(dkq_digits..)?.strip_prefix("ELi")?;
+        let dv_digits = after_dkq.bytes().take_while(u8::is_ascii_digit).count();
+        if dv_digits == 0 || !after_dkq.get(dv_digits..).is_some_and(|s| s.starts_with('E')) {
+            return None;
+        }
+        after_dkq[..dv_digits].parse().ok()
+    };
+    let d_v = fattn_tile_symbol
+        .map(|p| p.dv)
+        .or_else(|| parse_dv_from_tile_prefix(&metadata.name))
+        .or_else(|| {
+            amda_compiler::fingerprint_ggml_fattn_tile(
+                &metadata.name,
+                metadata,
+                ir_kernel.as_deref(),
+            )
+            .map(|p| p.dv)
+        })?;
     let a = &metadata.args;
+    if a.len() >= 39 && a[38].size >= 8 && fattn_tile_symbol.is_none() {
+        let param_38_dead = ir_kernel.as_deref().is_some_and(|k| {
+            amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, metadata).get(38)
+                == Some(&amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored)
+        });
+        if !param_38_dead && read_ka_u64(kernarg_bytes, a[38].offset as usize).unwrap_or(1) != 0 {
+            return None;
+        }
+    }
     if a.len() < 19
         || a[0..9].iter().any(|arg| arg.size != 8)
         || a[15].size != 4
@@ -10527,7 +10573,17 @@ fn try_decode_simple_native_override(
             StepAccessProfile::unknown(),
         ));
     }
-    if rms_norm_w64_grid_eligible(*grid_dim) && metadata.name.starts_with("_Z12rms_norm_f32I") {
+    let rms_name_match = metadata.name.starts_with("_Z12rms_norm_f32I");
+    let rms_ir_cand = !rms_name_match
+        && ir_kernel.is_some()
+        && metadata.args.len() >= 26
+        && amda_compiler::fingerprint_ggml_rms_norm_f32(
+            &metadata.name,
+            metadata,
+            ir_kernel.as_deref(),
+        )
+        .is_some();
+    if rms_norm_w64_grid_eligible(*grid_dim) && (rms_name_match || rms_ir_cand) {
         if std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() == Ok("1") {
             if rms_norm_2d_trace_enabled() {
                 eprintln!(
@@ -10561,7 +10617,9 @@ fn try_decode_simple_native_override(
             );
         }
     }
-    if metadata.name.contains("quantize_q8_1")
+    let quant_q8_cand = metadata.name.contains("quantize_q8_1")
+        || (ir_kernel.is_some() && metadata.args.len() >= 9 && *block_dim == [256, 1, 1]);
+    if quant_q8_cand
         && std::env::var("AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1").as_deref() != Ok("1")
     {
         if let Some(entry) = table.quantize_q8_1_f32.as_ref() {
@@ -10743,14 +10801,22 @@ fn decode_ggml_bin_bcast_f32_params(
     metadata: &KernelMetadata,
     kernarg_bytes: &[u8],
 ) -> Option<DecodedBinBcastF32> {
+    decode_ggml_bin_bcast_f32_params_with_ir(metadata, None, kernarg_bytes)
+}
+
+fn decode_ggml_bin_bcast_f32_params_with_ir(
+    metadata: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    kernarg_bytes: &[u8],
+) -> Option<DecodedBinBcastF32> {
+    let a = trim_bin_bcast_trailing_dead_args(metadata, ir_kernel);
     if !metadata.name.starts_with("_Z11k_bin_bcastI")
         || metadata.name.contains("half")
         || metadata.name.contains("bf16")
-        || !(22..=26).contains(&metadata.args.len())
+        || !(22..=26).contains(&a.len())
     {
         return None;
     }
-    let a = &metadata.args;
     if a[0..3].iter().any(|arg| arg.size != 8)
         || a[3..6].iter().any(|arg| arg.size != 4)
         || a[6..11].iter().any(|arg| arg.size != 12)
@@ -10864,13 +10930,14 @@ fn decode_ggml_bin_bcast_f32_params(
 fn decode_ggml_bin_bcast_f32_node(node: &GraphNode) -> Option<DecodedBinBcastF32> {
     let GraphNode::KernelLaunch {
         metadata,
+        ir_kernel,
         kernarg_bytes,
         ..
     } = node
     else {
         return None;
     };
-    decode_ggml_bin_bcast_f32_params(metadata, kernarg_bytes)
+    decode_ggml_bin_bcast_f32_params_with_ir(metadata, ir_kernel.as_deref(), kernarg_bytes)
 }
 
 fn node_may_clobber_qmmq_intervals(
@@ -11235,6 +11302,109 @@ fn unary_silu_q8_1_access_profile(
     StepAccessProfile::exact(reads, writes)
 }
 
+fn decode_graph_fattn_tile_launch(
+    parsed: ParsedGgmlFattnTileSymbol,
+    meta: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    ptx_kernargs: &[u8],
+) -> Option<amda_compiler::DecodedGgmlFattnLaunch> {
+    if let Some(k) = ir_kernel {
+        let roles = amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, meta);
+        let dead = amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored;
+        if roles.get(6).is_some_and(|r| *r != dead)
+            || roles.get(38).is_some_and(|r| *r != dead)
+            || roles.get(39..).is_some_and(|tail| tail.iter().any(|r| *r != dead))
+        {
+            return None;
+        }
+        let dead_38 =
+            roles.get(38) == Some(&dead) && meta.args.get(38).is_some_and(|a38| a38.size >= 8);
+        if meta.args.len() > 39 || dead_38 {
+            let mut sanitized = meta.clone();
+            sanitized.args.truncate(39);
+            if dead_38 {
+                if let Some(arg38) = sanitized.args.get_mut(38) {
+                    arg38.size = 0;
+                }
+            }
+            return decode_ggml_fattn_tile_launch(parsed, &sanitized, ptx_kernargs);
+        }
+    }
+    decode_ggml_fattn_tile_launch(parsed, meta, ptx_kernargs)
+}
+
+fn decode_graph_mmq_few_launch_for_target(
+    parsed: ParsedGgmlMmqFewSymbol,
+    meta: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    grid_dim: [u32; 3],
+    ptx_kernargs: &[u8],
+    cu_count: u32,
+    is_cdna: bool,
+) -> Option<DecodedGgmlMmqLaunch> {
+    if meta.args.len() > 19 {
+        let k = ir_kernel?;
+        let roles = amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, meta);
+        let dead = amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored;
+        if roles.get(19..).is_none_or(|tail| tail.iter().any(|r| *r != dead)) {
+            return None;
+        }
+        let mut sanitized = meta.clone();
+        sanitized.args.truncate(19);
+        return decode_ggml_mmq_few_launch_for_target(
+            parsed,
+            &sanitized,
+            grid_dim,
+            ptx_kernargs,
+            cu_count,
+            is_cdna,
+        );
+    }
+    decode_ggml_mmq_few_launch_for_target(parsed, meta, grid_dim, ptx_kernargs, cu_count, is_cdna)
+}
+
+fn decode_graph_mmq_launch_for_target(
+    parsed: ParsedGgmlMmqSymbol,
+    meta: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    ptx_kernargs: &[u8],
+    cu_count: u32,
+    is_cdna: bool,
+) -> Option<DecodedGgmlMmqLaunch> {
+    let call_decoder = |m: &KernelMetadata| -> Option<DecodedGgmlMmqLaunch> {
+        if cu_count > 0 || is_cdna {
+            decode_ggml_mmq_launch_for_target(parsed, m, ptx_kernargs, cu_count, is_cdna)
+        } else {
+            decode_ggml_mmq_launch(parsed, m, ptx_kernargs)
+        }
+    };
+    let base_len = if meta.args.len() >= 31 && meta.args[30].size == 4 {
+        31
+    } else {
+        30
+    };
+    if meta.args.len() > base_len {
+        let k = ir_kernel?;
+        let roles = amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, meta);
+        let dead = amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored;
+        if roles
+            .get(base_len..)
+            .is_none_or(|tail| tail.iter().any(|r| *r != dead))
+        {
+            return None;
+        }
+        let keep = if base_len == 31 && roles.get(30) == Some(&dead) {
+            30
+        } else {
+            base_len
+        };
+        let mut sanitized = meta.clone();
+        sanitized.args.truncate(keep);
+        return call_decoder(&sanitized);
+    }
+    call_decoder(meta)
+}
+
 fn decode_graph_node_mmq(
     node: &GraphNode,
     compute_units: u32,
@@ -11244,23 +11414,21 @@ fn decode_graph_node_mmq(
         kernel_handle,
         mmq_symbol: Some(parsed),
         metadata,
+        ir_kernel,
         kernarg_bytes,
         ..
     } = node
     else {
         return None;
     };
-    let dec = if compute_units > 0 || is_cdna {
-        decode_ggml_mmq_launch_for_target(
-            *parsed,
-            metadata,
-            kernarg_bytes,
-            compute_units,
-            is_cdna,
-        )?
-    } else {
-        decode_ggml_mmq_launch(*parsed, metadata, kernarg_bytes)?
-    };
+    let dec = decode_graph_mmq_launch_for_target(
+        *parsed,
+        metadata,
+        ir_kernel.as_deref(),
+        kernarg_bytes,
+        compute_units,
+        is_cdna,
+    )?;
     Some((*kernel_handle, *parsed, dec))
 }
 
@@ -13263,6 +13431,7 @@ impl ExecutableGraph {
                 kernel_handle: th,
                 fattn_tile_symbol: Some(tp),
                 metadata: t_meta,
+                ir_kernel: t_ir,
                 grid_dim: t_grid,
                 kernarg_bytes: t_ka,
                 ..
@@ -13273,7 +13442,8 @@ impl ExecutableGraph {
             if *th != rule.tile_handle || *tp != rule.tile_parsed || t_grid[1] <= 1 {
                 return Ok(Some(false));
             }
-            let Some(dec) = decode_ggml_fattn_tile_launch(*tp, t_meta, t_ka) else {
+            let Some(dec) = decode_graph_fattn_tile_launch(*tp, t_meta, t_ir.as_deref(), t_ka)
+            else {
                 return Ok(Some(false));
             };
             let Some(GraphNode::KernelLaunch {
@@ -13322,6 +13492,7 @@ impl ExecutableGraph {
                 fattn_tile_symbol: Some(tp),
                 is_fattn_stream_k: true,
                 metadata: t_meta,
+                ir_kernel: t_ir,
                 kernarg_bytes: t_ka,
                 ..
             }) = nodes.get(rule.tile_idx)
@@ -13331,7 +13502,8 @@ impl ExecutableGraph {
             if *th != rule.tile_handle || *tp != rule.tile_parsed {
                 return Ok(Some(false));
             }
-            let Some(dec) = decode_ggml_fattn_tile_launch(*tp, t_meta, t_ka) else {
+            let Some(dec) = decode_graph_fattn_tile_launch(*tp, t_meta, t_ir.as_deref(), t_ka)
+            else {
                 return Ok(Some(false));
             };
             let Some(GraphNode::KernelLaunch {
@@ -13371,13 +13543,16 @@ impl ExecutableGraph {
             let Some(GraphNode::KernelLaunch {
                 mmq_symbol: Some(parsed),
                 metadata: m_meta,
+                ir_kernel: m_ir,
                 kernarg_bytes: m_ka,
                 ..
             }) = nodes.get(rule.mmq_idx)
             else {
                 return Ok(Some(false));
             };
-            let Some(dec) = decode_ggml_mmq_launch(*parsed, m_meta, m_ka) else {
+            let Some(dec) =
+                decode_graph_mmq_launch_for_target(*parsed, m_meta, m_ir.as_deref(), m_ka, 0, false)
+            else {
                 return Ok(Some(false));
             };
             let Some(GraphNode::KernelLaunch {
@@ -14374,6 +14549,7 @@ impl ExecutableGraph {
                                     kernel_handle: nh,
                                     mmq_few_symbol: Some(np),
                                     metadata: n_meta,
+                                    ir_kernel: n_ir,
                                     grid_dim: n_grid,
                                     kernarg_bytes: n_ka,
                                     ..
@@ -14381,9 +14557,10 @@ impl ExecutableGraph {
                                 else {
                                     return Ok(Some(false));
                                 };
-                                let Some(dec) = decode_ggml_mmq_few_launch_for_target(
+                                let Some(dec) = decode_graph_mmq_few_launch_for_target(
                                     *np,
                                     n_meta,
+                                    n_ir.as_deref(),
                                     *n_grid,
                                     n_ka,
                                     self.compute_units,
@@ -14426,6 +14603,7 @@ impl ExecutableGraph {
                                     kernel_handle: nh,
                                     mmq_few_symbol: Some(np),
                                     metadata: n_meta,
+                                    ir_kernel: n_ir,
                                     grid_dim: n_grid,
                                     kernarg_bytes: n_ka,
                                     ..
@@ -14433,9 +14611,10 @@ impl ExecutableGraph {
                                 else {
                                     return Ok(Some(false));
                                 };
-                                let Some(dec) = decode_ggml_mmq_few_launch_for_target(
+                                let Some(dec) = decode_graph_mmq_few_launch_for_target(
                                     *np,
                                     n_meta,
+                                    n_ir.as_deref(),
                                     *n_grid,
                                     n_ka,
                                     self.compute_units,
@@ -14493,24 +14672,21 @@ impl ExecutableGraph {
                                     kernel_handle: nh,
                                     mmq_symbol: Some(np),
                                     metadata: n_meta,
+                                    ir_kernel: n_ir,
                                     kernarg_bytes: n_ka,
                                     ..
                                 }) = nodes.get(*node_idx)
                                 else {
                                     return Ok(Some(false));
                                 };
-                                let dec = if self.compute_units > 0 || self.isa.is_cdna() {
-                                    decode_ggml_mmq_launch_for_target(
-                                        *np,
-                                        n_meta,
-                                        n_ka,
-                                        self.compute_units,
-                                        self.isa.is_cdna(),
-                                    )
-                                } else {
-                                    decode_ggml_mmq_launch(*np, n_meta, n_ka)
-                                };
-                                let Some(dec) = dec else {
+                                let Some(dec) = decode_graph_mmq_launch_for_target(
+                                    *np,
+                                    n_meta,
+                                    n_ir.as_deref(),
+                                    n_ka,
+                                    self.compute_units,
+                                    self.isa.is_cdna(),
+                                ) else {
                                     return Ok(Some(false));
                                 };
                                 if *nh != *orig_handle
@@ -14548,24 +14724,21 @@ impl ExecutableGraph {
                                     kernel_handle: nh,
                                     mmq_symbol: Some(np),
                                     metadata: n_meta,
+                                    ir_kernel: n_ir,
                                     kernarg_bytes: n_ka,
                                     ..
                                 }) = nodes.get(*node_idx)
                                 else {
                                     return Ok(Some(false));
                                 };
-                                let dec = if self.compute_units > 0 || self.isa.is_cdna() {
-                                    decode_ggml_mmq_launch_for_target(
-                                        *np,
-                                        n_meta,
-                                        n_ka,
-                                        self.compute_units,
-                                        self.isa.is_cdna(),
-                                    )
-                                } else {
-                                    decode_ggml_mmq_launch(*np, n_meta, n_ka)
-                                };
-                                let Some(dec) = dec else {
+                                let Some(dec) = decode_graph_mmq_launch_for_target(
+                                    *np,
+                                    n_meta,
+                                    n_ir.as_deref(),
+                                    n_ka,
+                                    self.compute_units,
+                                    self.isa.is_cdna(),
+                                ) else {
                                     return Ok(Some(false));
                                 };
                                 if *nh != *orig_handle
@@ -14797,6 +14970,7 @@ impl ExecutableGraph {
                                     fattn_tile_symbol: Some(tp),
                                     is_fattn_stream_k: node_sk,
                                     metadata: t_meta,
+                                    ir_kernel: t_ir,
                                     grid_dim: t_grid,
                                     kernarg_bytes: t_ka,
                                     ..
@@ -14810,7 +14984,8 @@ impl ExecutableGraph {
                                 {
                                     return Ok(Some(false));
                                 }
-                                let Some(mut dec) = decode_ggml_fattn_tile_launch(*tp, t_meta, t_ka)
+                                let Some(mut dec) =
+                                    decode_graph_fattn_tile_launch(*tp, t_meta, t_ir.as_deref(), t_ka)
                                 else {
                                     return Ok(Some(false));
                                 };
@@ -15940,6 +16115,7 @@ impl ExecutableGraph {
                         kernel_handle: nh,
                         mmq_few_symbol: Some(np),
                         metadata: n_meta,
+                        ir_kernel: n_ir,
                         grid_dim: n_grid,
                         kernarg_bytes: n_ka,
                         ..
@@ -15947,9 +16123,10 @@ impl ExecutableGraph {
                     else {
                         return Ok(Some(false));
                     };
-                    let Some(dec) = decode_ggml_mmq_few_launch_for_target(
+                    let Some(dec) = decode_graph_mmq_few_launch_for_target(
                         *np,
                         n_meta,
+                        n_ir.as_deref(),
                         *n_grid,
                         n_ka,
                         self.compute_units,
@@ -15982,24 +16159,21 @@ impl ExecutableGraph {
                         kernel_handle: nh,
                         mmq_symbol: Some(np),
                         metadata: n_meta,
+                        ir_kernel: n_ir,
                         kernarg_bytes: n_ka,
                         ..
                     }) = nodes.get(*node_idx)
                     else {
                         return Ok(Some(false));
                     };
-                    let dec = if self.compute_units > 0 || self.isa.is_cdna() {
-                        decode_ggml_mmq_launch_for_target(
-                            *np,
-                            n_meta,
-                            n_ka,
-                            self.compute_units,
-                            self.isa.is_cdna(),
-                        )
-                    } else {
-                        decode_ggml_mmq_launch(*np, n_meta, n_ka)
-                    };
-                    let Some(dec) = dec else {
+                    let Some(dec) = decode_graph_mmq_launch_for_target(
+                        *np,
+                        n_meta,
+                        n_ir.as_deref(),
+                        n_ka,
+                        self.compute_units,
+                        self.isa.is_cdna(),
+                    ) else {
                         return Ok(Some(false));
                     };
                     if *nh != *orig_handle
@@ -18547,5 +18721,115 @@ mod tg128_q8_1_fusion_tests {
         assert_eq!(dec.n_pool, 512);
         assert_eq!(dec.k, 64);
         assert!(g.is_linear_span(0, 3));
+    }
+
+    #[test]
+    fn graph_fattn_decoder_tolerates_dead_56b_structs_and_rejects_live_bias_or_kv_rows() {
+        let build_fattn_ptx = |extra_body: &str| -> (KernelMetadata, IrKernel) {
+            let ptx = format!(
+                ".version 8.0\n\
+                 .target sm_80\n\
+                 .address_size 64\n\
+                 .visible .entry custom_fattn_d128(\n\
+                   .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3, .param .u64 p4,\n\
+                   .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .u64 p8,\n\
+                   .param .f32 p9, .param .f32 p10, .param .f32 p11, .param .u32 p12,\n\
+                   .param .f32 p13, .param .f32 p14, .param .u32 p15, .param .align 4 .b8 p16[12],\n\
+                   .param .u32 p17, .param .u32 p18, .param .u32 p19, .param .u32 p20, .param .u32 p21,\n\
+                   .param .u32 p22, .param .u32 p23, .param .u32 p24, .param .u32 p25, .param .u32 p26,\n\
+                   .param .u32 p27, .param .u64 p28, .param .u32 p29, .param .u32 p30, .param .u64 p31,\n\
+                   .param .u32 p32, .param .u32 p33, .param .u32 p34, .param .u32 p35, .param .u64 p36,\n\
+                   .param .u64 p37, .param .align 8 .b8 p38[56], .param .align 8 .b8 p39[56]\n\
+                 ) {{\n\
+                   .shared .align 16 .b8 smem[32768];\n\
+                   .reg .pred %p<2>;\n\
+                   .reg .b32 %r<4>;\n\
+                   .reg .b64 %rd<6>;\n\
+                   .reg .f32 %f<8>;\n\
+                   ld.param.u64 %rd0, [p0];\n\
+                   ld.param.u64 %rd1, [p7];\n\
+                   cvta.to.global.u64 %rd2, %rd0;\n\
+                   cvta.to.global.u64 %rd3, %rd1;\n\
+                   setp.lt.u32 %p0, 0, 128;\n\
+                   ld.global.f32 %f0, [%rd2];\n\
+                   ex2.approx.f32 %f1, %f0;\n\
+                   shfl.sync.bfly.b32 %f2, %f1, 16, 31, 0xffffffff;\n\
+                   rcp.approx.f32 %f3, %f2;\n\
+                   {extra_body}\n\
+                   st.global.f32 [%rd3], %f3;\n\
+                   ret;\n\
+                 }}\n"
+            );
+            let parsed_ptx = amda_compiler::parse_ptx(&ptx).expect("parse fattn ptx");
+            let mut ir_mod =
+                amda_compiler::lower_ptx_to_ir(&parsed_ptx, IsaTarget::Gfx942).expect("lower ptx");
+            let k = ir_mod.kernels.remove(0);
+            let meta = k.metadata.clone();
+            (meta, k)
+        };
+
+        let (meta, clean_ir) = build_fattn_ptx("");
+        let args = &meta.args;
+        assert_eq!(args.len(), 40);
+        let parsed =
+            amda_compiler::fingerprint_ggml_fattn_tile(&meta.name, &meta, Some(&clean_ir))
+                .expect("renamed fattn with dead 56B p38/p39 must match via IR");
+        assert_eq!(
+            parsed,
+            ParsedGgmlFattnTileSymbol {
+                dkq: 128,
+                dv: 128,
+                ncols1: 1,
+                ncols2: 1,
+            }
+        );
+
+        let mut ka = vec![0u8; meta.kernarg_segment_size as usize];
+        let wr_u64 = |b: &mut [u8], idx: usize, val: u64| {
+            let o = args[idx].offset as usize;
+            b[o..o + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let wr_u32 = |b: &mut [u8], idx: usize, val: u32| {
+            let o = args[idx].offset as usize;
+            b[o..o + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        wr_u64(&mut ka, 0, 0x10_0000);
+        wr_u64(&mut ka, 1, 0x20_0000);
+        wr_u64(&mut ka, 2, 0x30_0000);
+        wr_u64(&mut ka, 7, 0x40_0000);
+        wr_u32(&mut ka, 15, 128);
+        let sq_off = args[16].offset as usize + 8;
+        ka[sq_off..sq_off + 4].copy_from_slice(&8u32.to_le_bytes());
+        wr_u32(&mut ka, 17, 16);
+        wr_u32(&mut ka, 18, 1);
+        wr_u32(&mut ka, 22, 128);
+        wr_u32(&mut ka, 23, 64);
+        wr_u32(&mut ka, 24, 4);
+        // Fill dead 56-byte `param_38` and `param_39` with non-zero stack garbage!
+        ka[args[38].offset as usize..args[38].offset as usize + 56].fill(0xAA);
+        ka[args[39].offset as usize..args[39].offset as usize + 56].fill(0xBB);
+
+        let dec = decode_graph_fattn_tile_launch(parsed, &meta, Some(&clean_ir), &ka)
+            .expect("dead 56B param_38/param_39 with garbage bytes must decode via IR roles");
+        assert_eq!(dec.dst_ptr, 0x40_0000);
+
+        // Live `param_38` (`bias_indexed`) and live `param_6` (`kv_rows`) in PTX must refuse substitution!
+        let (meta38, live38_ir) = build_fattn_ptx(
+            "ld.param.u64 %rd4, [p38+0]; cvta.to.global.u64 %rd5, %rd4; ld.global.f32 %f4, [%rd5]; add.f32 %f3, %f3, %f4;",
+        );
+        assert!(
+            amda_compiler::fingerprint_ggml_fattn_tile(&meta38.name, &meta38, Some(&live38_ir))
+                .is_none()
+        );
+        assert!(decode_graph_fattn_tile_launch(parsed, &meta38, Some(&live38_ir), &ka).is_none());
+
+        let (meta6, live6_ir) = build_fattn_ptx(
+            "ld.param.u64 %rd4, [p6]; cvta.to.global.u64 %rd5, %rd4; ld.global.f32 %f4, [%rd5]; add.f32 %f3, %f3, %f4;",
+        );
+        assert!(
+            amda_compiler::fingerprint_ggml_fattn_tile(&meta6.name, &meta6, Some(&live6_ir))
+                .is_none()
+        );
+        assert!(decode_graph_fattn_tile_launch(parsed, &meta6, Some(&live6_ir), &ka).is_none());
     }
 }
