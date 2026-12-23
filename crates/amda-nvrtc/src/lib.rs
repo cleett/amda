@@ -13,7 +13,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -160,6 +160,77 @@ struct CompiledNvrtcOutput {
     log: String,
 }
 
+fn decode_kfd_gfx_target_version(ver: u32) -> Option<IsaTarget> {
+    match ver {
+        90008 => Some(IsaTarget::Gfx908),
+        90010 => Some(IsaTarget::Gfx90a),
+        90400..=90402 => Some(IsaTarget::Gfx942),
+        90500..=90509 => Some(IsaTarget::Gfx950),
+        100300..=100306 => Some(IsaTarget::Gfx1030),
+        110000 => Some(IsaTarget::Gfx1100),
+        110001 => Some(IsaTarget::Gfx1101),
+        110002 => Some(IsaTarget::Gfx1102),
+        110003 => Some(IsaTarget::Gfx1103),
+        110500 => Some(IsaTarget::Gfx1150),
+        110501..=110503 => Some(IsaTarget::Gfx1151),
+        120000 => Some(IsaTarget::Gfx1200),
+        120001 => Some(IsaTarget::Gfx1201),
+        _ => None,
+    }
+}
+
+fn resolve_nvrtc_hsaco_target_from(env_target: Option<&str>, kfd_nodes_root: &Path) -> IsaTarget {
+    if let Some(raw) = env_target.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(isa) = IsaTarget::from_str(raw) {
+            return isa;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(kfd_nodes_root) {
+        let mut nodes: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let id = e.file_name().to_str()?.parse::<u32>().ok()?;
+                Some((id, e.path()))
+            })
+            .collect();
+        nodes.sort_by_key(|(id, _)| *id);
+        for (_, node_dir) in nodes {
+            let Ok(props) = fs::read_to_string(node_dir.join("properties")) else {
+                continue;
+            };
+            let mut simd_count = 0u32;
+            let mut render_minor = 0u32;
+            let mut gfx_ver = 0u32;
+            for line in props.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                match k {
+                    "simd_count" => simd_count = v.parse().unwrap_or(0),
+                    "drm_render_minor" => render_minor = v.parse().unwrap_or(0),
+                    "gfx_target_version" => gfx_ver = v.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            if simd_count > 0 && render_minor > 0 {
+                if let Some(isa) = decode_kfd_gfx_target_version(gfx_ver) {
+                    return isa;
+                }
+            }
+        }
+    }
+    IsaTarget::Gfx942
+}
+
+fn resolve_nvrtc_hsaco_target() -> IsaTarget {
+    let env_target = env::var("AMDA_TARGET").ok();
+    resolve_nvrtc_hsaco_target_from(
+        env_target.as_deref(),
+        Path::new("/sys/class/kfd/kfd/topology/nodes"),
+    )
+}
+
 fn compile_cuda_source(
     src: &str,
     name: &str,
@@ -182,10 +253,12 @@ fn compile_cuda_source(
         cache_key_input.push(0);
     }
     let key = hex_sha256(&cache_key_input);
+    let hsaco_target = resolve_nvrtc_hsaco_target();
     let cdir = cache_dir();
     if let Some(dir) = &cdir {
         let ptx_path = dir.join(format!("{key}.ptx"));
         let bin_path = dir.join(format!("{key}.bin"));
+        let hsaco_path = dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str()));
         if ptx_path.is_file() {
             if let Ok(ptx) = fs::read_to_string(&ptx_path) {
                 let kernels = parse_ptx(&ptx)
@@ -199,17 +272,19 @@ fn compile_cuda_source(
                     log: String::new(),
                 });
             }
-        } else if bin_path.is_file() {
-            if let Ok(bin) = fs::read(&bin_path) {
-                let kernels = parse_hsaco(&bin)
-                    .map(|h| h.kernels.into_iter().map(|k| k.name).collect())
-                    .unwrap_or_default();
-                return Ok(CompiledNvrtcOutput {
-                    ptx: None,
-                    cubin: bin,
-                    kernels,
-                    log: String::new(),
-                });
+        } else if hsaco_path.is_file() {
+            if let Ok(bin) = fs::read(&hsaco_path) {
+                if let Ok(parsed) = parse_hsaco(&bin) {
+                    if parsed.isa == hsaco_target {
+                        let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
+                        return Ok(CompiledNvrtcOutput {
+                            ptx: None,
+                            cubin: bin,
+                            kernels,
+                            log: String::new(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -266,18 +341,20 @@ fn compile_cuda_source(
             })
         }
         Err(ptx_err) => {
-            // If Clang lacks NVPTX backend (AMDGPU-only LLVM) compile directly to gfx942 HSACO ELF.
+            // If Clang lacks NVPTX backend (AMDGPU-only LLVM), compile directly to active ISA HSACO ELF.
             let msg = ptx_err.to_string();
             if msg.contains("nvptx64") || msg.contains("No available targets") {
-                match compile_cu_to_hsaco(&cu_path, IsaTarget::Gfx942, &cxx_std, &opt_level, &extra)
-                {
+                match compile_cu_to_hsaco(&cu_path, hsaco_target, &cxx_std, &opt_level, &extra) {
                     Ok(hsaco) => {
                         let kernels = parse_hsaco(&hsaco)
                             .map(|h| h.kernels.into_iter().map(|k| k.name).collect())
                             .unwrap_or_default();
                         if let Some(dir) = &cdir {
                             let _ = fs::create_dir_all(dir);
-                            let _ = fs::write(dir.join(format!("{key}.bin")), &hsaco);
+                            let _ = fs::write(
+                                dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str())),
+                                &hsaco,
+                            );
                         }
                         Ok(CompiledNvrtcOutput {
                             ptx: None,
@@ -776,5 +853,38 @@ mod tests {
         );
         assert_eq!(nvrtcDestroyProgram(&mut prog), NvrtcResult::NVRTC_SUCCESS);
         assert!(prog.is_null());
+    }
+
+    #[test]
+    fn nvrtc_hsaco_fallback_resolves_env_and_kfd_gfx950() {
+        let tmp = env::temp_dir().join(format!("amda_nvrtc_kfd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("0")).unwrap();
+        fs::write(
+            tmp.join("0/properties"),
+            "cpu_cores_count 128\nsimd_count 0\ndrm_render_minor 0\ngfx_target_version 0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.join("1")).unwrap();
+        fs::write(
+            tmp.join("1/properties"),
+            "simd_count 1024\ndrm_render_minor 128\nnum_xcc 8\ngfx_target_version 90500\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(None, &tmp),
+            IsaTarget::Gfx950
+        );
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(Some("gfx1201"), &tmp),
+            IsaTarget::Gfx1201
+        );
+        let missing = tmp.join("missing");
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(None, &missing),
+            IsaTarget::Gfx942
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

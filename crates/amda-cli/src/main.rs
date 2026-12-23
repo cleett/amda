@@ -165,10 +165,10 @@ fn print_usage() {
     println!("  amda info");
     println!("  amda doctor");
     println!("  amda profile [--json out.json] -- <command> [args...]");
-    println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx1100]");
-    println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
+    println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100]");
+    println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx950|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
     println!("  amda ptxas [ptxas options] <file.ptx> -o <out.o>");
-    println!("  amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <file.amda-aot>] [--targets gfx942,gfx1100,gfx1151,gfx1201] [-o out.amda-aot]");
+    println!("  amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <file.amda-aot>] [--targets gfx942,gfx950,gfx1100,gfx1151,gfx1201] [-o out.amda-aot]");
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
@@ -261,7 +261,7 @@ fn parse_cc_targets(csv: &str) -> Result<Vec<IsaTarget>, String> {
 
 fn cmd_cc(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("USAGE: amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx1100] [-std=c++17] [-O3]");
+        println!("USAGE: amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100] [-std=c++17] [-O3]");
         return if args.is_empty() {
             Err("missing input files for amda cc".to_owned())
         } else {
@@ -425,7 +425,7 @@ fn cmd_cc(args: &[String]) -> Result<(), String> {
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: amda compile <file.ptx> [--target gfx1100|gfx942] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]".to_owned());
+        return Err("usage: amda compile <file.ptx> [--target gfx1100|gfx942|gfx950] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]".to_owned());
     }
     let mut input_path: Option<String> = None;
     let mut target = IsaTarget::Gfx1100;
@@ -1792,6 +1792,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     let mut kernel_filter: Option<String> = None;
     let mut targets = vec![
         IsaTarget::Gfx942,
+        IsaTarget::Gfx950,
         IsaTarget::Gfx1100,
         IsaTarget::Gfx1103,
         IsaTarget::Gfx1151,

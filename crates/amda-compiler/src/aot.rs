@@ -578,6 +578,7 @@ mod tests {
         let compiler = crate::Compiler::with_cache_dir(None);
         for target in [
             IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
             IsaTarget::Gfx1100,
             IsaTarget::Gfx1103,
             IsaTarget::Gfx1151,
@@ -610,7 +611,7 @@ mod tests {
             let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx1201 {
                 assert!(parsed_fa.kernels.iter().any(|k| k.name == "amda_flash_attn_decode_bf16"));
                 &[4, 7]
-            } else if target == IsaTarget::Gfx942 {
+            } else if matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
                 &[10, 11]
             } else {
                 &[2, 3, 5, 6]
@@ -661,6 +662,19 @@ mod tests {
                 "unexpected MMQ kernel count {} for {target}",
                 parsed_mmq.kernels.len()
             );
+
+            if matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+                let xgmi_art = compiler
+                    .compile_nccl_xgmi_module(target)
+                    .unwrap_or_else(|e| {
+                        panic!("embedded AOT NCCL xGMI4 failed for {target}: {e}")
+                    });
+                assert!(xgmi_art.cache_hit);
+                let parsed_xgmi =
+                    amda_elf::parse_hsaco(&xgmi_art.hsaco).expect("parse NCCL xGMI4 HSACO");
+                assert_eq!(parsed_xgmi.isa, target);
+                assert_eq!(parsed_xgmi.kernels.len(), crate::NCCL_XGMI_KERNEL_COUNT);
+            }
         }
 
         match prev_disable_aot {
