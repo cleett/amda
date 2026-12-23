@@ -2427,7 +2427,7 @@ impl Context {
         let prefill = if self.device_info.backend_name == "kfd" {
             crate::prefill::select(self.device_info.isa, active_meta, raw_kernarg_bytes, grid_dim, block_dim)
                 .and_then(|spec| {
-                    let entry = self.prefill.get(&*self.backend, self.device_index, &spec)?;
+                    let entry = self.prefill.get(self, spec.module, spec.symbol)?;
                     self.needs_sys_acquire.store(true, Ordering::Release);
                     Some((entry, spec))
                 })
@@ -3220,7 +3220,7 @@ impl Drop for Context {
                 }
             }
         }
-        self.prefill.unload(&*self.backend);
+        std::mem::take(&mut self.prefill).unload(self);
         if let Ok(mut ft) = self.fattn_table.lock() {
             if let Some(Some(table)) = ft.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {

@@ -1,64 +1,47 @@
 //! Native gfx1201 prefill entry points. Only exact, validated GGML launch
 //! layouts can reuse their packed argument block. All other launches use PTX.
-use crate::module::MmvqNativeEntry;
+use crate::{Context, KernelFunction, LoadedModule};
+use amda_compiler::ggml_prefill::Module;
 use amda_elf::{IsaTarget, KernelMetadata};
-use amda_hal::{CodeObjectId, DeviceBackend};
 use std::sync::OnceLock;
 
 const Q: &str = "_Z21rms_norm_mul_rope_f32ILi64ELb0EfLb1EEvPKfPT1_iiillllllfS1_lll5uint3S4_S4_S4_iPKifff14rope_corr_dimsfS1_14mrope_sectionsPKlibbb";
 const K: &str = "_Z21rms_norm_mul_rope_f32ILi64ELb0E6__halfLb1EEvPKfPT1_iiillllllfS2_lll5uint3S5_S5_S5_iPKifff14rope_corr_dimsfS2_14mrope_sectionsPKlibbb";
-const ROTARY: &[u8] = include_bytes!("../kernels/rotary.hsaco");
 
-#[derive(Debug)]
-pub(crate) struct Native {
-    pub object: CodeObjectId,
-    pub entry: MmvqNativeEntry,
-}
-
-#[derive(Debug, Default)]
+/// One loaded object per module and device context. Q and K share an object.
+#[derive(Default)]
 pub(crate) struct Tables {
-    slots: [OnceLock<Option<Native>>; 2],
+    modules: [OnceLock<Option<LoadedModule>>; Module::ALL.len()],
 }
 
 impl Tables {
-    pub fn unload(&mut self, backend: &dyn DeviceBackend) {
-        for slot in &mut self.slots {
-            if let Some(Some(native)) = slot.take() {
-                let _ = backend.unload_code_object(native.object);
+    pub fn get(&self, ctx: &Context, module: Module, symbol: &str) -> Option<&KernelFunction> {
+        if !amda_compiler::aot_enabled() {
+            return None;
+        }
+        self.modules[module as usize]
+            .get_or_init(|| {
+                let image = module.lookup(ctx.device_info().isa)?;
+                ctx.load_module(&image).ok()
+            })
+            .as_ref()?
+            .kernels
+            .get(symbol)
+    }
+
+    pub fn unload(self, ctx: &Context) {
+        for slot in self.modules {
+            if let Some(Some(module)) = slot.into_inner() {
+                let _ = ctx.unload_module(module);
             }
         }
-    }
-    pub fn get(
-        &self,
-        backend: &dyn DeviceBackend,
-        device: usize,
-        spec: &Spec,
-    ) -> Option<&MmvqNativeEntry> {
-        self.slots[spec.slot]
-            .get_or_init(|| {
-                let object = backend.load_code_object(device, spec.image).ok()?;
-                if let Ok((handle, metadata)) = backend.get_kernel(object, spec.symbol) {
-                    if metadata.kernarg_segment_size == spec.size {
-                        return Some(Native {
-                            object,
-                            entry: MmvqNativeEntry { handle, metadata },
-                        });
-                    }
-                }
-                let _ = backend.unload_code_object(object);
-                None
-            })
-            .as_ref()
-            .map(|n| &n.entry)
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Spec {
-    slot: usize,
-    image: &'static [u8],
-    symbol: &'static str,
-    size: u32,
+    pub module: Module,
+    pub symbol: &'static str,
     pub grid: [u32; 3],
     pub block: [u32; 3],
 }
@@ -160,14 +143,12 @@ pub(crate) fn select(
                 return None;
             }
             Some(Spec {
-                slot: usize::from(key),
-                image: ROTARY,
+                module: Module::Rotary,
                 symbol: if key {
                     "amda_rotary_key"
                 } else {
                     "amda_rotary_query"
                 },
-                size: 248,
                 grid,
                 block: [32, 1, 1],
             })
@@ -179,20 +160,6 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn embedded_rotary_matches_launch_geometry() {
-        let obj = amda_elf::parse_hsaco(ROTARY).unwrap();
-        assert_eq!(obj.isa, IsaTarget::Gfx1201);
-        for name in ["amda_rotary_query", "amda_rotary_key"] {
-            let k = obj.kernels.iter().find(|k| k.name == name).unwrap();
-            assert_eq!(k.kernarg_segment_size, 248);
-            assert_eq!(k.private_segment_fixed_size, 0);
-            assert_eq!(k.group_segment_fixed_size, 0);
-            assert_eq!(k.wavefront_size, 32);
-            assert_eq!(k.max_flat_workgroup_size, 32);
-        }
-    }
-
     #[test]
     fn rotary_accepts_only_supported_prefill() {
         let mut b = [0u8; 248];
