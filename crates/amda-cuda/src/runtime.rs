@@ -2603,6 +2603,7 @@ pub extern "C" fn __cudaPopCallConfiguration(
 fn direct_attention_template(func: *const c_void, ctx: &Context) -> Option<bool> {
     if ctx.device_info().isa != amda_elf::IsaTarget::Gfx1201
         || ctx.device_info().backend_name != "kfd"
+        || !amda_compiler::aot_enabled()
     {
         return None;
     }
@@ -2863,6 +2864,7 @@ pub extern "C" fn cudaFuncSetAttribute(
             attr,
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize
         ) && direct_attention_template(func, &ctx).is_some()
+            && ctx.registered_attention_kernel().is_some()
         {
             return if value >= 0
                 && (value as usize) <= ctx.device_info().features.lds_bytes_per_cu as usize

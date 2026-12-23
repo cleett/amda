@@ -269,7 +269,6 @@ impl Runtime {
             force_mmq_fastpath: AtomicBool::new(false),
             elided_mmq_fixups: Mutex::new(HashSet::new()),
             elided_fattn_fixups: Mutex::new(HashSet::new()),
-            direct_fa: Default::default(),
             direct_fixups: Default::default(),
             prefill: Default::default(),
             fattn_table: Mutex::new(None),
@@ -408,7 +407,6 @@ pub struct Context {
     elided_fattn_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
     /// Lazily loaded native CDNA `ggml` FlashAttention prefill table (`Some(None)` if unavailable).
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
-    direct_fa: std::sync::OnceLock<Option<LoadedModule>>,
     direct_fixups: Mutex<HashMap<QueueId, crate::prefill::UniformFixup>>,
     prefill: crate::prefill::Tables,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
@@ -2029,7 +2027,7 @@ impl Context {
         };
         // GGML submits the uniform fixup immediately after the split kernel.
         // Consume the marker once, even on a mismatch or an intervening kernel.
-        if self.direct_fa.get().is_some() {
+        if self.prefill.attention_loaded() {
             let pending = self.direct_fixups.lock().expect("direct fixups lock")
                 .remove(&target_stream.queue_id);
             if let Some(expected) = pending {
@@ -2451,7 +2449,7 @@ impl Context {
         let prefill = if self.device_info.backend_name == "kfd" {
             crate::prefill::select(self.device_info.isa, active_meta, raw_kernarg_bytes, grid_dim, block_dim)
                 .and_then(|spec| {
-                    let entry = self.prefill.get(&*self.backend, self.device_index, &spec)?;
+                    let entry = self.prefill.get(self, spec.module, spec.symbol)?;
                     self.needs_sys_acquire.store(true, Ordering::Release);
                     Some((entry, spec))
                 })
@@ -3212,15 +3210,15 @@ impl Context {
         {
             return None;
         }
-        self.direct_fa
-            .get_or_init(|| self.load_module(crate::prefill::FA_IMAGE).ok())
-            .as_ref()?
-            .kernels
-            .get("amda_ggml_wmma128")
+        self.prefill.get(
+            self,
+            amda_compiler::ggml_prefill::Module::MaskedAttention,
+            "amda_ggml_wmma128",
+        )
     }
 
     /// Attempt a validated, uncaptured GGML prefill without compiling the PTX fallback.
-    /// The embedded object is loaded once per hardware context.
+    /// The AOT object is loaded once per hardware context.
     pub fn try_registered_attention(
         &self,
         gqa4: bool,
@@ -3289,10 +3287,7 @@ impl Drop for Context {
                 }
             }
         }
-        if let Some(Some(module)) = self.direct_fa.take() {
-            let _ = self.unload_module(module);
-        }
-        self.prefill.unload(&*self.backend);
+        std::mem::take(&mut self.prefill).unload(self);
         if let Ok(mut ft) = self.fattn_table.lock() {
             if let Some(Some(table)) = ft.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {
