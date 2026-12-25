@@ -85,10 +85,15 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
 /// Returns `true` when a register-heavy Wave64 kernel without explicit `<= 256` launch bounds
 /// should emit an `"amdgpu-flat-work-group-size"="1,256"` companion kernel (`__amda_wg256`).
 pub fn is_wg256_companion_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
+    let vgpr_slots: usize = kernel
+        .reg_types
+        .iter()
+        .map(|t| (t.byte_size().max(4) / 4) as usize)
+        .sum();
     target.native_wave_size() == 64
         && !crate::lds_spill::is_lds_spill_kernel(kernel)
         && kernel.metadata.max_flat_workgroup_size > 256
-        && kernel.reg_types.len() >= 192
+        && vgpr_slots >= 192
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,20 +113,31 @@ impl CompanionMode {
     }
 }
 
-fn has_generic_memory_op(kernel: &IrKernel) -> bool {
+fn inst_escapes_local_ptr(inst: &IrInst) -> bool {
+    matches!(
+        inst.op,
+        IrOp::Bin {
+            op: BinOp::Add,
+            rhs: IrOperand::ImmU64(LOCAL_TAG),
+            ..
+        }
+    )
+}
+
+fn has_escaped_local_ptr(kernel: &IrKernel) -> bool {
+    kernel.insts.iter().any(inst_escapes_local_ptr)
+        || kernel
+            .funcs
+            .iter()
+            .any(|f| f.insts.iter().any(inst_escapes_local_ptr))
+}
+
+fn has_private_atomic(kernel: &IrKernel) -> bool {
     kernel.insts.iter().any(|inst| {
         matches!(
             inst.op,
-            IrOp::Load {
-                space: AddressSpace::Generic,
-                ..
-            }
-            | IrOp::Store {
-                space: AddressSpace::Generic,
-                ..
-            }
-            | IrOp::Atomic {
-                space: AddressSpace::Generic | AddressSpace::Private,
+            IrOp::Atomic {
+                space: AddressSpace::Private,
                 ..
             }
         )
@@ -129,7 +145,12 @@ fn has_generic_memory_op(kernel: &IrKernel) -> bool {
 }
 
 fn local_ssa_vector_bytes(kernel: &IrKernel) -> Option<u32> {
-    if kernel.private_bytes > 0 && kernel.private_bytes <= 32 && !has_generic_memory_op(kernel) {
+    if kernel.private_bytes > 0
+        && kernel.private_bytes <= 32
+        && kernel.funcs.is_empty()
+        && !has_escaped_local_ptr(kernel)
+        && !has_private_atomic(kernel)
+    {
         Some(kernel.private_bytes.next_power_of_two().clamp(4, 32))
     } else {
         None
@@ -9409,6 +9430,7 @@ struct LlvmEmitter<'a> {
     lds_spill: bool,
     companion: CompanionMode,
     local_vec_n: Option<u32>,
+    local_escaped: bool,
     bf16_abi: Bf16OperandAbi,
     tmp_id: usize,
     bb_id: usize,
@@ -9437,6 +9459,7 @@ impl<'a> LlvmEmitter<'a> {
         target: IsaTarget,
         companion: CompanionMode,
         local_vec_n: Option<u32>,
+        local_escaped: bool,
         bf16_abi: Bf16OperandAbi,
         needs_workgroup_fence_on_barrier: bool,
         ptr_origins: Vec<Option<u32>>,
@@ -9453,6 +9476,7 @@ impl<'a> LlvmEmitter<'a> {
             lds_spill: crate::lds_spill::is_lds_spill_kernel(kernel),
             companion,
             local_vec_n,
+            local_escaped,
             bf16_abi,
             tmp_id: 0,
             bb_id: 0,
@@ -10121,7 +10145,7 @@ impl<'a> LlvmEmitter<'a> {
         offset: i64,
         access: impl Fn(&mut Self, String, &str),
     ) {
-        if space != AddressSpace::Generic || self.kernel.private_bytes == 0 {
+        if space != AddressSpace::Generic || self.kernel.private_bytes == 0 || !self.local_escaped {
             let (ptr, ty) = self.emit_addr_ptr(space, base, offset);
             access(self, ptr, ty);
             return;
@@ -13712,6 +13736,7 @@ fn emit_llvm_recursive_func(
         target,
         CompanionMode::Primary,
         None,
+        true,
         bf16_abi,
         false,
         vec![None; func.reg_types.len()],
@@ -13975,12 +14000,14 @@ fn emit_llvm_kernel_with_attr(
 
     let span_by_start: HashMap<u32, &LlvmSpan> =
         kernel.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
+    let local_escaped = has_escaped_local_ptr(kernel);
     let mut emitter = LlvmEmitter::new(
         out,
         kernel,
         target,
         companion,
         local_vec_n,
+        local_escaped,
         bf16_abi,
         needs_workgroup_fence_on_barrier,
         ptr_origins,
@@ -16632,5 +16659,81 @@ O_ZERO:
             tier0_err.to_string().contains("recursive"),
             "unexpected Tier 0 error: {tier0_err}"
         );
+    }
+
+    #[test]
+    fn unescaped_local_promotes_to_vgpr_vec_even_with_generic_global_load() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry ent_like(.param .u64 out_p, .param .u64 in_p) {
+    .local .align 4 .b8 count[16];
+    .reg .u64 %rd<6>;
+    .reg .u32 %r<4>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    mov.u32 %r0, %tid.x;
+    and.b32 %r1, %r0, 15;
+    mul.wide.u32 %rd2, %r1, 1;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.u8 %r2, [%rd3];
+    mov.u64 %rd4, count;
+    add.u64 %rd5, %rd4, %rd2;
+    st.local.u8 [%rd5], %r2;
+    ld.local.u8 %r3, [%rd5];
+    cvt.rn.f32.u32 %f0, %r3;
+    st.f32 [%rd0], %f0;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let k = &ir.kernels[0];
+        assert_eq!(local_ssa_vector_bytes(k), Some(16));
+        assert!(!has_escaped_local_ptr(k));
+        assert!(
+            llvm.contains("%__amda_local = alloca <16 x i8>, align 16, addrspace(5)"),
+            "expected <16 x i8> VGPR-promotable local alloca:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains(&LOCAL_APERTURE_MIN.to_string()),
+            "unescaped .local must not emit LOCAL_APERTURE_MIN diamond:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("unescaped local LLVM IR must validate");
+    }
+
+    #[test]
+    fn fp64_heavy_kernel_triggers_wg256_companion_by_vgpr_slots() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry fft_fp64_like(.param .u64 ptr) {
+    .reg .f64 %fd<100>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [ptr];
+    ld.global.f64 %fd0, [%rd0];
+    add.f64 %fd1, %fd0, %fd0;
+    st.global.f64 [%rd0], %fd1;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let k = &ir.kernels[0];
+        assert!(
+            k.reg_types.len() < 192,
+            "test assumes < 192 logical regs (got {})",
+            k.reg_types.len()
+        );
+        assert!(
+            is_wg256_companion_eligible(k, IsaTarget::Gfx942),
+            "FP64-heavy kernel should trigger __amda_wg256 by 32-bit VGPR slots"
+        );
+        assert!(
+            llvm.contains(&format!("define amdgpu_kernel void @fft_fp64_like{WG256_SUFFIX}(")),
+            "expected __amda_wg256 companion kernel:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("FP64 __amda_wg256 LLVM IR must validate");
     }
 }
