@@ -16,8 +16,8 @@ use crate::cache::write_bytes_atomic;
 use crate::error::CompileError;
 use crate::tile::{
     tile128_lt_kernel_name, tile_bf16_supported, tile_lt_kernel_name, tile_matrix_core_supported,
-    TileElemType, TileShape, TileSpec, TILE128_GEMM_BF16, TILE128_GEMM_F16, TILE_GEMM_BF16,
-    TILE_GEMM_F16,
+    tile_wmma_supported, TileElemType, TileShape, TileSpec, TILE128_DB_GEMM_BF16,
+    TILE128_DB_GEMM_F16, TILE128_GEMM_BF16, TILE128_GEMM_F16, TILE_GEMM_BF16, TILE_GEMM_F16,
 };
 use crate::tile_m8::{
     tile256_lt_kernel_name, tile_fp8_native_supported, tile_persist_sk_128x64_lt_kernel_name,
@@ -104,6 +104,7 @@ pub enum TileStrategyKind {
     Skinny128x64,
     Skinny64x64,
     StreamK,
+    Tile128Db,
     Tile128,
     Tile64,
     CustomTileSpec,
@@ -123,6 +124,7 @@ impl TileStrategyKind {
         Self::Skinny128x64,
         Self::Skinny64x64,
         Self::StreamK,
+        Self::Tile128Db,
         Self::Tile128,
         Self::Tile64,
         Self::CustomTileSpec,
@@ -142,6 +144,7 @@ impl TileStrategyKind {
             Self::Skinny128x64 => "skinny_128x64",
             Self::Skinny64x64 => "skinny_64x64",
             Self::StreamK => "stream_k",
+            Self::Tile128Db => "tile128_db",
             Self::Tile128 => "tile128",
             Self::Tile64 => "tile64",
             Self::CustomTileSpec => "custom_tile_spec",
@@ -162,6 +165,7 @@ impl TileStrategyKind {
             "skinny_128x64" | "Skinny128x64" => Some(Self::Skinny128x64),
             "skinny_64x64" | "Skinny64x64" => Some(Self::Skinny64x64),
             "stream_k" | "StreamK" => Some(Self::StreamK),
+            "tile128_db" | "Tile128Db" => Some(Self::Tile128Db),
             "tile128" | "Tile128" => Some(Self::Tile128),
             "tile64" | "Tile64" => Some(Self::Tile64),
             "custom_tile_spec" | "CustomTileSpec" => Some(Self::CustomTileSpec),
@@ -539,6 +543,11 @@ impl TileConfig {
                     .lt_pair_suffixes()
                     .map(|(a, b)| tile_streamk_lt_kernel_name(a, b)),
             },
+            TileStrategyKind::Tile128Db => match dtype {
+                TuneDtype::F16 => Some(TILE128_DB_GEMM_F16.to_owned()),
+                TuneDtype::Bf16 => Some(TILE128_DB_GEMM_BF16.to_owned()),
+                _ => None,
+            },
             TileStrategyKind::Tile128 => match dtype {
                 TuneDtype::F16 => Some(TILE128_GEMM_F16.to_owned()),
                 TuneDtype::Bf16 => Some(TILE128_GEMM_BF16.to_owned()),
@@ -573,6 +582,7 @@ pub enum TilePruneReason {
     AsmUnsupportedOnIsa(IsaTarget),
     AsmFp8ShapeUnsupported(TileStrategyKind),
     CdnaPingPongUnsupportedOnIsa(IsaTarget),
+    Tile128DbUnsupportedOnIsa(IsaTarget),
     Fp8NativeUnsupportedOnIsa(IsaTarget),
 }
 
@@ -612,6 +622,9 @@ impl fmt::Display for TilePruneReason {
             }
             Self::CdnaPingPongUnsupportedOnIsa(isa) => {
                 write!(f, "CDNA3/CDNA4 M8 AGPR ping-pong kernel unsupported on {isa}")
+            }
+            Self::Tile128DbUnsupportedOnIsa(isa) => {
+                write!(f, "RDNA3/4 32 KiB double-buffered WMMA tile128_db unsupported on {isa}")
             }
             Self::Fp8NativeUnsupportedOnIsa(isa) => {
                 write!(f, "native FP8 matrix-core instruction unsupported on {isa}")
@@ -697,6 +710,9 @@ pub fn is_tile_config_feasible(
     }
     if cfg.strategy.is_cdna_pingpong() && !tile_pingpong_supported(isa) {
         return Err(TilePruneReason::CdnaPingPongUnsupportedOnIsa(isa));
+    }
+    if cfg.strategy == TileStrategyKind::Tile128Db && !tile_wmma_supported(isa) {
+        return Err(TilePruneReason::Tile128DbUnsupportedOnIsa(isa));
     }
     if cfg.elem_bytes == 1 && !tile_fp8_native_supported(isa) {
         return Err(TilePruneReason::Fp8NativeUnsupportedOnIsa(isa));
@@ -880,6 +896,21 @@ pub fn enumerate_candidate_tile_configs_with_stats(
     let (wm_256t, wn_256t) = if active_wave == 32 { (4u8, 2u8) } else { (2u8, 2u8) };
     let tile_elem = dtype.lds_stage_elem_bytes(TileStrategyKind::Tile128);
     if m >= 128 && n >= 128 {
+        if tile_wmma_supported(isa) && matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Tile128Db,
+                128,
+                128,
+                32,
+                wm_256t,
+                wn_256t,
+                active_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                tile_elem,
+            ));
+        }
         for stages in [2u8, 3] {
             raw_candidates.push(TileConfig::new(
                 TileStrategyKind::Tile128,
@@ -1045,6 +1076,7 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Skinny128x64 => 775,
         TileStrategyKind::Skinny64x64 => 720,
         TileStrategyKind::StreamK => 760,
+        TileStrategyKind::Tile128Db => 865,
         TileStrategyKind::Tile128 => 780,
         TileStrategyKind::Tile64 => 560,
         TileStrategyKind::CustomTileSpec => 620,
@@ -1557,6 +1589,11 @@ mod tests {
         assert!(!c1201.is_empty());
         assert!(p1201 > 0);
         assert!(c1201.iter().all(|c| c.wave_size == 32 && !c.strategy.is_asm()));
+        assert!(c1201
+            .iter()
+            .any(|c| c.strategy == TileStrategyKind::Tile128Db && c.required_lds_bytes() == 32_768));
+        assert!(!c950.iter().any(|c| c.strategy == TileStrategyKind::Tile128Db));
+        assert!(!c942.iter().any(|c| c.strategy == TileStrategyKind::Tile128Db));
         assert!(c1030.is_empty());
         assert!(p1030 > 0);
     }

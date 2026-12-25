@@ -330,20 +330,18 @@ impl MmqTileVariant {
         }
     }
 
-    const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
-        matches!(arch, MmqArch::CdnaMfma)
-            && !matches!(
-                self,
-                Self::T64x32Sb
-                    | Self::T64x64Sb
-                    | Self::IdT64x32Sb
-                    | Self::IdGluT64x32Sb
-                    | Self::T128x64Sb
-                    | Self::FewT64x32Sb
-                    | Self::FewIdT64x32Sb
-            )
-            && !((self.has_glu() || matches!(self, Self::T128x64))
-                && matches!(qtype, GgmlMmQuantType::Q6K))
+    const fn uses_double_buffer(self, _arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
+        !matches!(
+            self,
+            Self::T64x32Sb
+                | Self::T64x64Sb
+                | Self::IdT64x32Sb
+                | Self::IdGluT64x32Sb
+                | Self::T128x64Sb
+                | Self::FewT64x32Sb
+                | Self::FewIdT64x32Sb
+        ) && !((self.has_glu() || matches!(self, Self::T128x64))
+            && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
     }
 
@@ -1335,10 +1333,9 @@ fn emit_mmq_kernel(
     let (sub_m, sub_n) = variant.sub_mn(arch);
     let acc_lanes = if arch == MmqArch::CdnaMfma { 4u32 } else { 8u32 };
     let supports_split_k = arch == MmqArch::CdnaMfma && !variant.has_glu() && !variant.is_moe();
-    let unroll_ksub = arch == MmqArch::CdnaMfma
-        && !((variant.has_glu()
-            || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
-            && qtype == GgmlMmQuantType::Q6K);
+    let unroll_ksub = !((variant.has_glu()
+        || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
+        && qtype == GgmlMmQuantType::Q6K);
 
     // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec / pairs
     let mut few_batch_z_var: Option<&'static str> = None;
@@ -1892,20 +1889,38 @@ fn emit_mmq_kernel(
                     .collect()
             })
             .collect();
-        let res_f = emit_cdna_compute_unrolled(
-            out,
-            &kname,
-            variant,
-            qtype,
-            sub_m,
-            sub_n,
-            "%r_a",
-            "%r_da",
-            "%r_ma",
-            "%r_b",
-            "%r_db",
-            &cur_f,
-        );
+        let res_f = if arch == MmqArch::CdnaMfma {
+            emit_cdna_compute_unrolled(
+                out,
+                &kname,
+                variant,
+                qtype,
+                sub_m,
+                sub_n,
+                "%r_a",
+                "%r_da",
+                "%r_ma",
+                "%r_b",
+                "%r_db",
+                &cur_f,
+            )
+        } else {
+            emit_rdna_compute_unrolled(
+                out,
+                &kname,
+                arch,
+                variant,
+                qtype,
+                sub_m,
+                sub_n,
+                "%r_a",
+                "%r_da",
+                "%r_ma",
+                "%r_b",
+                "%r_db",
+                &cur_f,
+            )
+        };
         for (sidx, set_regs) in res_f.iter().enumerate().take(num_acc_sets) {
             let p = if sidx == 0 { "up" } else { "gt" };
             for mi in 0..sub_m {
@@ -2064,9 +2079,16 @@ fn emit_mmq_kernel(
                         .collect()
                 })
                 .collect();
-            let res_f = emit_cdna_compute_unrolled(
-                out, &kname, variant, qtype, sub_m, sub_n, "0", "0", "0", "0", "0", &cur_f,
-            );
+            let res_f = if arch == MmqArch::CdnaMfma {
+                emit_cdna_compute_unrolled(
+                    out, &kname, variant, qtype, sub_m, sub_n, "0", "0", "0", "0", "0", &cur_f,
+                )
+            } else {
+                emit_rdna_compute_unrolled(
+                    out, &kname, arch, variant, qtype, sub_m, sub_n, "0", "0", "0", "0", "0",
+                    &cur_f,
+                )
+            };
             for (sidx, set_regs) in res_f.iter().enumerate().take(num_acc_sets) {
                 let p = if sidx == 0 { "up" } else { "gt" };
                 for mi in 0..sub_m {
@@ -2149,8 +2171,24 @@ fn emit_mmq_kernel(
                     "%ks_bm"
                 };
                 let next_f = emit_ksub_mma_and_scale(
-                    out, &kname, sfx, tag, arch, qtype, bm, sub_m, sub_n, s_off_base,
-                    "%k_word_off", &b_frags, &dy_vals, &sy_vals, acc_set,
+                    out,
+                    &kname,
+                    sfx,
+                    tag,
+                    arch,
+                    qtype,
+                    bm,
+                    sub_m,
+                    sub_n,
+                    "0",
+                    "0",
+                    "0",
+                    s_off_base,
+                    "%k_word_off",
+                    &b_frags,
+                    &dy_vals,
+                    &sy_vals,
+                    acc_set,
                 );
                 *acc_set = next_f;
             }
@@ -3351,7 +3389,8 @@ fn emit_load_lds_b_frags_tagged(
                         "  %{tag}_c0 = add i32 %wn, %l16\n\
                          \x20 %{tag}_c = add i32 %{tag}_c0, {noff}\n\
                          \x20 %{tag}_cs = mul i32 %{tag}_c, {LDS_ROW_STRIDE_I32}\n\
-                         \x20 %{tag}_k0 = add i32 %{tag}_cs, {k_word_off_var}\n\
+                         \x20 %{tag}_kb = add i32 %{tag}_cs, {b_off_var}\n\
+                         \x20 %{tag}_k0 = add i32 %{tag}_kb, {k_word_off_var}\n\
                          \x20 %{tag}_k = add i32 %{tag}_k0, {sw_off}\n\
                          \x20 %{tag}_p = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_b, i32 %{tag}_k\n\
                          \x20 %{tag}_v = load <4 x i32>, ptr addrspace(3) %{tag}_p, align 8\n"
@@ -3371,7 +3410,8 @@ fn emit_load_lds_b_frags_tagged(
                         "  %{tag}_c0 = add i32 %wn, %l16\n\
                          \x20 %{tag}_c = add i32 %{tag}_c0, {noff}\n\
                          \x20 %{tag}_cs = mul i32 %{tag}_c, {LDS_ROW_STRIDE_I32}\n\
-                         \x20 %{tag}_k0 = add i32 %{tag}_cs, {k_word_off_var}\n\
+                         \x20 %{tag}_kb = add i32 %{tag}_cs, {b_off_var}\n\
+                         \x20 %{tag}_k0 = add i32 %{tag}_kb, {k_word_off_var}\n\
                          \x20 %{tag}_k1 = add i32 %{tag}_k0, {sw_off}\n\
                          \x20 %{tag}_k = add i32 %{tag}_k1, %lk_w\n\
                          \x20 %{tag}_p = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_b, i32 %{tag}_k\n\
@@ -3732,6 +3772,96 @@ fn emit_cdna_compute_unrolled(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_rdna_compute_unrolled(
+    out: &mut String,
+    kname: &str,
+    arch: MmqArch,
+    variant: MmqTileVariant,
+    qtype: GgmlMmQuantType,
+    sub_m: u32,
+    sub_n: u32,
+    r_a: &str,
+    r_da: &str,
+    r_ma: &str,
+    r_b: &str,
+    r_db: &str,
+    init_f: &[Vec<String>],
+) -> Vec<Vec<String>> {
+    debug_assert!(matches!(arch, MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma));
+    let bm = variant.bm();
+    let bn = variant.bn();
+    let num_acc_sets = if variant.has_glu() { 2usize } else { 1usize };
+    let mut cur_f = init_f.to_vec();
+    for ks in 0..4usize {
+        let k_word_off = (ks as u32) * 8;
+        let ks_bn = (ks as u32) * bn;
+        let ks_bm = (ks as u32) * bm;
+        let s_off_const = if qtype == GgmlMmQuantType::Q6K {
+            ks_bm * 2
+        } else {
+            ks_bm
+        };
+        let mut dy_vals = Vec::with_capacity(sub_n as usize);
+        let mut sy_vals = Vec::with_capacity(sub_n as usize);
+        for ni in 0..sub_n {
+            let ni16 = ni * 16;
+            let _ = write!(
+                out,
+                "  %dy_{ks}_{ni}_c0 = add i32 %wn, %l16\n\
+                 \x20 %dy_{ks}_{ni}_co = add i32 %dy_{ks}_{ni}_c0, {ks_bn}\n\
+                 \x20 %dy_{ks}_{ni}_i0 = add i32 %dy_{ks}_{ni}_co, {ni16}\n\
+                 \x20 %dy_{ks}_{ni}_i = add i32 %dy_{ks}_{ni}_i0, {r_db}\n\
+                 \x20 %dy_{ks}_{ni}_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_db, i32 %dy_{ks}_{ni}_i\n\
+                 \x20 %dy_{ks}_{ni}_v = load float, ptr addrspace(3) %dy_{ks}_{ni}_p, align 4\n"
+            );
+            dy_vals.push(format!("%dy_{ks}_{ni}_v"));
+            if MmqTileVariant::y_uses_ds4(qtype) {
+                let _ = write!(
+                    out,
+                    "  %sy_{ks}_{ni}_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_sb, i32 %dy_{ks}_{ni}_i\n\
+                     \x20 %sy_{ks}_{ni}_v = load float, ptr addrspace(3) %sy_{ks}_{ni}_p, align 4\n"
+                );
+                sy_vals.push(format!("%sy_{ks}_{ni}_v"));
+            }
+        }
+        let b_frags = emit_load_lds_b_frags_tagged(
+            out,
+            kname,
+            &format!("bf_{ks}"),
+            arch,
+            sub_n,
+            r_b,
+            &k_word_off.to_string(),
+        );
+        for (sidx, acc_set) in cur_f.iter_mut().enumerate().take(num_acc_sets) {
+            let tag = format!("k{ks}_{}", if sidx == 0 { "u" } else { "g" });
+            let sfx = if sidx == 0 { "" } else { "_g" };
+            *acc_set = emit_ksub_mma_and_scale(
+                out,
+                kname,
+                sfx,
+                &tag,
+                arch,
+                qtype,
+                bm,
+                sub_m,
+                sub_n,
+                r_a,
+                r_da,
+                r_ma,
+                &s_off_const.to_string(),
+                &k_word_off.to_string(),
+                &b_frags,
+                &dy_vals,
+                &sy_vals,
+                acc_set,
+            );
+        }
+    }
+    cur_f
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_ksub_mma_and_scale(
     out: &mut String,
     kname: &str,
@@ -3742,6 +3872,9 @@ fn emit_ksub_mma_and_scale(
     bm: u32,
     sub_m: u32,
     sub_n: u32,
+    a_off_var: &str,
+    da_off_var: &str,
+    ma_off_var: &str,
     s_off_var: &str,
     k_word_off_var: &str,
     b_frags: &[String],
@@ -3950,6 +4083,7 @@ fn emit_ksub_mma_and_scale(
             // Defer `lds_da`/`lds_ma` loads until after WMMA instructions so scale values never stay live across WMMA.
             let load_rdna_scale = |out: &mut String, mi: u32, e: u32, h_off: u32, arr: &str, dt: &str| {
                 let tm = mi * 16;
+                let sc_off = if arr == "lds_ma" { ma_off_var } else { da_off_var };
                 match arch {
                     MmqArch::Gfx11Wmma => {
                         let off = tm + 2 * e + h_off;
@@ -3957,7 +4091,8 @@ fn emit_ksub_mma_and_scale(
                             out,
                             "  %{dt}_r0 = add i32 %wm, {off}\n\
                              \x20 %{dt}_r1 = add i32 %{dt}_r0, %lg\n\
-                             \x20 %{dt}_r = add i32 %{dt}_r1, {s_off_var}\n\
+                             \x20 %{dt}_r2 = add i32 %{dt}_r1, {s_off_var}\n\
+                             \x20 %{dt}_r = add i32 %{dt}_r2, {sc_off}\n\
                              \x20 %{dt}_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.{arr}{sfx}, i32 %{dt}_r\n\
                              \x20 %{dt}_v = load float, ptr addrspace(3) %{dt}_p, align 4\n"
                         );
@@ -3969,7 +4104,8 @@ fn emit_ksub_mma_and_scale(
                             "  %{dt}_r0 = add i32 %wm, {off}\n\
                              \x20 %{dt}_lg8 = shl i32 %lg, 3\n\
                              \x20 %{dt}_r1 = add i32 %{dt}_r0, %{dt}_lg8\n\
-                             \x20 %{dt}_r = add i32 %{dt}_r1, {s_off_var}\n\
+                             \x20 %{dt}_r2 = add i32 %{dt}_r1, {s_off_var}\n\
+                             \x20 %{dt}_r = add i32 %{dt}_r2, {sc_off}\n\
                              \x20 %{dt}_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.{arr}{sfx}, i32 %{dt}_r\n\
                              \x20 %{dt}_v = load float, ptr addrspace(3) %{dt}_p, align 4\n"
                         );
@@ -3994,7 +4130,8 @@ fn emit_ksub_mma_and_scale(
                             "  %{atag}_r0 = add i32 %wm, %l16\n\
                              \x20 %{atag}_r = add i32 %{atag}_r0, {moff}\n\
                              \x20 %{atag}_rs = mul i32 %{atag}_r, {LDS_ROW_STRIDE_I32}\n\
-                             \x20 %{atag}_k0 = add i32 %{atag}_rs, {k_word_off_var}\n\
+                             \x20 %{atag}_ka = add i32 %{atag}_rs, {a_off_var}\n\
+                             \x20 %{atag}_k0 = add i32 %{atag}_ka, {k_word_off_var}\n\
                              \x20 %{atag}_k = add i32 %{atag}_k0, {sw_off}\n\
                              \x20 %{atag}_p = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_a{sfx}, i32 %{atag}_k\n\
                              \x20 %{atag}_v = load {vec_ty}, ptr addrspace(3) %{atag}_p, align 8\n"
@@ -4005,7 +4142,8 @@ fn emit_ksub_mma_and_scale(
                             "  %{atag}_r0 = add i32 %wm, %l16\n\
                              \x20 %{atag}_r = add i32 %{atag}_r0, {moff}\n\
                              \x20 %{atag}_rs = mul i32 %{atag}_r, {LDS_ROW_STRIDE_I32}\n\
-                             \x20 %{atag}_k0 = add i32 %{atag}_rs, {k_word_off_var}\n\
+                             \x20 %{atag}_ka = add i32 %{atag}_rs, {a_off_var}\n\
+                             \x20 %{atag}_k0 = add i32 %{atag}_ka, {k_word_off_var}\n\
                              \x20 %{atag}_k1 = add i32 %{atag}_k0, {sw_off}\n\
                              \x20 %{atag}_k = add i32 %{atag}_k1, %lk_w\n\
                              \x20 %{atag}_p = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_a{sfx}, i32 %{atag}_k\n\
@@ -5818,10 +5956,9 @@ mod tests {
                         );
 
                         // Final iteration skips klatch (and both barriers) directly to epi.
-                        let unroll_ksub = arch == MmqArch::CdnaMfma
-                            && !((variant.has_glu()
-                                || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
-                                && qtype == GgmlMmQuantType::Q6K);
+                        let unroll_ksub = !((variant.has_glu()
+                            || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
+                            && qtype == GgmlMmQuantType::Q6K);
                         let exit_blk = if unroll_ksub { "kloop_cmp" } else { "ksub_done" };
                         assert_eq!(
                             cfg[exit_blk].1,
@@ -6045,5 +6182,84 @@ mod tests {
             u64::from_le_bytes(dec_moe.kernarg[104..112].try_into().unwrap()),
             0x4000_0000
         );
+    }
+
+    #[test]
+    fn rdna_mmq_double_buffer_lds_bounds_offsets_and_unroll_ir_validate() {
+        for (target, arch) in [
+            (IsaTarget::Gfx1100, MmqArch::Gfx11Wmma),
+            (IsaTarget::Gfx1201, MmqArch::Gfx12Wmma),
+        ] {
+            for variant in MmqTileVariant::ALL {
+                for qt in GgmlMmQuantType::MMQ_ALL {
+                    let db = variant.uses_double_buffer(arch, qt);
+                    let total = variant.total_lds_bytes(arch, qt);
+                    assert!(
+                        total <= 65_536,
+                        "{target} {variant:?} {qt:?} LDS {total} > 65536"
+                    );
+                    let is_sb = matches!(
+                        variant,
+                        MmqTileVariant::T64x32Sb
+                            | MmqTileVariant::T64x64Sb
+                            | MmqTileVariant::IdT64x32Sb
+                            | MmqTileVariant::IdGluT64x32Sb
+                            | MmqTileVariant::T128x64Sb
+                            | MmqTileVariant::FewT64x32Sb
+                            | MmqTileVariant::FewIdT64x32Sb
+                    );
+                    if is_sb
+                        || ((variant.has_glu() || matches!(variant, MmqTileVariant::T128x64))
+                            && qt == GgmlMmQuantType::Q6K)
+                    {
+                        assert!(!db, "{target} {variant:?} {qt:?} must stay single-buffered");
+                    } else if variant.lds_bytes(qt) * 2 + variant.ids_lds_bytes() <= 65_536 {
+                        assert!(db, "{target} {variant:?} {qt:?} should enable double-buffering");
+                    }
+                    assert_eq!(
+                        db,
+                        variant.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                        "{target} {variant:?} {qt:?} DB policy should match CDNA under 64 KiB LDS"
+                    );
+                }
+            }
+
+            let ir = emit_mmq_module_llvm_ir(target).expect("RDNA MMQ IR");
+            validate_llvm_ir(&ir).expect("RDNA MMQ module IR validates");
+            // Double-buffered Q4_K kernel must thread all 5 stage offsets into its unrolled RDNA reads.
+            let kname = ggml_mmq_kernel_name(MmqTileVariant::T64x32, GgmlMmQuantType::Q4K);
+            let start = ir
+                .find(&format!("define amdgpu_kernel void @{kname}("))
+                .expect("kernel definition");
+            let end = ir[start..].find("\n}\n").expect("kernel end") + start;
+            let body = &ir[start..end];
+            assert!(body.contains("%stg_r = phi i1"), "{target} {kname} missing DB stage phi");
+            for off in ["%r_a", "%r_da", "%r_ma", "%r_b", "%r_db"] {
+                assert!(
+                    body.contains(&format!(", {off}\n")),
+                    "{target} {kname} missing read offset {off}"
+                );
+            }
+            assert!(
+                !body.contains("ksub_loop:"),
+                "{target} {kname} should unroll ksub on RDNA"
+            );
+            assert!(
+                !body.contains("@llvm.amdgcn.mfma."),
+                "{target} {kname} must never emit CDNA MFMA intrinsics on RDNA"
+            );
+            assert!(
+                body.contains("@llvm.amdgcn.wmma.i32.16x16x16.iu8"),
+                "{target} {kname} must emit RDNA WMMA intrinsics"
+            );
+            // Q6_K T128x64 stays single-buffered with looped ksub.
+            let q6_name = ggml_mmq_kernel_name(MmqTileVariant::T128x64, GgmlMmQuantType::Q6K);
+            let q6_start = ir
+                .find(&format!("define amdgpu_kernel void @{q6_name}("))
+                .expect("q6k kernel");
+            let q6_end = ir[q6_start..].find("\n}\n").expect("q6k end") + q6_start;
+            let q6_body = &ir[q6_start..q6_end];
+            assert!(q6_body.contains("ksub_loop:"), "{target} {q6_name} must keep ksub_loop");
+        }
     }
 }

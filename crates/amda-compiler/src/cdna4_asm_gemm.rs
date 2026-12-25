@@ -213,6 +213,10 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     // Tile256x224 FP8 stays single-buffered (2x88+16+112=304 > 256); Tile128x128 FP8 stays
     // single-buffered (96 <= 128 VGPRs) to keep 2 WGs/CU occupancy.
     let op_slots = if !is_fp8 || is_32 { 2u32 } else { 1u32 };
+    let n_dsr = (m_sub + n_sub) * dsr_per_op;
+    // Partial `s_waitcnt lgkmcnt(n_dsr)` pipelines next-slot `ds_read_b128`s directly ahead of the
+    // wait for the current slot's FIFO-older reads when `op_slots == 2` and `dsr_per_op == 1`.
+    let partial_lgkm = op_slots == 2 && dsr_per_op == 1 && k_pairs >= 2 && n_dsr <= 15;
 
     assert!(a_chunks <= 4 && b_chunks <= 4 && (1..=4).contains(&k_pairs));
     let gld_a_voff_base = 2u32;
@@ -701,14 +705,29 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         let emit_db_stage = |out: &mut String, cur_buf: u32, do_gld: bool| {
             let nxt_buf = cur_buf ^ 1;
             if op_slots == 2 {
+                assert!(
+                    k_pairs.is_multiple_of(2),
+                    "{name}: k_pairs={k_pairs} must be even for op_slots=2"
+                );
                 for pair in 0..(k_pairs - 1) {
                     let cur_slot = pair & 1;
                     let nxt_slot = cur_slot ^ 1;
-                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                    let mf = mfma_ops(cur_slot);
-                    let rds = dsr_stage_ops(pair + 1, nxt_slot);
-                    interleave_ops(out, &mf, &rds);
-                    out.push_str("  s_setprio 0\n");
+                    if partial_lgkm {
+                        for op in dsr_stage_ops(pair + 1, nxt_slot) {
+                            out.push_str(&op);
+                        }
+                        let _ = writeln!(out, "  s_waitcnt lgkmcnt({n_dsr})\n  s_setprio 1");
+                        for m in &mfma_ops(cur_slot) {
+                            out.push_str(m);
+                        }
+                        out.push_str("  s_setprio 0\n");
+                    } else {
+                        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                        let mf = mfma_ops(cur_slot);
+                        let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                        interleave_ops(out, &mf, &rds);
+                        out.push_str("  s_setprio 0\n");
+                    }
                 }
                 let last_slot = (k_pairs - 1) & 1;
                 // Wait for this wave's final `ds_read` of `cur_buf` AND `nxt_buf` DMA,
@@ -764,15 +783,26 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
                 for pair in 0..k_pairs {
                     let cur_slot = pair & 1;
                     let nxt_slot = cur_slot ^ 1;
-                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                    let mf = mfma_ops(cur_slot);
-                    if pair + 1 < k_pairs {
-                        let rds = dsr_stage_ops(pair + 1, nxt_slot);
-                        interleave_ops(out, &mf, &rds);
+                    if partial_lgkm && pair + 1 < k_pairs {
+                        for op in dsr_stage_ops(pair + 1, nxt_slot) {
+                            out.push_str(&op);
+                        }
+                        let _ = writeln!(out, "  s_waitcnt lgkmcnt({n_dsr})\n  s_setprio 1");
+                        for m in &mfma_ops(cur_slot) {
+                            out.push_str(m);
+                        }
+                        out.push_str("  s_setprio 0\n");
                     } else {
-                        interleave_ops(out, &mf, &[]);
+                        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                        let mf = mfma_ops(cur_slot);
+                        if pair + 1 < k_pairs {
+                            let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                            interleave_ops(out, &mf, &rds);
+                        } else {
+                            interleave_ops(out, &mf, &[]);
+                        }
+                        out.push_str("  s_setprio 0\n");
                     }
-                    out.push_str("  s_setprio 0\n");
                 }
             } else {
                 assert_eq!(k_pairs, 1);
@@ -820,11 +850,22 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         for pair in 0..(k_pairs - 1) {
             let cur_slot = pair & 1;
             let nxt_slot = cur_slot ^ 1;
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf = mfma_ops(cur_slot);
-            let rds = dsr_stage_ops(pair + 1, nxt_slot);
-            interleave_ops(out, &mf, &rds);
-            out.push_str("  s_setprio 0\n");
+            if partial_lgkm {
+                for op in dsr_stage_ops(pair + 1, nxt_slot) {
+                    out.push_str(&op);
+                }
+                let _ = writeln!(out, "  s_waitcnt lgkmcnt({n_dsr})\n  s_setprio 1");
+                for m in &mfma_ops(cur_slot) {
+                    out.push_str(m);
+                }
+                out.push_str("  s_setprio 0\n");
+            } else {
+                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                let mf = mfma_ops(cur_slot);
+                let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                interleave_ops(out, &mf, &rds);
+                out.push_str("  s_setprio 0\n");
+            }
         }
         let last_slot = (k_pairs - 1) & 1;
         out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
@@ -851,15 +892,26 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         for pair in 0..k_pairs {
             let cur_slot = pair & 1;
             let nxt_slot = cur_slot ^ 1;
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf = mfma_ops(cur_slot);
-            if pair + 1 < k_pairs {
-                let rds = dsr_stage_ops(pair + 1, nxt_slot);
-                interleave_ops(out, &mf, &rds);
+            if partial_lgkm && pair + 1 < k_pairs {
+                for op in dsr_stage_ops(pair + 1, nxt_slot) {
+                    out.push_str(&op);
+                }
+                let _ = writeln!(out, "  s_waitcnt lgkmcnt({n_dsr})\n  s_setprio 1");
+                for m in &mfma_ops(cur_slot) {
+                    out.push_str(m);
+                }
+                out.push_str("  s_setprio 0\n");
             } else {
-                interleave_ops(out, &mf, &[]);
+                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                let mf = mfma_ops(cur_slot);
+                if pair + 1 < k_pairs {
+                    let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                    interleave_ops(out, &mf, &rds);
+                } else {
+                    interleave_ops(out, &mf, &[]);
+                }
+                out.push_str("  s_setprio 0\n");
             }
-            out.push_str("  s_setprio 0\n");
         }
         let _ = writeln!(out, "  s_branch {lpfx}_epi");
     }
@@ -1435,6 +1487,62 @@ mod tests {
         assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile128x64), 49_152);
         assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile64x64), 65_536);
         assert_eq!(cdna4_asm_gemm_kernel_metadata_list().len(), 24);
+    }
+
+    #[test]
+    fn cdna4_fp16_bf16_kloop_uses_exact_partial_lgkmcnt_and_drains_at_barrier() {
+        let asm = emit_cdna4_asm_gemm_module();
+        let expected: &[(AsmGemmShape, AsmGemmDtype, u32, usize, u32)] = &[
+            // (shape, dtype, n_dsr, k_pairs, expected partial waitcnt count)
+            (AsmGemmShape::Tile256x256, AsmGemmDtype::F16, 6, 4, 3),
+            (AsmGemmShape::Tile256x256, AsmGemmDtype::Bf16, 6, 4, 3),
+            (AsmGemmShape::Tile256x224, AsmGemmDtype::F16, 11, 2, 1),
+            (AsmGemmShape::Tile256x128, AsmGemmDtype::F16, 8, 2, 1),
+            (AsmGemmShape::Tile128x128, AsmGemmDtype::F16, 6, 2, 1),
+            (AsmGemmShape::Tile128x64, AsmGemmDtype::F16, 4, 4, 3),
+            (AsmGemmShape::Tile64x64, AsmGemmDtype::F16, 3, 4, 3),
+        ];
+        for &(shape, dtype, n_dsr, _k_pairs, _partial_per_stage) in expected {
+            let name = cdna4_asm_gemm_kernel_name(shape, dtype);
+            let start = asm.find(&format!("\n{name}:\n")).expect("kernel start");
+            let end = asm[start..]
+                .find(".end_amdhsa_kernel")
+                .expect("kernel end")
+                + start;
+            let body = &asm[start..end];
+            assert!(
+                body.contains(&format!("s_waitcnt lgkmcnt({n_dsr})")),
+                "{name}: expected partial s_waitcnt lgkmcnt({n_dsr})"
+            );
+            // Every barrier inside the K-loop must be preceded by `lgkmcnt(0)` before flipping buffers.
+            let lines: Vec<&str> = body.lines().collect();
+            let mut last_lgkm = None;
+            for line in &lines {
+                let t = line.trim();
+                if t.starts_with("s_waitcnt lgkmcnt(") {
+                    last_lgkm = Some(t);
+                } else if t == "s_barrier" {
+                    assert_eq!(
+                        last_lgkm,
+                        Some("s_waitcnt lgkmcnt(0)"),
+                        "{name}: s_barrier must drain lgkmcnt(0) (saw {last_lgkm:?})"
+                    );
+                }
+            }
+            // Zero spill descriptor invariant.
+            assert!(
+                body.contains(".amdhsa_private_segment_fixed_size 0"),
+                "{name}: must declare 0 private segment spill"
+            );
+        }
+        // FP8 Tile256x256 stays on full `lgkmcnt(0)` (dsr_per_op == 2).
+        let fp8_name = cdna4_asm_gemm_kernel_name(AsmGemmShape::Tile256x256, AsmGemmDtype::E4m3E4m3);
+        let s = asm.find(&format!("\n{fp8_name}:\n")).expect("fp8 start");
+        let e = asm[s..].find(".end_amdhsa_kernel").expect("fp8 end") + s;
+        assert!(
+            !asm[s..e].contains("s_waitcnt lgkmcnt(12)"),
+            "{fp8_name}: FP8 dsr_per_op=2 must stay on lgkmcnt(0)"
+        );
     }
 
     #[test]

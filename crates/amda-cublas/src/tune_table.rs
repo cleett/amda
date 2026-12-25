@@ -177,7 +177,7 @@ pub(crate) fn strategy_from_tag(raw: &str) -> Option<GemmStrategy> {
         "skinny_128x64" | "Skinny128x64" => Some(GemmStrategy::Skinny128x64),
         "skinny_64x64" | "Skinny64x64" => Some(GemmStrategy::Skinny64x64),
         "stream_k" | "StreamK" => Some(GemmStrategy::StreamK),
-        "tile128" | "Tile128" => Some(GemmStrategy::Tile128),
+        "tile128_db" | "Tile128Db" | "tile128" | "Tile128" => Some(GemmStrategy::Tile128),
         "tile64" | "Tile64" => Some(GemmStrategy::Tile64),
         _ => None,
     }

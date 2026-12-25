@@ -722,6 +722,8 @@ struct FastKernels {
     tile_bf16: usize,
     tile128_f16: usize,
     tile128_bf16: usize,
+    tile128_db_f16: usize,
+    tile128_db_bf16: usize,
     tile256_f16: usize,
     tile256_bf16: usize,
     skinny_128x64_f16: usize,
@@ -1646,6 +1648,8 @@ struct LoadedTileKernels {
     bf16: usize,
     f16_128: usize,
     bf16_128: usize,
+    f16_128_db: usize,
+    bf16_128_db: usize,
     f16_256: usize,
     bf16_256: usize,
     skinny_128x64_f16: usize,
@@ -1779,6 +1783,8 @@ impl FastKernels {
                     tile_bf16: tk.bf16,
                     tile128_f16: tk.f16_128,
                     tile128_bf16: tk.bf16_128,
+                    tile128_db_f16: tk.f16_128_db,
+                    tile128_db_bf16: tk.bf16_128_db,
                     tile256_f16: tk.f16_256,
                     tile256_bf16: tk.bf16_256,
                     skinny_128x64_f16: tk.skinny_128x64_f16,
@@ -1886,6 +1892,8 @@ impl FastKernels {
             bf16: get(c"amda_tile_gemm_bf16"),
             f16_128: get(c"amda_tile128_gemm_f16"),
             bf16_128: get(c"amda_tile128_gemm_bf16"),
+            f16_128_db: get(c"amda_tile128_db_gemm_f16"),
+            bf16_128_db: get(c"amda_tile128_db_gemm_bf16"),
             f16_256: get(c"amda_tile256_gemm_f16"),
             bf16_256: get(c"amda_tile256_gemm_bf16"),
             skinny_128x64_f16: get(c"amda_tile_skinny_128x64_f16"),
@@ -3593,9 +3601,22 @@ fn dispatch_gemm(
                     )
                 }
                 GemmStrategy::Tile128 => {
+                    let disable_db = std::env::var("AMDA_DISABLE_TILE128_DB").as_deref() == Ok("1");
                     let f = match prec {
-                        GemmPrecision::F16 { .. } => fast.tile128_f16,
-                        GemmPrecision::Bf16 { .. } => fast.tile128_bf16,
+                        GemmPrecision::F16 { .. } => {
+                            if !disable_db && fast.tile128_db_f16 != 0 {
+                                fast.tile128_db_f16
+                            } else {
+                                fast.tile128_f16
+                            }
+                        }
+                        GemmPrecision::Bf16 { .. } => {
+                            if !disable_db && fast.tile128_db_bf16 != 0 {
+                                fast.tile128_db_bf16
+                            } else {
+                                fast.tile128_bf16
+                            }
+                        }
                         GemmPrecision::F32 => 0,
                     };
                     (
