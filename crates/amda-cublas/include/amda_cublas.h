@@ -42,6 +42,9 @@ typedef enum cudaDataType_t_enum {
     CUDA_R_64F = 1,
     CUDA_R_16F = 2,
     CUDA_R_8I = 3,
+    CUDA_C_32F = 4,
+    CUDA_C_64F = 5,
+    CUDA_R_32I = 10,
     CUDA_R_16BF = 14,
     CUDA_R_8F_E4M3 = 28,
     CUDA_R_8F_E5M2 = 29
@@ -52,6 +55,10 @@ typedef enum cublasComputeType_t_enum {
     CUBLAS_COMPUTE_16F_PEDANTIC = 65,
     CUBLAS_COMPUTE_32F = 68,
     CUBLAS_COMPUTE_32F_PEDANTIC = 69,
+    CUBLAS_COMPUTE_64F = 70,
+    CUBLAS_COMPUTE_64F_PEDANTIC = 71,
+    CUBLAS_COMPUTE_32I = 72,
+    CUBLAS_COMPUTE_32I_PEDANTIC = 73,
     CUBLAS_COMPUTE_32F_FAST_16F = 74,
     CUBLAS_COMPUTE_32F_FAST_16BF = 75,
     CUBLAS_COMPUTE_32F_FAST_TF32 = 77
@@ -115,6 +122,13 @@ cublasStatus_t cublasSgemv_v2(
 #define cublasGetVersion      cublasGetVersion_v2
 #define cublasSgemv           cublasSgemv_v2
 #define cublasSgemm           cublasSgemm_v2
+#define cublasDgemm           cublasDgemm_v2
+#define cublasCgemm           cublasCgemm_v2
+#define cublasZgemm           cublasZgemm_v2
+#define cublasSgemm_64        cublasSgemm_v2_64
+#define cublasDgemm_64        cublasDgemm_v2_64
+#define cublasCgemm_64        cublasCgemm_v2_64
+#define cublasZgemm_64        cublasZgemm_v2_64
 
 cublasStatus_t cublasSgemm_v2(
     cublasHandle_t handle,
@@ -349,6 +363,257 @@ cublasStatus_t cublasGemmBatchedEx(
     int batchCount,
     cublasComputeType_t computeType,
     cublasGemmAlgo_t algo
+);
+
+cublasStatus_t cublasDgemm_v2(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const double *alpha,
+    const double *A, int lda,
+    const double *B, int ldb,
+    const double *beta,
+    double *C, int ldc
+);
+cublasStatus_t cublasDgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const double *alpha,
+    const double *A, int lda, long long int strideA,
+    const double *B, int ldb, long long int strideB,
+    const double *beta,
+    double *C, int ldc, long long int strideC,
+    int batchCount
+);
+cublasStatus_t cublasDgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const double *alpha,
+    const double *const Aarray[], int lda,
+    const double *const Barray[], int ldb,
+    const double *beta,
+    double *const Carray[], int ldc,
+    int batchCount
+);
+
+cublasStatus_t cublasCgemm_v2(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuComplex *alpha,
+    const cuComplex *A, int lda,
+    const cuComplex *B, int ldb,
+    const cuComplex *beta,
+    cuComplex *C, int ldc
+);
+cublasStatus_t cublasCgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuComplex *alpha,
+    const cuComplex *A, int lda, long long int strideA,
+    const cuComplex *B, int ldb, long long int strideB,
+    const cuComplex *beta,
+    cuComplex *C, int ldc, long long int strideC,
+    int batchCount
+);
+cublasStatus_t cublasCgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuComplex *alpha,
+    const cuComplex *const Aarray[], int lda,
+    const cuComplex *const Barray[], int ldb,
+    const cuComplex *beta,
+    cuComplex *const Carray[], int ldc,
+    int batchCount
+);
+
+cublasStatus_t cublasZgemm_v2(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuDoubleComplex *alpha,
+    const cuDoubleComplex *A, int lda,
+    const cuDoubleComplex *B, int ldb,
+    const cuDoubleComplex *beta,
+    cuDoubleComplex *C, int ldc
+);
+cublasStatus_t cublasZgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuDoubleComplex *alpha,
+    const cuDoubleComplex *A, int lda, long long int strideA,
+    const cuDoubleComplex *B, int ldb, long long int strideB,
+    const cuDoubleComplex *beta,
+    cuDoubleComplex *C, int ldc, long long int strideC,
+    int batchCount
+);
+cublasStatus_t cublasZgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m, int n, int k,
+    const cuDoubleComplex *alpha,
+    const cuDoubleComplex *const Aarray[], int lda,
+    const cuDoubleComplex *const Barray[], int ldb,
+    const cuDoubleComplex *beta,
+    cuDoubleComplex *const Carray[], int ldc,
+    int batchCount
+);
+
+/* ILP64 (_64) GEMM exports implemented in crates/amda-cublas/src/aten_blas.rs */
+cublasStatus_t cublasSgemm_v2_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const float *alpha, const float *A, int64_t lda,
+    const float *B, int64_t ldb,
+    const float *beta, float *C, int64_t ldc
+);
+cublasStatus_t cublasDgemm_v2_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const double *alpha, const double *A, int64_t lda,
+    const double *B, int64_t ldb,
+    const double *beta, double *C, int64_t ldc
+);
+cublasStatus_t cublasCgemm_v2_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuComplex *alpha, const cuComplex *A, int64_t lda,
+    const cuComplex *B, int64_t ldb,
+    const cuComplex *beta, cuComplex *C, int64_t ldc
+);
+cublasStatus_t cublasZgemm_v2_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *A, int64_t lda,
+    const cuDoubleComplex *B, int64_t ldb,
+    const cuDoubleComplex *beta, cuDoubleComplex *C, int64_t ldc
+);
+cublasStatus_t cublasHgemm_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *A, int64_t lda,
+    const void *B, int64_t ldb,
+    const void *beta, void *C, int64_t ldc
+);
+cublasStatus_t cublasGemmEx_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *A, cudaDataType_t Atype, int64_t lda,
+    const void *B, cudaDataType_t Btype, int64_t ldb,
+    const void *beta, void *C, cudaDataType_t Ctype, int64_t ldc,
+    cublasComputeType_t computeType, cublasGemmAlgo_t algo
+);
+
+cublasStatus_t cublasSgemmBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const float *alpha, const float *const Aarray[], int64_t lda,
+    const float *const Barray[], int64_t ldb,
+    const float *beta, float *const Carray[], int64_t ldc,
+    int64_t batchCount
+);
+cublasStatus_t cublasDgemmBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const double *alpha, const double *const Aarray[], int64_t lda,
+    const double *const Barray[], int64_t ldb,
+    const double *beta, double *const Carray[], int64_t ldc,
+    int64_t batchCount
+);
+cublasStatus_t cublasCgemmBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuComplex *alpha, const cuComplex *const Aarray[], int64_t lda,
+    const cuComplex *const Barray[], int64_t ldb,
+    const cuComplex *beta, cuComplex *const Carray[], int64_t ldc,
+    int64_t batchCount
+);
+cublasStatus_t cublasZgemmBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *const Aarray[], int64_t lda,
+    const cuDoubleComplex *const Barray[], int64_t ldb,
+    const cuDoubleComplex *beta, cuDoubleComplex *const Carray[], int64_t ldc,
+    int64_t batchCount
+);
+cublasStatus_t cublasHgemmBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *const Aarray[], int64_t lda,
+    const void *const Barray[], int64_t ldb,
+    const void *beta, void *const Carray[], int64_t ldc,
+    int64_t batchCount
+);
+cublasStatus_t cublasGemmBatchedEx_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *const Aarray[], cudaDataType_t Atype, int64_t lda,
+    const void *const Barray[], cudaDataType_t Btype, int64_t ldb,
+    const void *beta, void *const Carray[], cudaDataType_t Ctype, int64_t ldc,
+    int64_t batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo
+);
+
+cublasStatus_t cublasSgemmStridedBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const float *alpha, const float *A, int64_t lda, int64_t strideA,
+    const float *B, int64_t ldb, int64_t strideB,
+    const float *beta, float *C, int64_t ldc, int64_t strideC,
+    int64_t batchCount
+);
+cublasStatus_t cublasDgemmStridedBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const double *alpha, const double *A, int64_t lda, int64_t strideA,
+    const double *B, int64_t ldb, int64_t strideB,
+    const double *beta, double *C, int64_t ldc, int64_t strideC,
+    int64_t batchCount
+);
+cublasStatus_t cublasCgemmStridedBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuComplex *alpha, const cuComplex *A, int64_t lda, int64_t strideA,
+    const cuComplex *B, int64_t ldb, int64_t strideB,
+    const cuComplex *beta, cuComplex *C, int64_t ldc, int64_t strideC,
+    int64_t batchCount
+);
+cublasStatus_t cublasZgemmStridedBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *A, int64_t lda, int64_t strideA,
+    const cuDoubleComplex *B, int64_t ldb, int64_t strideB,
+    const cuDoubleComplex *beta, cuDoubleComplex *C, int64_t ldc, int64_t strideC,
+    int64_t batchCount
+);
+cublasStatus_t cublasHgemmStridedBatched_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *A, int64_t lda, int64_t strideA,
+    const void *B, int64_t ldb, int64_t strideB,
+    const void *beta, void *C, int64_t ldc, int64_t strideC,
+    int64_t batchCount
+);
+cublasStatus_t cublasGemmStridedBatchedEx_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *A, cudaDataType_t Atype, int64_t lda, int64_t strideA,
+    const void *B, cudaDataType_t Btype, int64_t ldb, int64_t strideB,
+    const void *beta, void *C, cudaDataType_t Ctype, int64_t ldc, int64_t strideC,
+    int64_t batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo
 );
 
 cublasStatus_t cublasLtCreate(cublasLtHandle_t *lightHandle);

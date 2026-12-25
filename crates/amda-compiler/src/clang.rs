@@ -226,25 +226,34 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
     out
 }
 
-/// Compiles a `.cu` source file directly to an AMDGPU ELF64 `.hsaco` for `target` via upstream
-/// `clang++ -x hip -nogpuinc -nogpulib --offload-device-only` + `llc` + `ld.lld` (**zero PTX**, **zero `nvcc`**).
-pub fn compile_cu_to_hsaco(
-    cu_path: &Path,
+struct AmdgpuObjOpts<'a> {
     target: IsaTarget,
-    cxx_std: &str,
-    opt_level: &str,
-    extra_cflags: &[String],
-) -> Result<Vec<u8>, CompileError> {
-    let clang = require_clang_cxx()?;
-    let ws = ClangWorkspace::create()?;
-    let ll_out = ws.root.join(format!("device_{}.ll", target.as_str()));
+    cxx_std: &'a str,
+    opt_level: &'a str,
+    extra_cflags: &'a [String],
+    rdc: bool,
+}
 
-    let std_flag = format!("-std={cxx_std}");
-    let opt_flag = format!("-{}", opt_level.trim_start_matches('-'));
-    let arch_flag = format!("--offload-arch={}", target.as_str());
-    let dev_flags = filter_device_compatible_flags(extra_cflags);
+fn compile_cu_to_amdgpu_obj(
+    clang: &Path,
+    ws: &ClangWorkspace,
+    cu_path: &Path,
+    obj_out: &Path,
+    opts: &AmdgpuObjOpts<'_>,
+) -> Result<(), CompileError> {
+    let stem = obj_out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("device");
+    let ll_out = ws.root.join(format!("{stem}_{}.ll", opts.target.as_str()));
 
-    let mut cmd = Command::new(&clang);
+    let std_flag = format!("-std={}", opts.cxx_std);
+    let opt_flag = format!("-{}", opts.opt_level.trim_start_matches('-'));
+    let arch_flag = format!("--offload-arch={}", opts.target.as_str());
+    let dev_flags = filter_device_compatible_flags(opts.extra_cflags);
+    let rdc_flag = if opts.rdc { "-fgpu-rdc" } else { "-fno-gpu-rdc" };
+
+    let mut cmd = Command::new(clang);
     cmd.args([
         "-x",
         "hip",
@@ -255,7 +264,7 @@ pub fn compile_cu_to_hsaco(
         &arch_flag,
         "-mcode-object-version=5",
         &opt_flag,
-        "-fno-gpu-rdc",
+        rdc_flag,
         "-include",
         "amda_cuda_device.h",
         "-isystem",
@@ -273,16 +282,14 @@ pub fn compile_cu_to_hsaco(
     if !out.status.success() {
         return Err(CompileError::LoweringError(format!(
             "clang++ AMDGPU device compile failed for {} ({}):\n{}",
-            target,
+            opts.target,
             out.status,
             String::from_utf8_lossy(&out.stderr)
         )));
     }
 
-    let obj_out = ws.root.join(format!("device_{}.o", target.as_str()));
-    let hsaco_out = ws.root.join(format!("device_{}.hsaco", target.as_str()));
-    let mcpu_flag = format!("-mcpu={}", target.as_str());
-    let obj_res = Command::new(&clang)
+    let mcpu_flag = format!("-mcpu={}", opts.target.as_str());
+    let obj_res = Command::new(clang)
         .args([
             "-target",
             "amdgcn-amd-amdhsa",
@@ -294,18 +301,27 @@ pub fn compile_cu_to_hsaco(
         ])
         .arg(&ll_out)
         .arg("-o")
-        .arg(&obj_out)
+        .arg(obj_out)
         .output()
-        .map_err(|e| CompileError::LoweringError(format!("failed to execute {}: {e}", clang.display())))?;
+        .map_err(|e| {
+            CompileError::LoweringError(format!("failed to execute {}: {e}", clang.display()))
+        })?;
     if !obj_res.status.success() {
         return Err(CompileError::LoweringError(format!(
             "clang++ AMDGPU object compile failed for {} ({}):\n{}",
-            target,
+            opts.target,
             obj_res.status,
             String::from_utf8_lossy(&obj_res.stderr)
         )));
     }
+    Ok(())
+}
 
+fn link_amdgpu_objs_to_hsaco(
+    clang: &Path,
+    objs: &[PathBuf],
+    hsaco_out: &Path,
+) -> Result<Vec<u8>, CompileError> {
     let sibling_lld = clang.with_file_name("ld.lld");
     let lld = if sibling_lld.is_file() {
         sibling_lld
@@ -314,11 +330,14 @@ pub fn compile_cu_to_hsaco(
             CompileError::LoweringError("ld.lld not found in AMDA_LLD or PATH".to_owned())
         })?
     };
-    let link_res = Command::new(&lld)
-        .args(["-shared"])
-        .arg(&obj_out)
+    let mut link_cmd = Command::new(&lld);
+    link_cmd.arg("-shared");
+    for obj in objs {
+        link_cmd.arg(obj);
+    }
+    let link_res = link_cmd
         .arg("-o")
-        .arg(&hsaco_out)
+        .arg(hsaco_out)
         .output()
         .map_err(|e| CompileError::LoweringError(format!("failed to execute ld.lld: {e}")))?;
     if !link_res.status.success() {
@@ -328,9 +347,119 @@ pub fn compile_cu_to_hsaco(
             String::from_utf8_lossy(&link_res.stderr)
         )));
     }
+    fs::read(hsaco_out).map_err(|e| CompileError::CacheIo(format!("read Clang AMDGPU HSACO: {e}")))
+}
 
-    fs::read(&hsaco_out)
-        .map_err(|e| CompileError::CacheIo(format!("read Clang AMDGPU HSACO: {e}")))
+/// Compiles a `.cu` source file directly to an AMDGPU ELF64 `.hsaco` for `target` via upstream
+/// `clang++ -x hip -nogpuinc -nogpulib --offload-device-only` + `llc` + `ld.lld` (**zero PTX**, **zero `nvcc`**).
+pub fn compile_cu_to_hsaco(
+    cu_path: &Path,
+    target: IsaTarget,
+    cxx_std: &str,
+    opt_level: &str,
+    extra_cflags: &[String],
+) -> Result<Vec<u8>, CompileError> {
+    let clang = require_clang_cxx()?;
+    let ws = ClangWorkspace::create()?;
+    let obj_out = ws.root.join(format!("device_{}.o", target.as_str()));
+    let hsaco_out = ws.root.join(format!("device_{}.hsaco", target.as_str()));
+    let opts = AmdgpuObjOpts {
+        target,
+        cxx_std,
+        opt_level,
+        extra_cflags,
+        rdc: false,
+    };
+    compile_cu_to_amdgpu_obj(&clang, &ws, cu_path, &obj_out, &opts)?;
+    link_amdgpu_objs_to_hsaco(&clang, &[obj_out], &hsaco_out)
+}
+
+/// Compiles and links multiple `.cu` translation units together with `-fgpu-rdc` so cross-TU
+/// `extern __device__` calls (e.g. `merkle`'s `ff_p_add`) resolve cleanly inside a single fatbin.
+pub fn compile_multi_cu_to_fatbin(
+    cu_paths: &[&Path],
+    targets: &[IsaTarget],
+    mode: ClangDeviceMode,
+    cxx_std: &str,
+    opt_level: &str,
+    extra_cflags: &[String],
+) -> Result<(Vec<u8>, Vec<String>), CompileError> {
+    if cu_paths.len() == 1 {
+        return compile_cu_to_fatbin(cu_paths[0], targets, mode, cxx_std, opt_level, extra_cflags);
+    }
+    let clang = require_clang_cxx()?;
+    let ws = ClangWorkspace::create()?;
+    let mut kernel_names = Vec::new();
+
+    match mode {
+        ClangDeviceMode::Ptx => {
+            let mut ptx_parts = Vec::with_capacity(cu_paths.len());
+            for cu in cu_paths {
+                ptx_parts.push(compile_cu_to_ptx(cu, cxx_std, opt_level, extra_cflags)?);
+            }
+            let linked_ptx = crate::fatbin::link_ptx_modules(&ptx_parts)?;
+            if let Ok(parsed) = crate::ptx::parse_ptx(&linked_ptx) {
+                kernel_names = parsed.kernels.into_iter().map(|k| k.name).collect();
+            }
+            Ok((build_lz4_ptx_fatbin(&linked_ptx), kernel_names))
+        }
+        ClangDeviceMode::Amdgpu | ClangDeviceMode::Hybrid => {
+            let effective_targets: Vec<IsaTarget> = if targets.is_empty() {
+                vec![IsaTarget::Gfx942]
+            } else {
+                targets.to_vec()
+            };
+            let mut hsacos = Vec::with_capacity(effective_targets.len());
+            for &t in &effective_targets {
+                let mut objs = Vec::with_capacity(cu_paths.len());
+                let opts = AmdgpuObjOpts {
+                    target: t,
+                    cxx_std,
+                    opt_level,
+                    extra_cflags,
+                    rdc: true,
+                };
+                for (idx, cu) in cu_paths.iter().enumerate() {
+                    let obj_out = ws.root.join(format!("rdc_{idx}_{}.o", t.as_str()));
+                    compile_cu_to_amdgpu_obj(&clang, &ws, cu, &obj_out, &opts)?;
+                    objs.push(obj_out);
+                }
+                let hsaco_out = ws.root.join(format!("rdc_linked_{}.hsaco", t.as_str()));
+                let hsaco = link_amdgpu_objs_to_hsaco(&clang, &objs, &hsaco_out)?;
+                if kernel_names.is_empty() {
+                    if let Ok(img) = parse_hsaco(&hsaco) {
+                        kernel_names = img.kernels.into_iter().map(|k| k.name).collect();
+                    }
+                }
+                hsacos.push((t, hsaco));
+            }
+            let fallback_ptx = if mode == ClangDeviceMode::Hybrid {
+                let mut parts = Vec::with_capacity(cu_paths.len());
+                let mut nvptx_missing = false;
+                for cu in cu_paths {
+                    match compile_cu_to_ptx(cu, cxx_std, opt_level, extra_cflags) {
+                        Ok(ptx) => parts.push(ptx),
+                        Err(e)
+                            if e.to_string().contains("nvptx64")
+                                || e.to_string().contains("No available targets") =>
+                        {
+                            nvptx_missing = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if nvptx_missing || parts.is_empty() {
+                    None
+                } else {
+                    Some(crate::fatbin::link_ptx_modules(&parts)?)
+                }
+            } else {
+                None
+            };
+            Ok((build_hybrid_fatbin(&hsacos, fallback_ptx.as_deref()), kernel_names))
+        }
+    }
 }
 
 /// Compiles a `.cu` source file to portable `sm_80` PTX assembly via upstream
@@ -569,29 +698,65 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
     let mut total_fatbin_bytes = 0usize;
     let mut all_kernels = Vec::new();
 
+    // When multiple `.cu` files are compiled together into a single executable or shared library,
+    // link their device objects together with `-fgpu-rdc` so cross-TU `extern __device__` symbols
+    // (such as `merkle`'s `ff_p_add`) resolve inside one combined fatbin.
+    let cu_inputs: Vec<&Path> = opts
+        .inputs
+        .iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cu"))
+        .map(PathBuf::as_path)
+        .collect();
+    let multi_cu_fb_path: Option<PathBuf> = if cu_inputs.len() > 1
+        && opts.output_kind != ClangOutputKind::ObjectFile
+    {
+        let (fatbin, k_names) = compile_multi_cu_to_fatbin(
+            &cu_inputs,
+            &opts.targets,
+            opts.mode,
+            &opts.cxx_std,
+            &opts.opt_level,
+            &opts.extra_cflags,
+        )?;
+        total_fatbin_bytes = fatbin.len();
+        all_kernels = k_names;
+        let fb_path = ws.root.join("rdc_linked.fatbin");
+        fs::write(&fb_path, &fatbin)
+            .map_err(|e| CompileError::CacheIo(format!("write linked RDC fatbin: {e}")))?;
+        Some(fb_path)
+    } else {
+        None
+    };
     for (idx, input) in opts.inputs.iter().enumerate() {
         let ext = input
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         if ext == "cu" {
-            let (fatbin, k_names) = compile_cu_to_fatbin(
-                input,
-                &opts.targets,
-                opts.mode,
-                &opts.cxx_std,
-                &opts.opt_level,
-                &opts.extra_cflags,
-            )?;
-            total_fatbin_bytes += fatbin.len();
-            for k in k_names {
-                if !all_kernels.contains(&k) {
-                    all_kernels.push(k);
+            // Every host TU registers its own `__global__` `hostFun` stubs against the linked
+            // RDC fatbin when multiple `.cu` inputs are compiled together.
+            let fb_path = if let Some(ref linked_fb) = multi_cu_fb_path {
+                linked_fb.clone()
+            } else {
+                let (fatbin, k_names) = compile_cu_to_fatbin(
+                    input,
+                    &opts.targets,
+                    opts.mode,
+                    &opts.cxx_std,
+                    &opts.opt_level,
+                    &opts.extra_cflags,
+                )?;
+                total_fatbin_bytes += fatbin.len();
+                for k in k_names {
+                    if !all_kernels.contains(&k) {
+                        all_kernels.push(k);
+                    }
                 }
-            }
-            let fb_path = ws.root.join(format!("unit_{idx}.fatbin"));
-            fs::write(&fb_path, &fatbin)
-                .map_err(|e| CompileError::CacheIo(format!("write temp fatbin: {e}")))?;
+                let p = ws.root.join(format!("unit_{idx}.fatbin"));
+                fs::write(&p, &fatbin)
+                    .map_err(|e| CompileError::CacheIo(format!("write temp fatbin: {e}")))?;
+                p
+            };
 
             let obj_out = if opts.output_kind == ClangOutputKind::ObjectFile && opts.inputs.len() == 1
             {
@@ -859,5 +1024,152 @@ extern "C" void instantiate_templates(const float* a, const float* b, float* o, 
             }
             other => panic!("expected FatbinPtx or FatbinHsaco fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn issue143_headers_and_multi_tu_rdc_compile_cleanly() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_clang_cu_frontend() {
+            return;
+        }
+        let ws = ClangWorkspace::create().expect("workspace");
+        let cu_a = ws.root.join("merkle_a.cu");
+        let cu_b = ws.root.join("merkle_b.cu");
+        fs::write(
+            &cu_a,
+            r#"
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+
+extern __device__ unsigned long ff_p_add(unsigned long a, unsigned long b);
+
+__global__ void issue143_smoke_kernel(
+    unsigned long *out,
+    const double *in_d,
+    int *max_out,
+    unsigned long long *umax_out,
+    int n
+) {
+    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (tid >= n) return;
+    unsigned long v = ff_p_add((unsigned long)tid, 42UL);
+    auto active = __activemask();
+    auto bmask = __ballot_sync(active, (tid & 1) == 0);
+    int all_ok = __all_sync(active, tid >= 0);
+    int any_ok = __any_sync(active, (tid & 1) == 0);
+    auto mm = __match_any_sync(active, v);
+    int s_i = __shfl_sync(0xffffffff, tid, 0);
+    unsigned long long s_u64 = __shfl_xor_sync(-1, (unsigned long long)v, 1);
+    double d = in_d[tid];
+    double s_d = __shfl_down_sync(0xffffffffu, d, 1u);
+    double trig = sin(d) + cos(d) + log(fabs(d) + 1.0) + pow(fabs(d) + 1.0, 0.5)
+                + fma(d, 2.0, floor(d) + ceil(d) + rint(d) + round(d))
+                + ldexp(d, 1) + (isfinite(d) ? 1.0 : 0.0);
+    float f = (float)d;
+    float fmath = __log2f(fabsf(f) + 1.0f) + __logf(fabsf(f) + 1.0f)
+                + __sinf(f) + __cosf(f) + log1pf(fabsf(f)) + powf(fabsf(f) + 1.0f, 1.5f)
+                + rintf(f) + roundf(f);
+    unsigned long bits = (unsigned long)(__ffs(tid + 1) + __ffsll((long long)v) + __clz(tid + 1)
+                       + __clzll((long long)v + 1LL))
+                       + (unsigned long)__umul64hi(s_u64, 3ULL)
+                       + (unsigned long)__mul64hi((long long)s_i, 5LL)
+                       + (unsigned long)(all_ok + any_ok + (bmask != 0) + (mm != 0));
+    unsigned long copied = 0;
+    memcpy(&copied, &v, sizeof(copied));
+    out[tid] = copied + bits + (unsigned long)(trig + s_d + (double)fmath);
+    atomicMax(max_out, tid);
+    atomicMax(umax_out, (unsigned long long)v);
+}
+
+extern "C" void check_host_header_decls(cublasHandle_t h, cudaStream_t s, cudaEvent_t e, void *p) {
+    (void)cudaMemsetAsync(p, 0, 16);
+    (void)cudaMemcpyAsync(p, p, 16, cudaMemcpyDeviceToDevice);
+    (void)cudaEventRecord(e);
+    (void)cudaEventRecord(e, s);
+    cuFloatComplex cf = make_cuFloatComplex(1.0f, 2.0f);
+    cuDoubleComplex cd = make_cuDoubleComplex(3.0, 4.0);
+    cuComplex cc = make_cuComplex(cf.x, cf.y);
+    (void)cc;
+    (void)cd;
+    int mps = cudaDevAttrMultiProcessorCount;
+    (void)mps;
+    cudaDataType_t dt_i32 = CUDA_R_32I;
+    cublasComputeType_t ct_i32 = CUBLAS_COMPUTE_32I;
+    cublasComputeType_t ct_i32p = CUBLAS_COMPUTE_32I_PEDANTIC;
+    (void)dt_i32;
+    (void)ct_i32;
+    (void)ct_i32p;
+    if (false) {
+        (void)cublasZgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, 1, 1, 1, &cd, &cd, 1, &cd, 1, &cd, &cd, 1);
+        (void)cublasDgemmBatched_64(h, CUBLAS_OP_N, CUBLAS_OP_N, 1, 1, 1, nullptr, nullptr, 1, nullptr, 1, nullptr, nullptr, 1, 1);
+        (void)cublasDgemmStridedBatched_64(h, CUBLAS_OP_N, CUBLAS_OP_N, 1, 1, 1, nullptr, nullptr, 1, 1, nullptr, 1, 1, nullptr, nullptr, 1, 1, 1);
+    }
+    unsigned long max_ul = ULONG_MAX;
+    (void)max_ul;
+}
+"#,
+        )
+        .expect("write merkle_a.cu");
+        fs::write(
+            &cu_b,
+            r#"
+#include <cuda_runtime.h>
+__device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
+    return a + b;
+}
+"#,
+        )
+        .expect("write merkle_b.cu");
+
+        let (fatbin, kernels) = compile_multi_cu_to_fatbin(
+            &[cu_a.as_path(), cu_b.as_path()],
+            &[IsaTarget::Gfx942],
+            ClangDeviceMode::Hybrid,
+            "c++17",
+            "O2",
+            &[],
+        )
+        .expect("multi-TU RDC compile + headers must succeed");
+        assert!(
+            kernels.iter().any(|k| k.contains("issue143_smoke_kernel")),
+            "missing smoke kernel in {kernels:?}"
+        );
+        let _ = inspect_module_bytes_for_target(&fatbin, Some(IsaTarget::Gfx942), true)
+            .expect("extract linked RDC hsaco");
+
+        // Also verify host-pass compilation parses `__ballot_sync` / `__shfl_sync` (`atomicAggregate`).
+        let host_clang = require_clang_cxx().expect("clang++");
+        let fb_file = ws.root.join("rdc.fatbin");
+        let host_obj = ws.root.join("merkle_a.o");
+        fs::write(&fb_file, &fatbin).expect("write rdc.fatbin");
+        let host_out = Command::new(&host_clang)
+            .args([
+                "-x",
+                "cuda",
+                "-std=c++17",
+                "-nocudainc",
+                "-nocudalib",
+                "--cuda-host-only",
+                "-Xclang",
+                "-target-sdk-version=12.3",
+                "-Xclang",
+                "-fcuda-include-gpubinary",
+                "-Xclang",
+            ])
+            .arg(&fb_file)
+            .args(["-include", "amda_cuda_device.h", "-isystem"])
+            .arg(&ws.include_dir)
+            .args(["-c"])
+            .arg(&cu_a)
+            .arg("-o")
+            .arg(&host_obj)
+            .output()
+            .expect("run host clang++");
+        assert!(
+            host_out.status.success(),
+            "host-pass compile failed:\n{}",
+            String::from_utf8_lossy(&host_out.stderr)
+        );
     }
 }

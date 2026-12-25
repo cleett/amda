@@ -114,6 +114,50 @@ typedef enum CUdevice_attribute_enum {
 
 typedef CUdevice_attribute cudaDeviceAttr;
 
+#define cudaDevAttrMaxThreadsPerBlock                 CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK
+#define cudaDevAttrMaxSharedMemoryPerBlock            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK
+#define cudaDevAttrWarpSize                           CU_DEVICE_ATTRIBUTE_WARP_SIZE
+#define cudaDevAttrMultiProcessorCount                CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+#define cudaDevAttrComputeCapabilityMajor             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+#define cudaDevAttrComputeCapabilityMinor             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
+#define cudaDevAttrMaxThreadsPerMultiProcessor        CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor   CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
+
+typedef struct __attribute__((aligned(8))) cuFloatComplex_st {
+    float x;
+    float y;
+} cuFloatComplex;
+
+typedef struct __attribute__((aligned(16))) cuDoubleComplex_st {
+    double x;
+    double y;
+} cuDoubleComplex;
+
+typedef cuFloatComplex cuComplex;
+
+#if defined(__CUDA__) || defined(__HIP__)
+#define AMDA_COMPLEX_HD __attribute__((host, device))
+#else
+#define AMDA_COMPLEX_HD
+#endif
+
+AMDA_COMPLEX_HD static inline cuFloatComplex make_cuFloatComplex(float r, float i) {
+    cuFloatComplex c = {r, i};
+    return c;
+}
+AMDA_COMPLEX_HD static inline cuDoubleComplex make_cuDoubleComplex(double r, double i) {
+    cuDoubleComplex c = {r, i};
+    return c;
+}
+AMDA_COMPLEX_HD static inline cuComplex make_cuComplex(float r, float i) {
+    return make_cuFloatComplex(r, i);
+}
+AMDA_COMPLEX_HD static inline float cuCrealf(cuFloatComplex x) { return x.x; }
+AMDA_COMPLEX_HD static inline float cuCimagf(cuFloatComplex x) { return x.y; }
+AMDA_COMPLEX_HD static inline double cuCreal(cuDoubleComplex x) { return x.x; }
+AMDA_COMPLEX_HD static inline double cuCimag(cuDoubleComplex x) { return x.y; }
+#undef AMDA_COMPLEX_HD
+
 typedef struct CUuuid_st {
     char bytes[16];
 } CUuuid;
@@ -949,6 +993,18 @@ static inline cudaError_t cudaHostGetDevicePointer(T **pDevice, void *pHost, uns
 template <typename T>
 static inline cudaError_t cudaMallocAsync(T **devPtr, size_t size, cudaStream_t hStream) {
     return cudaMallocAsync(reinterpret_cast<void **>(devPtr), size, hStream);
+}
+
+static inline cudaError_t cudaMemsetAsync(void *devPtr, int value, size_t count) {
+    return cudaMemsetAsync(devPtr, value, count, static_cast<cudaStream_t>(0));
+}
+
+static inline cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t count, cudaMemcpyKind kind) {
+    return cudaMemcpyAsync(dst, src, count, kind, static_cast<cudaStream_t>(0));
+}
+
+static inline cudaError_t cudaEventRecord(cudaEvent_t event) {
+    return cudaEventRecord(event, static_cast<cudaStream_t>(0));
 }
 #endif
 

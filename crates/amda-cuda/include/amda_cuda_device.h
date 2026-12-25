@@ -21,6 +21,9 @@
 /* Satisfies Clang 20-23 + GCC 13 `cuda_wrappers/new` referencing `::malloc`/`::free`. */
 #include <stdlib.h>
 #endif
+#if __has_include(<limits.h>)
+#include <limits.h>
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -296,7 +299,9 @@ __device__ __forceinline__ void __threadfence_block() {
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
 }
 
-/* Warp shuffles supporting width <= 64 natively on Wave64 CDNA and width <= 32 on Wave32 RDNA! */
+/* Warp shuffles supporting width <= 64 natively on Wave64 CDNA and width <= 32 on Wave32 RDNA.
+   Use a single `unsigned long long` mask parameter so `int`, `unsigned int`, and 64-bit masks
+   convert unambiguously in C++ overload resolution across all payload widths. */
 __device__ __forceinline__ int __amda_shfl_b32_raw(int var, int src_lane) {
     return __builtin_amdgcn_ds_bpermute(src_lane << 2, var);
 }
@@ -306,6 +311,25 @@ __device__ __forceinline__ int __shfl_xor_sync(unsigned long long, int var, int 
     int dst = seg | ((lid & (width - 1)) ^ lane_mask);
     return __amda_shfl_b32_raw(var, dst);
 }
+__device__ __forceinline__ unsigned int __shfl_xor_sync(unsigned long long m, unsigned int var, int lane_mask, int width = 32) {
+    return (unsigned int)__shfl_xor_sync(m, (int)var, lane_mask, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_xor_sync(unsigned long long m, unsigned long long var, int lane_mask, int width = 32) {
+    unsigned int lo = __shfl_xor_sync(m, (unsigned int)var, lane_mask, width);
+    unsigned int hi = __shfl_xor_sync(m, (unsigned int)(var >> 32), lane_mask, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_xor_sync(unsigned long long m, long long var, int lane_mask, int width = 32) {
+    return (long long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+}
+__device__ __forceinline__ long __shfl_xor_sync(unsigned long long m, long var, int lane_mask, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+    return (long)__shfl_xor_sync(m, (int)var, lane_mask, width);
+}
+__device__ __forceinline__ unsigned long __shfl_xor_sync(unsigned long long m, unsigned long var, int lane_mask, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+    return (unsigned long)__shfl_xor_sync(m, (unsigned int)var, lane_mask, width);
+}
 __device__ __forceinline__ float __shfl_xor_sync(unsigned long long m, float var, int lane_mask, int width = 32) {
     int iv = 0;
     __builtin_memcpy(&iv, &var, 4);
@@ -314,6 +338,15 @@ __device__ __forceinline__ float __shfl_xor_sync(unsigned long long m, float var
     __builtin_memcpy(&fr, &ir, 4);
     return fr;
 }
+__device__ __forceinline__ double __shfl_xor_sync(unsigned long long m, double var, int lane_mask, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_xor_sync(m, iv, lane_mask, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
 __device__ __forceinline__ int __shfl_down_sync(unsigned long long, int var, unsigned int delta, int width = 32) {
     int lid = (int)__amda_lane_id();
     int seg = lid & ~(width - 1);
@@ -321,6 +354,25 @@ __device__ __forceinline__ int __shfl_down_sync(unsigned long long, int var, uns
     int cand = in_seg + (int)delta;
     int dst = seg | (cand < width ? cand : in_seg);
     return __amda_shfl_b32_raw(var, dst);
+}
+__device__ __forceinline__ unsigned int __shfl_down_sync(unsigned long long m, unsigned int var, unsigned int delta, int width = 32) {
+    return (unsigned int)__shfl_down_sync(m, (int)var, delta, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_down_sync(unsigned long long m, unsigned long long var, unsigned int delta, int width = 32) {
+    unsigned int lo = __shfl_down_sync(m, (unsigned int)var, delta, width);
+    unsigned int hi = __shfl_down_sync(m, (unsigned int)(var >> 32), delta, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_down_sync(unsigned long long m, long long var, unsigned int delta, int width = 32) {
+    return (long long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+}
+__device__ __forceinline__ long __shfl_down_sync(unsigned long long m, long var, unsigned int delta, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+    return (long)__shfl_down_sync(m, (int)var, delta, width);
+}
+__device__ __forceinline__ unsigned long __shfl_down_sync(unsigned long long m, unsigned long var, unsigned int delta, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+    return (unsigned long)__shfl_down_sync(m, (unsigned int)var, delta, width);
 }
 __device__ __forceinline__ float __shfl_down_sync(unsigned long long m, float var, unsigned int delta, int width = 32) {
     int iv = 0;
@@ -330,11 +382,39 @@ __device__ __forceinline__ float __shfl_down_sync(unsigned long long m, float va
     __builtin_memcpy(&fr, &ir, 4);
     return fr;
 }
+__device__ __forceinline__ double __shfl_down_sync(unsigned long long m, double var, unsigned int delta, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_down_sync(m, iv, delta, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
 __device__ __forceinline__ int __shfl_sync(unsigned long long, int var, int src_lane, int width = 32) {
     int lid = (int)__amda_lane_id();
     int seg = lid & ~(width - 1);
     int dst = seg | (src_lane & (width - 1));
     return __amda_shfl_b32_raw(var, dst);
+}
+__device__ __forceinline__ unsigned int __shfl_sync(unsigned long long m, unsigned int var, int src_lane, int width = 32) {
+    return (unsigned int)__shfl_sync(m, (int)var, src_lane, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_sync(unsigned long long m, unsigned long long var, int src_lane, int width = 32) {
+    unsigned int lo = __shfl_sync(m, (unsigned int)var, src_lane, width);
+    unsigned int hi = __shfl_sync(m, (unsigned int)(var >> 32), src_lane, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_sync(unsigned long long m, long long var, int src_lane, int width = 32) {
+    return (long long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+}
+__device__ __forceinline__ long __shfl_sync(unsigned long long m, long var, int src_lane, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+    return (long)__shfl_sync(m, (int)var, src_lane, width);
+}
+__device__ __forceinline__ unsigned long __shfl_sync(unsigned long long m, unsigned long var, int src_lane, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+    return (unsigned long)__shfl_sync(m, (unsigned int)var, src_lane, width);
 }
 __device__ __forceinline__ float __shfl_sync(unsigned long long m, float var, int src_lane, int width = 32) {
     int iv = 0;
@@ -344,6 +424,73 @@ __device__ __forceinline__ float __shfl_sync(unsigned long long m, float var, in
     __builtin_memcpy(&fr, &ir, 4);
     return fr;
 }
+__device__ __forceinline__ double __shfl_sync(unsigned long long m, double var, int src_lane, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_sync(m, iv, src_lane, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
+/* Warp vote & match intrinsics on AMDGPU (Wave32 vs Wave64). */
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+__device__ __forceinline__ unsigned int __activemask() {
+    return __builtin_amdgcn_ballot_w32(1);
+}
+__device__ __forceinline__ unsigned int __ballot_sync(unsigned long long mask, int pred) {
+    return __builtin_amdgcn_ballot_w32(pred != 0) & (unsigned int)mask;
+}
+__device__ __forceinline__ int __all_sync(unsigned long long mask, int pred) {
+    unsigned int active = __activemask() & (unsigned int)mask;
+    return (__ballot_sync(mask, pred) & active) == active;
+}
+__device__ __forceinline__ int __any_sync(unsigned long long mask, int pred) {
+    return __ballot_sync(mask, pred) != 0u;
+}
+template <typename T>
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, T value) {
+    unsigned int active = __activemask() & (unsigned int)mask;
+    unsigned int matched = 0u;
+    unsigned int pending = active;
+    while (pending) {
+        int leader = __builtin_ctz(pending);
+        T leader_val = __shfl_sync(active, value, leader, 32);
+        unsigned int m = __builtin_amdgcn_ballot_w32(value == leader_val) & pending;
+        if (value == leader_val) matched = m;
+        pending &= ~m;
+    }
+    return matched;
+}
+#else
+__device__ __forceinline__ unsigned long long __activemask() {
+    return __builtin_amdgcn_ballot_w64(1);
+}
+__device__ __forceinline__ unsigned long long __ballot_sync(unsigned long long mask, int pred) {
+    return __builtin_amdgcn_ballot_w64(pred != 0) & mask;
+}
+__device__ __forceinline__ int __all_sync(unsigned long long mask, int pred) {
+    unsigned long long active = __activemask() & mask;
+    return (__ballot_sync(mask, pred) & active) == active;
+}
+__device__ __forceinline__ int __any_sync(unsigned long long mask, int pred) {
+    return __ballot_sync(mask, pred) != 0ull;
+}
+template <typename T>
+__device__ __forceinline__ unsigned long long __match_any_sync(unsigned long long mask, T value) {
+    unsigned long long active = __activemask() & mask;
+    unsigned long long matched = 0ull;
+    unsigned long long pending = active;
+    while (pending) {
+        int leader = __builtin_ctzll(pending);
+        T leader_val = __shfl_sync(active, value, leader, 64);
+        unsigned long long m = __builtin_amdgcn_ballot_w64(value == leader_val) & pending;
+        if (value == leader_val) matched = m;
+        pending &= ~m;
+    }
+    return matched;
+}
+#endif
 
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1030__)
@@ -389,41 +536,196 @@ __device__ __forceinline__ void __syncwarp(unsigned int = 0xffffffffu) {
 __device__ __forceinline__ void __threadfence() { __nvvm_membar_gl(); }
 __device__ __forceinline__ void __threadfence_block() { __nvvm_membar_cta(); }
 
-__device__ __forceinline__ int __shfl_xor_sync(unsigned int mask, int var, int lane_mask, int width = 32) {
+__device__ __forceinline__ int __shfl_xor_sync(unsigned long long mask, int var, int lane_mask, int width = 32) {
     int ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | 0x1f;
-    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(lane_mask), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(lane_mask), "r"(c), "r"(m32));
     return ret;
 }
-__device__ __forceinline__ float __shfl_xor_sync(unsigned int mask, float var, int lane_mask, int width = 32) {
+__device__ __forceinline__ unsigned int __shfl_xor_sync(unsigned long long m, unsigned int var, int lane_mask, int width = 32) {
+    return (unsigned int)__shfl_xor_sync(m, (int)var, lane_mask, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_xor_sync(unsigned long long m, unsigned long long var, int lane_mask, int width = 32) {
+    unsigned int lo = __shfl_xor_sync(m, (unsigned int)var, lane_mask, width);
+    unsigned int hi = __shfl_xor_sync(m, (unsigned int)(var >> 32), lane_mask, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_xor_sync(unsigned long long m, long long var, int lane_mask, int width = 32) {
+    return (long long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+}
+__device__ __forceinline__ long __shfl_xor_sync(unsigned long long m, long var, int lane_mask, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+    return (long)__shfl_xor_sync(m, (int)var, lane_mask, width);
+}
+__device__ __forceinline__ unsigned long __shfl_xor_sync(unsigned long long m, unsigned long var, int lane_mask, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_xor_sync(m, (unsigned long long)var, lane_mask, width);
+    return (unsigned long)__shfl_xor_sync(m, (unsigned int)var, lane_mask, width);
+}
+__device__ __forceinline__ float __shfl_xor_sync(unsigned long long mask, float var, int lane_mask, int width = 32) {
     float ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | 0x1f;
-    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(lane_mask), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(lane_mask), "r"(c), "r"(m32));
     return ret;
 }
-__device__ __forceinline__ int __shfl_down_sync(unsigned int mask, int var, unsigned int delta, int width = 32) {
+__device__ __forceinline__ double __shfl_xor_sync(unsigned long long m, double var, int lane_mask, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_xor_sync(m, iv, lane_mask, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
+__device__ __forceinline__ int __shfl_down_sync(unsigned long long mask, int var, unsigned int delta, int width = 32) {
     int ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | (width - 1);
-    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(delta), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(delta), "r"(c), "r"(m32));
     return ret;
 }
-__device__ __forceinline__ float __shfl_down_sync(unsigned int mask, float var, unsigned int delta, int width = 32) {
+__device__ __forceinline__ unsigned int __shfl_down_sync(unsigned long long m, unsigned int var, unsigned int delta, int width = 32) {
+    return (unsigned int)__shfl_down_sync(m, (int)var, delta, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_down_sync(unsigned long long m, unsigned long long var, unsigned int delta, int width = 32) {
+    unsigned int lo = __shfl_down_sync(m, (unsigned int)var, delta, width);
+    unsigned int hi = __shfl_down_sync(m, (unsigned int)(var >> 32), delta, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_down_sync(unsigned long long m, long long var, unsigned int delta, int width = 32) {
+    return (long long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+}
+__device__ __forceinline__ long __shfl_down_sync(unsigned long long m, long var, unsigned int delta, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+    return (long)__shfl_down_sync(m, (int)var, delta, width);
+}
+__device__ __forceinline__ unsigned long __shfl_down_sync(unsigned long long m, unsigned long var, unsigned int delta, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_down_sync(m, (unsigned long long)var, delta, width);
+    return (unsigned long)__shfl_down_sync(m, (unsigned int)var, delta, width);
+}
+__device__ __forceinline__ float __shfl_down_sync(unsigned long long mask, float var, unsigned int delta, int width = 32) {
     float ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | (width - 1);
-    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(delta), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(delta), "r"(c), "r"(m32));
     return ret;
 }
-__device__ __forceinline__ int __shfl_sync(unsigned int mask, int var, int src_lane, int width = 32) {
+__device__ __forceinline__ double __shfl_down_sync(unsigned long long m, double var, unsigned int delta, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_down_sync(m, iv, delta, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
+__device__ __forceinline__ int __shfl_sync(unsigned long long mask, int var, int src_lane, int width = 32) {
     int ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | (width - 1);
-    asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(src_lane), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;" : "=r"(ret) : "r"(var), "r"(src_lane), "r"(c), "r"(m32));
     return ret;
 }
-__device__ __forceinline__ float __shfl_sync(unsigned int mask, float var, int src_lane, int width = 32) {
+__device__ __forceinline__ unsigned int __shfl_sync(unsigned long long m, unsigned int var, int src_lane, int width = 32) {
+    return (unsigned int)__shfl_sync(m, (int)var, src_lane, width);
+}
+__device__ __forceinline__ unsigned long long __shfl_sync(unsigned long long m, unsigned long long var, int src_lane, int width = 32) {
+    unsigned int lo = __shfl_sync(m, (unsigned int)var, src_lane, width);
+    unsigned int hi = __shfl_sync(m, (unsigned int)(var >> 32), src_lane, width);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+__device__ __forceinline__ long long __shfl_sync(unsigned long long m, long long var, int src_lane, int width = 32) {
+    return (long long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+}
+__device__ __forceinline__ long __shfl_sync(unsigned long long m, long var, int src_lane, int width = 32) {
+    if (sizeof(long) == 8) return (long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+    return (long)__shfl_sync(m, (int)var, src_lane, width);
+}
+__device__ __forceinline__ unsigned long __shfl_sync(unsigned long long m, unsigned long var, int src_lane, int width = 32) {
+    if (sizeof(unsigned long) == 8) return (unsigned long)__shfl_sync(m, (unsigned long long)var, src_lane, width);
+    return (unsigned long)__shfl_sync(m, (unsigned int)var, src_lane, width);
+}
+__device__ __forceinline__ float __shfl_sync(unsigned long long mask, float var, int src_lane, int width = 32) {
     float ret;
+    unsigned int m32 = (unsigned int)mask;
     int c = ((32 - width) << 8) | (width - 1);
-    asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(src_lane), "r"(c), "r"(mask));
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;" : "=f"(ret) : "f"(var), "r"(src_lane), "r"(c), "r"(m32));
     return ret;
+}
+__device__ __forceinline__ double __shfl_sync(unsigned long long m, double var, int src_lane, int width = 32) {
+    unsigned long long iv = 0;
+    __builtin_memcpy(&iv, &var, 8);
+    unsigned long long ir = __shfl_sync(m, iv, src_lane, width);
+    double dr = 0.0;
+    __builtin_memcpy(&dr, &ir, 8);
+    return dr;
+}
+
+/* Warp vote & match intrinsics on NVPTX (`sm_70+` supports `match.any.sync`). */
+__device__ __forceinline__ unsigned int __activemask() {
+    unsigned int ret;
+    asm volatile("activemask.b32 %0;" : "=r"(ret));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __ballot_sync(unsigned long long mask, int pred) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile(
+        "{ .reg .pred %%p; setp.ne.s32 %%p, %1, 0; vote.sync.ballot.b32 %0, %%p, %2; }"
+        : "=r"(ret) : "r"(pred), "r"(m32)
+    );
+    return ret;
+}
+__device__ __forceinline__ int __all_sync(unsigned long long mask, int pred) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile(
+        "{ .reg .pred %%p, %%q; setp.ne.s32 %%p, %1, 0; vote.sync.all.pred %%q, %%p, %2; selp.s32 %0, 1, 0, %%q; }"
+        : "=r"(ret) : "r"(pred), "r"(m32)
+    );
+    return (int)ret;
+}
+__device__ __forceinline__ int __any_sync(unsigned long long mask, int pred) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile(
+        "{ .reg .pred %%p, %%q; setp.ne.s32 %%p, %1, 0; vote.sync.any.pred %%q, %%p, %2; selp.s32 %0, 1, 0, %%q; }"
+        : "=r"(ret) : "r"(pred), "r"(m32)
+    );
+    return (int)ret;
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, int value) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile("match.any.sync.b32 %0, %1, %2;" : "=r"(ret) : "r"(value), "r"(m32));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, unsigned int value) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile("match.any.sync.b32 %0, %1, %2;" : "=r"(ret) : "r"(value), "r"(m32));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, long long value) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile("match.any.sync.b64 %0, %1, %2;" : "=r"(ret) : "l"(value), "r"(m32));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, unsigned long long value) {
+    unsigned int ret;
+    unsigned int m32 = (unsigned int)mask;
+    asm volatile("match.any.sync.b64 %0, %1, %2;" : "=r"(ret) : "l"(value), "r"(m32));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, unsigned long value) {
+    if (sizeof(unsigned long) == 8) return __match_any_sync(mask, (unsigned long long)value);
+    return __match_any_sync(mask, (unsigned int)value);
+}
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned long long mask, long value) {
+    if (sizeof(long) == 8) return __match_any_sync(mask, (long long)value);
+    return __match_any_sync(mask, (int)value);
 }
 
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
@@ -439,9 +741,22 @@ static constexpr __amda_block_idx_t  blockIdx  {};
 static constexpr __amda_block_dim_t  blockDim  {};
 static constexpr __amda_grid_dim_t   gridDim   {};
 
-/* Device math & bit-manipulation intrinsics */
+/* Device memory, math & bit-manipulation intrinsics (zero libm / libcall dependency) */
+__device__ __forceinline__ void *memcpy(void *dst, const void *src, size_t n) {
+    return __builtin_memcpy(dst, src, n);
+}
 __device__ __forceinline__ int __popc(unsigned int x) { return __builtin_popcount(x); }
 __device__ __forceinline__ int __popcll(unsigned long long x) { return __builtin_popcountll(x); }
+__device__ __forceinline__ int __ffs(int x) { return x ? (__builtin_ctz((unsigned int)x) + 1) : 0; }
+__device__ __forceinline__ int __ffsll(long long x) { return x ? (__builtin_ctzll((unsigned long long)x) + 1) : 0; }
+__device__ __forceinline__ int __clz(int x) { return x ? __builtin_clz((unsigned int)x) : 32; }
+__device__ __forceinline__ int __clzll(long long x) { return x ? __builtin_clzll((unsigned long long)x) : 64; }
+__device__ __forceinline__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b) {
+    return (unsigned long long)(((__uint128_t)a * (__uint128_t)b) >> 64);
+}
+__device__ __forceinline__ long long __mul64hi(long long a, long long b) {
+    return (long long)(((__int128_t)a * (__int128_t)b) >> 64);
+}
 __device__ __forceinline__ float __fdiv_rn(float a, float b) { return a / b; }
 __device__ __forceinline__ float __fdividef(float a, float b) { return a / b; }
 __device__ __forceinline__ double __longlong_as_double(long long x) {
@@ -479,28 +794,237 @@ __device__ __forceinline__ T __ldg(const T *ptr) {
     return *ptr;
 }
 __device__ __forceinline__ int __shfl_down(int var, unsigned int delta, int width = 32) {
-    return __shfl_down_sync(0xffffffffu, var, delta, width);
+    return __shfl_down_sync(0xffffffffull, var, delta, width);
 }
 __device__ __forceinline__ float __shfl_down(float var, unsigned int delta, int width = 32) {
-    return __shfl_down_sync(0xffffffffu, var, delta, width);
+    return __shfl_down_sync(0xffffffffull, var, delta, width);
 }
-__device__ __forceinline__ float __expf(float x)   { return __builtin_exp2f(x * 1.4426950408889634f); }
-__device__ __forceinline__ float expf(float x)     { return __expf(x); }
-__device__ __forceinline__ float exp2f(float x)    { return __builtin_exp2f(x); }
-__device__ __forceinline__ float logf(float x)     { return __builtin_logf(x); }
-__device__ __forceinline__ float log2f(float x)    { return __builtin_log2f(x); }
-__device__ __forceinline__ float cosf(float x)     { return __builtin_cosf(x); }
-__device__ __forceinline__ float sinf(float x)     { return __builtin_sinf(x); }
-__device__ __forceinline__ float powf(float a, float b) { return __builtin_powf(a, b); }
-__device__ __forceinline__ float floorf(float x)   { return __builtin_floorf(x); }
-__device__ __forceinline__ float ceilf(float x)    { return __builtin_ceilf(x); }
-__device__ __forceinline__ float sqrtf(float x)    { return __builtin_sqrtf(x); }
-__device__ __forceinline__ float rsqrtf(float x)   { return 1.0f / __builtin_sqrtf(x); }
-__device__ __forceinline__ float fabsf(float x)    { return __builtin_fabsf(x); }
-__device__ __forceinline__ double fabs(double x)   { return __builtin_fabs(x); }
+__device__ __forceinline__ double __shfl_down(double var, unsigned int delta, int width = 32) {
+    return __shfl_down_sync(0xffffffffull, var, delta, width);
+}
+
+/* Single-precision fast math: emit inline PTX on NVPTX so `-nocudalib` never generates
+   unresolved `flog` / `fpow` / `fsin` / `fcos` libcalls. */
+__device__ __forceinline__ float __log2f(float x) {
+#if defined(__NVPTX__)
+    float ret;
+    asm("lg2.approx.f32 %0, %1;" : "=f"(ret) : "f"(x));
+    return ret;
+#else
+    return __builtin_log2f(x);
+#endif
+}
+__device__ __forceinline__ float __exp2f_amda(float x) {
+#if defined(__NVPTX__)
+    float ret;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(ret) : "f"(x));
+    return ret;
+#else
+    return __builtin_exp2f(x);
+#endif
+}
+__device__ __forceinline__ float __sinf(float x) {
+#if defined(__NVPTX__)
+    float ret;
+    asm("sin.approx.f32 %0, %1;" : "=f"(ret) : "f"(x));
+    return ret;
+#else
+    return __builtin_sinf(x);
+#endif
+}
+__device__ __forceinline__ float __cosf(float x) {
+#if defined(__NVPTX__)
+    float ret;
+    asm("cos.approx.f32 %0, %1;" : "=f"(ret) : "f"(x));
+    return ret;
+#else
+    return __builtin_cosf(x);
+#endif
+}
+__device__ __forceinline__ float __logf(float x)     { return __log2f(x) * 0.6931471805599453f; }
+__device__ __forceinline__ float __expf(float x)     { return __exp2f_amda(x * 1.4426950408889634f); }
+__device__ __forceinline__ float expf(float x)       { return __expf(x); }
+__device__ __forceinline__ float exp2f(float x)      { return __exp2f_amda(x); }
+__device__ __forceinline__ float logf(float x)       { return __logf(x); }
+__device__ __forceinline__ float log2f(float x)      { return __log2f(x); }
+__device__ __forceinline__ float cosf(float x)       { return __cosf(x); }
+__device__ __forceinline__ float sinf(float x)       { return __sinf(x); }
+__device__ __forceinline__ float log1pf(float x) {
+    float u = 1.0f + x;
+    if (u == 1.0f) return x;
+    return x * (__logf(u) / (u - 1.0f));
+}
+__device__ __forceinline__ float floorf(float x)     { return __builtin_floorf(x); }
+__device__ __forceinline__ float ceilf(float x)      { return __builtin_ceilf(x); }
+__device__ __forceinline__ float rintf(float x)      { return __builtin_rintf(x); }
+__device__ __forceinline__ float roundf(float x)     { return __builtin_roundf(x); }
+__device__ __forceinline__ float sqrtf(float x)      { return __builtin_sqrtf(x); }
+__device__ __forceinline__ float rsqrtf(float x)     { return 1.0f / __builtin_sqrtf(x); }
+__device__ __forceinline__ float fabsf(float x)      { return __builtin_fabsf(x); }
 __device__ __forceinline__ float fmaf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 __device__ __forceinline__ float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
 __device__ __forceinline__ float fminf(float a, float b) { return __builtin_fminf(a, b); }
+__device__ __forceinline__ float powf(float a, float b) {
+    if (b == 0.0f) return 1.0f;
+    if (a == 0.0f) return b > 0.0f ? 0.0f : __uint_as_float(0x7f800000u);
+    float abs_a = fabsf(a);
+    float mag = __exp2f_amda(b * __log2f(abs_a));
+    if (a < 0.0f) {
+        float rb = rintf(b);
+        if (rb == b) {
+            long long ib = (long long)rb;
+            if ((ib & 1LL) != 0LL) return -mag;
+        }
+    }
+    return mag;
+}
+
+/* Double-precision self-contained math helpers (zero libm calls on AMDGPU `-nogpulib` & NVPTX `-nocudalib`) */
+__device__ __forceinline__ double fabs(double x)     { return __builtin_fabs(x); }
+__device__ __forceinline__ double sqrt(double x)     { return __builtin_sqrt(x); }
+__device__ __forceinline__ double rsqrt(double x)    { return 1.0 / __builtin_sqrt(x); }
+__device__ __forceinline__ double floor(double x)    { return __builtin_floor(x); }
+__device__ __forceinline__ double ceil(double x)     { return __builtin_ceil(x); }
+__device__ __forceinline__ double rint(double x)     { return __builtin_rint(x); }
+__device__ __forceinline__ double round(double x)    { return __builtin_round(x); }
+__device__ __forceinline__ double fma(double a, double b, double c) { return __builtin_fma(a, b, c); }
+__device__ __forceinline__ double fmax(double a, double b) { return __builtin_fmax(a, b); }
+__device__ __forceinline__ double fmin(double a, double b) { return __builtin_fmin(a, b); }
+__device__ __forceinline__ bool isfinite(float x) {
+    return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u;
+}
+__device__ __forceinline__ bool isfinite(double x) {
+    return (((unsigned long long)__double_as_longlong(x)) & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+__device__ __forceinline__ double ldexp(double x, int exp) {
+#if defined(__AMDGCN__)
+    return __builtin_amdgcn_ldexp(x, exp);
+#else
+    if (x == 0.0 || !isfinite(x)) return x;
+    while (exp > 1023) { x *= __longlong_as_double(0x7fe0000000000000LL); exp -= 1023; }
+    while (exp < -1022) { x *= __longlong_as_double(0x0010000000000000LL); exp += 1022; }
+    double scale = __longlong_as_double(((long long)(exp + 1023)) << 52);
+    return x * scale;
+#endif
+}
+__device__ __forceinline__ float ldexpf(float x, int exp) {
+    return (float)ldexp((double)x, exp);
+}
+__device__ __forceinline__ double __amda_sin_poly(double r) {
+    double r2 = r * r;
+    double p = 1.58969099521155e-10;
+    p = fma(p, r2, -2.5050760253406863e-8);
+    p = fma(p, r2,  2.7557313707070068e-6);
+    p = fma(p, r2, -1.984126982985795e-4);
+    p = fma(p, r2,  8.333333333322489e-3);
+    p = fma(p, r2, -1.666666666666663e-1);
+    return fma(r * r2, p, r);
+}
+__device__ __forceinline__ double __amda_cos_poly(double r) {
+    double r2 = r * r;
+    double p = -1.1359647557788195e-11;
+    p = fma(p, r2,  2.087572321298175e-9);
+    p = fma(p, r2, -2.7557314351390663e-7);
+    p = fma(p, r2,  2.480158728947673e-5);
+    p = fma(p, r2, -1.388888888887411e-3);
+    p = fma(p, r2,  4.1666666666666602e-2);
+    p = fma(p, r2, -0.5);
+    return fma(r2, p, 1.0);
+}
+__device__ __forceinline__ void __amda_sincos_red(double x, double &r, long long &q) {
+    constexpr double inv_pio2 = 0.63661977236758138243;
+    constexpr double pio2_hi  = 1.57079632673412561417;
+    constexpr double pio2_mid = 6.07710050630396597660e-11;
+    constexpr double pio2_lo  = 2.02226624879595063154e-21;
+    double qd = rint(x * inv_pio2);
+    q = (long long)qd;
+    r = fma(-qd, pio2_hi, x);
+    r = fma(-qd, pio2_mid, r);
+    r = fma(-qd, pio2_lo, r);
+}
+__device__ __forceinline__ double sin(double x) {
+    if (!isfinite(x)) return __longlong_as_double(0x7ff8000000000000LL);
+    double r; long long q;
+    __amda_sincos_red(x, r, q);
+    switch (q & 3LL) {
+        case 0: return  __amda_sin_poly(r);
+        case 1: return  __amda_cos_poly(r);
+        case 2: return -__amda_sin_poly(r);
+        default: return -__amda_cos_poly(r);
+    }
+}
+__device__ __forceinline__ double cos(double x) {
+    if (!isfinite(x)) return __longlong_as_double(0x7ff8000000000000LL);
+    double r; long long q;
+    __amda_sincos_red(x, r, q);
+    switch (q & 3LL) {
+        case 0: return  __amda_cos_poly(r);
+        case 1: return -__amda_sin_poly(r);
+        case 2: return -__amda_cos_poly(r);
+        default: return  __amda_sin_poly(r);
+    }
+}
+__device__ __forceinline__ double exp(double x) {
+    if (x > 709.782712893384) return __longlong_as_double(0x7ff0000000000000LL);
+    if (x < -745.1332191019412) return 0.0;
+    constexpr double inv_ln2 = 1.44269504088896340736;
+    constexpr double ln2_hi  = 0.69314718036912381649;
+    constexpr double ln2_lo  = 1.90821492927058770002e-10;
+    double kd = rint(x * inv_ln2);
+    int k = (int)kd;
+    double r = fma(-kd, ln2_lo, fma(-kd, ln2_hi, x));
+    double p = 2.08767569878681e-9;
+    p = fma(p, r, 2.480158728947673e-7);
+    p = fma(p, r, 2.755731922398589e-5);
+    p = fma(p, r, 1.984126984126984e-4);
+    p = fma(p, r, 1.388888888888889e-3);
+    p = fma(p, r, 8.333333333333333e-3);
+    p = fma(p, r, 4.166666666666666e-2);
+    p = fma(p, r, 1.6666666666666666e-1);
+    p = fma(p, r, 0.5);
+    double ex = fma(r * r, p, 1.0 + r);
+    return ldexp(ex, k);
+}
+__device__ __forceinline__ double exp2(double x) {
+    return exp(x * 0.69314718055994530942);
+}
+__device__ __forceinline__ double log(double x) {
+    if (x == 0.0) return __longlong_as_double(0xfff0000000000000LL);
+    if (x < 0.0 || !isfinite(x)) return x < 0.0 ? __longlong_as_double(0x7ff8000000000000LL) : x;
+    unsigned long long bits = (unsigned long long)__double_as_longlong(x);
+    int e = (int)((bits >> 52) & 0x7ffull) - 1023;
+    if (e == -1023) {
+        x = ldexp(x, 52);
+        bits = (unsigned long long)__double_as_longlong(x);
+        e = (int)((bits >> 52) & 0x7ffull) - 1023 - 52;
+    }
+    double m = __longlong_as_double((long long)((bits & 0x000fffffffffffffull) | 0x3ff0000000000000ull));
+    if (m > 1.4142135623730950488) { m *= 0.5; e += 1; }
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t;
+    double p = 1.0 / 15.0;
+    p = fma(p, t2, 1.0 / 13.0);
+    p = fma(p, t2, 1.0 / 11.0);
+    p = fma(p, t2, 1.0 / 9.0);
+    p = fma(p, t2, 1.0 / 7.0);
+    p = fma(p, t2, 1.0 / 5.0);
+    p = fma(p, t2, 1.0 / 3.0);
+    p = fma(p, t2, 1.0);
+    return fma((double)e, 0.69314718055994530942, 2.0 * t * p);
+}
+__device__ __forceinline__ double log2(double x) {
+    return log(x) * 1.44269504088896340736;
+}
+__device__ __forceinline__ double pow(double a, double b) {
+    if (b == 0.0) return 1.0;
+    if (a == 0.0) return b > 0.0 ? 0.0 : __longlong_as_double(0x7ff0000000000000LL);
+    double mag = exp(b * log(fabs(a)));
+    if (a < 0.0) {
+        double rb = rint(b);
+        if (rb == b && (((long long)rb) & 1LL) != 0LL) return -mag;
+    }
+    return mag;
+}
 __device__ __forceinline__ int min(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ unsigned int min(unsigned int a, unsigned int b) { return a < b ? a : b; }
 __device__ __forceinline__ float min(float a, float b) { return __builtin_fminf(a, b); }
@@ -552,6 +1076,33 @@ __device__ __forceinline__ int atomicMax(int *address, int val) {
     } while (assumed != old);
     return old;
 }
+__device__ __forceinline__ unsigned int atomicMax(unsigned int *address, unsigned int val) {
+    unsigned int old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed >= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ long long atomicMax(long long *address, long long val) {
+    long long old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed >= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ unsigned long long atomicMax(unsigned long long *address, unsigned long long val) {
+    unsigned long long old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed >= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
 __device__ __forceinline__ int atomicCAS(int *address, int compare, int val) {
     return __sync_val_compare_and_swap(address, compare, val);
 }
@@ -561,6 +1112,52 @@ __device__ __forceinline__ unsigned int atomicCAS(unsigned int *address, unsigne
 __device__ __forceinline__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val) {
     return __sync_val_compare_and_swap(address, compare, val);
 }
+
+#elif defined(__CUDACC__) || defined(__HIP__)
+/* Host-pass declarations so Clang's `--cuda-host-only` pass can parse `__device__` functions
+   that call warp/bit/atomic intrinsics (e.g. `atomicAggregate`, `blas-zgemm`). */
+__device__ unsigned long long __activemask(void);
+__device__ unsigned long long __ballot_sync(unsigned long long mask, int pred);
+__device__ int __all_sync(unsigned long long mask, int pred);
+__device__ int __any_sync(unsigned long long mask, int pred);
+template <typename T>
+__device__ unsigned long long __match_any_sync(unsigned long long mask, T value);
+
+__device__ int __shfl_sync(unsigned long long mask, int var, int src_lane, int width = 32);
+__device__ unsigned int __shfl_sync(unsigned long long mask, unsigned int var, int src_lane, int width = 32);
+__device__ long __shfl_sync(unsigned long long mask, long var, int src_lane, int width = 32);
+__device__ unsigned long __shfl_sync(unsigned long long mask, unsigned long var, int src_lane, int width = 32);
+__device__ long long __shfl_sync(unsigned long long mask, long long var, int src_lane, int width = 32);
+__device__ unsigned long long __shfl_sync(unsigned long long mask, unsigned long long var, int src_lane, int width = 32);
+__device__ float __shfl_sync(unsigned long long mask, float var, int src_lane, int width = 32);
+__device__ double __shfl_sync(unsigned long long mask, double var, int src_lane, int width = 32);
+
+__device__ int __shfl_xor_sync(unsigned long long mask, int var, int lane_mask, int width = 32);
+__device__ unsigned int __shfl_xor_sync(unsigned long long mask, unsigned int var, int lane_mask, int width = 32);
+__device__ long __shfl_xor_sync(unsigned long long mask, long var, int lane_mask, int width = 32);
+__device__ unsigned long __shfl_xor_sync(unsigned long long mask, unsigned long var, int lane_mask, int width = 32);
+__device__ long long __shfl_xor_sync(unsigned long long mask, long long var, int lane_mask, int width = 32);
+__device__ unsigned long long __shfl_xor_sync(unsigned long long mask, unsigned long long var, int lane_mask, int width = 32);
+__device__ float __shfl_xor_sync(unsigned long long mask, float var, int lane_mask, int width = 32);
+__device__ double __shfl_xor_sync(unsigned long long mask, double var, int lane_mask, int width = 32);
+
+__device__ int __shfl_down_sync(unsigned long long mask, int var, unsigned int delta, int width = 32);
+__device__ unsigned int __shfl_down_sync(unsigned long long mask, unsigned int var, unsigned int delta, int width = 32);
+__device__ long __shfl_down_sync(unsigned long long mask, long var, unsigned int delta, int width = 32);
+__device__ unsigned long __shfl_down_sync(unsigned long long mask, unsigned long var, unsigned int delta, int width = 32);
+__device__ long long __shfl_down_sync(unsigned long long mask, long long var, unsigned int delta, int width = 32);
+__device__ unsigned long long __shfl_down_sync(unsigned long long mask, unsigned long long var, unsigned int delta, int width = 32);
+__device__ float __shfl_down_sync(unsigned long long mask, float var, unsigned int delta, int width = 32);
+__device__ double __shfl_down_sync(unsigned long long mask, double var, unsigned int delta, int width = 32);
+
+__device__ int __ffs(int x);
+__device__ int __ffsll(long long x);
+__device__ int __clz(int x);
+__device__ int __clzll(long long x);
+__device__ int __popc(unsigned int x);
+__device__ int __popcll(unsigned long long x);
+__device__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b);
+__device__ long long __mul64hi(long long a, long long b);
 
 #endif /* AMDA_ON_DEVICE */
 
