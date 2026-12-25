@@ -157,7 +157,7 @@ cp "${REPO_ROOT}/crates/amda-nvml/include/amda_nvml.h" "${CORE_STAGE}/include/am
 )
 
 CORE_TAR="${DIST_DIR}/${CORE_NAME}.tar.gz"
-tar -C "${DIST_DIR}" -czf "${CORE_TAR}" "${CORE_NAME}"
+tar -C "${DIST_DIR}" -cf - "${CORE_NAME}" | gzip -9 > "${CORE_TAR}"
 
 CORE_BYTES="$(wc -c < "${CORE_TAR}" | tr -d ' ')"
 CORE_MIB="$(awk -v b="${CORE_BYTES}" 'BEGIN { printf "%.2f", b / (1024.0 * 1024.0) }')"

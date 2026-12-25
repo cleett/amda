@@ -24,3 +24,4 @@ codegen-units = 1
 
 [profile.release]
 codegen-units = 1
+strip = "symbols"
