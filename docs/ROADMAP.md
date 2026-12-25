@@ -4,7 +4,7 @@ AMDA's engineering goal is concrete: beat NVIDIA CUDA 13.5 on tokens per dollar 
 
 ## 1. Where we focus (and what we skip)
 
-A small team isn't going to out-ship NVIDIA across every closed library (`cuDNN`, `cuFFT`, `cuSPARSE`, `TensorRT-LLM`, arbitrary SASS `cubin` wheels, or multi-node InfiniBand training). We don't try. AMDA concentrates on the two places where AMD hardware already has an economic advantage over CUDA 13.5 and where Stock ROCm 10.2 leaves latency and container startup time on the table:
+A small team isn't going to out-ship NVIDIA across every closed library (full `cuDNN`, full `cuFFT`, `cuSPARSE`, `TensorRT-LLM`, arbitrary SASS `cubin` wheels, or multi-node InfiniBand training). We don't try — where PyTorch models need companion libraries, `amda-compat` carries only small, isolated, zero-dependency clean-room subsets (e.g., single-GPU `cuFFT` in `#169` and backend conv/batch-norm/RNN `cuDNN` in `#173`). AMDA concentrates on the two places where AMD hardware already has an economic advantage over CUDA 13.5 and where Stock ROCm 10.2 leaves latency and container startup time on the table:
 
 1. Memory capacity and bandwidth per dollar vs. CUDA 13.5:
    - A single 192 GB MI300X (`gfx942`, 5.3 TB/s HBM3, ~$1.99–$2.59/hr) fits 70B BF16, 70B high-batch or long-context FP8, and 100B–235B quantized MoE models on one GPU instead of splitting across two to four 80 GB H100s and paying tensor-parallel sync tax. Along the same lines, `8× MI300X` (1.536 TB HBM3) fits 405B–671B FP8 models on a single node.
@@ -15,7 +15,7 @@ A small team isn't going to out-ship NVIDIA across every closed library (`cuDNN`
    - A `<20 MB` pure-Rust drop-in bundle (`dist/lib` shims, no `/opt/rocm` userspace dependency, no GPU allowlists) avoids pulling 10 to 25 GB ROCm container images during autoscaling bursts. (On large-batch dense BF16/FP8 prefill `M >= 1024`, AMD's hand-scheduled `AITER` and `hipBLASLt` assembly is tough to beat; reaching 80–90% of peak prefill FLOPs there is fine when we win on small-batch decode, collectives, and cold start.)
 
 ### What we explicitly skip for v1.0
-- Full `cuDNN`, `cuFFT`, or `cuSPARSE` clones before single-node LLM inference is solid.
+- Full `cuDNN`, `cuFFT`, or `cuSPARSE` clones (scoped clean-room PyTorch subsets in `amda-compat` — single-GPU `cuFFT` in `#169`, conv/batch-norm/RNN `cuDNN` in `#173` — are welcome when isolated and zero-dependency; FP16/BF16 FFT callbacks, multi-GPU FFT, and full cuDNN graph tuning remain non-goals).
 - Raw NVIDIA SASS (`cubin`) binary translation. We intercept high-level math ABIs, compile PTX, and build `.cu` or Tile IR directly.
 - Multi-node InfiniBand or RoCE RDMA training parity before single-node inference (`M1`–`M10`) proves its hardware and cost numbers.
 
@@ -174,5 +174,5 @@ M11 hardens multi-process cold-start scaling, parameterizes cross-SKU GEMM tunin
 | Wave32 (NVIDIA) vs. Wave64 (CDNA) | Wave32 ballot/shuffle emulation wastes half the SIMD lanes | M3a/M5: Native MFMA/Tile IR and Wave64 library kernels plus automatic `2×32→64` warp-packing |
 | Hopper `WGMMA + TMA` vs. `MFMA + LDS` | 1:1 PTX `mma` lowering stalls without TMA; LLVM scheduler stalls dense MFMA chains | M3a/M3b/M8.5/M10b: Double-buffered LDS, 8-wave `.s` `SIA3` microkernels, and `sm_89` Ada profile (`AMDA_CUDA_ARCH` override) for FP8 `mma.sync` without `wgmma` |
 | `/dev/kfd` hangs, CWSR, and multi-process IPC | Missing CWSR traps, cache-domain bugs, or broken DMA-BUF sharing wedge workers | M1/M2/M8.8/M10a/M10c: Multi-XCC CWSR/EOP sizing, `2 MiB` PDE isolation, shared scratch, `AMDKFD_IOC_WAIT_EVENTS`, and mainline `AMDKFD_IOC_{EXPORT,IMPORT}_DMABUF` IPC |
-| PyTorch `.so` closure, preload, and `NVRTC` | `_preload_cuda_deps()` ignores `LD_LIBRARY_PATH`, and `dlopen` fails on missing companion `.so`s | M10a/M10b: `amda python-setup` symlink overlay, `pynvml` parity, `libnvrtc.so.{12,13}`, Philox `libcurand.so.10`, SDPA `libcudnn.so.9`, and link-safe ELF stubs (`< 25 MiB`) |
+| PyTorch `.so` closure, preload, and `NVRTC` | `_preload_cuda_deps()` ignores `LD_LIBRARY_PATH`, and `dlopen` fails on missing companion `.so`s | M10a/M10b: `amda python-setup` symlink overlay, `pynvml` parity, `libnvrtc.so.{12,13}`, Philox `libcurand.so.10`, scoped `libcudnn.so.9` (SDPA/conv/BN/RNN, `#173`), single-GPU `libcufft.so.{11,12}` (`#169`), and link-safe ELF stubs (`< 25 MiB`) |
 | NVIDIA CUDA EULA translation clause | Restricts translating `nvcc` output onto non-NVIDIA hardware | M0/M5/M10: Clean-room Apache-2.0 stack with upstream Clang `.cu`, Tile IR, and NVRTC frontends that never call `nvcc` |

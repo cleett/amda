@@ -3035,7 +3035,7 @@ mod tests {
                 }
             }
             let k = build_ir_kernel(&meta, REGS as usize, insts);
-            let (is_live, _) = compute_live_instructions_and_roles(&k, &meta);
+            let (is_live, _, _) = compute_live_instructions_and_roles(&k, &meta);
             assert_eq!(is_live, reference_liveness(&k), "{:#?}", k.insts);
             dead += is_live.iter().filter(|l| !**l).count();
         }

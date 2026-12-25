@@ -53,11 +53,13 @@ impl QueueMap {
     }
 
     /// Hardware queue of `id`, if it has one already.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn hw(&self, id: u64) -> Option<u64> {
         self.queues.get(&id)?.hw
     }
 
     /// Returns `true` if any queue of `device` has a hardware queue.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn has_hw(&self, device: usize) -> bool {
         self.queues.values().any(|e| e.device == device && e.hw.is_some())
     }
