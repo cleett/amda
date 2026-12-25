@@ -1049,6 +1049,7 @@ pub struct IrKernel {
     /// so Tier 1 avoids forcing system-scope `acq_rel` on device-scope relaxed atomics (e.g.
     /// `atom.global.add.f64` -> `global_atomic_add_f64` on `gfx942`).
     pub(crate) atomic_modes: Vec<(u32, u8)>,
+    pub(crate) signature: crate::ggml_fingerprint::SignatureCache,
 }
 
 /// Lowered AMDA IR module containing one or more kernels.
@@ -1479,6 +1480,7 @@ fn lower_kernel(
         llvm_spans,
         vec4_global_pcs,
         atomic_modes,
+        signature: Default::default(),
     })
 }
 
@@ -13890,6 +13892,7 @@ fn read_kernel(
         llvm_spans,
         vec4_global_pcs,
         atomic_modes,
+        signature: Default::default(),
     })
 }
 

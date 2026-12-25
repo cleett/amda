@@ -1130,6 +1130,7 @@ pub fn fuse_elementwise_kernels(
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            signature: Default::default(),
         },
         param_sources,
         eliminated_global_stores: 1,

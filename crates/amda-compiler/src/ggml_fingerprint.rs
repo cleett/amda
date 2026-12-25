@@ -13,6 +13,7 @@ use crate::mmq::ParsedGgmlMmqSymbol;
 use crate::q4_gemv::{GgmlMmQuantType, GgmlMmvqAbi, ParsedGgmlMmvqSymbol};
 use amda_elf::{KernelMetadata, ValueKind};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Parsed token inside an Itanium C++ template parameter list (`I...E`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,46 +638,69 @@ fn compute_live_instructions_and_roles(
         }
     }
 
-    // 2. Backward DCE-aware liveness fixed-point pass.
-    let mut live_in = vec![0u64; n_insts * reg_words];
-    let mut live_out_buf = vec![0u64; reg_words];
-    let mut next_in_buf = vec![0u64; reg_words];
+    // Partition PCs into basic blocks `[start, end)`.
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut pc_to_block = vec![0usize; n_insts];
+    let mut b_start = 0usize;
+    for (pc, &hdr) in is_block_header.iter().enumerate().skip(1) {
+        if hdr {
+            let b_idx = blocks.len();
+            for slot in &mut pc_to_block[b_start..pc] {
+                *slot = b_idx;
+            }
+            blocks.push((b_start, pc));
+            b_start = pc;
+        }
+    }
+    let last_b = blocks.len();
+    for slot in &mut pc_to_block[b_start..n_insts] {
+        *slot = last_b;
+    }
+    blocks.push((b_start, n_insts));
+
+    // 2. Backward DCE-aware liveness fixed-point pass. Live sets are kept per block, not per
+    // instruction: an expanded `mma.sync` kernel has 180k instructions and as many registers.
+    let mut live_in = vec![0u64; blocks.len() * reg_words];
+    let mut live = vec![0u64; reg_words];
     let mut inst_is_live = vec![false; n_insts];
+    let mut atomic_dst_is_live = vec![false; n_insts];
 
     loop {
         let mut changed = false;
-        for pc in (0..n_insts).rev() {
-            live_out_buf.fill(0);
-            for &s in &succs[pc] {
+        for (b_idx, &(start, end)) in blocks.iter().enumerate().rev() {
+            live.fill(0);
+            for &s in &succs[end - 1] {
                 if s < n_insts {
-                    let s_slice = &live_in[s * reg_words..(s + 1) * reg_words];
-                    bitset_or_assign(&mut live_out_buf, s_slice);
+                    let sb = pc_to_block[s];
+                    bitset_or_assign(&mut live, &live_in[sb * reg_words..(sb + 1) * reg_words]);
                 }
             }
-            let info = &du[pc];
-            let defs_slice = &info.defs[..info.def_len as usize];
-            let live_now = info.is_root_sink
-                || defs_slice
-                    .iter()
-                    .any(|&d| bitset_test(&live_out_buf, d as usize));
-            if live_now != inst_is_live[pc] {
-                inst_is_live[pc] = live_now;
-                changed = true;
-            }
-            next_in_buf.copy_from_slice(&live_out_buf);
-            if k.insts[pc].pred.is_none() {
-                for &d in defs_slice {
-                    bitset_clear(&mut next_in_buf, d as usize);
+            for pc in (start..end).rev() {
+                let info = &du[pc];
+                let defs_slice = &info.defs[..info.def_len as usize];
+                let def_live = defs_slice.iter().any(|&d| bitset_test(&live, d as usize));
+                if let IrOp::Atomic { dst: Some(d), .. } = k.insts[pc].op {
+                    atomic_dst_is_live[pc] = bitset_test(&live, d as usize);
+                }
+                let live_now = info.is_root_sink || def_live;
+                if live_now != inst_is_live[pc] {
+                    inst_is_live[pc] = live_now;
+                    changed = true;
+                }
+                if k.insts[pc].pred.is_none() {
+                    for &d in defs_slice {
+                        bitset_clear(&mut live, d as usize);
+                    }
+                }
+                if live_now {
+                    for &u in &info.uses {
+                        bitset_set(&mut live, u as usize);
+                    }
                 }
             }
-            if live_now {
-                for &u in &info.uses {
-                    bitset_set(&mut next_in_buf, u as usize);
-                }
-            }
-            let cur_in = &mut live_in[pc * reg_words..(pc + 1) * reg_words];
-            if cur_in != next_in_buf.as_slice() {
-                cur_in.copy_from_slice(&next_in_buf);
+            let cur_in = &mut live_in[b_idx * reg_words..(b_idx + 1) * reg_words];
+            if cur_in != live.as_slice() {
+                cur_in.copy_from_slice(&live);
                 changed = true;
             }
         }
@@ -702,26 +726,6 @@ fn compute_live_instructions_and_roles(
             }
         }
     }
-
-    // Partition PCs into basic blocks `[start, end)`.
-    let mut blocks: Vec<(usize, usize)> = Vec::new();
-    let mut pc_to_block = vec![0usize; n_insts];
-    let mut b_start = 0usize;
-    for (pc, &hdr) in is_block_header.iter().enumerate().skip(1) {
-        if hdr {
-            let b_idx = blocks.len();
-            for slot in &mut pc_to_block[b_start..pc] {
-                *slot = b_idx;
-            }
-            blocks.push((b_start, pc));
-            b_start = pc;
-        }
-    }
-    let last_b = blocks.len();
-    for slot in &mut pc_to_block[b_start..n_insts] {
-        *slot = last_b;
-    }
-    blocks.push((b_start, n_insts));
 
     let param_words = num_params.div_ceil(64);
     let block_stride = max_reg * param_words;
@@ -807,23 +811,13 @@ fn compute_live_instructions_and_roles(
                     rec.mark(t1, ty.byte_size(), false, true);
                 }
                 IrOp::Atomic {
-                    dst,
                     ty,
                     space: AddressSpace::Global | AddressSpace::Generic,
                     base,
                     ..
                 } => {
                     read_op_prov(base, cur, t1);
-                    let dst_live = dst.is_some_and(|d| {
-                        succs[pc].iter().any(|&s| {
-                            s < n_insts
-                                && bitset_test(
-                                    &live_in[s * reg_words..(s + 1) * reg_words],
-                                    d as usize,
-                                )
-                        })
-                    });
-                    rec.mark(t1, ty.byte_size(), dst_live, true);
+                    rec.mark(t1, ty.byte_size(), atomic_dst_is_live[pc], true);
                 }
                 _ => {}
             }
@@ -1031,7 +1025,39 @@ fn qtype_priority(qt: GgmlMmQuantType) -> u8 {
 }
 
 /// Computes the canonical structural [`IrSignature`] of `k` and `meta`.
+///
+/// Graph instantiation asks for it once per node, so the result is kept in the kernel.
 pub fn compute_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
+    let (cached_meta, sig) = k
+        .signature
+        .0
+        .get_or_init(|| Box::new((meta.clone(), analyze_ir_signature(k, meta))))
+        .as_ref();
+    if cached_meta == meta {
+        sig.clone()
+    } else {
+        analyze_ir_signature(k, meta)
+    }
+}
+
+/// Memo of [`compute_ir_signature`]. It is not part of the kernel's value: clones, which may be
+/// edited, start empty.
+#[derive(Debug, Default)]
+pub(crate) struct SignatureCache(OnceLock<Box<(KernelMetadata, IrSignature)>>);
+
+impl Clone for SignatureCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SignatureCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+fn analyze_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
     let (inst_is_live, param_roles, param_access_bytes) =
         compute_live_instructions_and_roles(k, meta);
     let live_param_count = param_roles.iter().filter(|r| r.is_live()).count();
@@ -2474,7 +2500,7 @@ fn infer_qtype_from_sig_and_name(name: &str, sig: &IrSignature) -> Option<GgmlMm
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BinOp, IrOperand, IrParam, IrType, ShuffleMode, WaveMode};
+    use crate::ir::{BinOp, IrOperand, IrParam, IrPredGuard, IrType, ShuffleMode, WaveMode};
     use amda_elf::KernelArgMetadata;
 
     fn arg(size: u32, offset: u32, is_ptr: bool) -> KernelArgMetadata {
@@ -2633,6 +2659,7 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            signature: Default::default(),
         };
         let matched = fingerprint_ggml_rms_norm_f32("completely_renamed_norm_q8", &meta, Some(&k))
             .expect("IR structural match must succeed on renamed kernel");
@@ -2896,11 +2923,123 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            signature: Default::default(),
         }
     }
 
     fn unpred(op: IrOp) -> IrInst {
         IrInst { pred: None, op }
+    }
+
+    /// Per-instruction data flow over register sets, the textbook form of what
+    /// `compute_live_instructions_and_roles` does per block.
+    fn reference_liveness(k: &IrKernel) -> Vec<bool> {
+        let n = k.insts.len();
+        let label = |name: &str| {
+            k.insts
+                .iter()
+                .position(|i| matches!(&i.op, IrOp::Label(l) if l == name))
+                .expect("label")
+        };
+        let mut live_in = vec![std::collections::BTreeSet::<u32>::new(); n + 1];
+        let mut is_live = vec![false; n];
+        loop {
+            let before = (live_in.clone(), is_live.clone());
+            for pc in (0..n).rev() {
+                let inst = &k.insts[pc];
+                let falls_through =
+                    inst.pred.is_some() || !matches!(inst.op, IrOp::Branch(_) | IrOp::Return);
+                let mut set = if falls_through {
+                    live_in[pc + 1].clone()
+                } else {
+                    Default::default()
+                };
+                if let IrOp::Branch(t) = &inst.op {
+                    set.extend(live_in[label(t)].iter().copied());
+                }
+                let du = analyze_inst_def_use(inst);
+                let defs = &du.defs[..du.def_len as usize];
+                is_live[pc] = du.is_root_sink || defs.iter().any(|d| set.contains(d));
+                if inst.pred.is_none() {
+                    set.retain(|r| !defs.contains(r));
+                }
+                if is_live[pc] {
+                    set.extend(du.uses.iter().copied());
+                }
+                live_in[pc] = set;
+            }
+            if before == (live_in.clone(), is_live.clone()) {
+                return is_live;
+            }
+        }
+    }
+
+    #[test]
+    fn block_liveness_matches_the_per_instruction_reference_on_random_control_flow() {
+        const REGS: u64 = 70;
+        let meta = build_meta_from_sizes("random_cfg", &[8, 8], 0);
+        let mut seed = 1u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut dead = 0usize;
+        for _ in 0..200 {
+            let n_blocks = 1 + next(8);
+            let mut insts = Vec::new();
+            for b in 0..n_blocks {
+                insts.push(unpred(IrOp::Label(format!("L{b}"))));
+                for _ in 0..next(12) {
+                    let pred = (next(4) == 0).then(|| IrPredGuard {
+                        reg: next(REGS) as u32,
+                        negated: false,
+                    });
+                    let mut reg = || next(REGS) as u32;
+                    let (dst, x, y) = (reg(), reg(), reg());
+                    let op = match next(8) {
+                        0 => IrOp::Store {
+                            ty: IrType::U32,
+                            space: AddressSpace::Global,
+                            base: IrOperand::Reg(x),
+                            offset: 0,
+                            src: IrOperand::Reg(y),
+                        },
+                        1 => IrOp::Load {
+                            dst,
+                            ty: IrType::U64,
+                            space: AddressSpace::Global,
+                            base: IrOperand::Reg(x),
+                            offset: 0,
+                        },
+                        _ => IrOp::Bin {
+                            op: BinOp::Add,
+                            dst,
+                            ty: IrType::U64,
+                            lhs: IrOperand::Reg(x),
+                            rhs: IrOperand::Reg(y),
+                        },
+                    };
+                    insts.push(IrInst { pred, op });
+                }
+                let pred = (next(3) != 0).then(|| IrPredGuard {
+                    reg: next(REGS) as u32,
+                    negated: false,
+                });
+                match next(4) {
+                    0 => insts.push(IrInst { pred, op: IrOp::Return }),
+                    1 | 2 => insts.push(IrInst {
+                        pred,
+                        op: IrOp::Branch(format!("L{}", next(n_blocks))),
+                    }),
+                    _ => {}
+                }
+            }
+            let k = build_ir_kernel(&meta, REGS as usize, insts);
+            let (is_live, _) = compute_live_instructions_and_roles(&k, &meta);
+            assert_eq!(is_live, reference_liveness(&k), "{:#?}", k.insts);
+            dead += is_live.iter().filter(|l| !**l).count();
+        }
+        assert!(dead > 0, "the kernels must contain dead code");
     }
 
     #[test]
