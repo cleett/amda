@@ -3156,6 +3156,52 @@ fn verify_gemm_f32_output_parity(
     Ok(max_rel_err)
 }
 
+type TuneLaunchGeometry = ([u32; 3], [u32; 3], Option<u32>, u32);
+
+fn tune_launch_geometry(
+    strategy: TileStrategyKind,
+    m: u32,
+    n: u32,
+    k: u32,
+    cu_count: u32,
+    is_lt: bool,
+) -> Result<TuneLaunchGeometry, String> {
+    match strategy {
+        TileStrategyKind::PersistStreamK => {
+            let bk_ps = if is_lt { 128u32 } else { 64u32 };
+            let units = u64::from(m.div_ceil(128).max(1))
+                .saturating_mul(u64::from(n.div_ceil(64).max(1)))
+                .saturating_mul(u64::from(k.div_ceil(bk_ps).max(1)));
+            let w_launch = u32::try_from(units.min(u64::from(cu_count.max(1))))
+                .unwrap_or(cu_count.max(1))
+                .max(1);
+            Ok(([w_launch, 1, 1], [256, 1, 1], Some(w_launch), 1u32))
+        }
+        TileStrategyKind::StreamK => {
+            let n_tiles = m.div_ceil(128).saturating_mul(n.div_ceil(128)).max(1);
+            let max_wgs = cu_count.max(1).saturating_mul(2).min(608);
+            let sk = if n_tiles < max_wgs && k >= 256 {
+                (max_wgs / n_tiles).min(k.div_ceil(64) / 4).clamp(1, 8)
+            } else {
+                1
+            };
+            Ok(([n_tiles, sk, 1], [256, 1, 1], Some(sk), sk))
+        }
+        TileStrategyKind::Tile256 => Ok(([m.div_ceil(256), n.div_ceil(224), 1], [512, 1, 1], None, 1)),
+        TileStrategyKind::Skinny128x64 => {
+            Ok(([m.div_ceil(128), n.div_ceil(64), 1], [256, 1, 1], None, 1))
+        }
+        TileStrategyKind::Skinny64x64 => {
+            Ok(([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1))
+        }
+        TileStrategyKind::Tile128 | TileStrategyKind::Tile128Db => {
+            Ok(([m.div_ceil(128), n.div_ceil(128), 1], [256, 1, 1], None, 1))
+        }
+        TileStrategyKind::Tile64 => Ok(([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1)),
+        _ => Err(format!("unsupported runtime strategy {strategy}")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_live_tune_candidate(
     ctx: &amda_runtime::Context,
@@ -3278,38 +3324,8 @@ fn launch_live_tune_candidate(
     let zero_u32 = 0u32.to_le_bytes();
     let is_lt = dtype.is_fp8();
 
-    let (grid, block, use_streamk_ws, pass2_split_k) = match cfg.strategy {
-        TileStrategyKind::PersistStreamK => {
-            let bk_ps = if is_lt { 128u32 } else { 64u32 };
-            let units = u64::from(m.div_ceil(128).max(1))
-                .saturating_mul(u64::from(n.div_ceil(64).max(1)))
-                .saturating_mul(u64::from(k.div_ceil(bk_ps).max(1)));
-            let w_launch = u32::try_from(units.min(u64::from(cu_count.max(1))))
-                .unwrap_or(cu_count.max(1))
-                .max(1);
-            ([w_launch, 1, 1], [256, 1, 1], Some(w_launch), 1u32)
-        }
-        TileStrategyKind::StreamK => {
-            let n_tiles = m.div_ceil(128).saturating_mul(n.div_ceil(128)).max(1);
-            let max_wgs = cu_count.max(1).saturating_mul(2).min(608);
-            let sk = if n_tiles < max_wgs && k >= 256 {
-                (max_wgs / n_tiles).min(k.div_ceil(64) / 4).clamp(1, 8)
-            } else {
-                1
-            };
-            ([n_tiles, sk, 1], [256, 1, 1], Some(sk), sk)
-        }
-        TileStrategyKind::Tile256 => ([m.div_ceil(256), n.div_ceil(224), 1], [512, 1, 1], None, 1),
-        TileStrategyKind::Skinny128x64 => {
-            ([m.div_ceil(128), n.div_ceil(64), 1], [256, 1, 1], None, 1)
-        }
-        TileStrategyKind::Skinny64x64 => {
-            ([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1)
-        }
-        TileStrategyKind::Tile128 => ([m.div_ceil(128), n.div_ceil(128), 1], [256, 1, 1], None, 1),
-        TileStrategyKind::Tile64 => ([m.div_ceil(64), n.div_ceil(64), 1], [256, 1, 1], None, 1),
-        _ => return Err(format!("unsupported runtime strategy {}", cfg.strategy)),
-    };
+    let (grid, block, use_streamk_ws, pass2_split_k) =
+        tune_launch_geometry(cfg.strategy, m, n, k, cu_count, is_lt)?;
 
     if let Some(ws_num) = use_streamk_ws {
         let wsp_b = d_ws_partials.to_le_bytes();
@@ -4217,6 +4233,22 @@ mod tests {
         assert!(!parsed.kernels.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tune_launch_geometry_covers_all_non_asm_runtime_strategies() {
+        assert_eq!(
+            tune_launch_geometry(TileStrategyKind::Tile128Db, 4096, 4096, 4096, 64, false),
+            Ok(([32, 32, 1], [256, 1, 1], None, 1))
+        );
+        for &strategy in TileStrategyKind::ALL {
+            if !strategy.is_asm() && strategy != TileStrategyKind::CustomTileSpec {
+                assert!(
+                    tune_launch_geometry(strategy, 4096, 4096, 4096, 64, false).is_ok(),
+                    "missing launch geometry for runtime strategy {strategy}"
+                );
+            }
+        }
     }
 
     #[test]

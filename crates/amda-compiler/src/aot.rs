@@ -701,11 +701,27 @@ mod tests {
             } else if crate::tile_m8::tile_pingpong_supported(target) {
                 67
             } else if target == IsaTarget::Gfx1201 {
-                20
+                22
             } else {
-                18
+                20
             };
             assert_eq!(parsed_tile.kernels.len(), expected_tile_kernels);
+            if crate::tile::tile_wmma_supported(target) {
+                for sym in [
+                    crate::tile::TILE128_DB_GEMM_F16,
+                    crate::tile::TILE128_DB_GEMM_BF16,
+                ] {
+                    let k = parsed_tile
+                        .kernels
+                        .iter()
+                        .find(|k| k.name == sym)
+                        .unwrap_or_else(|| panic!("missing {sym} in {target} tile HSACO"));
+                    assert_eq!(
+                        k.private_segment_fixed_size, 0,
+                        "scratch spill detected in {sym} on {target}"
+                    );
+                }
+            }
 
             let fa_art = compiler
                 .compile_flash_attn_module(target)
@@ -767,6 +783,13 @@ mod tests {
                 "unexpected MMQ kernel count {} for {target}",
                 parsed_mmq.kernels.len()
             );
+            for k in &parsed_mmq.kernels {
+                assert_eq!(
+                    k.private_segment_fixed_size, 0,
+                    "embedded AOT MMQ kernel '{}' on {target} spilled to scratch ({} bytes)",
+                    k.name, k.private_segment_fixed_size
+                );
+            }
 
             if matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
                 let xgmi_art = compiler

@@ -330,7 +330,22 @@ impl MmqTileVariant {
         }
     }
 
-    const fn uses_double_buffer(self, _arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
+    /// Returns `true` when unrolling `ks = 0..4` exceeds zero-spill VGPR headroom on `arch`.
+    ///
+    /// - `Q6_K` with `T128x64` / `T128x64Sb` / GLU keeps looped `ksub_loop` on all targets.
+    /// - On Wave32 RDNA3/4 (256 VGPRs, no AGPRs, `acc_lanes = 8`), `T128x64` / `T128x64Sb` / GLU
+    ///   combined with `y_uses_ds4(qtype)` (`Q4_1`, `Q4_K`, `Q5_K`) also keeps looped `ksub_loop`
+    ///   (and single-buffered LDS) to eliminate scratch spills under LLVM 23 `opt -O3`.
+    const fn keeps_looped_ksub(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
+        let wide_acc = self.has_glu() || matches!(self, Self::T128x64 | Self::T128x64Sb);
+        if !wide_acc {
+            return false;
+        }
+        matches!(qtype, GgmlMmQuantType::Q6K)
+            || (!matches!(arch, MmqArch::CdnaMfma) && Self::y_uses_ds4(qtype))
+    }
+
+    const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         !matches!(
             self,
             Self::T64x32Sb
@@ -340,8 +355,7 @@ impl MmqTileVariant {
                 | Self::T128x64Sb
                 | Self::FewT64x32Sb
                 | Self::FewIdT64x32Sb
-        ) && !((self.has_glu() || matches!(self, Self::T128x64))
-            && matches!(qtype, GgmlMmQuantType::Q6K))
+        ) && !self.keeps_looped_ksub(arch, qtype)
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
     }
 
@@ -1333,9 +1347,7 @@ fn emit_mmq_kernel(
     let (sub_m, sub_n) = variant.sub_mn(arch);
     let acc_lanes = if arch == MmqArch::CdnaMfma { 4u32 } else { 8u32 };
     let supports_split_k = arch == MmqArch::CdnaMfma && !variant.has_glu() && !variant.is_moe();
-    let unroll_ksub = !((variant.has_glu()
-        || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
-        && qtype == GgmlMmQuantType::Q6K);
+    let unroll_ksub = !variant.keeps_looped_ksub(arch, qtype);
 
     // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec / pairs
     let mut few_batch_z_var: Option<&'static str> = None;
@@ -5956,9 +5968,7 @@ mod tests {
                         );
 
                         // Final iteration skips klatch (and both barriers) directly to epi.
-                        let unroll_ksub = !((variant.has_glu()
-                            || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
-                            && qtype == GgmlMmQuantType::Q6K);
+                        let unroll_ksub = !variant.keeps_looped_ksub(arch, qtype);
                         let exit_blk = if unroll_ksub { "kloop_cmp" } else { "ksub_done" };
                         assert_eq!(
                             cfg[exit_blk].1,
@@ -6208,19 +6218,20 @@ mod tests {
                             | MmqTileVariant::FewT64x32Sb
                             | MmqTileVariant::FewIdT64x32Sb
                     );
-                    if is_sb
-                        || ((variant.has_glu() || matches!(variant, MmqTileVariant::T128x64))
-                            && qt == GgmlMmQuantType::Q6K)
-                    {
+                    if is_sb || variant.keeps_looped_ksub(arch, qt) {
                         assert!(!db, "{target} {variant:?} {qt:?} must stay single-buffered");
                     } else if variant.lds_bytes(qt) * 2 + variant.ids_lds_bytes() <= 65_536 {
                         assert!(db, "{target} {variant:?} {qt:?} should enable double-buffering");
                     }
-                    assert_eq!(
-                        db,
-                        variant.uses_double_buffer(MmqArch::CdnaMfma, qt),
-                        "{target} {variant:?} {qt:?} DB policy should match CDNA under 64 KiB LDS"
-                    );
+                    if variant.keeps_looped_ksub(arch, qt) {
+                        assert!(!db, "{target} {variant:?} {qt:?} must stay single-buffered");
+                    } else {
+                        assert_eq!(
+                            db,
+                            variant.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                            "{target} {variant:?} {qt:?} DB policy should match CDNA under 64 KiB LDS"
+                        );
+                    }
                 }
             }
 
@@ -6252,14 +6263,25 @@ mod tests {
                 body.contains("@llvm.amdgcn.wmma.i32.16x16x16.iu8"),
                 "{target} {kname} must emit RDNA WMMA intrinsics"
             );
-            // Q6_K T128x64 stays single-buffered with looped ksub.
-            let q6_name = ggml_mmq_kernel_name(MmqTileVariant::T128x64, GgmlMmQuantType::Q6K);
-            let q6_start = ir
-                .find(&format!("define amdgpu_kernel void @{q6_name}("))
-                .expect("q6k kernel");
-            let q6_end = ir[q6_start..].find("\n}\n").expect("q6k end") + q6_start;
-            let q6_body = &ir[q6_start..q6_end];
-            assert!(q6_body.contains("ksub_loop:"), "{target} {q6_name} must keep ksub_loop");
+            // Q6_K and ds4 Q4_K T128x64 stay single-buffered with looped ksub on RDNA3/4 to stay zero-spill.
+            for qt in [GgmlMmQuantType::Q6K, GgmlMmQuantType::Q4K] {
+                let looped_name = ggml_mmq_kernel_name(MmqTileVariant::T128x64, qt);
+                let l_start = ir
+                    .find(&format!("define amdgpu_kernel void @{looped_name}("))
+                    .expect("looped kernel");
+                let l_end = ir[l_start..].find("\n}\n").expect("looped end") + l_start;
+                let l_body = &ir[l_start..l_end];
+                assert!(l_body.contains("ksub_loop:"), "{target} {looped_name} must keep ksub_loop");
+            }
+            // Non-ds4 T128x64 Q8_0 remains double-buffered and unrolled on RDNA3/4.
+            let q8_name = ggml_mmq_kernel_name(MmqTileVariant::T128x64, GgmlMmQuantType::Q8_0);
+            let q8_start = ir
+                .find(&format!("define amdgpu_kernel void @{q8_name}("))
+                .expect("q8_0 kernel");
+            let q8_end = ir[q8_start..].find("\n}\n").expect("q8_0 end") + q8_start;
+            let q8_body = &ir[q8_start..q8_end];
+            assert!(q8_body.contains("%stg_r = phi i1"), "{target} {q8_name} missing DB stage phi");
+            assert!(!q8_body.contains("ksub_loop:"), "{target} {q8_name} should unroll ksub on RDNA");
         }
     }
 }

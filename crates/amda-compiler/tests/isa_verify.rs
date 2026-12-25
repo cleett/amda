@@ -1070,9 +1070,9 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         } else if amda_compiler::tile_pingpong_supported(target) {
             67
         } else if target == IsaTarget::Gfx1201 {
-            20
+            22
         } else {
-            18
+            20
         };
         assert_eq!(tile_img.kernels.len(), expected_tile_kernels, "all F16/BF16/FP8/GEMV/M8 kernels must emit on {target}");
         for meta in &tile_img.kernels {
