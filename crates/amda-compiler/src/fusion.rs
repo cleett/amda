@@ -3,7 +3,7 @@
 use crate::error::CompileError;
 use crate::ir::{
     AddressSpace, BinOp, CmpOp, IrInst, IrKernel, IrOp, IrOperand, IrParam, IrPredGuard, IrType,
-    SpecialReg, WaveMode,
+    LlvmCustomOp, LlvmSpan, SpecialReg, WaveMode,
 };
 use amda_elf::{KernelArgMetadata, KernelMetadata, ValueKind};
 use std::collections::{HashMap, HashSet};
@@ -200,7 +200,10 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
     let mut disallowed_ops = kernel.shared_bytes > 0
         || kernel.private_bytes > 0
         || !kernel.const_data.is_empty()
-        || !kernel.llvm_spans.is_empty();
+        || kernel
+            .llvm_spans
+            .iter()
+            .any(|s| !matches!(s.op, LlvmCustomOp::Floating { .. }));
 
     for (idx, inst) in kernel.insts.iter().enumerate() {
         match &inst.op {
@@ -824,6 +827,32 @@ fn remap_inst(
     IrInst { pred, op }
 }
 
+/// Carries the rounding and `.ftz` controls of a fused kernel's operations over
+/// to their new positions. `pcs` maps old instruction indices to new ones.
+fn remap_floating_spans(
+    kernel: &IrKernel,
+    pcs: &[u32],
+    reg_offset: u32,
+    param_remap: &HashMap<u32, u32>,
+    out: &mut Vec<LlvmSpan>,
+) {
+    for span in &kernel.llvm_spans {
+        let mut op = span.op.clone();
+        if let LlvmCustomOp::Floating { op, .. } = &mut op {
+            let inst = IrInst {
+                pred: None,
+                op: (**op).clone(),
+            };
+            **op = remap_inst(&inst, reg_offset, param_remap, "", "").op;
+        }
+        out.push(LlvmSpan {
+            start_pc: pcs[span.start_pc as usize],
+            end_pc: pcs[span.end_pc as usize],
+            op,
+        });
+    }
+}
+
 const fn align_up(val: u32, align: u32) -> u32 {
     if align <= 1 {
         val
@@ -1021,7 +1050,10 @@ pub fn fuse_elementwise_kernels(
         },
     });
 
+    let mut llvm_spans = Vec::new();
+    let mut pcs = Vec::with_capacity(producer.insts.len());
     for (idx, inst) in producer.insts.iter().enumerate() {
+        pcs.push(fused_insts.len() as u32);
         if idx == prod_store_idx {
             if let IrOp::Store { ty, src, .. } = &inst.op {
                 let mapped_src = shift_operand_regs(src, 0, &prod_param_remap);
@@ -1046,6 +1078,7 @@ pub fn fuse_elementwise_kernels(
         }
         fused_insts.push(remap_inst(inst, 0, &prod_param_remap, "__p_", "__fuse_join"));
     }
+    remap_floating_spans(producer, &pcs, 0, &prod_param_remap, &mut llvm_spans);
 
     fused_insts.push(IrInst {
         pred: None,
@@ -1059,7 +1092,9 @@ pub fn fuse_elementwise_kernels(
         op: IrOp::Branch("__fuse_exit".to_owned()),
     });
 
+    pcs.clear();
     for (idx, inst) in consumer.insts.iter().enumerate() {
+        pcs.push(fused_insts.len() as u32);
         if let Some(&load_ty) = cons_load_set.get(&idx) {
             if let IrOp::Load { dst, .. } = &inst.op {
                 fused_insts.push(IrInst {
@@ -1084,6 +1119,13 @@ pub fn fuse_elementwise_kernels(
             "__fuse_exit",
         ));
     }
+    remap_floating_spans(
+        consumer,
+        &pcs,
+        cons_reg_offset,
+        &cons_param_remap,
+        &mut llvm_spans,
+    );
 
     fused_insts.push(IrInst {
         pred: None,
@@ -1127,7 +1169,7 @@ pub fn fuse_elementwise_kernels(
             insts: fused_insts,
             metadata,
             const_data: Vec::new(),
-            llvm_spans: Vec::new(),
+            llvm_spans,
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
             signature: Default::default(),
@@ -1889,6 +1931,34 @@ mod tests {
                 .expect("fused ISA decodes");
             assert!(!decoded.is_empty());
         }
+    }
+
+    #[test]
+    fn fused_kernels_keep_floating_point_controls() {
+        let target = IsaTarget::Gfx1030;
+        let lower = |ptx: &str| lower_ptx_to_ir(&parse_ptx(ptx).unwrap(), target).unwrap();
+        let p_ir = lower(&VADD_PTX.replace("add.f32", "add.rm.ftz.f32"));
+        let c_ir = lower(&SCALE_BIAS_PTX.replace("fma.rn.f32", "fma.rn.ftz.f32"));
+        let fused = fuse_elementwise_kernels(&p_ir.kernels[0], &c_ir.kernels[0], 2, 0)
+            .unwrap()
+            .kernel;
+        assert_eq!(fused.llvm_spans.len(), 2);
+        for span in &fused.llvm_spans {
+            let LlvmCustomOp::Floating { op, ftz: true, .. } = &span.op else {
+                panic!("unexpected {span:?}");
+            };
+            assert_eq!(**op, fused.insts[span.start_pc as usize].op);
+        }
+        let llvm = emit_llvm_ir(
+            &IrModule {
+                target,
+                kernels: vec![fused],
+            },
+            target,
+        );
+        validate_llvm_ir(&llvm).unwrap();
+        assert!(llvm.contains("s_round_mode 10"));
+        assert!(llvm.contains("preserve-sign"));
     }
 
     #[test]

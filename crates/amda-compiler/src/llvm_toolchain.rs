@@ -2,12 +2,15 @@
 
 use crate::error::CompileError;
 use amda_elf::IsaTarget;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EXTERNAL_LLVM_ENV_LOCK: RwLock<()> = RwLock::new(());
@@ -239,7 +242,7 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     let ir_obj_path = tmp.path().join("kernel_ir.o");
     let hsaco_path = tmp.path().join("kernel.hsaco");
 
-    fs::write(&ll_path, llvm_ir)
+    fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
     let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
@@ -332,7 +335,7 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     let obj_path = tmp.path().join("kernel.o");
     let hsaco_path = tmp.path().join("kernel.hsaco");
 
-    fs::write(&ll_path, llvm_ir)
+    fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
     let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
@@ -439,6 +442,47 @@ pub fn disassemble_hsaco_with_objdump(
     Err(CompileError::LoweringError(format_objdump_failure(
         target, &failure,
     )))
+}
+
+/// Kernel attribute that makes the hardware flush f32 subnormals, in the
+/// spelling understood up to LLVM 22. See [`for_llvm`].
+pub(crate) const FLUSH_F32_DENORMALS_ATTR: &str =
+    "\"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" ";
+const FLUSH_F32_DENORMALS_FPENV: &str = "denormal_fpenv(float: preservesign) ";
+
+/// LLVM 23 replaced the string attribute by `denormal_fpenv` and ignores the
+/// old spelling in textual IR without a diagnostic. Older releases reject the
+/// new one, so ask `llc` which it parses.
+fn for_llvm<'a>(llc: &Path, llvm_ir: &'a str) -> Cow<'a, str> {
+    if llvm_ir.contains(FLUSH_F32_DENORMALS_ATTR) && llc_has_denormal_fpenv(llc) {
+        Cow::Owned(llvm_ir.replace(FLUSH_F32_DENORMALS_ATTR, FLUSH_F32_DENORMALS_FPENV))
+    } else {
+        Cow::Borrowed(llvm_ir)
+    }
+}
+
+fn llc_has_denormal_fpenv(llc: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&has) = known.get(llc) {
+        return has;
+    }
+    let has = (|| {
+        let mut child = Command::new(llc)
+            .args(["-march=amdgcn", "-filetype=null", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let probe = format!("define void @f() {FLUSH_F32_DENORMALS_FPENV}{{\n ret void\n}}\n");
+        // A parser that stops early closes the pipe. Its exit status decides.
+        let _ = child.stdin.take()?.write_all(probe.as_bytes());
+        Some(child.wait().ok()?.success())
+    })()
+    .unwrap_or(false);
+    known.insert(llc.to_path_buf(), has);
+    has
 }
 
 fn objdump_llvm_major(objdump: &Path) -> Option<u32> {

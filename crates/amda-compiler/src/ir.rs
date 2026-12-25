@@ -945,6 +945,15 @@ impl FloatRoundIntMode {
 /// Direct LLVM intrinsic / vector-IR specialization attached to an instruction range `[start_pc..=end_pc]`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LlvmCustomOp {
+    Floating {
+        mode: u8,
+        ftz: bool,
+        precise: bool,
+        propagate_nan: bool,
+        op: Box<IrOp>,
+        round_int: Option<FloatRoundIntMode>,
+        sat: bool,
+    },
     Clz {
         dst: u32,
         src: IrOperand,
@@ -1761,8 +1770,34 @@ pub const LOCAL_TAG: u64 = 0xffff_ffff_0000_0000;
 /// falling into `AddressSpace::Global`.
 pub const LOCAL_APERTURE_MIN: u64 = 0xffff_fffe_0000_0000;
 
+pub(crate) mod floating;
+
 #[allow(clippy::too_many_arguments)]
 fn lower_instruction(
+    inst: &PtxInstruction,
+    ctx: &mut LowerCtx<'_>,
+    local_in_params: &HashMap<String, u32>,
+    local_ret_params: &HashMap<String, u32>,
+    callee_ret_label: Option<&str>,
+    out: &mut Vec<IrInst>,
+    inline_depth: usize,
+) -> Result<(), CompileError> {
+    let start = out.len();
+    lower_instruction_body(
+        inst,
+        ctx,
+        local_in_params,
+        local_ret_params,
+        callee_ret_label,
+        out,
+        inline_depth,
+    )?;
+    floating::attach(inst, start, ctx, out);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_instruction_body(
     inst: &PtxInstruction,
     ctx: &mut LowerCtx<'_>,
     local_in_params: &HashMap<String, u32>,
@@ -2177,6 +2212,56 @@ fn lower_instruction(
                 return Ok(handled);
             }
             let round_int = FloatRoundIntMode::from_modifiers(&inst.modifiers);
+            let (dst, src) = infer_cvt_types(&inst.modifiers);
+            if inst.modifiers.iter().all(|m| {
+                matches!(
+                    m.as_str(),
+                    "s16"
+                        | "u16"
+                        | "s32"
+                        | "u32"
+                        | "s64"
+                        | "u64"
+                        | "f16"
+                        | "f32"
+                        | "f64"
+                        | "rn"
+                        | "rz"
+                        | "rm"
+                        | "rp"
+                        | "rni"
+                        | "rzi"
+                        | "rmi"
+                        | "rpi"
+                        | "sat"
+                        | "ftz"
+                )
+            }) {
+                let fp_round = inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "rn" | "rz" | "rm" | "rp"));
+                let loses_precision =
+                    dst.is_float_ty() && (!src.is_float_ty() || dst.byte_size() < src.byte_size());
+                let int_round = src.is_float_ty() && (!dst.is_float_ty() || dst == src);
+                let redundant_sat = !src.is_float_ty()
+                    && !dst.is_float_ty()
+                    && (src.is_signed_int_ty() == dst.is_signed_int_ty()
+                        && dst.byte_size() >= src.byte_size()
+                        || !src.is_signed_int_ty() && dst.byte_size() > src.byte_size());
+                if fp_round != loses_precision
+                    || round_int.is_some() && !int_round
+                    || src.is_float_ty() && !dst.is_float_ty() && round_int.is_none()
+                    || redundant_sat && inst.modifiers.iter().any(|m| m == "sat")
+                    || ![src, dst].contains(&IrType::F32)
+                        && inst.modifiers.iter().any(|m| m == "ftz")
+                {
+                    return Err(CompileError::LoweringError(format!(
+                        "invalid cvt.{}",
+                        inst.modifiers.join(".")
+                    )));
+                }
+            }
             let sat = inst.modifiers.iter().any(|m| m == "sat");
             let satfinite = inst.modifiers.iter().any(|m| m == "satfinite");
             if round_int.is_some() || sat || satfinite {
@@ -2637,6 +2722,13 @@ fn lower_instruction(
                 lhs,
                 rhs,
             };
+            if inst_ty == IrType::I32
+                && matches!(op, BinOp::Add | BinOp::Sub)
+                && inst.modifiers.iter().any(|m| m == "sat")
+            {
+                integer::saturate(IrInst { pred, op: bin_op }, ctx, out);
+                return Ok(());
+            }
             if inst.modifiers.iter().any(|m| m == "sat") && inst_ty == IrType::F32 {
                 out.push(IrInst { pred, op: bin_op });
                 emit_clamp_f32_unit(dst, pred, out);
@@ -4589,6 +4681,8 @@ fn lower_tuple_pack_mov(
     Ok(())
 }
 
+mod integer;
+
 fn try_lower_packed_cvt(
     inst: &PtxInstruction,
     pred: Option<IrPredGuard>,
@@ -4596,6 +4690,9 @@ fn try_lower_packed_cvt(
     out: &mut Vec<IrInst>,
 ) -> Result<Option<()>, CompileError> {
     let has = |m: &str| inst.modifiers.iter().any(|x| x == m);
+    if has("pack") {
+        return integer::pack(inst, pred, ctx, out).map(Some);
+    }
     if has("f16x2") && (has("e4m3x2") || has("e5m2x2")) && inst.operands.len() >= 2 {
         let op = if has("e5m2x2") {
             Fp8x2CvtOp::E5m2x2ToF16x2
@@ -4909,21 +5006,19 @@ fn lower_cvt_round_or_sat(
     });
     let end_pc = (out.len() - 1) as u32;
 
-    if pred.is_none() {
-        ctx.llvm_spans.push(LlvmSpan {
-            start_pc,
-            end_pc,
-            op: LlvmCustomOp::CvtRound {
-                dst,
-                dst_ty,
-                src_ty,
-                src,
-                round_int,
-                sat,
-                satfinite,
-            },
-        });
-    }
+    ctx.llvm_spans.push(LlvmSpan {
+        start_pc,
+        end_pc,
+        op: LlvmCustomOp::CvtRound {
+            dst,
+            dst_ty,
+            src_ty,
+            src,
+            round_int,
+            sat,
+            satfinite,
+        },
+    });
     Ok(())
 }
 
@@ -8590,6 +8685,8 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare float @llvm.fma.f32(float, float, float) #1");
     let _ = writeln!(out, "declare double @llvm.fma.f64(double, double, double) #1");
     let _ = writeln!(out, "declare half @llvm.fabs.f16(half) #1");
+    let _ = writeln!(out, "declare i1 @llvm.is.fpclass.f32(float, i32 immarg) #1");
+    let _ = writeln!(out, "declare float @llvm.canonicalize.f32(float) #1");
     let _ = writeln!(out, "declare float @llvm.fabs.f32(float) #1");
     let _ = writeln!(out, "declare double @llvm.fabs.f64(double) #1");
     let _ = writeln!(out, "declare float @llvm.sqrt.f32(float) #1");
@@ -8852,6 +8949,12 @@ struct LlvmEmitter<'a> {
     bf16_abi: Bf16OperandAbi,
     tmp_id: usize,
     bb_id: usize,
+    ftz: Option<IrType>,
+    ftz_inputs: bool,
+    f32_flush: floating::F32Flush,
+    /// Registers whose pending flush is applied when their bits are read.
+    deferred: Vec<bool>,
+    raw_reads: bool,
     block_terminated: bool,
     current_pc: u32,
     used_no_fine_grained_md: bool,
@@ -8884,6 +8987,11 @@ impl<'a> LlvmEmitter<'a> {
             bf16_abi,
             tmp_id: 0,
             bb_id: 0,
+            ftz: None,
+            ftz_inputs: false,
+            f32_flush: floating::f32_flush(kernel, target),
+            deferred: floating::deferred_flushes(kernel, target),
+            raw_reads: false,
             block_terminated: false,
             current_pc: 0,
             used_no_fine_grained_md: false,
@@ -8949,11 +9057,21 @@ impl<'a> LlvmEmitter<'a> {
             "  {tmp} = load {}, ptr addrspace(5) {slot}, align {align}",
             rty.llvm_ty()
         );
+        if self.deferred[reg as usize] && !self.raw_reads {
+            return (self.flush(&tmp, rty), rty);
+        }
         (tmp, rty)
     }
 
     fn store_reg(&mut self, reg: u32, val: &str, val_ty: IrType) {
         let dst_ty = self.reg_ty(reg);
+        let flushed;
+        let val = if self.ftz == Some(val_ty) && !self.deferred[reg as usize] {
+            flushed = self.flush(val, val_ty);
+            &flushed
+        } else {
+            val
+        };
         let coerced = self.coerce_val(val, val_ty, dst_ty);
         let align = dst_ty.byte_size().max(1);
         let slot = Self::reg_slot(reg);
@@ -9102,6 +9220,15 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn eval_operand(&mut self, op: &IrOperand, expected_ty: IrType) -> String {
+        let v = self.eval_operand_raw(op, expected_ty);
+        if self.ftz_inputs && self.ftz == Some(expected_ty) {
+            self.flush(&v, expected_ty)
+        } else {
+            v
+        }
+    }
+
+    fn eval_operand_raw(&mut self, op: &IrOperand, expected_ty: IrType) -> String {
         match op {
             IrOperand::Reg(r) => {
                 let (v, ty) = self.load_reg(*r);
@@ -9513,6 +9640,13 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn emit_op(&mut self, op: &IrOp) {
+        let raw_reads = self.raw_reads;
+        self.raw_reads |= floating::passes_deferred(op, &self.deferred);
+        self.emit_op_body(op);
+        self.raw_reads = raw_reads;
+    }
+
+    fn emit_op_body(&mut self, op: &IrOp) {
         match op {
             IrOp::Label(_) | IrOp::Branch(_) => {}
             IrOp::LoadParam {
@@ -11949,6 +12083,23 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 _ => unreachable!(),
             };
+            // On gfx1030 LLVM 23 legalizes fptosi.sat.i16.f32 as med3.i32
+            // with +32768 as its lower bound. Clamp before narrowing instead.
+            if dst_ty == IrType::I16 && flt_ll == "float" {
+                let below = self.next_tmp();
+                let low = self.next_tmp();
+                let above = self.next_tmp();
+                let bounded = self.next_tmp();
+                let wide = self.next_tmp();
+                let _ = writeln!(self.out, "  {below} = fcmp olt float {flt_val}, -32768.0");
+                let _ = writeln!(self.out, "  {low} = select i1 {below}, float -32768.0, float {flt_val}");
+                let _ = writeln!(self.out, "  {above} = fcmp ogt float {low}, 32767.0");
+                let _ = writeln!(self.out, "  {bounded} = select i1 {above}, float 32767.0, float {low}");
+                // Unordered inputs reach the saturating conversion and become zero.
+                let _ = writeln!(self.out, "  {wide} = call i32 @llvm.fptosi.sat.i32.f32(float {bounded})");
+                let _ = writeln!(self.out, "  {res} = trunc i32 {wide} to i16");
+                return res;
+            }
             let intr = if dst_ty.is_signed_int_ty() {
                 "llvm.fptosi.sat"
             } else {
@@ -11958,6 +12109,18 @@ impl<'a> LlvmEmitter<'a> {
                 self.out,
                 "  {res} = call {dt} @{intr}.{dt}.{flt_sfx}({flt_ll} {flt_val})"
             );
+            // PTX cvt Integer Notes: wide conversions use the top bit for NaN.
+            if src_ty == IrType::F64 || dst_ty.byte_size() == 8 {
+                let nan = self.next_tmp();
+                let fixed = self.next_tmp();
+                let msb = 1u64 << (dst_ty.byte_size() * 8 - 1);
+                let _ = writeln!(self.out, "  {nan} = fcmp uno {flt_ll} {flt_val}, {flt_val}");
+                let _ = writeln!(
+                    self.out,
+                    "  {fixed} = select i1 {nan}, {dt} {msb}, {dt} {res}"
+                );
+                return fixed;
+            }
             return res;
         }
         if src_ty.is_float_ty() && dst_ty.is_float_ty() {
@@ -11980,6 +12143,30 @@ impl<'a> LlvmEmitter<'a> {
 
     fn emit_custom_op(&mut self, custom: &LlvmCustomOp) {
         match custom {
+            LlvmCustomOp::Floating {
+                mode,
+                ftz,
+                precise,
+                propagate_nan,
+                op,
+                round_int,
+                sat,
+            } => {
+                // These flush subnormal inputs themselves or leave them unspecified.
+                self.raw_reads = *ftz || floating::leaves_subnormals_open(custom);
+                if *ftz {
+                    self.begin_ftz(*mode, op, *round_int, *propagate_nan);
+                }
+                if *precise {
+                    self.precise_f32(op);
+                } else if *propagate_nan {
+                    self.nan_min_max(op);
+                } else {
+                    self.floating(*mode, op, *round_int, *sat);
+                }
+                self.ftz = None;
+                self.raw_reads = false;
+            }
             LlvmCustomOp::Clz { dst, src, is_64 } => {
                 let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
                 let lt = ty.llvm_ty();
@@ -12307,7 +12494,7 @@ impl<'a> LlvmEmitter<'a> {
 }
 
 impl IrType {
-    const fn is_float_ty(self) -> bool {
+    pub(crate) const fn is_float_ty(self) -> bool {
         matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
     }
 }
@@ -12349,7 +12536,7 @@ fn emit_llvm_math_helpers(out: &mut String) {
          \x20 %m3 = and i16 %abs7, 7\n\
          \x20 %m64 = zext i16 %m3 to i64\n\
          \x20 %sh = shl i64 %m64, 3\n\
-         \x20 %tbl = lshr i64 2531622854572480512, %sh\n\
+         \x20 %tbl = lshr i64 2531622362363467776, %sh\n\
          \x20 %thi = trunc i64 %tbl to i16\n\
          \x20 %thi8 = and i16 %thi, 255\n\
          \x20 %sub_mag = shl i16 %thi8, 8\n\
@@ -12952,7 +13139,14 @@ fn emit_llvm_kernel_with_attr(
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
         }
     }
-    let _ = writeln!(out, ") #{attr_idx} {{");
+    // Without the attribute LLVM keeps IEEE denormals. That suits kernels that
+    // mix .ftz with unmarked operations: each marked operation flushes itself.
+    let denormals = if floating::f32_flush(kernel, target) == floating::F32Flush::Kernel {
+        crate::llvm_toolchain::FLUSH_F32_DENORMALS_ATTR
+    } else {
+        ""
+    };
+    let _ = writeln!(out, ") #{attr_idx} {denormals}{{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,
@@ -13458,7 +13652,8 @@ fn detect_single_param_global_origins(kernel: &IrKernel) -> Vec<Option<u32>> {
         .collect()
 }
 
-fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
+/// The register written by `op`, except for the four outputs of `MmaSync`.
+fn op_dst(op: &IrOp) -> Option<u32> {
     match op {
         IrOp::Load { dst, .. }
         | IrOp::LoadParam { dst, .. }
@@ -13479,21 +13674,30 @@ fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
         | IrOp::Dp4a { dst, .. }
         | IrOp::WarpShuffle { dst, .. }
         | IrOp::WarpVote { dst, .. }
-        | IrOp::CvtFp8x2 { dst, .. } => *dst == reg,
-        IrOp::Atomic { dst, .. } => *dst == Some(reg),
-        IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
-        IrOp::Store { .. }
+        | IrOp::CvtFp8x2 { dst, .. } => Some(*dst),
+        IrOp::Atomic { dst, .. } => *dst,
+        IrOp::MmaSync { .. }
+        | IrOp::Store { .. }
         | IrOp::Label(_)
         | IrOp::Branch(_)
         | IrOp::Barrier
         | IrOp::MemBar
-        | IrOp::Return => false,
+        | IrOp::Return => None,
+    }
+}
+
+fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
+    match op {
+        IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
+        _ => op_dst(op) == Some(reg),
     }
 }
 
 fn custom_op_writes_reg(op: &LlvmCustomOp, reg: u32) -> bool {
     match op {
+        LlvmCustomOp::Floating { op, .. } => op_writes_reg(op, reg),
         LlvmCustomOp::VolatileLoad { dst, .. }
+        | LlvmCustomOp::CvtRound { dst, .. }
         | LlvmCustomOp::Clz { dst, .. }
         | LlvmCustomOp::Popc { dst, .. }
         | LlvmCustomOp::Brev { dst, .. } => *dst == reg,
@@ -13898,6 +14102,21 @@ fn read_kernel(
 
 fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
     match op {
+        LlvmCustomOp::Floating {
+            mode,
+            ftz,
+            precise,
+            propagate_nan,
+            op,
+            round_int,
+            sat,
+        } => {
+            w.u8(11);
+            w.u8(*mode | (u8::from(*ftz) << 2) | (u8::from(*sat) << 3)
+                | (u8::from(*precise) << 4) | (u8::from(*propagate_nan) << 5));
+            w.u8(round_int.map_or(0, |m| m as u8));
+            write_op(w, op);
+        }
         LlvmCustomOp::Clz { dst, src, is_64 } => {
             w.u8(1);
             w.u32(*dst);
@@ -14033,6 +14252,22 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
 
 fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
     match r.u8()? {
+        11 => {
+            let flags = r.u8()?;
+            let round_int = match r.u8()? {
+                0 => None,
+                mode => Some(FloatRoundIntMode::from_tag(mode)?),
+            };
+            Ok(LlvmCustomOp::Floating {
+                mode: flags & 3,
+                ftz: flags & 4 != 0,
+                precise: flags & 16 != 0,
+                propagate_nan: flags & 32 != 0,
+                sat: flags & 8 != 0,
+                round_int,
+                op: Box::new(read_op(r)?),
+            })
+        }
         1 => Ok(LlvmCustomOp::Clz {
             dst: r.u32()?,
             src: read_operand(r)?,
@@ -14811,6 +15046,27 @@ LOOP:
     }
 
     #[test]
+    fn signed_saturation_and_subword_pack_expand_before_codegen() {
+        let ptx = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry sat() {
+.reg .b32 %r<4>;
+mov.u32 %r0, %tid.x;
+add.sat.s32 %r1, %r0, 2147483647;
+sub.sat.s32 %r2, %r1, %r0;
+cvt.pack.sat.s8.s32.b32 %r0, %r1, %r2, %r0;
+cvt.pack.sat.u16.s32 %r3, %r1, %r2;
+ret;
+}"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx1030);
+        assert!(llvm.matches("ashr i32").count() >= 4);
+        assert!(llvm.contains("shl i32"));
+        assert!(ir.kernels[0].llvm_spans.is_empty());
+        crate::compile_tier0_native(&ir, IsaTarget::Gfx1030).unwrap();
+    }
+
+    #[test]
     fn bn_local_ptr_inlined_func_propagates_private_space_and_tags_all_targets() {
         let ptx = r#"
 .version 7.0
@@ -15110,6 +15366,71 @@ LOOP:
             "expected WARP_SZ-1 -> ImmI64(31)"
         );
         validate_llvm_ir(&llvm).expect("WARP_SZ + sink shfl/vote LLVM IR must validate");
+    }
+
+    #[test]
+    fn wide_bit_controls_use_low_byte_and_native_round_precedes_cvt() {
+        let ptx = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry fields() {
+.reg .b64 %d<2>;
+.reg .b32 %r;
+.reg .f32 %f;
+bfe.s64 %d0, %d1, 303, 291;
+bfi.b64 %d1, %d0, %d1, 4, 294;
+cvt.rni.s32.f32 %r, %f;
+ret;
+}"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx1030);
+        assert!(llvm
+            .lines()
+            .any(|l| l.contains("ashr i64") && l.ends_with(", 47")));
+        crate::compile_tier0_native(&ir, IsaTarget::Gfx1030).unwrap();
+        let (ir, _) = lower_and_emit(
+            &ptx.replace("bfe.s64 %d0, %d1, 303, 291;", ""),
+            IsaTarget::Gfx1030,
+        );
+        let asm = crate::compile_tier0_native(&ir, IsaTarget::Gfx1030)
+            .unwrap()
+            .full_disasm;
+        assert!(asm.find("v_rndne_f32").unwrap() < asm.find("v_cvt_i32_f32").unwrap());
+    }
+
+    #[test]
+    fn predicated_rounding_wide_nan_and_fp8_subnormals() {
+        let ptx = r#".version 8.0
+.target sm_90
+.address_size 64
+.entry convert() {
+.reg .pred %p;
+.reg .f32 %f;
+.reg .b16 %h;
+.reg .b32 %r;
+.reg .b64 %d;
+@%p cvt.rmi.u64.f32 %d, %f;
+cvt.rni.s16.f32 %h, %f;
+cvt.rn.f16x2.e4m3x2 %r, %h;
+ret;
+}"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx1030);
+        assert!(llvm.contains("call float @llvm.floor.f32"));
+        assert!(llvm.contains("call i64 @llvm.fptoui.sat.i64.f32"));
+        assert!(llvm.contains("i64 9223372036854775808"));
+        assert!(!llvm.contains("call i16 @llvm.fptosi.sat.i16.f32"));
+        assert!(llvm.contains("float -32768.0"));
+        assert!(llvm.contains("float 32767.0"));
+        assert!(llvm.contains("call i32 @llvm.fptosi.sat.i32.f32"));
+        let table = u64::from_le_bytes([0, 0x18, 0x1c, 0x1e, 0x20, 0x21, 0x22, 0x23]);
+        assert!(llvm.contains(&format!("lshr i64 {table},")));
+        // FP8 pairs already require LLVM on main. The scalar subset must
+        // still compile directly without a toolchain.
+        assert!(crate::compile_tier0_native(&ir, IsaTarget::Gfx1030).is_err());
+        let scalar = ptx.replace("cvt.rn.f16x2.e4m3x2 %r, %h;", "");
+        let (ir, _) = lower_and_emit(&scalar, IsaTarget::Gfx1030);
+        crate::compile_tier0_native(&ir, IsaTarget::Gfx1030).unwrap();
+        let invalid = parse_ptx(&ptx.replace("rmi.u64", "rm.u64")).unwrap();
+        assert!(lower_ptx_to_ir(&invalid, IsaTarget::Gfx1030).is_err());
     }
 
     #[test]

@@ -286,7 +286,10 @@ pub(crate) fn kernel_uses_local_mem(kernel: &IrKernel) -> bool {
 
 fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
     if !kernel.const_data.is_empty()
-        || !kernel.llvm_spans.is_empty()
+        || kernel.llvm_spans.iter().any(|span| {
+            !matches!(span.op, crate::ir::LlvmCustomOp::Floating { .. })
+        })
+        || (crate::ir::floating::prefers_llvm(kernel) && crate::tier1_has_external_llvm())
         || kernel_uses_local_mem(kernel)
     {
         return true;
@@ -342,6 +345,11 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
                     || (*op == BinOp::Div && *ty != IrType::F32)
                     || (matches!(ty, IrType::U64 | IrType::I64)
                         && !matches!(op, BinOp::Add | BinOp::MulWide))
+            }
+            // The fast encoder only extracts 32 bits. Prefer LLVM when
+            // available, but retain the legacy native fallback.
+            IrOp::Bfe { dst, .. } => {
+                kernel.reg_types[*dst as usize].byte_size() == 8 && crate::tier1_has_external_llvm()
             }
             IrOp::Bfi { .. }
             | IrOp::Prmt { .. }
@@ -558,14 +566,19 @@ mod tests {
 
     #[test]
     fn auto_policy_escalates_ieee_64bit_shuffle_bfi_and_cas_ops_to_tier1() {
+        let _llvm = crate::llvm_toolchain::read_external_llvm_env_lock();
         for target in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
-            // Simple f32 division and 32-bit integer atomics stay on fast Tier 0
+            // Precise division uses LLVM when available. Keep cold native builds usable.
             assert_eq!(
                 tier_for_body(
                     "cvt.rn.f32.u32 %f1, %r2;\n div.rn.f32 %f2, %f1, 0f40000000;\n st.global.f32 [%rd2], %f2;",
                     target,
                 ),
-                CompileTier::Tier0Fast
+                if crate::tier1_has_external_llvm() {
+                    CompileTier::Tier1Optimizing
+                } else {
+                    CompileTier::Tier0Fast
+                }
             );
             assert_eq!(
                 tier_for_body("atom.global.min.s32 %r3, [%rd2], %r2;", target),

@@ -45,6 +45,7 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
             buf.extend_from_slice(b"gfx1030-llvm-v4\0");
         }
     } else {
+        buf.extend_from_slice(b"ptx-fp-mode-v4\0");
         // Tier 0 bundles harvested from the disk cache use the exact native key salts.
         if target == IsaTarget::Gfx1030 {
             buf.extend_from_slice(b"gfx1030-isa-v2\0");
@@ -53,6 +54,7 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
             buf.extend_from_slice(b"gfx12-isa-v2\0");
         }
         buf.extend_from_slice(crate::cache::NATIVE_CACHE_SALT);
+        buf.extend_from_slice(b"ptx-cvt-bits-v3\0");
     }
     buf.extend_from_slice(source);
     sha256(&buf)

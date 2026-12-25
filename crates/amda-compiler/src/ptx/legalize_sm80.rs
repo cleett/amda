@@ -27,6 +27,11 @@ use std::collections::HashMap;
 
 mod wmma;
 
+/// PTX leaves the handling of subnormal inputs in `mma.sync` unspecified. The
+/// `mma` modifier is internal and tells the lowering that these operations do
+/// not require IEEE denormals.
+const MMA_FMA: &[&str] = &["rn", "f32", "mma"];
+
 /// Returns `true` if `inst` needs `sm_80` legalization.
 /// Supported unpredicated `mma.sync` shapes that lower directly to hardware `MFMA` / `WMMA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,7 +747,7 @@ impl<'a> Builder<'a> {
                 for (i, dst) in acc.iter().enumerate() {
                     let x = &values[i / 2];
                     let y = &values[2 + i % 2];
-                    self.emit("fma", &["rn", "f32"], vec![reg(dst), reg(x), reg(y), reg(dst)]);
+                    self.emit("fma", MMA_FMA, vec![reg(dst), reg(x), reg(y), reg(dst)]);
                 }
                 continue;
             }
@@ -757,8 +762,8 @@ impl<'a> Builder<'a> {
                 (&acc[3], (&a80, &a81), (&b10, &b11)),
             ] {
                 let accr = accr.clone();
-                self.emit("fma", &["rn", "f32"], vec![reg(&accr), reg(x0), reg(y0), reg(&accr)]);
-                self.emit("fma", &["rn", "f32"], vec![reg(&accr), reg(x1), reg(y1), reg(&accr)]);
+                self.emit("fma", MMA_FMA, vec![reg(&accr), reg(x0), reg(y0), reg(&accr)]);
+                self.emit("fma", MMA_FMA, vec![reg(&accr), reg(x1), reg(y1), reg(&accr)]);
             }
         }
         if f16_accum {

@@ -1188,11 +1188,12 @@ impl MockBackend {
                 pos,
                 len,
             } => {
-                let s = eval_operand_u64(src, t, cta_id, block_dims, grid_dims) as u32;
+                let s = eval_operand_u64(src, t, cta_id, block_dims, grid_dims);
                 let p = (eval_operand_u64(pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
                 let l = (eval_operand_u64(len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
-                let res = eval_bfe(s, p, l, *signed);
-                t.regs[*dst as usize] = u64::from(res);
+                let bits = kernel.reg_types[*dst as usize].byte_size() * 8;
+                let res = eval_bfe(s, p, l, *signed, bits);
+                t.regs[*dst as usize] = res;
             }
             IrOp::Bfi {
                 dst,
@@ -1201,12 +1202,13 @@ impl MockBackend {
                 pos,
                 len,
             } => {
-                let f = eval_operand_u64(insert, t, cta_id, block_dims, grid_dims) as u32;
-                let b = eval_operand_u64(base, t, cta_id, block_dims, grid_dims) as u32;
+                let f = eval_operand_u64(insert, t, cta_id, block_dims, grid_dims);
+                let b = eval_operand_u64(base, t, cta_id, block_dims, grid_dims);
                 let p = (eval_operand_u64(pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
                 let l = (eval_operand_u64(len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
-                let res = eval_bfi(f, b, p, l);
-                t.regs[*dst as usize] = u64::from(res);
+                let bits = kernel.reg_types[*dst as usize].byte_size() * 8;
+                let res = eval_bfi(f, b, p, l, bits);
+                t.regs[*dst as usize] = res;
             }
             IrOp::Prmt { dst, a, b, sel } => {
                 let va = eval_operand_u64(a, t, cta_id, block_dims, grid_dims) as u32;
@@ -1631,41 +1633,34 @@ fn eval_unary_math(op: UnaryMathOp, ty: IrType, bits: u64) -> u64 {
     }
 }
 
-fn eval_bfe(src: u32, pos: u32, len: u32, signed: bool) -> u32 {
-    if len == 0 || pos >= 32 {
+fn eval_bfe(src: u64, pos: u32, len: u32, signed: bool, bits: u32) -> u64 {
+    if len == 0 || (!signed && pos >= bits) {
         return 0;
     }
-    let actual_len = len.min(32 - pos);
-    let mask = if actual_len == 32 {
-        u32::MAX
+    let pos = pos.min(bits - 1);
+    let len = len.min(bits - pos);
+    let left = src << (64 - pos - len);
+    if signed {
+        ((left as i64 >> (64 - len)) as u64) & (u64::MAX >> (64 - bits))
     } else {
-        (1u32 << actual_len) - 1
-    };
-    let field = (src >> pos) & mask;
-    if signed && actual_len > 0 && actual_len < 32 {
-        let sign_bit = 1u32 << (actual_len - 1);
-        if (field & sign_bit) != 0 {
-            field | !mask
-        } else {
-            field
-        }
-    } else {
-        field
+        left >> (64 - len)
     }
 }
 
-fn eval_bfi(insert: u32, base: u32, pos: u32, len: u32) -> u32 {
-    if len == 0 || pos >= 32 {
+fn eval_bfi(insert: u64, base: u64, pos: u32, len: u32, bits: u32) -> u64 {
+    if len == 0 || pos >= bits {
         return base;
     }
-    let actual_len = len.min(32 - pos);
-    let mask_lo = if actual_len == 32 {
-        u32::MAX
-    } else {
-        (1u32 << actual_len) - 1
-    };
-    let mask = mask_lo << pos;
-    (base & !mask) | ((insert & mask_lo) << pos)
+    let mask = (u64::MAX >> (64 - len.min(bits - pos))) << pos;
+    (base & !mask) | ((insert << pos) & mask)
+}
+
+#[test]
+fn wide_bitfield_edges() {
+    assert_eq!(eval_bfe(1 << 63, 255, 1, true, 64), u64::MAX);
+    assert_eq!(eval_bfe(1 << 63, 63, 0, true, 64), 0);
+    assert_eq!(eval_bfi(3, 1, 63, 255, 64), (1 << 63) | 1);
+    assert_eq!(eval_bfi(0, u64::MAX, 64, 1, 64), u64::MAX);
 }
 
 fn eval_prmt(a: u32, b: u32, sel: u32) -> u32 {

@@ -225,6 +225,45 @@ impl Emitter {
         self.emit_waitcnt_lgkm();
     }
 
+    fn emit_round(&mut self, mode: u8) {
+        let bits = u32::from(mode) * 5;
+        if self.isa.is_rdna() {
+            let base = if self.isa == IsaTarget::Gfx1030 {
+                0xbfa4_0000
+            } else {
+                0xbf91_0000
+            };
+            self.emit1(base | bits, format!("s_round_mode {bits}"));
+        } else {
+            self.emit2(
+                0xba00_1801,
+                bits,
+                format!("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 4), {bits}"),
+            );
+            self.emit1(0xbf80_0001, "s_nop 1".into());
+        }
+    }
+
+    fn emit_denorm_f32(&mut self, flush: bool) {
+        let mode = if flush { 0 } else { 3 };
+        if self.isa.is_rdna() {
+            let base = if self.isa == IsaTarget::Gfx1030 {
+                0xbfa5_0000
+            } else {
+                0xbf92_0000
+            };
+            // Leave FP16/64 in IEEE mode.
+            self.emit1(base | 12 | mode, format!("s_denorm_mode {}", 12 | mode));
+        } else {
+            self.emit2(
+                0xba00_0901,
+                mode,
+                format!("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), {mode}"),
+            );
+            self.emit1(0xbf80_0001, "s_nop 1".into());
+        }
+    }
+
     fn emit_s_endpgm(&mut self) {
         let w = if is_gfx11_plus(self.isa) {
             0xBFB0_0000
@@ -1287,6 +1326,12 @@ impl Emitter {
 }
 
 /// Compiles an entire [`IrModule`] directly to native AMDGPU machine code using Tier 0 (no LLVM).
+///
+/// Tier 0 retains approximate f32 division (reciprocal and multiply),
+/// reciprocal and square root even for explicit rounding or FTZ. Only
+/// supported f32 add/sub/mul/mad and integer-to-f32 conversions change
+/// MODE. Other modifiers use the original native instruction sequence.
+/// Use Tier 1 with external LLVM for precise results.
 pub fn compile_tier0_native(
     ir: &IrModule,
     target: IsaTarget,
@@ -1391,6 +1436,12 @@ fn emit_kernel_native(
 
     let vec4_pcs: std::collections::HashSet<u32> = kernel.vec4_global_pcs.iter().copied().collect();
     let mut scratch_q: Option<u8> = None;
+    // Spans follow instruction order. Avoid rescanning every division
+    // for every instruction in long unrolled math kernels.
+    let mut modes = kernel.llvm_spans.iter().filter_map(|s| {
+        crate::ir::floating::native_mode(s).map(|mode| (s.start_pc as usize, mode))
+    }).peekable();
+    let mut current = (0u8, false);
     let mut inst_idx = 0usize;
     while inst_idx < kernel.insts.len() {
         if !vec4_pcs.is_empty()
@@ -1407,7 +1458,22 @@ fn emit_kernel_native(
             inst_idx += 4;
             continue;
         }
-        emit_ir_inst(&mut e, kernel, alloc, inst_idx, &kernel.insts[inst_idx])?;
+        let inst = &kernel.insts[inst_idx];
+        // Leave MODE alone across instructions it does not affect, so that a
+        // run of .ftz arithmetic switches once instead of around every operation.
+        let wanted = match modes.next_if(|(pc, _)| *pc == inst_idx) {
+            Some((_, mode)) => mode,
+            None if crate::ir::floating::ignores_mode(&inst.op) => current,
+            None => (0, false),
+        };
+        if wanted.0 != current.0 {
+            e.emit_round(wanted.0);
+        }
+        if wanted.1 != current.1 {
+            e.emit_denorm_f32(wanted.1);
+        }
+        current = wanted;
+        emit_ir_inst(&mut e, kernel, alloc, inst_idx, inst)?;
         inst_idx += 1;
     }
 
@@ -1684,7 +1750,7 @@ fn emit_ir_inst(
     inst: &IrInst,
 ) -> Result<(), CompileError> {
     if matches!(inst.op, IrOp::Label(_)) {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     }
 
     // Flush outstanding VMEM and LGKM counters OUTSIDE any predicated skip/mask wrapper so a
@@ -1694,11 +1760,11 @@ fn emit_ir_inst(
     }
 
     if matches!(inst.op, IrOp::Branch(_)) {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     }
 
     let Some(pg) = inst.pred else {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     };
 
     e.emit_restore_vcc_from_pred(alloc, pg.reg);
@@ -1718,7 +1784,7 @@ fn emit_ir_inst(
             let op = if gfx11 { 0xBFA3_0000 } else { 0xBF86_0000 };
             e.emit_s_branch("s_cbranch_vccz", op, &skip_lbl);
         }
-        emit_ir_inst_body(e, kernel, alloc, inst)?;
+        emit_ir_inst_body(e, kernel, alloc, inst_idx, inst)?;
         e.emit_waitcnt_vm();
         e.emit_waitcnt_lgkm();
         e.record_label(&skip_lbl);
@@ -1738,7 +1804,7 @@ fn emit_ir_inst(
     e.emit_mask_exec(pg.negated);
     let execz_op = if gfx11 { 0xBFA5_0000 } else { 0xBF88_0000 };
     e.emit_s_branch("s_cbranch_execz", execz_op, &skip_lbl);
-    emit_ir_inst_body(e, kernel, alloc, inst)?;
+    emit_ir_inst_body(e, kernel, alloc, inst_idx, inst)?;
     e.emit_waitcnt_vm();
     e.emit_waitcnt_lgkm();
     e.record_label(&skip_lbl);
@@ -1751,6 +1817,7 @@ fn emit_ir_inst_body(
     e: &mut Emitter,
     kernel: &IrKernel,
     alloc: &KernelAllocation,
+    inst_idx: usize,
     inst: &IrInst,
 ) -> Result<(), CompileError> {
     match &inst.op {
@@ -1887,6 +1954,60 @@ fn emit_ir_inst_body(
             src,
         } => {
             e.emit_waitcnt_all();
+            use crate::ir::{FloatRoundIntMode as R, LlvmCustomOp};
+            if *src_ty == IrType::F32 && matches!(dst_ty, IrType::I32 | IrType::U32) {
+                let mode = kernel.llvm_spans.iter().find_map(|s| match s.op {
+                    LlvmCustomOp::CvtRound { round_int, .. } if s.end_pc == inst_idx as u32 => {
+                        round_int
+                    }
+                    _ => None,
+                });
+                let round = match mode {
+                    Some(R::Rpi) => Some((0, "v_ceil_f32")),
+                    Some(R::Rni) => Some((1, "v_rndne_f32")),
+                    Some(R::Rmi) => Some((2, "v_floor_f32")),
+                    _ => None,
+                };
+                if let Some((offset, name)) = round {
+                    let v = ensure_vgpr_with_scratch(
+                        e,
+                        alloc,
+                        kernel.wave_mode,
+                        src,
+                        SCRATCH_S0,
+                        SCRATCH_V0,
+                    );
+                    let base = if e.isa.is_rdna() { 0x22 } else { 0x1d };
+                    e.emit_vop1(
+                        base + offset,
+                        name,
+                        SCRATCH_V0,
+                        256 + u32::from(v),
+                        &format!("v{v}"),
+                    );
+                    let dst_reg = alloc.reg_map[*dst as usize];
+                    let vd = match dst_reg {
+                        PhysReg::Vgpr(v) => v,
+                        _ => SCRATCH_V0,
+                    };
+                    let (op, cvt) = if *dst_ty == IrType::I32 {
+                        (8, "v_cvt_i32_f32")
+                    } else {
+                        (7, "v_cvt_u32_f32")
+                    };
+                    e.emit_vop1(
+                        op,
+                        cvt,
+                        vd,
+                        256 + u32::from(SCRATCH_V0),
+                        &format!("v{SCRATCH_V0}"),
+                    );
+                    if let PhysReg::Sgpr(sd) = dst_reg {
+                        e.emit_v_readfirstlane_b32(sd, vd);
+                    }
+                    return Ok(());
+                }
+            }
             emit_cvt_op(e, alloc, kernel.wave_mode, *dst, *dst_ty, *src_ty, src);
         }
         IrOp::Neg { dst, ty, src } | IrOp::Abs { dst, ty, src } => {
