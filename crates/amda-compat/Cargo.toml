@@ -3,7 +3,7 @@ name = "amda-compat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Clean-room companion inference shims (curand, cudnn SDPA, cusparse, cusolver, cufft, nvJitLink, cupti, cufile, nvtx, nvshmem)"
+description = "Clean-room companion inference shims (curand, cudnn convolution, batch norm and RNN, cusparse, cusolver, cufft, nvJitLink, cupti, cufile, nvtx, nvshmem)"
 
 [lib]
 name = "amda_compat"
