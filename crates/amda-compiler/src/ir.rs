@@ -152,6 +152,7 @@ fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_
 }
 
 const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR05";
+const IR_BINARY_MAGIC_V6: [u8; 8] = *b"AMDAIR06";
 
 // Packed PTX atomic scope/ordering byte stored per `IrOp::Atomic` / `IrOp::MemBar` PC in `IrKernel::atomic_modes`:
 // - bits [1:0]: scope (0 = workgroup/.cta, 1 = agent/.gpu, 2 = system/.sys, 3 = singlethread/bar.warp)
@@ -615,6 +616,8 @@ pub enum IrOperand {
     SharedOffset(u32),
     /// Byte offset of a `.local` per-thread scratch symbol.
     LocalOffset(u32),
+    /// Index into `IrKernel::global_vars` for a `.global` (including `.attribute(.managed)`) symbol.
+    GlobalSymbol(u32),
 }
 
 /// Optional instruction execution predicate guard.
@@ -784,6 +787,12 @@ pub enum IrOp {
         dst: u32,
         a: IrOperand,
         b: Option<IrOperand>,
+    },
+    /// Call to a lowered recursive PTX `.func` emitted as an LLVM IR function.
+    Call {
+        dsts: Vec<u32>,
+        func_name: String,
+        args: Vec<IrOperand>,
     },
     Return,
 }
@@ -1028,6 +1037,31 @@ pub(crate) struct LlvmSpan {
     pub op: LlvmCustomOp,
 }
 
+/// Module- or kernel-scope `.global` variable (including `.attribute(.managed)`) lowered to a
+/// writable `addrspace(1)` LLVM global symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrGlobalVar {
+    pub name: String,
+    pub align: u32,
+    pub size: u32,
+    pub init_bytes: Vec<u8>,
+    pub is_managed: bool,
+}
+
+/// Lowered PTX `.func` emitted as a real LLVM IR helper function (used for direct/mutual recursion).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrFunc {
+    pub name: String,
+    pub params: Vec<IrType>,
+    pub ret_tys: Vec<IrType>,
+    pub reg_types: Vec<IrType>,
+    pub shared_bytes: u32,
+    pub private_bytes: u32,
+    pub insts: Vec<IrInst>,
+    pub global_vars: Vec<IrGlobalVar>,
+    pub const_data: Vec<u8>,
+}
+
 /// Lowered AMDA IR kernel ready for LLVM IR emission or virtual GPU execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrKernel {
@@ -1047,6 +1081,10 @@ pub struct IrKernel {
     pub metadata: KernelMetadata,
     /// Packed `.const` / constant `.global` data emitted into `addrspace(4)`.
     pub const_data: Vec<u8>,
+    /// Writable `.global` variables (including `.attribute(.managed)`) emitted into `addrspace(1)`.
+    pub global_vars: Vec<IrGlobalVar>,
+    /// Recursive PTX `.func` helpers lowered as real LLVM IR functions (no infinite inlining).
+    pub funcs: Vec<IrFunc>,
     /// Direct LLVM intrinsic / `<2 x half>` spans for Tier 1 codegen.
     pub(crate) llvm_spans: Vec<LlvmSpan>,
     /// Starting PCs of 4-instruction runs lowered from 16-byte-aligned non-volatile
@@ -1135,6 +1173,7 @@ fn lower_kernel(
 ) -> Result<IrKernel, CompileError> {
     let func_map: HashMap<&str, &PtxFunc> =
         module.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let recursive_funcs = detect_recursive_funcs(&module.funcs);
 
     // 1. Register allocation map
     let mut reg_map: HashMap<String, u32> = HashMap::new();
@@ -1218,9 +1257,13 @@ fn lower_kernel(
         shared_offsets.insert(s.name.clone(), ext_off);
     }
 
-    // 2b. Module- and kernel-scope `.const` / initialized `.global` allocations (`addrspace(4)`)
+    // 2b. Module- and kernel-scope `.const` / `.global` allocations.
+    // Managed `.global .attribute(.managed)` symbols become writable `addrspace(1)` globals;
+    // `.const` and non-managed `.global` stay packed into `const_data` (`addrspace(4)`).
     let mut const_offsets: HashMap<String, u32> = HashMap::new();
     let mut const_data: Vec<u8> = Vec::new();
+    let mut global_sym_map: HashMap<String, u32> = HashMap::new();
+    let mut global_vars: Vec<IrGlobalVar> = Vec::new();
     for c in module
         .const_decls
         .iter()
@@ -1228,6 +1271,30 @@ fn lower_kernel(
         .chain(module.funcs.iter().flat_map(|f| f.const_decls.iter()))
         .filter(|c| !c.is_extern)
     {
+        if c.is_managed {
+            if global_sym_map.contains_key(&c.name) {
+                continue;
+            }
+            let align = c.align.max(c.ty.byte_size()).max(1);
+            let size = c
+                .init_bytes
+                .len()
+                .max((c.count.max(1) * c.ty.byte_size()) as usize) as u32;
+            let mut init_bytes = c.init_bytes.clone();
+            if init_bytes.len() < size as usize {
+                init_bytes.resize(size as usize, 0);
+            }
+            let idx = global_vars.len() as u32;
+            global_sym_map.insert(c.name.clone(), idx);
+            global_vars.push(IrGlobalVar {
+                name: c.name.clone(),
+                align,
+                size,
+                init_bytes,
+                is_managed: true,
+            });
+            continue;
+        }
         if const_offsets.contains_key(&c.name) {
             continue;
         }
@@ -1410,15 +1477,21 @@ fn lower_kernel(
     }
 
     let mut max_private_bytes = private_bytes;
+    let mut inline_stack: Vec<String> = Vec::new();
+    let mut called_recursive: Vec<String> = Vec::new();
     let mut inline_ctx = LowerCtx {
         target,
         func_map: &func_map,
+        recursive_funcs: &recursive_funcs,
+        inline_stack: &mut inline_stack,
+        called_recursive: &mut called_recursive,
         reg_map: &mut reg_map,
         reg_types: &mut reg_types,
         reg_spaces: &mut reg_spaces,
         param_map: &param_name_to_idx,
         shared_offsets: &shared_offsets,
         const_offsets: &const_offsets,
+        global_sym_map: &global_sym_map,
         local_offsets: &mut local_offsets,
         private_bytes: &mut private_bytes,
         max_private_bytes: &mut max_private_bytes,
@@ -1450,6 +1523,36 @@ fn lower_kernel(
         }
     }
     private_bytes = private_bytes.max(max_private_bytes);
+
+    // Lower any recursive `.func` transitively called by this kernel exactly once into `IrFunc`.
+    let mut lowered_funcs: Vec<IrFunc> = Vec::new();
+    let mut lowered_func_names: HashSet<String> = HashSet::new();
+    let mut worklist = called_recursive;
+    while let Some(fname) = worklist.pop() {
+        if !lowered_func_names.insert(fname.clone()) {
+            continue;
+        }
+        let Some(&pfunc) = func_map.get(fname.as_str()) else {
+            continue;
+        };
+        let (ir_fn, extra_callees) = lower_recursive_func(
+            pfunc,
+            target,
+            &func_map,
+            &recursive_funcs,
+            &shared_offsets,
+            &const_offsets,
+            &global_sym_map,
+            &global_vars,
+            &const_data,
+        )?;
+        lowered_funcs.push(ir_fn);
+        for c in extra_callees {
+            if !lowered_func_names.contains(&c) {
+                worklist.push(c);
+            }
+        }
+    }
 
     let wave_mode = if target.is_rdna() {
         WaveMode::NativeWave32
@@ -1486,6 +1589,8 @@ fn lower_kernel(
         insts,
         metadata,
         const_data,
+        global_vars,
+        funcs: lowered_funcs,
         llvm_spans,
         vec4_global_pcs,
         atomic_modes,
@@ -1512,12 +1617,16 @@ fn operand_mentions_warp_reg(op: &PtxOperand) -> bool {
 struct LowerCtx<'a> {
     target: IsaTarget,
     func_map: &'a HashMap<&'a str, &'a PtxFunc>,
+    recursive_funcs: &'a HashSet<String>,
+    inline_stack: &'a mut Vec<String>,
+    called_recursive: &'a mut Vec<String>,
     reg_map: &'a mut HashMap<String, u32>,
     reg_types: &'a mut Vec<IrType>,
     reg_spaces: &'a mut HashMap<u32, AddressSpace>,
     param_map: &'a HashMap<String, u32>,
     shared_offsets: &'a HashMap<String, u32>,
     const_offsets: &'a HashMap<String, u32>,
+    global_sym_map: &'a HashMap<String, u32>,
     local_offsets: &'a mut HashMap<String, u32>,
     private_bytes: &'a mut u32,
     max_private_bytes: &'a mut u32,
@@ -1527,6 +1636,207 @@ struct LowerCtx<'a> {
     atomic_modes: &'a mut Vec<(u32, u8)>,
     bar_red_shared_offset: Option<u32>,
     inline_counter: u32,
+}
+
+fn extract_call_callee(inst: &PtxInstruction) -> Option<&str> {
+    match inst.operands.as_slice() {
+        [PtxOperand::Tuple(_), PtxOperand::Ident(fname), PtxOperand::Tuple(_), ..]
+        | [PtxOperand::Ident(fname), PtxOperand::Tuple(_), ..]
+        | [PtxOperand::Ident(fname)]
+        | [PtxOperand::Reg(_), PtxOperand::Ident(fname), PtxOperand::Tuple(_), ..] => {
+            Some(fname.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Computes the set of PTX `.func` names that participate in a call-graph cycle (direct or mutual
+/// recursion) so they are lowered as real LLVM IR functions instead of being infinitely inlined.
+fn detect_recursive_funcs(funcs: &[PtxFunc]) -> HashSet<String> {
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let known: HashSet<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
+    for f in funcs {
+        let mut callees = Vec::new();
+        for stmt in &f.statements {
+            if let PtxStatement::Instruction(inst) = stmt {
+                if inst.opcode == "call" {
+                    if let Some(callee) = extract_call_callee(inst) {
+                        if known.contains(callee) && !callees.contains(&callee) {
+                            callees.push(callee);
+                        }
+                    }
+                }
+            }
+        }
+        adj.insert(f.name.as_str(), callees);
+    }
+
+    let mut recursive = HashSet::new();
+    for f in funcs {
+        let start = f.name.as_str();
+        let mut stack: Vec<&str> = adj.get(start).cloned().unwrap_or_default();
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                recursive.insert(start.to_owned());
+                break;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(nexts) = adj.get(cur) {
+                stack.extend(nexts.iter().copied());
+            }
+        }
+    }
+    recursive
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_recursive_func(
+    func: &PtxFunc,
+    target: IsaTarget,
+    func_map: &HashMap<&str, &PtxFunc>,
+    recursive_funcs: &HashSet<String>,
+    shared_offsets: &HashMap<String, u32>,
+    const_offsets: &HashMap<String, u32>,
+    global_sym_map: &HashMap<String, u32>,
+    global_vars: &[IrGlobalVar],
+    const_data: &[u8],
+) -> Result<(IrFunc, Vec<String>), CompileError> {
+    let mut reg_map: HashMap<String, u32> = HashMap::new();
+    let mut reg_types: Vec<IrType> = Vec::new();
+    let mut reg_spaces: HashMap<u32, AddressSpace> = HashMap::new();
+    let mut local_in_params: HashMap<String, u32> = HashMap::new();
+    let mut local_ret_params: HashMap<String, u32> = HashMap::new();
+    let mut params: Vec<IrType> = Vec::with_capacity(func.in_params.len());
+    let mut ret_tys: Vec<IrType> = Vec::with_capacity(func.ret_params.len());
+
+    // Reserve vregs `0..in_params.len()` for input params and `in_params.len()..+ret_params.len()`
+    // for return params so LLVM IR emission can bind arguments/returns purely by index.
+    for p in &func.in_params {
+        let pty = IrType::from_ptx(p.ty);
+        let vreg = reg_types.len() as u32;
+        reg_types.push(pty);
+        params.push(pty);
+        local_in_params.insert(p.name.clone(), vreg);
+        if p.name.starts_with('%') {
+            reg_map.insert(p.name.clone(), vreg);
+        }
+    }
+    for p in &func.ret_params {
+        let rty = IrType::from_ptx(p.ty);
+        let vreg = reg_types.len() as u32;
+        reg_types.push(rty);
+        ret_tys.push(rty);
+        local_ret_params.insert(p.name.clone(), vreg);
+        if p.name.starts_with('%') {
+            reg_map.insert(p.name.clone(), vreg);
+        }
+    }
+    for decl in &func.regs {
+        let ir_ty = IrType::from_ptx(decl.ty);
+        match decl.count {
+            Some(n) => {
+                for ridx in 0..n {
+                    let rname = format!("{}{ridx}", decl.prefix);
+                    reg_map.entry(rname).or_insert_with(|| {
+                        let vreg = reg_types.len() as u32;
+                        reg_types.push(ir_ty);
+                        vreg
+                    });
+                }
+            }
+            None => {
+                if !reg_map.contains_key(&decl.prefix) {
+                    let vreg = reg_types.len() as u32;
+                    reg_types.push(ir_ty);
+                    reg_map.insert(decl.prefix.clone(), vreg);
+                }
+            }
+        }
+    }
+
+    let mut local_offsets: HashMap<String, u32> = HashMap::new();
+    let mut private_bytes = 0u32;
+    for l in &func.local_decls {
+        let align = l.align.max(l.ty.byte_size()).max(1);
+        private_bytes = align_up_u32(private_bytes, align);
+        local_offsets.insert(l.name.clone(), private_bytes);
+        private_bytes += l.ty.byte_size() * l.count.max(1);
+    }
+    private_bytes = align_up_u32(private_bytes, 16);
+
+    let mut max_private_bytes = private_bytes;
+    let mut inline_stack = Vec::new();
+    let mut called_recursive = Vec::new();
+    let empty_pmap = HashMap::new();
+    let mut carry_reg = None;
+    let mut llvm_spans = Vec::new();
+    let mut vec4_global_pcs = Vec::new();
+    let mut atomic_modes = Vec::new();
+    let mut insts = Vec::with_capacity(func.statements.len());
+
+    {
+        let mut ctx = LowerCtx {
+            target,
+            func_map,
+            recursive_funcs,
+            inline_stack: &mut inline_stack,
+            called_recursive: &mut called_recursive,
+            reg_map: &mut reg_map,
+            reg_types: &mut reg_types,
+            reg_spaces: &mut reg_spaces,
+            param_map: &empty_pmap,
+            shared_offsets,
+            const_offsets,
+            global_sym_map,
+            local_offsets: &mut local_offsets,
+            private_bytes: &mut private_bytes,
+            max_private_bytes: &mut max_private_bytes,
+            carry_reg: &mut carry_reg,
+            llvm_spans: &mut llvm_spans,
+            vec4_global_pcs: &mut vec4_global_pcs,
+            atomic_modes: &mut atomic_modes,
+            bar_red_shared_offset: None,
+            inline_counter: 0,
+        };
+        for stmt in &func.statements {
+            match stmt {
+                PtxStatement::Label(lbl) => insts.push(IrInst {
+                    pred: None,
+                    op: IrOp::Label(lbl.clone()),
+                }),
+                PtxStatement::Instruction(cinst) => {
+                    lower_instruction(
+                        cinst,
+                        &mut ctx,
+                        &local_in_params,
+                        &local_ret_params,
+                        None,
+                        &mut insts,
+                        0,
+                    )?;
+                }
+            }
+        }
+    }
+    private_bytes = private_bytes.max(max_private_bytes);
+
+    Ok((
+        IrFunc {
+            name: func.name.clone(),
+            params,
+            ret_tys,
+            reg_types,
+            shared_bytes: 0,
+            private_bytes,
+            insts,
+            global_vars: global_vars.to_vec(),
+            const_data: const_data.to_vec(),
+        },
+        called_recursive,
+    ))
 }
 
 fn lower_bar_red(
@@ -1894,6 +2204,7 @@ fn lower_instruction_body(
                 ctx.reg_spaces,
                 ctx.shared_offsets,
                 ctx.const_offsets,
+                ctx.global_sym_map,
                 ctx.local_offsets,
             )?;
             let space = if inferred_space == AddressSpace::Constant {
@@ -2066,6 +2377,7 @@ fn lower_instruction_body(
                 ctx.reg_spaces,
                 ctx.shared_offsets,
                 ctx.const_offsets,
+                ctx.global_sym_map,
                 ctx.local_offsets,
             )?;
             let space = if inferred_space == AddressSpace::Constant {
@@ -2498,6 +2810,8 @@ fn lower_instruction_body(
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
             } else if matches!(src, IrOperand::LocalOffset(_)) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Private);
+            } else if matches!(src, IrOperand::GlobalSymbol(_)) {
+                ctx.reg_spaces.insert(dst, AddressSpace::Global);
             } else if is_const_sym {
                 ctx.reg_spaces.insert(dst, AddressSpace::Constant);
             } else if let IrOperand::Reg(sr) = src {
@@ -2943,6 +3257,7 @@ fn lower_instruction_body(
                 ctx.reg_spaces,
                 ctx.shared_offsets,
                 ctx.const_offsets,
+                ctx.global_sym_map,
                 ctx.local_offsets,
             )?;
             let space = explicit_space.unwrap_or(inferred_space);
@@ -3651,6 +3966,49 @@ fn inline_ptx_call(
         )));
     };
 
+    // Lower direct or mutually recursive `.func` calls to real LLVM IR `call` instructions
+    // instead of unrolling them during inlining.
+    if ctx.recursive_funcs.contains(func_name) {
+        if !ctx.called_recursive.iter().any(|n| n == func_name) {
+            ctx.called_recursive.push(func_name.to_owned());
+        }
+        let mut args = Vec::with_capacity(arg_ops.len());
+        for (idx, aop) in arg_ops.iter().enumerate() {
+            let pty = func
+                .in_params
+                .get(idx)
+                .map(|p| IrType::from_ptx(p.ty))
+                .unwrap_or(IrType::U32);
+            args.push(lower_op_ctx(aop, pred, ctx, out, pty)?);
+        }
+        let mut dsts = Vec::with_capacity(ret_ops.len());
+        for (idx, rop) in ret_ops.iter().enumerate() {
+            let rty = func
+                .ret_params
+                .get(idx)
+                .map(|p| IrType::from_ptx(p.ty))
+                .unwrap_or(IrType::U32);
+            if let PtxOperand::Reg(cname) = rop {
+                dsts.push(resolve_reg(ctx.reg_map, ctx.reg_types, cname, rty));
+            }
+        }
+        out.push(IrInst {
+            pred,
+            op: IrOp::Call {
+                dsts,
+                func_name: func_name.to_owned(),
+                args,
+            },
+        });
+        return Ok(());
+    }
+
+    if ctx.inline_stack.iter().any(|s| s == func_name) {
+        return Err(CompileError::LoweringError(format!(
+            "cycle detected while inlining PTX .func '{func_name}'"
+        )));
+    }
+
     ctx.inline_counter += 1;
     let id = ctx.inline_counter;
     let prefix = format!("__inline_{id}_{}_", sanitize_llvm_ident(func_name));
@@ -3749,15 +4107,20 @@ fn inline_ptx_call(
 
     let empty_pmap: HashMap<String, u32> = HashMap::new();
     let mut callee_carry: Option<u32> = None;
+    ctx.inline_stack.push(func_name.to_owned());
     let mut sub_ctx = LowerCtx {
         target: ctx.target,
         func_map: ctx.func_map,
+        recursive_funcs: ctx.recursive_funcs,
+        inline_stack: ctx.inline_stack,
+        called_recursive: ctx.called_recursive,
         reg_map: &mut callee_reg_map,
         reg_types: ctx.reg_types,
         reg_spaces: &mut callee_spaces,
         param_map: &empty_pmap,
         shared_offsets: ctx.shared_offsets,
         const_offsets: ctx.const_offsets,
+        global_sym_map: ctx.global_sym_map,
         local_offsets: &mut callee_locals,
         private_bytes: &mut call_cursor,
         max_private_bytes: ctx.max_private_bytes,
@@ -3769,33 +4132,38 @@ fn inline_ptx_call(
         inline_counter: ctx.inline_counter,
     };
 
-    for stmt in &func.statements {
-        match stmt {
-            PtxStatement::Label(lbl) => out.push(IrInst {
-                pred: None,
-                op: IrOp::Label(format!("{prefix}{lbl}")),
-            }),
-            PtxStatement::Instruction(cinst) => {
-                // Rewrite internal branch targets cleanly with inline prefix
-                let mut cloned = cinst.clone();
-                if cloned.opcode == "bra" {
-                    if let Some(PtxOperand::Ident(lbl)) = cloned.operands.first_mut() {
-                        *lbl = format!("{prefix}{lbl}");
+    let inline_res: Result<(), CompileError> = (|| {
+        for stmt in &func.statements {
+            match stmt {
+                PtxStatement::Label(lbl) => out.push(IrInst {
+                    pred: None,
+                    op: IrOp::Label(format!("{prefix}{lbl}")),
+                }),
+                PtxStatement::Instruction(cinst) => {
+                    // Rewrite internal branch targets cleanly with inline prefix
+                    let mut cloned = cinst.clone();
+                    if cloned.opcode == "bra" {
+                        if let Some(PtxOperand::Ident(lbl)) = cloned.operands.first_mut() {
+                            *lbl = format!("{prefix}{lbl}");
+                        }
                     }
+                    lower_instruction(
+                        &cloned,
+                        &mut sub_ctx,
+                        &local_in_params,
+                        &local_ret_params,
+                        Some(&ret_label),
+                        out,
+                        inline_depth + 1,
+                    )?;
                 }
-                lower_instruction(
-                    &cloned,
-                    &mut sub_ctx,
-                    &local_in_params,
-                    &local_ret_params,
-                    Some(&ret_label),
-                    out,
-                    inline_depth + 1,
-                )?;
             }
         }
-    }
+        Ok(())
+    })();
     ctx.inline_counter = sub_ctx.inline_counter;
+    ctx.inline_stack.pop();
+    inline_res?;
     *ctx.max_private_bytes = (*ctx.max_private_bytes).max(call_cursor);
 
     out.push(IrInst {
@@ -4073,6 +4441,7 @@ fn operand_is_const_sym(op: &PtxOperand, const_offsets: &HashMap<String, u32>) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_addr_base(
     base_name: &str,
     reg_map: &mut HashMap<String, u32>,
@@ -4080,10 +4449,14 @@ fn resolve_addr_base(
     reg_spaces: &HashMap<u32, AddressSpace>,
     shared_offsets: &HashMap<String, u32>,
     const_offsets: &HashMap<String, u32>,
+    global_sym_map: &HashMap<String, u32>,
     local_offsets: &HashMap<String, u32>,
 ) -> Result<(IrOperand, AddressSpace), CompileError> {
     if let Some(&off) = shared_offsets.get(base_name) {
         return Ok((IrOperand::SharedOffset(off), AddressSpace::Shared));
+    }
+    if let Some(&gidx) = global_sym_map.get(base_name) {
+        return Ok((IrOperand::GlobalSymbol(gidx), AddressSpace::Global));
     }
     if let Some(&off) = const_offsets.get(base_name) {
         return Ok((IrOperand::ImmU64(u64::from(off)), AddressSpace::Constant));
@@ -4321,6 +4694,8 @@ fn lower_op_ctx(
                 Ok(IrOperand::ImmU64(32))
             } else if let Some(&off) = ctx.shared_offsets.get(sym) {
                 Ok(IrOperand::SharedOffset(off))
+            } else if let Some(&gidx) = ctx.global_sym_map.get(sym) {
+                Ok(IrOperand::GlobalSymbol(gidx))
             } else if let Some(&off) = ctx.const_offsets.get(sym) {
                 Ok(IrOperand::ImmU64(u64::from(off)))
             } else if let Some(&off) = ctx.local_offsets.get(sym) {
@@ -4339,6 +4714,24 @@ fn lower_op_ctx(
             } else if let Some(&off) = ctx.shared_offsets.get(sym) {
                 let eff = (i64::from(off) + *offset).max(0) as u32;
                 Ok(IrOperand::SharedOffset(eff))
+            } else if let Some(&gidx) = ctx.global_sym_map.get(sym) {
+                if *offset == 0 {
+                    Ok(IrOperand::GlobalSymbol(gidx))
+                } else {
+                    let dst = alloc_anon_reg(ctx, IrType::U64);
+                    ctx.reg_spaces.insert(dst, AddressSpace::Global);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Add,
+                            dst,
+                            ty: IrType::U64,
+                            lhs: IrOperand::GlobalSymbol(gidx),
+                            rhs: IrOperand::ImmI64(*offset),
+                        },
+                    });
+                    Ok(IrOperand::Reg(dst))
+                }
             } else if let Some(&off) = ctx.const_offsets.get(sym) {
                 let eff = (i64::from(off) + *offset).max(0) as u64;
                 Ok(IrOperand::ImmU64(eff))
@@ -8853,6 +9246,55 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     // Self-contained AMDA math & quantization bitcode helpers
     emit_llvm_math_helpers(&mut out);
 
+    // Emit unique module-scope `.global` (including `.attribute(.managed)`) symbols once.
+    let mut emitted_globals: HashSet<String> = HashSet::new();
+    for gv in module
+        .kernels
+        .iter()
+        .flat_map(|k| k.global_vars.iter().chain(k.funcs.iter().flat_map(|f| f.global_vars.iter())))
+    {
+        if !emitted_globals.insert(gv.name.clone()) {
+            continue;
+        }
+        let sym = sanitize_llvm_ident(&gv.name);
+        let align = gv.align.max(1);
+        let all_zero = gv.init_bytes.iter().all(|&b| b == 0);
+        if all_zero {
+            let _ = writeln!(
+                out,
+                "@{sym} = addrspace(1) global [{} x i8] zeroinitializer, align {align}",
+                gv.size
+            );
+        } else {
+            let _ = write!(out, "@{sym} = addrspace(1) global [{} x i8] [", gv.size);
+            for (idx, b) in gv.init_bytes.iter().enumerate() {
+                if idx > 0 {
+                    let _ = write!(out, ", ");
+                }
+                let _ = write!(out, "i8 {b}");
+            }
+            let _ = writeln!(out, "], align {align}");
+        }
+    }
+    if !emitted_globals.is_empty() {
+        let _ = writeln!(out);
+    }
+
+    // Collect unique recursive helper functions across all kernels in the module.
+    let mut emitted_funcs: Vec<&IrFunc> = Vec::new();
+    let mut seen_func_names: HashSet<String> = HashSet::new();
+    for k in &module.kernels {
+        for f in &k.funcs {
+            if seen_func_names.insert(f.name.clone()) {
+                emitted_funcs.push(f);
+            }
+        }
+    }
+    let mut func_sigs: HashMap<String, (Vec<IrType>, Vec<IrType>)> = HashMap::new();
+    for f in &emitted_funcs {
+        func_sigs.insert(f.name.clone(), (f.params.clone(), f.ret_tys.clone()));
+    }
+
     let mut custom_wg_sizes: Vec<(u32, u32)> = Vec::new();
     let mut used_no_fine_grained_md = false;
     for kernel in &module.kernels {
@@ -8865,6 +9307,7 @@ pub(crate) fn emit_llvm_ir_with_bf16(
             attr_idx,
             CompanionMode::Primary,
             bf16_abi,
+            &func_sigs,
         );
     }
     for kernel in &module.kernels {
@@ -8877,6 +9320,7 @@ pub(crate) fn emit_llvm_ir_with_bf16(
                 wp_attr,
                 CompanionMode::WarpPack64,
                 bf16_abi,
+                &func_sigs,
             );
         }
     }
@@ -8890,9 +9334,19 @@ pub(crate) fn emit_llvm_ir_with_bf16(
                 wg256_attr,
                 CompanionMode::Wg256,
                 bf16_abi,
+                &func_sigs,
             );
         }
     }
+    let fn_attr_idx = if emitted_funcs.is_empty() {
+        None
+    } else {
+        let idx = 6 + custom_wg_sizes.len();
+        for f in &emitted_funcs {
+            emit_llvm_recursive_func(&mut out, f, target, idx, bf16_abi, &func_sigs);
+        }
+        Some(idx)
+    };
 
     let wave_feat = if target == IsaTarget::Gfx1030 {
         "+wavefrontsize32,-wavefrontsize64,-unaligned-access-mode"
@@ -8930,6 +9384,15 @@ pub(crate) fn emit_llvm_ir_with_bf16(
             wave_feat
         );
     }
+    if let Some(attr_idx) = fn_attr_idx {
+        // Recursive device functions must not carry `alwaysinline`.
+        let _ = writeln!(
+            out,
+            "attributes #{attr_idx} = {{ noinline nounwind \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
+            target.as_str(),
+            wave_feat
+        );
+    }
     if used_no_fine_grained_md {
         let _ = writeln!(out, "\n!0 = !{{}}");
     }
@@ -8961,6 +9424,9 @@ struct LlvmEmitter<'a> {
     needs_workgroup_fence_on_barrier: bool,
     ptr_origins: Vec<Option<u32>>,
     base_i64_names: HashMap<u32, String>,
+    func_sigs: &'a HashMap<String, (Vec<IrType>, Vec<IrType>)>,
+    func_ret_tys: Option<&'a [IrType]>,
+    func_in_count: usize,
 }
 
 impl<'a> LlvmEmitter<'a> {
@@ -8975,6 +9441,9 @@ impl<'a> LlvmEmitter<'a> {
         needs_workgroup_fence_on_barrier: bool,
         ptr_origins: Vec<Option<u32>>,
         base_i64_names: HashMap<u32, String>,
+        func_sigs: &'a HashMap<String, (Vec<IrType>, Vec<IrType>)>,
+        func_ret_tys: Option<&'a [IrType]>,
+        func_in_count: usize,
     ) -> Self {
         Self {
             out,
@@ -8998,6 +9467,9 @@ impl<'a> LlvmEmitter<'a> {
             needs_workgroup_fence_on_barrier,
             ptr_origins,
             base_i64_names,
+            func_sigs,
+            func_ret_tys,
+            func_in_count,
         }
     }
 
@@ -9017,6 +9489,41 @@ impl<'a> LlvmEmitter<'a> {
     fn next_bb(&mut self, prefix: &str) -> String {
         self.bb_id += 1;
         format!("{prefix}_{}", self.bb_id)
+    }
+
+    fn emit_return_inst(&mut self) {
+        if let Some(rets) = self.func_ret_tys {
+            match rets {
+                [] => {
+                    let _ = writeln!(self.out, "  ret void");
+                }
+                [ty] => {
+                    let vreg = self.func_in_count as u32;
+                    let (val, vty) = self.load_reg(vreg);
+                    let coerced = self.coerce_val(&val, vty, *ty);
+                    let _ = writeln!(self.out, "  ret {} {coerced}", ty.llvm_ty());
+                }
+                many => {
+                    let agg_ty = llvm_ret_struct_ty(many);
+                    let mut cur = "undef".to_owned();
+                    for (i, ty) in many.iter().enumerate() {
+                        let vreg = (self.func_in_count + i) as u32;
+                        let (val, vty) = self.load_reg(vreg);
+                        let coerced = self.coerce_val(&val, vty, *ty);
+                        let next = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {next} = insertvalue {agg_ty} {cur}, {} {coerced}, {i}",
+                            ty.llvm_ty()
+                        );
+                        cur = next;
+                    }
+                    let _ = writeln!(self.out, "  ret {agg_ty} {cur}");
+                }
+            }
+        } else {
+            self.out.push_str(self.return_stmt());
+        }
     }
 
     fn return_stmt(&self) -> &'static str {
@@ -9352,6 +9859,20 @@ impl<'a> LlvmEmitter<'a> {
             }
             IrOperand::SharedOffset(off) | IrOperand::LocalOffset(off) => {
                 self.coerce_val(&off.to_string(), IrType::U32, expected_ty)
+            }
+            IrOperand::GlobalSymbol(idx) => {
+                let sym = self
+                    .kernel
+                    .global_vars
+                    .get(*idx as usize)
+                    .map(|g| sanitize_llvm_ident(&g.name))
+                    .unwrap_or_else(|| format!("__amda_missing_global_{idx}"));
+                let tmp = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {tmp} = ptrtoint ptr addrspace(1) @{sym} to i64"
+                );
+                self.coerce_val(&tmp, IrType::U64, expected_ty)
             }
         }
     }
@@ -10912,8 +11433,55 @@ impl<'a> LlvmEmitter<'a> {
             IrOp::CvtFp8x2 { op, dst, a, b } => {
                 self.emit_cvt_fp8x2_llvm(*op, *dst, a, b.as_ref());
             }
+            IrOp::Call {
+                dsts,
+                func_name,
+                args,
+            } => {
+                let sym = format!("@__amda_fn_{}", sanitize_llvm_ident(func_name));
+                let (sig_params, sig_rets) = self
+                    .func_sigs
+                    .get(func_name)
+                    .map(|(p, r)| (p.as_slice(), r.as_slice()))
+                    .unwrap_or((&[], &[]));
+                let mut formatted_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let aty = sig_params.get(i).copied().unwrap_or(IrType::U32);
+                    let val = self.eval_operand(a, aty);
+                    formatted_args.push(format!("{} {val}", aty.llvm_ty()));
+                }
+                let args_str = formatted_args.join(", ");
+                match sig_rets {
+                    [] => {
+                        let _ = writeln!(self.out, "  call void {sym}({args_str})");
+                    }
+                    [rty] => {
+                        let tmp = self.next_tmp();
+                        let _ =
+                            writeln!(self.out, "  {tmp} = call {} {sym}({args_str})", rty.llvm_ty());
+                        if let Some(&dst) = dsts.first() {
+                            self.store_reg(dst, &tmp, *rty);
+                        }
+                    }
+                    many => {
+                        let agg_ty = llvm_ret_struct_ty(many);
+                        let tmp = self.next_tmp();
+                        let _ = writeln!(self.out, "  {tmp} = call {agg_ty} {sym}({args_str})");
+                        for (i, &rty) in many.iter().enumerate() {
+                            if let Some(&dst) = dsts.get(i) {
+                                let elem = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {elem} = extractvalue {agg_ty} {tmp}, {i}"
+                                );
+                                self.store_reg(dst, &elem, rty);
+                            }
+                        }
+                    }
+                }
+            }
             IrOp::Return => {
-                self.out.push_str(self.return_stmt());
+                self.emit_return_inst();
                 self.block_terminated = true;
             }
         }
@@ -11821,6 +12389,19 @@ impl<'a> LlvmEmitter<'a> {
                 "  {ptr} = getelementptr i8, ptr addrspace(3) {lds_sym}, i32 {off32}"
             );
             (ptr, "ptr addrspace(3)")
+        } else if let IrOperand::GlobalSymbol(idx) = base {
+            let sym = self
+                .kernel
+                .global_vars
+                .get(*idx as usize)
+                .map(|g| sanitize_llvm_ident(&g.name))
+                .unwrap_or_else(|| format!("__amda_missing_global_{idx}"));
+            let ptr = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {ptr} = getelementptr i8, ptr addrspace(1) @{sym}, i64 {offset}"
+            );
+            (ptr, "ptr addrspace(1)")
         } else if space == AddressSpace::Constant && !self.kernel.const_data.is_empty() {
             let base64 = self.eval_operand(base, IrType::U64);
             let off64 = if offset != 0 {
@@ -12816,7 +13397,10 @@ fn try_ptx_prmt_to_amd_perm(sel: &IrOperand) -> Option<u32> {
 /// mutated via atomics, or escaped in memory.
 pub fn detect_readonly_global_ptr_params(kernel: &IrKernel) -> Vec<bool> {
     let n_params = kernel.params.len();
-    if n_params == 0 || !kernel.params.iter().any(|p| p.is_global_ptr) {
+    if n_params == 0
+        || !kernel.params.iter().any(|p| p.is_global_ptr)
+        || kernel.insts.iter().any(|i| matches!(i.op, IrOp::Call { .. }))
+    {
         return vec![false; n_params];
     }
     if n_params <= 63 {
@@ -13047,6 +13631,109 @@ pub fn detect_readonly_global_ptr_params(kernel: &IrKernel) -> Vec<bool> {
         .collect()
 }
 
+fn llvm_ret_struct_ty(tys: &[IrType]) -> String {
+    let inner: Vec<&str> = tys.iter().map(|t| t.llvm_ty()).collect();
+    format!("{{ {} }}", inner.join(", "))
+}
+
+fn emit_llvm_recursive_func(
+    out: &mut String,
+    func: &IrFunc,
+    target: IsaTarget,
+    attr_idx: usize,
+    bf16_abi: Bf16OperandAbi,
+    func_sigs: &HashMap<String, (Vec<IrType>, Vec<IrType>)>,
+) {
+    let ret_ty = match func.ret_tys.as_slice() {
+        [] => "void".to_owned(),
+        [ty] => ty.llvm_ty().to_owned(),
+        many => llvm_ret_struct_ty(many),
+    };
+    let sym = format!("@__amda_fn_{}", sanitize_llvm_ident(&func.name));
+    let _ = write!(out, "define internal {ret_ty} {sym}(");
+    for (idx, ty) in func.params.iter().enumerate() {
+        if idx > 0 {
+            let _ = write!(out, ", ");
+        }
+        let _ = write!(out, "{} %arg_p{idx}", ty.llvm_ty());
+    }
+    let _ = writeln!(out, ") #{attr_idx} {{");
+    let _ = writeln!(out, "entry:");
+    if func.private_bytes > 0 {
+        let _ = writeln!(
+            out,
+            "  %__amda_local = alloca [{} x i8], align 16, addrspace(5)",
+            func.private_bytes
+        );
+    }
+    let slots_at = out.len();
+    for (idx, ty) in func.params.iter().enumerate() {
+        let align = ty.byte_size().max(1);
+        let _ = writeln!(
+            out,
+            "  store {} %arg_p{idx}, ptr addrspace(5) %reg_slot_{idx}, align {align}",
+            ty.llvm_ty()
+        );
+    }
+
+    let synth_kernel = IrKernel {
+        name: func.name.clone(),
+        params: Vec::new(),
+        reg_types: func.reg_types.clone(),
+        shared_bytes: func.shared_bytes,
+        private_bytes: func.private_bytes,
+        wave_mode: if target.is_rdna() {
+            WaveMode::NativeWave32
+        } else {
+            WaveMode::NativeWave64
+        },
+        insts: func.insts.clone(),
+        metadata: KernelMetadata {
+            name: func.name.clone(),
+            symbol: format!("{}.kd", func.name),
+            kernarg_segment_size: 0,
+            group_segment_fixed_size: func.shared_bytes,
+            private_segment_fixed_size: func.private_bytes,
+            wavefront_size: target.native_wave_size(),
+            max_flat_workgroup_size: 1024,
+            args: Vec::new(),
+        },
+        const_data: func.const_data.clone(),
+        global_vars: func.global_vars.clone(),
+        funcs: Vec::new(),
+        llvm_spans: Vec::new(),
+        vec4_global_pcs: Vec::new(),
+        atomic_modes: Vec::new(),
+        signature: Default::default(),
+    };
+    let mut emitter = LlvmEmitter::new(
+        out,
+        &synth_kernel,
+        target,
+        CompanionMode::Primary,
+        None,
+        bf16_abi,
+        false,
+        vec![None; func.reg_types.len()],
+        HashMap::new(),
+        func_sigs,
+        Some(&func.ret_tys),
+        func.params.len(),
+    );
+    for (pc, inst) in func.insts.iter().enumerate() {
+        emitter.current_pc = pc as u32;
+        emitter.emit_inst(inst);
+    }
+    if !emitter.block_terminated {
+        emitter.emit_return_inst();
+    }
+    let slots = declare_reg_slots(&func.reg_types, &out[slots_at..]);
+    out.insert_str(slots_at, &slots);
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_llvm_kernel_with_attr(
     out: &mut String,
     kernel: &IrKernel,
@@ -13054,6 +13741,7 @@ fn emit_llvm_kernel_with_attr(
     attr_idx: usize,
     companion: CompanionMode,
     bf16_abi: Bf16OperandAbi,
+    func_sigs: &HashMap<String, (Vec<IrType>, Vec<IrType>)>,
 ) -> bool {
     let warp_pack64 = companion == CompanionMode::WarpPack64;
     let suffix = companion.suffix();
@@ -13297,6 +13985,9 @@ fn emit_llvm_kernel_with_attr(
         needs_workgroup_fence_on_barrier,
         ptr_origins,
         base_i64_names,
+        func_sigs,
+        None,
+        0,
     );
     let mut pc = 0usize;
     while pc < kernel.insts.len() {
@@ -13635,6 +14326,11 @@ fn detect_single_param_global_origins(kernel: &IrKernel) -> Vec<Option<u32>> {
                         update(d, Origin::Mixed, &mut state);
                     }
                 }
+                IrOp::Call { dsts, .. } => {
+                    for &d in dsts {
+                        update(d, Origin::Mixed, &mut state);
+                    }
+                }
                 _ => {}
             }
         }
@@ -13677,6 +14373,7 @@ fn op_dst(op: &IrOp) -> Option<u32> {
         | IrOp::CvtFp8x2 { dst, .. } => Some(*dst),
         IrOp::Atomic { dst, .. } => *dst,
         IrOp::MmaSync { .. }
+        | IrOp::Call { .. }
         | IrOp::Store { .. }
         | IrOp::Label(_)
         | IrOp::Branch(_)
@@ -13689,6 +14386,7 @@ fn op_dst(op: &IrOp) -> Option<u32> {
 fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
     match op {
         IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
+        IrOp::Call { dsts, .. } => dsts.contains(&reg),
         _ => op_dst(op) == Some(reg),
     }
 }
@@ -13886,12 +14584,20 @@ fn sanitize_llvm_ident(s: &str) -> String {
 impl IrModule {
     /// Serializes this [`IrModule`] into a compact deterministic byte stream.
     pub fn to_bytes(&self) -> Vec<u8> {
+        let has_v6_ext = self
+            .kernels
+            .iter()
+            .any(|k| !k.global_vars.is_empty() || !k.funcs.is_empty());
         let mut w = BinWriter::default();
-        w.bytes(&IR_BINARY_MAGIC);
+        w.bytes(if has_v6_ext {
+            &IR_BINARY_MAGIC_V6
+        } else {
+            &IR_BINARY_MAGIC
+        });
         w.str(self.target.as_str());
         w.u32(self.kernels.len() as u32);
         for k in &self.kernels {
-            write_kernel(&mut w, k);
+            write_kernel(&mut w, k, has_v6_ext);
         }
         w.buf
     }
@@ -13900,7 +14606,8 @@ impl IrModule {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CompileError> {
         let mut r = BinReader::new(bytes);
         let magic = r.exact(8)?;
-        let has_atomic_modes = magic == IR_BINARY_MAGIC;
+        let has_v6_ext = magic == IR_BINARY_MAGIC_V6;
+        let has_atomic_modes = has_v6_ext || magic == IR_BINARY_MAGIC;
         let has_vec4_hints = has_atomic_modes || magic == b"AMDAIR04";
         if !has_vec4_hints && magic != b"AMDAIR03" {
             return Err(CompileError::InvalidIrPayload(
@@ -13913,13 +14620,52 @@ impl IrModule {
         let k_count = r.u32()? as usize;
         let mut kernels = Vec::with_capacity(k_count.min(256));
         for _ in 0..k_count {
-            kernels.push(read_kernel(&mut r, target, has_vec4_hints, has_atomic_modes)?);
+            kernels.push(read_kernel(
+                &mut r,
+                target,
+                has_vec4_hints,
+                has_atomic_modes,
+                has_v6_ext,
+            )?);
         }
         Ok(Self { target, kernels })
     }
 }
 
-fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
+fn write_global_vars(w: &mut BinWriter, global_vars: &[IrGlobalVar]) {
+    w.u32(global_vars.len() as u32);
+    for gv in global_vars {
+        w.str(&gv.name);
+        w.u32(gv.align);
+        w.u32(gv.size);
+        w.u8(u8::from(gv.is_managed));
+        w.u32(gv.init_bytes.len() as u32);
+        w.bytes(&gv.init_bytes);
+    }
+}
+
+fn read_global_vars(r: &mut BinReader<'_>) -> Result<Vec<IrGlobalVar>, CompileError> {
+    let count = r.u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let name = r.str()?;
+        let align = r.u32()?;
+        let size = r.u32()?;
+        let is_managed = r.u8()? != 0;
+        let init_len = r.u32()? as usize;
+        let init_bytes = r.exact(init_len)?.to_vec();
+        out.push(IrGlobalVar {
+            name,
+            align,
+            size,
+            init_bytes,
+            is_managed,
+        });
+    }
+    Ok(out)
+}
+
+fn write_kernel(w: &mut BinWriter, k: &IrKernel, has_v6_ext: bool) {
     w.str(&k.name);
     w.u32(k.shared_bytes);
     w.u32(k.private_bytes);
@@ -13974,6 +14720,43 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
         w.u32(pc);
         w.u8(mode);
     }
+
+    if has_v6_ext {
+        write_global_vars(w, &k.global_vars);
+        w.u32(k.funcs.len() as u32);
+        for f in &k.funcs {
+            w.str(&f.name);
+            w.u32(f.params.len() as u32);
+            for t in &f.params {
+                w.u8(*t as u8);
+            }
+            w.u32(f.ret_tys.len() as u32);
+            for t in &f.ret_tys {
+                w.u8(*t as u8);
+            }
+            w.u32(f.reg_types.len() as u32);
+            for t in &f.reg_types {
+                w.u8(*t as u8);
+            }
+            w.u32(f.shared_bytes);
+            w.u32(f.private_bytes);
+            w.u32(f.insts.len() as u32);
+            for inst in &f.insts {
+                match inst.pred {
+                    Some(pg) => {
+                        w.u8(1);
+                        w.u32(pg.reg);
+                        w.u8(u8::from(pg.negated));
+                    }
+                    None => w.u8(0),
+                }
+                write_op(w, &inst.op);
+            }
+            write_global_vars(w, &f.global_vars);
+            w.u32(f.const_data.len() as u32);
+            w.bytes(&f.const_data);
+        }
+    }
 }
 
 fn read_kernel(
@@ -13981,6 +14764,7 @@ fn read_kernel(
     target: IsaTarget,
     has_vec4_hints: bool,
     has_atomic_modes: bool,
+    has_v6_ext: bool,
 ) -> Result<IrKernel, CompileError> {
     let name = r.str()?;
     let shared_bytes = r.u32()?;
@@ -14072,6 +14856,62 @@ fn read_kernel(
         atomic_modes.push((pc, mode));
     }
 
+    let (global_vars, funcs) = if has_v6_ext {
+        let gvars = read_global_vars(r)?;
+        let fn_count = r.u32()? as usize;
+        let mut fns = Vec::with_capacity(fn_count.min(4096));
+        for _ in 0..fn_count {
+            let fname = r.str()?;
+            let pc = r.u32()? as usize;
+            let mut fparams = Vec::with_capacity(pc.min(256));
+            for _ in 0..pc {
+                fparams.push(IrType::from_tag(r.u8()?)?);
+            }
+            let rc = r.u32()? as usize;
+            let mut fret_tys = Vec::with_capacity(rc.min(256));
+            for _ in 0..rc {
+                fret_tys.push(IrType::from_tag(r.u8()?)?);
+            }
+            let r_cnt = r.u32()? as usize;
+            let mut fregs = Vec::with_capacity(r_cnt.min(4096));
+            for _ in 0..r_cnt {
+                fregs.push(IrType::from_tag(r.u8()?)?);
+            }
+            let fshared = r.u32()?;
+            let fpriv = r.u32()?;
+            let fi_cnt = r.u32()? as usize;
+            let mut finsts = Vec::with_capacity(fi_cnt.min(65536));
+            for _ in 0..fi_cnt {
+                let pred = if r.u8()? != 0 {
+                    let reg = r.u32()?;
+                    let negated = r.u8()? != 0;
+                    Some(IrPredGuard { reg, negated })
+                } else {
+                    None
+                };
+                let op = read_op(r)?;
+                finsts.push(IrInst { pred, op });
+            }
+            let fgvars = read_global_vars(r)?;
+            let fc_len = r.u32()? as usize;
+            let fconst = r.exact(fc_len)?.to_vec();
+            fns.push(IrFunc {
+                name: fname,
+                params: fparams,
+                ret_tys: fret_tys,
+                reg_types: fregs,
+                shared_bytes: fshared,
+                private_bytes: fpriv,
+                insts: finsts,
+                global_vars: fgvars,
+                const_data: fconst,
+            });
+        }
+        (gvars, fns)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let metadata = KernelMetadata {
         name: name.clone(),
         symbol: format!("{name}.kd"),
@@ -14093,6 +14933,8 @@ fn read_kernel(
         insts,
         metadata,
         const_data,
+        global_vars,
+        funcs,
         llvm_spans,
         vec4_global_pcs,
         atomic_modes,
@@ -14669,6 +15511,22 @@ fn write_op(w: &mut BinWriter, op: &IrOp) {
                 write_operand(w, op_b);
             }
         }
+        IrOp::Call {
+            dsts,
+            func_name,
+            args,
+        } => {
+            w.u8(29);
+            w.u32(dsts.len() as u32);
+            for &d in dsts {
+                w.u32(d);
+            }
+            w.str(func_name);
+            w.u32(args.len() as u32);
+            for a in args {
+                write_operand(w, a);
+            }
+        }
     }
 }
 
@@ -14846,6 +15704,24 @@ fn read_op(r: &mut BinReader<'_>) -> Result<IrOp, CompileError> {
             };
             Ok(IrOp::CvtFp8x2 { op, dst, a, b })
         }
+        29 => {
+            let dlen = r.u32()? as usize;
+            let mut dsts = Vec::with_capacity(dlen.min(256));
+            for _ in 0..dlen {
+                dsts.push(r.u32()?);
+            }
+            let func_name = r.str()?;
+            let alen = r.u32()? as usize;
+            let mut args = Vec::with_capacity(alen.min(256));
+            for _ in 0..alen {
+                args.push(read_operand(r)?);
+            }
+            Ok(IrOp::Call {
+                dsts,
+                func_name,
+                args,
+            })
+        }
         _ => Err(CompileError::InvalidIrPayload(format!(
             "unknown IrOp tag {tag}"
         ))),
@@ -14886,6 +15762,10 @@ fn write_operand(w: &mut BinWriter, op: &IrOperand) {
             w.u8(8);
             w.u32(*off);
         }
+        IrOperand::GlobalSymbol(idx) => {
+            w.u8(9);
+            w.u32(*idx);
+        }
     }
 }
 
@@ -14899,6 +15779,7 @@ fn read_operand(r: &mut BinReader<'_>) -> Result<IrOperand, CompileError> {
         6 => Ok(IrOperand::Param(r.u32()?)),
         7 => Ok(IrOperand::SharedOffset(r.u32()?)),
         8 => Ok(IrOperand::LocalOffset(r.u32()?)),
+        9 => Ok(IrOperand::GlobalSymbol(r.u32()?)),
         t => Err(CompileError::InvalidIrPayload(format!(
             "unknown IrOperand tag {t}"
         ))),
@@ -15570,5 +16451,186 @@ ret;
             "expected 1,256 flat-work-group-size attribute:\n{llvm}"
         );
         validate_llvm_ir(&llvm).expect("__amda_wg256 companion LLVM IR must validate");
+    }
+
+    #[test]
+    fn ptx_managed_global_emits_writable_addrspace1_and_roundtrips() {
+        let src = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+
+.visible .global .attribute(.managed) .align 4 .u32 g_counter = 7;
+.global .align 8 .attribute(.managed) .u64 g_ptr;
+.global .attribute(.managed, .unified(0, 1)) .u32 g_uni[4];
+.global .attribute(.unified(0, 1)) .u32 g_non_managed = 3;
+
+.visible .entry bump_managed(.param .u64 out_ptr) {
+    .reg .b64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.global.u32 %r0, [g_counter];
+    add.u32 %r1, %r0, 1;
+    st.global.u32 [g_counter], %r1;
+    cvta.to.global.u64 %rd1, %rd0;
+    st.global.u32 [%rd1], %r1;
+    ret;
+}
+"#;
+        let parsed = crate::ptx::parse_ptx(src).expect("parse managed PTX");
+        let managed: Vec<&str> = parsed
+            .const_decls
+            .iter()
+            .filter(|d| d.is_managed)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(managed, vec!["g_counter", "g_ptr", "g_uni"]);
+        assert!(parsed
+            .const_decls
+            .iter()
+            .any(|d| d.name == "g_non_managed" && !d.is_managed));
+
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower managed PTX");
+        let k = &ir.kernels[0];
+        assert_eq!(k.global_vars.len(), 3);
+        assert!(k.global_vars[0].is_managed);
+        assert_eq!(k.global_vars[0].init_bytes, 7u32.to_le_bytes().to_vec());
+
+        // AMDAIR06 serialization round-trip
+        let bytes = ir.to_bytes();
+        assert_eq!(&bytes[..8], b"AMDAIR06");
+        let decoded = IrModule::from_bytes(&bytes).expect("decode AMDAIR06");
+        assert_eq!(decoded, ir);
+
+        // Tier-1 LLVM IR emits writable addrspace(1) globals (not constant addrspace(4))
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        assert!(
+            llvm.contains("@g_counter = addrspace(1) global [4 x i8] [i8 7, i8 0, i8 0, i8 0], align 4"),
+            "missing writable managed global definition:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("@g_ptr = addrspace(1) global [8 x i8] zeroinitializer, align 8"),
+            "missing zero-init managed global:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("getelementptr i8, ptr addrspace(1) @g_counter, i64 0"),
+            "expected addrspace(1) GEP against managed global:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("managed global LLVM IR must validate");
+
+        // Tier 0 rejects managed globals cleanly instead of emitting bogus offsets.
+        let tier0_err = crate::backend::amdgpu_isa::compile_tier0_native(&ir, IsaTarget::Gfx942)
+            .expect_err("Tier 0 must reject managed globals cleanly");
+        assert!(
+            tier0_err.to_string().contains("Tier 1"),
+            "unexpected Tier 0 error: {tier0_err}"
+        );
+    }
+
+    #[test]
+    fn ptx_recursive_and_mutually_recursive_funcs_lower_without_stack_overflow() {
+        let src = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+
+.func (.reg .u32 %r_out) fact(.reg .u32 %r_n) {
+    .reg .pred %p0;
+    .reg .u32 %r_m1, %r_sub;
+    setp.le.u32 %p0, %r_n, 1;
+    @%p0 bra L_BASE;
+    sub.u32 %r_m1, %r_n, 1;
+    call.uni (%r_sub), fact, (%r_m1);
+    mul.lo.u32 %r_out, %r_n, %r_sub;
+    ret;
+L_BASE:
+    mov.u32 %r_out, 1;
+    ret;
+}
+
+.func (.reg .u32 %r_e) is_even(.reg .u32 %r_n) {
+    .reg .pred %p0;
+    .reg .u32 %r_m1;
+    setp.eq.u32 %p0, %r_n, 0;
+    @%p0 bra E_ZERO;
+    sub.u32 %r_m1, %r_n, 1;
+    call.uni (%r_e), is_odd, (%r_m1);
+    ret;
+E_ZERO:
+    mov.u32 %r_e, 1;
+    ret;
+}
+
+.func (.reg .u32 %r_o) is_odd(.reg .u32 %r_n) {
+    .reg .pred %p0;
+    .reg .u32 %r_m1;
+    setp.eq.u32 %p0, %r_n, 0;
+    @%p0 bra O_ZERO;
+    sub.u32 %r_m1, %r_n, 1;
+    call.uni (%r_o), is_even, (%r_m1);
+    ret;
+O_ZERO:
+    mov.u32 %r_o, 0;
+    ret;
+}
+
+.visible .entry rec_entry(.param .u64 out_ptr, .param .u32 n) {
+    .reg .b64 %rd<2>;
+    .reg .u32 %r<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [n];
+    call.uni (%r1), fact, (%r0);
+    call.uni (%r2), is_even, (%r0);
+    add.u32 %r3, %r1, %r2;
+    cvta.to.global.u64 %rd1, %rd0;
+    st.global.u32 [%rd1], %r3;
+    ret;
+}
+"#;
+        let parsed = crate::ptx::parse_ptx(src).expect("parse recursive PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower recursive PTX");
+        let k = &ir.kernels[0];
+        let fn_names: Vec<&str> = k.funcs.iter().map(|f| f.name.as_str()).collect();
+        assert!(fn_names.contains(&"fact"), "missing fact in {fn_names:?}");
+        assert!(fn_names.contains(&"is_even"), "missing is_even in {fn_names:?}");
+        assert!(fn_names.contains(&"is_odd"), "missing is_odd in {fn_names:?}");
+
+        // AMDAIR06 round-trip preserves recursive functions and `IrOp::Call`.
+        let bytes = ir.to_bytes();
+        assert_eq!(&bytes[..8], b"AMDAIR06");
+        let decoded = IrModule::from_bytes(&bytes).expect("decode AMDAIR06 recursive IR");
+        assert_eq!(decoded, ir);
+
+        // Tier-1 LLVM IR emits `noinline` device functions and `call` instructions.
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        assert!(
+            llvm.contains("define internal i32 @__amda_fn_fact(i32 %arg_p0)"),
+            "missing LLVM def for fact:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("define internal i32 @__amda_fn_is_even(i32 %arg_p0)"),
+            "missing LLVM def for is_even:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("define internal i32 @__amda_fn_is_odd(i32 %arg_p0)"),
+            "missing LLVM def for is_odd:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("noinline nounwind"),
+            "recursive functions must carry noinline:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("call i32 @__amda_fn_fact("),
+            "missing call to fact:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("recursive .func LLVM IR must validate");
+
+        // Tier 0 returns a clear error instead of panicking or overflowing.
+        let tier0_err = crate::backend::amdgpu_isa::compile_tier0_native(&ir, IsaTarget::Gfx942)
+            .expect_err("Tier 0 must reject recursive .func calls cleanly");
+        assert!(
+            tier0_err.to_string().contains("recursive"),
+            "unexpected Tier 0 error: {tier0_err}"
+        );
     }
 }

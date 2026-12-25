@@ -2663,7 +2663,11 @@ pub extern "C" fn __cudaUnregisterFatBinary(fatCubinHandle: *mut *mut c_void) {
 
         for (dptr, weak_ctx) in to_free {
             if let Some(owner_ctx) = weak_ctx.upgrade() {
-                let _ = owner_ctx.free(dptr);
+                if let Some(res) = try_free_managed_zero_copy(&owner_ctx, dptr) {
+                    let _ = res;
+                } else {
+                    let _ = owner_ctx.free(dptr);
+                }
             }
         }
         for hmod in to_unload {
@@ -2740,6 +2744,54 @@ pub extern "C" fn __cudaRegisterVar(
         if reg.fatbins.contains_key(&fatbin_id) {
             reg.vars
                 .insert(hostVar as usize, (fatbin_id, name.to_owned(), size));
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn __cudaRegisterManagedVar(
+    fatCubinHandle: *mut *mut c_void,
+    hostVarPtrAddress: *mut *mut c_char,
+    _deviceAddress: *mut c_char,
+    deviceName: *const c_char,
+    _ext: c_int,
+    size: usize,
+    _constant: c_int,
+    _global: c_int,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if fatCubinHandle.is_null() || hostVarPtrAddress.is_null() || deviceName.is_null() {
+            return;
+        }
+        let fatbin_id = fatCubinHandle as usize;
+        let Ok(name) = CStr::from_ptr(deviceName).to_str() else {
+            return;
+        };
+        let has_fatbin = {
+            let reg = fatbin_registry().lock().expect("fatbin registry lock");
+            reg.fatbins.contains_key(&fatbin_id)
+        };
+        if !has_fatbin {
+            return;
+        }
+        let alloc_bytes = size.max(1);
+        let Ok(ctx) = ensure_runtime_ctx_arc() else {
+            return;
+        };
+        let dev = ctx.device_index();
+        let Ok(dptr) = alloc_managed_zero_copy(&ctx, alloc_bytes, 1) else {
+            return;
+        };
+        *hostVarPtrAddress = dptr as *mut c_char;
+        let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
+        if reg.fatbins.contains_key(&fatbin_id) {
+            let sym_key = hostVarPtrAddress as usize;
+            reg.vars.insert(sym_key, (fatbin_id, name.to_owned(), size));
+            reg.var_device_ptrs
+                .insert((sym_key, dev), (dptr, Arc::downgrade(&ctx)));
+        } else {
+            drop(reg);
+            let _ = try_free_managed_zero_copy(&ctx, dptr);
         }
     }));
 }
@@ -5090,6 +5142,53 @@ mod tests {
             .expect("linked multi-TU RDC PTX must compile cleanly");
         let parsed = amda_elf::parse_hsaco(&artifact.hsaco).expect("valid HSACO");
         assert!(parsed.kernels.iter().any(|k| k.name == "merkle_rdc_entry"));
+    }
+
+    #[test]
+    fn cuda_register_managed_var_allocates_and_unregisters_cleanly() {
+        let fb = amda_compiler::fatbin::build_lz4_ptx_fatbin(
+            ".version 7.8\n.target sm_80\n.address_size 64\n.visible .global .attribute(.managed) .align 4 .u32 mvar;\n",
+        );
+        let mut wrapper = [0u8; 24];
+        wrapper[0..4].copy_from_slice(&FATBIN_WRAPPER_MAGIC.to_le_bytes());
+        wrapper[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let data_ptr = fb.as_ptr() as u64;
+        wrapper[8..16].copy_from_slice(&data_ptr.to_le_bytes());
+
+        let handle = __cudaRegisterFatBinary(wrapper.as_ptr() as *mut c_void);
+        assert!(!handle.is_null());
+
+        let mut host_var_ptr: *mut c_char = core::ptr::null_mut();
+        let sym_name = std::ffi::CString::new("mvar").expect("cstr");
+        __cudaRegisterManagedVar(
+            handle,
+            &mut host_var_ptr,
+            core::ptr::null_mut(),
+            sym_name.as_ptr(),
+            0,
+            64,
+            0,
+            1,
+        );
+        assert!(!host_var_ptr.is_null(), "managed global pointer must be allocated");
+
+        let mut dev_addr: *mut c_void = core::ptr::null_mut();
+        let rc_addr = cudaGetSymbolAddress(
+            &mut dev_addr,
+            (&mut host_var_ptr as *mut *mut c_char).cast::<c_void>(),
+        );
+        assert_eq!(rc_addr, CudaErrorT::CudaSuccess);
+        assert_eq!(dev_addr, host_var_ptr.cast::<c_void>());
+
+        let mut sym_size = 0usize;
+        let rc_sz = cudaGetSymbolSize(
+            &mut sym_size,
+            (&mut host_var_ptr as *mut *mut c_char).cast::<c_void>(),
+        );
+        assert_eq!(rc_sz, CudaErrorT::CudaSuccess);
+        assert_eq!(sym_size, 64);
+
+        __cudaUnregisterFatBinary(handle);
     }
 }
 

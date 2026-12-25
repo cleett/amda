@@ -547,6 +547,15 @@ fn analyze_inst_def_use(inst: &IrInst) -> InstDefUse {
             }
             false
         }
+        IrOp::Call { dsts, args, .. } => {
+            for &d in dsts {
+                push_def(d);
+            }
+            for a in args {
+                collect_operand_reg_and_param(a, &mut uses, &mut direct_params);
+            }
+            true
+        }
         IrOp::Branch(_) | IrOp::Return | IrOp::Barrier | IrOp::MemBar => true,
         IrOp::Label(_) => false,
     };
@@ -2656,6 +2665,8 @@ mod tests {
             ],
             metadata: meta.clone(),
             const_data: Vec::new(),
+            global_vars: Vec::new(),
+            funcs: Vec::new(),
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
@@ -2920,6 +2931,8 @@ mod tests {
             insts,
             metadata: meta.clone(),
             const_data: Vec::new(),
+            global_vars: Vec::new(),
+            funcs: Vec::new(),
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),

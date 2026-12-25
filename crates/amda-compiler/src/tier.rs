@@ -85,6 +85,7 @@ fn operand_needs_tier1(op: &IrOperand) -> bool {
     matches!(
         op,
         IrOperand::Special(SpecialReg::NctaIdX | SpecialReg::NctaIdY | SpecialReg::NctaIdZ)
+            | IrOperand::GlobalSymbol(_)
     )
 }
 
@@ -152,7 +153,7 @@ fn inst_has_tier1_special(op: &IrOp) -> bool {
         | IrOp::Barrier
         | IrOp::MemBar
         | IrOp::Return => false,
-        IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } => true,
+        IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } | IrOp::Call { .. } => true,
     }
 }
 
@@ -280,12 +281,16 @@ pub(crate) fn kernel_uses_local_mem(kernel: &IrKernel) -> bool {
         | IrOp::MemBar
         | IrOp::WarpVote { .. }
         | IrOp::MmaSync { .. }
+        | IrOp::Call { .. }
         | IrOp::Return => false,
     })
 }
 
 fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
     if !kernel.const_data.is_empty()
+        || !kernel.global_vars.is_empty()
+        || !kernel.funcs.is_empty()
+        || kernel.insts.iter().any(|i| matches!(i.op, IrOp::Call { .. }))
         || kernel.llvm_spans.iter().any(|span| {
             !matches!(span.op, crate::ir::LlvmCustomOp::Floating { .. })
         })

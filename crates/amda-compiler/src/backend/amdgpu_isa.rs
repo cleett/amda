@@ -1408,6 +1408,18 @@ fn emit_kernel_native(
     alloc: &mut KernelAllocation,
     isa: IsaTarget,
 ) -> Result<(Vec<u8>, String), CompileError> {
+    if !kernel.global_vars.is_empty() {
+        return Err(CompileError::LoweringError(format!(
+            "Tier 0 does not support managed global variables in kernel '{}' (requires Tier 1 LLVM codegen)",
+            kernel.name
+        )));
+    }
+    if !kernel.funcs.is_empty() {
+        return Err(CompileError::LoweringError(format!(
+            "Tier 0 does not support recursive PTX .func calls in kernel '{}' (requires Tier 1 LLVM codegen)",
+            kernel.name
+        )));
+    }
     let mut e = Emitter::new(isa);
 
     // On CDNA2/3 (`gfx90a`/`gfx942`) and RDNA3/4 (`gfx11xx`/`gfx12xx`), hardware packs
@@ -1732,6 +1744,7 @@ fn kernel_tid_usage(kernel: &IrKernel) -> (bool, bool) {
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
             | IrOp::CvtFp8x2 { .. }
+            | IrOp::Call { .. }
             | IrOp::Label(_)
             | IrOp::Branch(_)
             | IrOp::Barrier
@@ -4257,6 +4270,11 @@ fn emit_ir_inst_body(
                 "mma.sync / fp8x2 requires Tier 1 LLVM hardware lowering".to_owned(),
             ));
         }
+        IrOp::Call { func_name, .. } => {
+            return Err(CompileError::LoweringError(format!(
+                "Tier 0 does not support recursive PTX .func call '{func_name}' (dynamic stack frames require Tier 1 LLVM codegen)"
+            )));
+        }
         IrOp::Return => {
             e.emit_s_endpgm();
         }
@@ -4725,6 +4743,7 @@ fn load_operand_into_src0_with_scratch(
                 (0xFF, Some(*off), format!("off+{off}"))
             }
         }
+        IrOperand::GlobalSymbol(idx) => (0xFF, Some(0), format!("global_sym_{idx}")),
         IrOperand::Param(p) => (128 + (*p).min(64), None, format!("param{p}")),
     }
 }

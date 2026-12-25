@@ -426,13 +426,20 @@ fn extract_module_from_fatbin<'a>(
             } else {
                 raw.to_vec()
             };
-            if let Some(req) = target {
-                if arch_code == req.to_elf_flags() && matched_hsaco.is_none() {
-                    matched_hsaco = Some(bytes.clone());
+            // Skip relocatable `ET_REL` AMDGPU objects embedded by `amda cc -c -fgpu-rdc`;
+            // only linked `ET_DYN` HSACOs are directly loadable at runtime.
+            let is_relocatable = bytes.len() >= 18
+                && bytes[0..4] == [0x7F, b'E', b'L', b'F']
+                && u16::from_le_bytes([bytes[16], bytes[17]]) == 1;
+            if !is_relocatable {
+                if let Some(req) = target {
+                    if arch_code == req.to_elf_flags() && matched_hsaco.is_none() {
+                        matched_hsaco = Some(bytes.clone());
+                    }
                 }
-            }
-            if first_hsaco.is_none() {
-                first_hsaco = Some(bytes);
+                if first_hsaco.is_none() {
+                    first_hsaco = Some(bytes);
+                }
             }
         } else if kind == FATBIN_KIND_PTX {
             // Entries newer than `max_ptx_arch` are only a fallback.
@@ -700,16 +707,11 @@ pub fn fatbin_has_ptx(data: &[u8]) -> bool {
     false
 }
 
-/// Scans an ELF `.nv_fatbin` section for concatenated `0xBA55ED50` fatbin records (as produced
-/// by `nvcc -dc` / `-rdc=true` device linking), extracts the best PTX module from each record
-/// that carries PTX, and links them into a single PTX module via [`link_ptx_modules`].
-pub fn extract_and_link_rdc_ptx_from_nv_fatbin_section(
-    section: &[u8],
-    prefer_arch: Option<u32>,
-) -> Result<Option<String>, CompileError> {
+/// Returns all valid 8-byte-aligned `0xBA55ED50` fatbin records concatenated inside an ELF
+/// `.nv_fatbin` or `__nv_relfatbin` section.
+pub(crate) fn extract_fatbin_records(section: &[u8]) -> Vec<&[u8]> {
     let magic_bytes = FATBIN_MAGIC.to_le_bytes();
-    let max_ptx_arch = prefer_arch.or_else(cuda_arch_override);
-    let mut ptx_modules: Vec<String> = Vec::new();
+    let mut records = Vec::new();
     let mut pos = 0usize;
 
     while pos + 16 <= section.len() {
@@ -717,25 +719,104 @@ pub fn extract_and_link_rdc_ptx_from_nv_fatbin_section(
             pos += 4;
             continue;
         }
-        let header_size = usize::from(read_u16_le(section, pos + 6)?);
-        let fat_size = read_u64_le(section, pos + 8)? as usize;
-        let total = header_size.checked_add(fat_size);
-        let Some(total) = total.filter(|&t| header_size >= 16 && pos + t <= section.len()) else {
+        let Ok(header_size) = read_u16_le(section, pos + 6).map(usize::from) else {
+            break;
+        };
+        let Ok(fat_size) = read_u64_le(section, pos + 8).map(|v| v as usize) else {
+            break;
+        };
+        let Some(total) = header_size
+            .checked_add(fat_size)
+            .filter(|&t| header_size >= 16 && pos + t <= section.len())
+        else {
             pos += 4;
             continue;
         };
-        let record = &section[pos..pos + total];
+        records.push(&section[pos..pos + total]);
+        let next = pos + total;
+        pos = (next + 7) & !7;
+        if pos <= next && next < section.len() {
+            pos = next;
+        }
+    }
+    records
+}
+
+/// Decompresses and returns all `(kind, arch_code, payload_bytes)` entries inside a single
+/// `0xBA55ED50` fatbin container.
+pub(crate) fn extract_all_fatbin_entries(
+    data: &[u8],
+) -> Result<Vec<(u16, u32, Vec<u8>)>, CompileError> {
+    if data.len() < 16 || read_u32_le(data, 0)? != FATBIN_MAGIC {
+        return Err(CompileError::InvalidFatbin(
+            "missing 0xBA55ED50 fatbin magic".to_owned(),
+        ));
+    }
+    let header_size = usize::from(read_u16_le(data, 6)?);
+    let fat_size = read_u64_le(data, 8)? as usize;
+    let end = header_size
+        .checked_add(fat_size)
+        .filter(|&e| header_size >= 16 && e <= data.len())
+        .ok_or_else(|| CompileError::InvalidFatbin("truncated fatbin container".to_owned()))?;
+    let mut pos = header_size;
+    let mut entries = Vec::new();
+    while pos + 48 <= end {
+        let kind = read_u16_le(data, pos)?;
+        let entry_hdr_size = read_u32_le(data, pos + 4)? as usize;
+        let padded_payload_size = read_u64_le(data, pos + 8)? as usize;
+        let payload_size = read_u32_le(data, pos + 16)? as usize;
+        let arch_code = read_u32_le(data, pos + 28)?;
+        let flags = read_u64_le(data, pos + 40)?;
+        let uncompressed_size = if entry_hdr_size >= 64 && pos + 64 <= end {
+            read_u64_le(data, pos + 56)? as usize
+        } else {
+            0
+        };
+        if entry_hdr_size < 48 {
+            break;
+        }
+        let Some(payload_start) = pos.checked_add(entry_hdr_size) else {
+            break;
+        };
+        let Some(payload_end) = payload_start.checked_add(padded_payload_size) else {
+            break;
+        };
+        if payload_end > end {
+            break;
+        }
+        let actual_len = if payload_size > 0 {
+            payload_size.min(padded_payload_size)
+        } else {
+            padded_payload_size
+        };
+        let raw = &data[payload_start..payload_start + actual_len];
+        let payload = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+            decompress_fatbin_payload(raw, uncompressed_size)?
+        } else {
+            raw.to_vec()
+        };
+        entries.push((kind, arch_code, payload));
+        pos = payload_end;
+    }
+    Ok(entries)
+}
+
+/// Scans an ELF `.nv_fatbin` section for concatenated `0xBA55ED50` fatbin records (as produced
+/// by `nvcc -dc` / `-rdc=true` device linking), extracts the best PTX module from each record
+/// that carries PTX, and links them into a single PTX module via [`link_ptx_modules`].
+pub fn extract_and_link_rdc_ptx_from_nv_fatbin_section(
+    section: &[u8],
+    prefer_arch: Option<u32>,
+) -> Result<Option<String>, CompileError> {
+    let max_ptx_arch = prefer_arch.or_else(cuda_arch_override);
+    let mut ptx_modules: Vec<String> = Vec::new();
+    for record in extract_fatbin_records(section) {
         if fatbin_has_ptx(record) {
             if let Ok(ExtractedInput::FatbinPtx(ptx)) =
                 extract_module_from_fatbin(record, None, false, max_ptx_arch)
             {
                 ptx_modules.push(ptx);
             }
-        }
-        let next = pos + total;
-        pos = (next + 7) & !7;
-        if pos <= next && next < section.len() {
-            pos = next;
         }
     }
 

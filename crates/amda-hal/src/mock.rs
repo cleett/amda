@@ -675,6 +675,10 @@ impl MockBackend {
                             thread.waiting = WaitKind::MmaSync;
                             break;
                         }
+                        IrOp::Call { .. } => {
+                            thread.waiting = WaitKind::Finished;
+                            break;
+                        }
                         IrOp::Return => {
                             thread.waiting = WaitKind::Finished;
                             break;
@@ -1283,6 +1287,7 @@ impl MockBackend {
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
             | IrOp::CvtFp8x2 { .. }
+            | IrOp::Call { .. }
             | IrOp::Return => {}
         }
         Ok(next_pc)
@@ -1362,6 +1367,7 @@ fn eval_operand_u64(
         IrOperand::Special(sp) => eval_special(*sp, t, cta_id, block_dims, grid_dims),
         IrOperand::Param(idx) => u64::from(*idx),
         IrOperand::SharedOffset(off) | IrOperand::LocalOffset(off) => u64::from(*off),
+        IrOperand::GlobalSymbol(idx) => u64::from(*idx),
     }
 }
 

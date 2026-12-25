@@ -11,7 +11,7 @@ pub struct PtxModule {
     pub address_size: u32,
     /// Global/module-scope `.shared` declarations.
     pub shared_decls: Vec<PtxSharedDecl>,
-    /// Global/module-scope `.const` and initialized `.global` declarations.
+    /// Global/module-scope `.const` and `.global` (including `.attribute(.managed)`) declarations.
     pub const_decls: Vec<PtxConstDecl>,
     /// Parsed `.func` helper device functions eligible for inlining.
     pub funcs: Vec<PtxFunc>,
@@ -122,7 +122,7 @@ pub struct PtxSharedDecl {
     pub is_extern: bool,
 }
 
-/// Module- or kernel-scope `.const` or constant `.global` array/scalar declaration.
+/// Module- or kernel-scope `.const` or `.global` (including `.attribute(.managed)`) declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtxConstDecl {
     pub name: String,
@@ -132,6 +132,7 @@ pub struct PtxConstDecl {
     pub init_bytes: Vec<u8>,
     pub is_extern: bool,
     pub is_global: bool,
+    pub is_managed: bool,
 }
 
 /// Private per-thread `.local` stack array declaration.

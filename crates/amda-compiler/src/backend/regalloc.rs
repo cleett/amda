@@ -169,6 +169,17 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
                     }
                     (None, Divergence::Divergent)
                 }
+                IrOp::Call { dsts, .. } => {
+                    for &d in dsts {
+                        if let Some(slot) = div.get_mut(d as usize) {
+                            if *slot != Divergence::Divergent {
+                                *slot = Divergence::Divergent;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (None, Divergence::Divergent)
+                }
                 IrOp::Store { .. }
                 | IrOp::Label(_)
                 | IrOp::Branch(_)
@@ -213,7 +224,8 @@ fn operand_div(op: &IrOperand, reg_div: &[Divergence]) -> Divergence {
         | IrOperand::ImmI64(_)
         | IrOperand::ImmF64(_)
         | IrOperand::Param(_)
-        | IrOperand::SharedOffset(_) => Divergence::Uniform,
+        | IrOperand::SharedOffset(_)
+        | IrOperand::GlobalSymbol(_) => Divergence::Uniform,
         IrOperand::LocalOffset(_) => Divergence::Divergent,
     }
 }
@@ -358,6 +370,14 @@ pub fn allocate_registers(
                     if target_pc < pc {
                         back_edges.push((target_pc, pc));
                     }
+                }
+            }
+            IrOp::Call { dsts, args, .. } => {
+                for &d in dsts {
+                    record(d, pc);
+                }
+                for a in args {
+                    record_op(a, pc, &mut record);
                 }
             }
             IrOp::Label(_) | IrOp::Barrier | IrOp::MemBar | IrOp::Return => {}

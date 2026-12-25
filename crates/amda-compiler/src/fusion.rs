@@ -366,7 +366,8 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
-            | IrOp::CvtFp8x2 { .. } => {
+            | IrOp::CvtFp8x2 { .. }
+            | IrOp::Call { .. } => {
                 disallowed_ops = true;
             }
             IrOp::CvtaToShared { dst, .. } => {
@@ -565,6 +566,7 @@ fn shift_operand_regs(op: &IrOperand, reg_offset: u32, param_remap: &HashMap<u32
         IrOperand::Special(s) => IrOperand::Special(*s),
         IrOperand::SharedOffset(o) => IrOperand::SharedOffset(*o),
         IrOperand::LocalOffset(o) => IrOperand::LocalOffset(*o),
+        IrOperand::GlobalSymbol(idx) => IrOperand::GlobalSymbol(*idx),
     }
 }
 
@@ -821,6 +823,18 @@ fn remap_inst(
             dst: *dst + reg_offset,
             a: shift_operand_regs(a, reg_offset, param_remap),
             b: b.as_ref().map(|x| shift_operand_regs(x, reg_offset, param_remap)),
+        },
+        IrOp::Call {
+            dsts,
+            func_name,
+            args,
+        } => IrOp::Call {
+            dsts: dsts.iter().map(|d| d + reg_offset).collect(),
+            func_name: func_name.clone(),
+            args: args
+                .iter()
+                .map(|a| shift_operand_regs(a, reg_offset, param_remap))
+                .collect(),
         },
         IrOp::Return => IrOp::Branch(return_target.to_owned()),
     };
@@ -1169,6 +1183,8 @@ pub fn fuse_elementwise_kernels(
             insts: fused_insts,
             metadata,
             const_data: Vec::new(),
+            global_vars: Vec::new(),
+            funcs: Vec::new(),
             llvm_spans,
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),

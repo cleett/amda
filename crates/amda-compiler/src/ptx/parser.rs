@@ -142,6 +142,7 @@ impl Parser {
                     ".visible" | ".weak" | ".extern" | ".common" => {
                         let mut is_extern = d == ".extern";
                         let mut is_visible = d == ".visible";
+                        let mut is_managed = false;
                         self.advance();
                         while let TokenKind::Directive(qual) = &self.peek().kind {
                             match qual.as_str() {
@@ -155,6 +156,10 @@ impl Parser {
                                 }
                                 ".weak" | ".common" => {
                                     self.advance();
+                                }
+                                ".attribute" => {
+                                    self.advance();
+                                    is_managed |= self.parse_attribute_directive()?;
                                 }
                                 _ => break,
                             }
@@ -181,7 +186,7 @@ impl Parser {
                                 &self.advance().kind,
                                 TokenKind::Directive(next) if next == ".global"
                             );
-                            const_decls.push(self.parse_const_decl(is_extern, is_global)?);
+                            const_decls.push(self.parse_const_decl(is_extern, is_global, is_managed)?);
                         } else {
                             self.skip_until_semicolon();
                         }
@@ -196,11 +201,11 @@ impl Parser {
                     }
                     ".const" => {
                         self.advance();
-                        const_decls.push(self.parse_const_decl(false, false)?);
+                        const_decls.push(self.parse_const_decl(false, false, false)?);
                     }
                     ".global" => {
                         self.advance();
-                        const_decls.push(self.parse_const_decl(false, true)?);
+                        const_decls.push(self.parse_const_decl(false, true, false)?);
                     }
                     ".func" => {
                         self.advance();
@@ -593,7 +598,7 @@ impl Parser {
                         } else if matches!(&self.peek().kind, TokenKind::Directive(n) if n == ".const")
                         {
                             self.advance();
-                            const_decls.push(self.parse_const_decl(true, false)?);
+                            const_decls.push(self.parse_const_decl(true, false, false)?);
                         } else {
                             self.skip_until_semicolon();
                         }
@@ -604,7 +609,7 @@ impl Parser {
                     }
                     ".const" => {
                         self.advance();
-                        const_decls.push(self.parse_const_decl(false, false)?);
+                        const_decls.push(self.parse_const_decl(false, false, false)?);
                     }
                     ".local" => {
                         self.advance();
@@ -884,10 +889,36 @@ impl Parser {
         })
     }
 
+    /// Parses `.attribute(...)` on `.global`/`.const` declarations, returning `true` when `.managed`
+    /// is present. Tolerates nested arguments such as `.unified(0, 1)` and comma-separated lists.
+    fn parse_attribute_directive(&mut self) -> Result<bool, CompileError> {
+        self.expect_kind(|k| matches!(k, TokenKind::LParen), "'(' after '.attribute'")?;
+        let mut depth = 1usize;
+        let mut is_managed = false;
+        while depth > 0 {
+            if self.at_eof() {
+                return self.err(self.peek().span, "unterminated '.attribute(...)' directive");
+            }
+            match self.advance().kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                TokenKind::Directive(attr) if depth == 1 && attr == ".managed" => {
+                    is_managed = true;
+                }
+                TokenKind::Ident(attr) if depth == 1 && attr == "managed" => {
+                    is_managed = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(is_managed)
+    }
+
     fn parse_const_decl(
         &mut self,
         is_extern: bool,
         is_global: bool,
+        mut is_managed: bool,
     ) -> Result<PtxConstDecl, CompileError> {
         let mut ty: Option<PtxType> = None;
         let mut align: Option<u32> = None;
@@ -897,6 +928,8 @@ impl Parser {
             self.advance();
             if key == "align" {
                 align = Some(self.expect_u32()?);
+            } else if key == "attribute" {
+                is_managed |= self.parse_attribute_directive()?;
             } else if let Some(t) = PtxType::from_modifier(&key) {
                 ty = Some(t);
             }
@@ -971,6 +1004,7 @@ impl Parser {
             init_bytes,
             is_extern: extern_arr,
             is_global,
+            is_managed,
         })
     }
 

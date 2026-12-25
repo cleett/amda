@@ -12,14 +12,353 @@
 //!   `sm_80` PTX fallback for `MockBackend` and unlisted AMD GPU SKUs).
 
 use crate::error::CompileError;
-use crate::fatbin::{build_hybrid_fatbin, build_lz4_ptx_fatbin};
+use crate::fatbin::{
+    build_hybrid_fatbin, build_lz4_ptx_fatbin, extract_all_fatbin_entries, extract_fatbin_records,
+    FATBIN_KIND_AMDGPU_ELF, FATBIN_MAGIC,
+};
 use crate::llvm_toolchain::{discover_amda_install_prefixes, LlvmToolchain};
 use amda_elf::{parse_hsaco, IsaTarget};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const ELF_ET_REL: u16 = 1;
+const ELF_ET_DYN: u16 = 3;
+const ELF_EM_AMDGPU: u16 = 0x00E0;
+const FATBIN_KIND_PTX_ENTRY: u16 = 1;
+
+/// Device payloads extracted from a single compiled `.o` file during separate `-c` RDC linking.
+#[derive(Debug, Default, Clone)]
+pub struct ExtractedObjectDevicePayloads {
+    /// Relocatable `ET_REL` `EM_AMDGPU` objects grouped by `IsaTarget`.
+    pub amdgpu_rel_objs: Vec<(IsaTarget, Vec<u8>)>,
+    /// Already-linked `ET_DYN` `EM_AMDGPU` HSACOs grouped by `IsaTarget`.
+    pub amdgpu_hsacos: Vec<(IsaTarget, Vec<u8>)>,
+    /// Portable PTX source modules extracted from `FATBIN_KIND_PTX` entries.
+    pub ptx_modules: Vec<String>,
+}
+
+impl ExtractedObjectDevicePayloads {
+    pub fn is_empty(&self) -> bool {
+        self.amdgpu_rel_objs.is_empty()
+            && self.amdgpu_hsacos.is_empty()
+            && self.ptx_modules.is_empty()
+    }
+}
+
+fn extra_cflags_request_rdc(extra_cflags: &[String]) -> bool {
+    extra_cflags.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "-fgpu-rdc" | "-dc" | "-rdc=true" | "--relocatable-device-code=true"
+        )
+    })
+}
+
+fn extract_elf64_sections_by_name<'a>(bytes: &'a [u8], wanted: &[&[u8]]) -> Vec<&'a [u8]> {
+    if bytes.len() < 64
+        || bytes[0..4] != [0x7F, b'E', b'L', b'F']
+        || bytes[4] != 2 // ELFCLASS64
+        || bytes[5] != 1 // ELFDATA2LSB
+    {
+        return Vec::new();
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?))
+    };
+    let Some(e_shoff) = read_u64(40).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(e_shentsize) = read_u16(58).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(e_shnum) = read_u16(60).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(e_shstrndx) = read_u16(62).map(usize::from) else {
+        return Vec::new();
+    };
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return Vec::new();
+    }
+    let Some(shstr_hdr) = e_shoff.checked_add(e_shstrndx * e_shentsize) else {
+        return Vec::new();
+    };
+    let (Some(shstr_off), Some(shstr_sz)) = (
+        read_u64(shstr_hdr + 24).map(|v| v as usize),
+        read_u64(shstr_hdr + 32).map(|v| v as usize),
+    ) else {
+        return Vec::new();
+    };
+    let Some(shstrtab) = shstr_off
+        .checked_add(shstr_sz)
+        .and_then(|end| bytes.get(shstr_off..end))
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for idx in 0..e_shnum {
+        let Some(hdr) = e_shoff.checked_add(idx * e_shentsize) else {
+            break;
+        };
+        let Some(name_off_bytes) = bytes.get(hdr..hdr + 4) else {
+            break;
+        };
+        let name_off = u32::from_le_bytes([
+            name_off_bytes[0],
+            name_off_bytes[1],
+            name_off_bytes[2],
+            name_off_bytes[3],
+        ]) as usize;
+        let Some(name_tail) = shstrtab.get(name_off..) else {
+            continue;
+        };
+        let name_end = name_tail
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_tail.len());
+        let sec_name = &name_tail[..name_end];
+        if !wanted.contains(&sec_name) {
+            continue;
+        }
+        let (Some(sec_off), Some(sec_sz)) = (
+            read_u64(hdr + 24).map(|v| v as usize),
+            read_u64(hdr + 32).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        if let Some(payload) = sec_off
+            .checked_add(sec_sz)
+            .and_then(|end| bytes.get(sec_off..end))
+        {
+            out.push(payload);
+        }
+    }
+    out
+}
+
+fn classify_amdgpu_elf_payload(
+    elf: &[u8],
+    fallback_target: Option<IsaTarget>,
+    out: &mut ExtractedObjectDevicePayloads,
+) {
+    if elf.len() < 52 || elf[0..4] != [0x7F, b'E', b'L', b'F'] || elf[4] != 2 || elf[5] != 1 {
+        return;
+    }
+    let e_type = u16::from_le_bytes([elf[16], elf[17]]);
+    let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
+    if e_machine != ELF_EM_AMDGPU {
+        return;
+    }
+    let e_flags = u32::from_le_bytes([elf[48], elf[49], elf[50], elf[51]]);
+    let Some(target) = IsaTarget::from_elf_flags(e_flags).ok().or(fallback_target) else {
+        return;
+    };
+    if e_type == ELF_ET_REL {
+        out.amdgpu_rel_objs.push((target, elf.to_vec()));
+    } else if e_type == ELF_ET_DYN {
+        out.amdgpu_hsacos.push((target, elf.to_vec()));
+    }
+}
+
+fn collect_fatbin_record_payloads(record: &[u8], out: &mut ExtractedObjectDevicePayloads) {
+    let Ok(entries) = extract_all_fatbin_entries(record) else {
+        return;
+    };
+    for (kind, arch_code, payload) in entries {
+        if kind == FATBIN_KIND_AMDGPU_ELF {
+            let fallback = IsaTarget::from_elf_flags(arch_code).ok();
+            classify_amdgpu_elf_payload(&payload, fallback, out);
+        } else if kind == FATBIN_KIND_PTX_ENTRY {
+            let clean = match payload.iter().position(|&b| b == 0) {
+                Some(nul) => &payload[..nul],
+                None => &payload,
+            };
+            if let Ok(ptx) = std::str::from_utf8(clean) {
+                out.ptx_modules.push(ptx.to_owned());
+            }
+        }
+    }
+}
+
+/// Scans an object file buffer (direct `EM_AMDGPU` ELF, standalone `0xBA55ED50` fatbin, or host
+/// ELF64 `.o` containing `.nv_fatbin` / `__nv_relfatbin`) for embedded device payloads.
+pub fn collect_device_payloads_from_object(bytes: &[u8]) -> ExtractedObjectDevicePayloads {
+    let mut out = ExtractedObjectDevicePayloads::default();
+    if bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == FATBIN_MAGIC {
+        for rec in extract_fatbin_records(bytes) {
+            collect_fatbin_record_payloads(rec, &mut out);
+        }
+        return out;
+    }
+    if bytes.len() >= 20 && bytes[0..4] == [0x7F, b'E', b'L', b'F'] {
+        let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+        if e_machine == ELF_EM_AMDGPU {
+            classify_amdgpu_elf_payload(bytes, None, &mut out);
+            return out;
+        }
+        for section in extract_elf64_sections_by_name(bytes, &[b".nv_fatbin", b"__nv_relfatbin"]) {
+            for rec in extract_fatbin_records(section) {
+                collect_fatbin_record_payloads(rec, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Result of relinking device payloads from separately compiled `-c` object files.
+pub type RelinkedFatbin = (Vec<u8>, Vec<String>);
+
+/// Relinks device payloads collected across separately compiled `-c` object files (plus optional
+/// extra PTX modules) into a single combined `0xBA55ED50` fatbin.
+///
+/// - Relocatable `ET_REL` `EM_AMDGPU` objects are linked per target via `ld.lld -shared`.
+/// - Already-linked `ET_DYN` HSACOs are carried forward deduplicated by target (skipping `ld.lld`,
+///   which cannot relink `ET_DYN` images).
+/// - PTX entries are linked via [`crate::fatbin::link_ptx_modules`].
+pub fn relink_object_device_payloads(
+    payloads: &[ExtractedObjectDevicePayloads],
+    extra_ptx: &[String],
+) -> Result<Option<RelinkedFatbin>, CompileError> {
+    let mut rel_by_target: BTreeMap<String, (IsaTarget, Vec<Vec<u8>>)> = BTreeMap::new();
+    let mut dyn_by_target: BTreeMap<String, (IsaTarget, Vec<u8>)> = BTreeMap::new();
+    let mut ptx_parts: Vec<String> = Vec::new();
+
+    for p in payloads {
+        for (target, obj) in &p.amdgpu_rel_objs {
+            rel_by_target
+                .entry(target.as_str().to_owned())
+                .or_insert_with(|| (*target, Vec::new()))
+                .1
+                .push(obj.clone());
+        }
+        for (target, hsaco) in &p.amdgpu_hsacos {
+            dyn_by_target
+                .entry(target.as_str().to_owned())
+                .or_insert_with(|| (*target, hsaco.clone()));
+        }
+        ptx_parts.extend(p.ptx_modules.iter().cloned());
+    }
+    ptx_parts.extend(extra_ptx.iter().cloned());
+
+    if rel_by_target.is_empty() && dyn_by_target.is_empty() && ptx_parts.is_empty() {
+        return Ok(None);
+    }
+
+    let mut final_hsacos: Vec<(IsaTarget, Vec<u8>)> = Vec::new();
+    let mut kernel_names: Vec<String> = Vec::new();
+
+    if !rel_by_target.is_empty() {
+        let clang = require_clang_cxx()?;
+        let ws = ClangWorkspace::create()?;
+        for (tname, (target, objs)) in rel_by_target {
+            let mut obj_paths = Vec::with_capacity(objs.len());
+            for (idx, obj_bytes) in objs.iter().enumerate() {
+                let p = ws.root.join(format!("relink_{tname}_{idx}.o"));
+                fs::write(&p, obj_bytes)
+                    .map_err(|e| CompileError::CacheIo(format!("write relink obj: {e}")))?;
+                obj_paths.push(p);
+            }
+            let hsaco_out = ws.root.join(format!("relink_{tname}.hsaco"));
+            let hsaco = link_amdgpu_objs_to_hsaco(&clang, &obj_paths, &hsaco_out)?;
+            if let Ok(img) = parse_hsaco(&hsaco) {
+                for k in img.kernels {
+                    if !kernel_names.contains(&k.name) {
+                        kernel_names.push(k.name);
+                    }
+                }
+            }
+            final_hsacos.push((target, hsaco));
+        }
+    }
+    for (tname, (target, hsaco)) in dyn_by_target {
+        if !final_hsacos.iter().any(|(t, _)| t.as_str() == tname) {
+            if let Ok(img) = parse_hsaco(&hsaco) {
+                for k in img.kernels {
+                    if !kernel_names.contains(&k.name) {
+                        kernel_names.push(k.name);
+                    }
+                }
+            }
+            final_hsacos.push((target, hsaco));
+        }
+    }
+
+    let linked_ptx = if ptx_parts.is_empty() {
+        None
+    } else {
+        let merged = crate::fatbin::link_ptx_modules(&ptx_parts)?;
+        if kernel_names.is_empty() {
+            if let Ok(parsed) = crate::ptx::parse_ptx(&merged) {
+                kernel_names = parsed.kernels.into_iter().map(|k| k.name).collect();
+            }
+        }
+        Some(merged)
+    };
+
+    let fatbin = if !final_hsacos.is_empty() {
+        build_hybrid_fatbin(&final_hsacos, linked_ptx.as_deref())
+    } else if let Some(ref ptx) = linked_ptx {
+        build_lz4_ptx_fatbin(ptx)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((fatbin, kernel_names)))
+}
+
+#[cfg(target_os = "linux")]
+fn compile_embedded_relfatbin_stub(
+    clang: &Path,
+    ws: &ClangWorkspace,
+    fatbin: &[u8],
+    is_shared: bool,
+) -> Result<PathBuf, CompileError> {
+    let stub_c = ws.root.join("amda_rdc_relfatbin.c");
+    let stub_o = ws.root.join("amda_rdc_relfatbin.o");
+    let mut src = String::with_capacity(fatbin.len() * 5 + 256);
+    src.push_str(
+        "__attribute__((section(\"__nv_relfatbin\"), aligned(8), used))\n\
+         static const unsigned char __amda_rdc_relfatbin_data[] = {\n",
+    );
+    for chunk in fatbin.chunks(16) {
+        src.push_str("  ");
+        for b in chunk {
+            src.push_str(&format!("0x{b:02x},"));
+        }
+        src.push('\n');
+    }
+    src.push_str("};\n");
+    fs::write(&stub_c, src)
+        .map_err(|e| CompileError::CacheIo(format!("write RDC relfatbin stub: {e}")))?;
+
+    let mut cmd = Command::new(clang);
+    cmd.args(["-x", "c", "-O1"]);
+    if is_shared {
+        cmd.arg("-fPIC");
+    }
+    let out = cmd
+        .arg("-c")
+        .arg(&stub_c)
+        .arg("-o")
+        .arg(&stub_o)
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to compile RDC stub: {e}")))?;
+    if !out.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "clang RDC relfatbin stub compile failed ({}):\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(stub_o)
+}
 
 static CLANG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -520,6 +859,73 @@ pub fn compile_cu_to_ptx(
         .map_err(|e| CompileError::CacheIo(format!("read Clang PTX output: {e}")))
 }
 
+/// Compiles a `.cu` source file to a relocatable-device-code (`-fgpu-rdc`) `0xBA55ED50` fatbin
+/// carrying unlinked `ET_REL` `EM_AMDGPU` objects (and optional PTX fallback) for later relinking
+/// across separately compiled `-c` object files.
+fn compile_cu_to_rdc_fatbin(
+    cu_path: &Path,
+    targets: &[IsaTarget],
+    mode: ClangDeviceMode,
+    cxx_std: &str,
+    opt_level: &str,
+    extra_cflags: &[String],
+) -> Result<(Vec<u8>, Vec<String>), CompileError> {
+    let clang = require_clang_cxx()?;
+    let ws = ClangWorkspace::create()?;
+    let mut kernel_names = Vec::new();
+    match mode {
+        ClangDeviceMode::Ptx => {
+            let ptx = compile_cu_to_ptx(cu_path, cxx_std, opt_level, extra_cflags)?;
+            if let Ok(parsed) = crate::ptx::parse_ptx(&ptx) {
+                kernel_names = parsed.kernels.into_iter().map(|k| k.name).collect();
+            }
+            Ok((build_lz4_ptx_fatbin(&ptx), kernel_names))
+        }
+        ClangDeviceMode::Amdgpu | ClangDeviceMode::Hybrid => {
+            let effective_targets: Vec<IsaTarget> = if targets.is_empty() {
+                vec![IsaTarget::Gfx942]
+            } else {
+                targets.to_vec()
+            };
+            let mut rel_objs = Vec::with_capacity(effective_targets.len());
+            for &t in &effective_targets {
+                let obj_out = ws.root.join(format!("rdc_unit_{}.o", t.as_str()));
+                let opts = AmdgpuObjOpts {
+                    target: t,
+                    cxx_std,
+                    opt_level,
+                    extra_cflags,
+                    rdc: true,
+                };
+                compile_cu_to_amdgpu_obj(&clang, &ws, cu_path, &obj_out, &opts)?;
+                let obj_bytes = fs::read(&obj_out)
+                    .map_err(|e| CompileError::CacheIo(format!("read RDC AMDGPU obj: {e}")))?;
+                rel_objs.push((t, obj_bytes));
+            }
+            let fallback_ptx = if mode == ClangDeviceMode::Hybrid {
+                match compile_cu_to_ptx(cu_path, cxx_std, opt_level, extra_cflags) {
+                    Ok(ptx) => {
+                        if let Ok(parsed) = crate::ptx::parse_ptx(&ptx) {
+                            kernel_names = parsed.kernels.into_iter().map(|k| k.name).collect();
+                        }
+                        Some(ptx)
+                    }
+                    Err(e)
+                        if e.to_string().contains("nvptx64")
+                            || e.to_string().contains("No available targets") =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            Ok((build_hybrid_fatbin(&rel_objs, fallback_ptx.as_deref()), kernel_names))
+        }
+    }
+}
+
 /// Compiles a `.cu` source file into a `0xBA55ED50` fatbin under `mode` (`Hybrid`, `Amdgpu`, or `Ptx`).
 pub fn compile_cu_to_fatbin(
     cu_path: &Path,
@@ -737,6 +1143,27 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
             // RDC fatbin when multiple `.cu` inputs are compiled together.
             let fb_path = if let Some(ref linked_fb) = multi_cu_fb_path {
                 linked_fb.clone()
+            } else if opts.output_kind == ClangOutputKind::ObjectFile
+                && extra_cflags_request_rdc(&opts.extra_cflags)
+            {
+                let (fatbin, k_names) = compile_cu_to_rdc_fatbin(
+                    input,
+                    &opts.targets,
+                    opts.mode,
+                    &opts.cxx_std,
+                    &opts.opt_level,
+                    &opts.extra_cflags,
+                )?;
+                total_fatbin_bytes += fatbin.len();
+                for k in k_names {
+                    if !all_kernels.contains(&k) {
+                        all_kernels.push(k);
+                    }
+                }
+                let p = ws.root.join(format!("unit_{idx}.fatbin"));
+                fs::write(&p, &fatbin)
+                    .map_err(|e| CompileError::CacheIo(format!("write temp RDC fatbin: {e}")))?;
+                p
             } else {
                 let (fatbin, k_names) = compile_cu_to_fatbin(
                     input,
@@ -856,6 +1283,47 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
             embedded_fatbin_bytes: total_fatbin_bytes,
             kernel_names: all_kernels,
         });
+    }
+
+    // Separate `-c` RDC relinking: inspect passthrough `.o` inputs for embedded `.nv_fatbin`,
+    // `__nv_relfatbin`, or raw `EM_AMDGPU` objects, relink their device payloads into a single
+    // combined fatbin, and attach it via `__nv_relfatbin` on Linux ELF links.
+    if !passthrough_objs.is_empty() {
+        let mut obj_payloads = Vec::new();
+        for obj_path in &passthrough_objs {
+            if let Ok(bytes) = fs::read(obj_path) {
+                let p = collect_device_payloads_from_object(&bytes);
+                if !p.is_empty() {
+                    obj_payloads.push(p);
+                }
+            }
+        }
+        let has_rel_objs = obj_payloads.iter().any(|p| !p.amdgpu_rel_objs.is_empty());
+        let should_relink = obj_payloads.len() >= 2
+            || has_rel_objs
+            || (!cu_inputs.is_empty() && !obj_payloads.is_empty());
+        if should_relink {
+            if let Some((relinked_fb, relinked_kernels)) =
+                relink_object_device_payloads(&obj_payloads, &[])?
+            {
+                total_fatbin_bytes = total_fatbin_bytes.max(relinked_fb.len());
+                for k in relinked_kernels {
+                    if !all_kernels.contains(&k) {
+                        all_kernels.push(k);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let stub_o = compile_embedded_relfatbin_stub(
+                        &clang,
+                        &ws,
+                        &relinked_fb,
+                        opts.output_kind == ClangOutputKind::SharedLib,
+                    )?;
+                    compiled_objs.push(stub_o);
+                }
+            }
+        }
     }
 
     // Link host executable or shared library against AMDA's CUDA (+ optional cuBLAS / NCCL) runtime.
@@ -1171,5 +1639,128 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
             "host-pass compile failed:\n{}",
             String::from_utf8_lossy(&host_out.stderr)
         );
+    }
+
+    fn build_synthetic_host_obj_with_nv_fatbin(fatbin: &[u8]) -> Vec<u8> {
+        let shstrtab = b"\0.shstrtab\0.nv_fatbin\0";
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&ELF_ET_REL.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+        let shstr_off = elf.len();
+        elf.extend_from_slice(shstrtab);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let fb_off = elf.len();
+        elf.extend_from_slice(fatbin);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let shoff = elf.len();
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+
+        let push_shdr = |buf: &mut Vec<u8>, name_off: u32, off: usize, sz: usize| {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name_off.to_le_bytes());
+            sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            sh[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+        elf.extend_from_slice(&[0u8; 64]); // SHT_NULL
+        push_shdr(&mut elf, 1, shstr_off, shstrtab.len());
+        push_shdr(&mut elf, 11, fb_off, fatbin.len());
+        elf
+    }
+
+    #[test]
+    fn separate_object_nv_fatbin_relinking_merges_ptx_and_skips_et_rel_hsaco() {
+        let ptx_a = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.extern .func (.reg .u32 %r_out) helper_add(.reg .u32 %r_a, .reg .u32 %r_b);
+.visible .entry rdc_sep_entry(.param .u64 out_ptr) {
+    .reg .b64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    call.uni (%r0), helper_add, (10, 32);
+    cvta.to.global.u64 %rd1, %rd0;
+    st.global.u32 [%rd1], %r0;
+    ret;
+}
+"#;
+        let ptx_b = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .func (.reg .u32 %r_out) helper_add(.reg .u32 %r_a, .reg .u32 %r_b) {
+    add.u32 %r_out, %r_a, %r_b;
+    ret;
+}
+"#;
+        let fb_a = build_lz4_ptx_fatbin(ptx_a);
+        let fb_b = build_lz4_ptx_fatbin(ptx_b);
+        let obj_a = build_synthetic_host_obj_with_nv_fatbin(&fb_a);
+        let obj_b = build_synthetic_host_obj_with_nv_fatbin(&fb_b);
+
+        let pa = collect_device_payloads_from_object(&obj_a);
+        let pb = collect_device_payloads_from_object(&obj_b);
+        assert_eq!(pa.ptx_modules.len(), 1);
+        assert_eq!(pb.ptx_modules.len(), 1);
+
+        let (linked_fb, kernels) = relink_object_device_payloads(&[pa, pb], &[])
+            .expect("relink separate object fatbins")
+            .expect("expected combined fatbin");
+        assert!(
+            kernels.iter().any(|k| k == "rdc_sep_entry"),
+            "missing linked kernel name in {kernels:?}"
+        );
+        match inspect_module_bytes_for_target(&linked_fb, Some(IsaTarget::Gfx942), false)
+            .expect("extract linked PTX")
+        {
+            ExtractedInput::FatbinPtx(ptx) => {
+                assert!(
+                    !ptx.contains(".extern .func"),
+                    "resolved extern decl must be dropped:\n{ptx}"
+                );
+                assert!(
+                    ptx.contains(".visible .func") && ptx.contains("rdc_sep_entry"),
+                    "expected both helper_add def and rdc_sep_entry:\n{ptx}"
+                );
+            }
+            other => panic!("expected FatbinPtx, got {other:?}"),
+        }
+
+        // Verify ET_REL AMDGPU ELF inside a hybrid fatbin is ignored by runtime HSACO lookup
+        // so it falls back to PTX instead of treating an unlinked object as executable.
+        let mut fake_et_rel = vec![0u8; 64];
+        fake_et_rel[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        fake_et_rel[4] = 2;
+        fake_et_rel[5] = 1;
+        fake_et_rel[16..18].copy_from_slice(&ELF_ET_REL.to_le_bytes());
+        fake_et_rel[18..20].copy_from_slice(&ELF_EM_AMDGPU.to_le_bytes());
+        fake_et_rel[48..52].copy_from_slice(&IsaTarget::Gfx942.to_elf_flags().to_le_bytes());
+        let rdc_fb = build_hybrid_fatbin(&[(IsaTarget::Gfx942, fake_et_rel)], Some(ptx_b));
+        match inspect_module_bytes_for_target(&rdc_fb, Some(IsaTarget::Gfx942), true)
+            .expect("extract fallback from ET_REL fatbin")
+        {
+            ExtractedInput::FatbinPtx(ptx) => assert!(ptx.contains("helper_add")),
+            other => panic!("expected FatbinPtx fallback over ET_REL object, got {other:?}"),
+        }
+        let rdc_obj = build_synthetic_host_obj_with_nv_fatbin(&rdc_fb);
+        let parsed_rdc = collect_device_payloads_from_object(&rdc_obj);
+        assert_eq!(parsed_rdc.amdgpu_rel_objs.len(), 1);
+        assert!(parsed_rdc.amdgpu_hsacos.is_empty());
+        assert_eq!(parsed_rdc.ptx_modules.len(), 1);
     }
 }
