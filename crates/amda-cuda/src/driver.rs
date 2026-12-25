@@ -78,12 +78,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 const CUDA_DRIVER_VERSION: c_int = 13050;
 const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 const VMM_RECOMMENDED_GRANULARITY: usize = 2 * 1024 * 1024;
 static WARNED_NO_PTX: AtomicBool = AtomicBool::new(false);
+static WARNED_EXPORT_TABLE: Once = Once::new();
 
 /// Parses an `AMDA_CUDA_ARCH` override string (`61|80|89|90`, with optional `sm_` or `.`).
 fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
@@ -5388,6 +5389,7 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuGraphExecDestroy" => cuGraphExecDestroy as *const c_void,
         "cuGetProcAddress" => cuGetProcAddress as *const c_void,
         "cuGetProcAddress_v2" => cuGetProcAddress_v2 as *const c_void,
+        "cuGetExportTable" => cuGetExportTable as *const c_void,
         _ => return None,
     };
     Some(ptr as *mut c_void)
@@ -5620,6 +5622,46 @@ pub extern "C" fn cuGetProcAddress_v2(
             }
             Err(CUresult::CUDA_ERROR_NOT_FOUND)
         }
+    })
+}
+
+fn format_cu_uuid(uuid: &CUuuid) -> String {
+    let b = uuid.bytes.map(|c| c as u8);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15],
+    )
+}
+
+/// Clean-room handler for `cuGetExportTable`: undocumented NVIDIA static-cudart
+/// export tables are out of scope, so this clears `*ppExportTable`, logs a
+/// one-time diagnostic naming the requested UUID, and returns `CUDA_ERROR_NOT_FOUND`.
+#[no_mangle]
+pub extern "C" fn cuGetExportTable(
+    ppExportTable: *mut *const c_void,
+    pExportTableId: *const CUuuid,
+) -> CUresult {
+    ffi_try(|| {
+        if ppExportTable.is_null() || pExportTableId.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let uuid = unsafe {
+            *ppExportTable = core::ptr::null();
+            *pExportTableId
+        };
+        if std::env::var("AMDA_QUIET").as_deref() != Ok("1") {
+            WARNED_EXPORT_TABLE.call_once(|| {
+                eprintln!(
+                    "AMDA WARNING: cuGetExportTable({}) requested an undocumented NVIDIA static-cudart export table, which is outside AMDA's clean-room scope. Rebuild with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared to use the shared CUDA runtime.",
+                    format_cu_uuid(&uuid)
+                );
+            });
+        }
+        Err(CUresult::CUDA_ERROR_NOT_FOUND)
     })
 }
 
@@ -6341,7 +6383,23 @@ pub(crate) fn mem_pool_get_attr_internal(pool: CUmemoryPool, attr: c_int) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cuda_arch;
+    use super::{
+        cuGetExportTable, cuGetProcAddress, cuGetProcAddress_v2, format_cu_uuid, parse_cuda_arch,
+        CUresult, CUuuid,
+    };
+    use core::ffi::{c_char, c_int, c_void};
+    use std::ffi::CString;
+
+    const ISSUE_33_UUID_BYTES: [u8; 16] = [
+        0x6b, 0xd5, 0xfb, 0x6c, 0x5b, 0xf4, 0xe7, 0x4a, 0x89, 0x87, 0xd9, 0x39, 0x12, 0xfd, 0x9d,
+        0xf9,
+    ];
+
+    fn uuid_from_bytes(bytes: [u8; 16]) -> CUuuid {
+        CUuuid {
+            bytes: bytes.map(|b| b as c_char),
+        }
+    }
 
     #[test]
     fn parse_cuda_arch_supports_61_80_89_90() {
@@ -6353,6 +6411,86 @@ mod tests {
         assert_eq!(parse_cuda_arch("90a"), (9, 0));
         assert_eq!(parse_cuda_arch("89"), (8, 9));
         assert_eq!(parse_cuda_arch("unknown"), (8, 9));
+    }
+
+    #[test]
+    fn format_cu_uuid_renders_canonical_hyphenated_hex() {
+        assert_eq!(
+            format_cu_uuid(&uuid_from_bytes(ISSUE_33_UUID_BYTES)),
+            "6bd5fb6c-5bf4-e74a-8987-d93912fd9df9"
+        );
+        assert_eq!(
+            format_cu_uuid(&uuid_from_bytes([0; 16])),
+            "00000000-0000-0000-0000-000000000000"
+        );
+    }
+
+    #[test]
+    fn cu_get_export_table_null_args_return_invalid_value() {
+        let uuid = uuid_from_bytes(ISSUE_33_UUID_BYTES);
+        let sentinel = core::ptr::dangling::<c_void>();
+        let mut table: *const c_void = sentinel;
+
+        assert_eq!(
+            cuGetExportTable(core::ptr::null_mut(), &uuid),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            cuGetExportTable(&mut table, core::ptr::null()),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(table, sentinel);
+        assert_eq!(
+            cuGetExportTable(core::ptr::null_mut(), core::ptr::null()),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+    }
+
+    #[test]
+    fn cu_get_export_table_clears_out_ptr_and_returns_not_found() {
+        let uuid = uuid_from_bytes(ISSUE_33_UUID_BYTES);
+        let sentinel = core::ptr::dangling::<c_void>();
+        let mut table: *const c_void = sentinel;
+
+        assert_eq!(
+            cuGetExportTable(&mut table, &uuid),
+            CUresult::CUDA_ERROR_NOT_FOUND
+        );
+        assert!(table.is_null());
+
+        table = sentinel;
+        assert_eq!(
+            cuGetExportTable(&mut table, &uuid),
+            CUresult::CUDA_ERROR_NOT_FOUND
+        );
+        assert!(table.is_null());
+    }
+
+    #[test]
+    fn cu_get_proc_address_resolves_cu_get_export_table() {
+        let sym = CString::new("cuGetExportTable").unwrap();
+        let mut pfn: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cuGetProcAddress(sym.as_ptr(), &mut pfn, 12040, 0),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!pfn.is_null());
+
+        let mut pfn_v2: *mut c_void = core::ptr::null_mut();
+        let mut status: c_int = -1;
+        assert_eq!(
+            cuGetProcAddress_v2(sym.as_ptr(), &mut pfn_v2, 12040, 0, &mut status),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(pfn_v2, pfn);
+        assert_eq!(status, 0);
+
+        type GetExportTableFn = extern "C" fn(*mut *const c_void, *const CUuuid) -> CUresult;
+        let resolved: GetExportTableFn = unsafe { core::mem::transmute(pfn_v2) };
+        let uuid = uuid_from_bytes(ISSUE_33_UUID_BYTES);
+        let mut table: *const c_void = core::ptr::dangling::<c_void>();
+        assert_eq!(resolved(&mut table, &uuid), CUresult::CUDA_ERROR_NOT_FOUND);
+        assert!(table.is_null());
     }
 }
 
