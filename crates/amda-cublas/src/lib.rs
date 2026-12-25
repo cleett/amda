@@ -666,6 +666,7 @@ struct LtKernelSet {
     fn_s128: usize,
     fn_s64: usize,
     fn_sk: usize,
+    fn128_db: usize,
     fn128: usize,
     fn64: usize,
     fn_ptx: usize,
@@ -1762,6 +1763,7 @@ impl FastKernels {
                         fn_s128: tile_fn("amda_tile_skinny_128x64_gemm_lt_"),
                         fn_s64: tile_fn("amda_tile_skinny_64x64_gemm_lt_"),
                         fn_sk: tile_fn("amda_tile_streamk_gemm_lt_"),
+                        fn128_db: tile_fn("amda_tile128_db_gemm_lt_"),
                         fn128: tile_fn("amda_tile128_gemm_lt_"),
                         fn64: tile_fn("amda_tile_gemm_lt_"),
                         fn_ptx: get_from(module as usize, &base_lt),
@@ -7182,6 +7184,7 @@ fn dispatch_gemm_lt(
     let fn_s128 = lt_set.fn_s128;
     let fn_s64 = lt_set.fn_s64;
     let fn_sk = lt_set.fn_sk;
+    let fn128_db = lt_set.fn128_db;
     let fn128 = lt_set.fn128;
     let fn64 = lt_set.fn64;
     let fn_ptx = lt_set.fn_ptx;
@@ -7190,6 +7193,7 @@ fn dispatch_gemm_lt(
         && fn_s128 == 0
         && fn_s64 == 0
         && fn_sk == 0
+        && fn128_db == 0
         && fn128 == 0
         && fn64 == 0
         && fn_ptx == 0
@@ -7308,7 +7312,7 @@ fn dispatch_gemm_lt(
         has_skinny_128x64: fn_s128 != 0,
         has_skinny_64x64: fn_s64 != 0,
         has_sk: fn_sk != 0 && sk_ws.is_some(),
-        has_128: fn128 != 0,
+        has_128: fn128 != 0 || fn128_db != 0,
     };
     let has_lt_epilogue = args.bias_ptr != 0 || (args.flags & 0xFF) != 0;
     let base_lt_prec = lt_pair_index(args.a_elem, args.b_elem).unwrap_or(0) as u8;
@@ -7432,13 +7436,21 @@ fn dispatch_gemm_lt(
                 args.batch_count as u32,
                 SKINNY_THREADS,
             ),
-            GemmStrategy::Tile128 => (
-                fn128,
-                m.div_ceil(TILE128_MN),
-                n.div_ceil(TILE128_MN),
-                args.batch_count as u32,
-                fast_kernels::FAST_BLOCK_THREADS,
-            ),
+            GemmStrategy::Tile128 => {
+                let disable_db = std::env::var("AMDA_DISABLE_TILE128_DB").as_deref() == Ok("1");
+                let f = if !disable_db && fn128_db != 0 {
+                    fn128_db
+                } else {
+                    fn128
+                };
+                (
+                    f,
+                    m.div_ceil(TILE128_MN),
+                    n.div_ceil(TILE128_MN),
+                    args.batch_count as u32,
+                    fast_kernels::FAST_BLOCK_THREADS,
+                )
+            }
             GemmStrategy::Tile64 => {
                 let f = if fn64 != 0 { fn64 } else { fn_ptx };
                 (
@@ -12179,6 +12191,45 @@ mod tests {
             ),
             Some(GemmStrategy::Tile256)
         );
+
+        // When Skinny128x64 and Tile128 are both available on gfx1201, square/wide shapes pick
+        // Tile128 while tall-skinny shapes (n <= 512) pick Skinny128x64 (24 KiB DB, 2 WGs/CU).
+        let rdna_skinny_caps = GemmKernelCaps {
+            r9700_tn: true,
+            has_skinny_128x64: true,
+            has_128: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tune_table::lookup_curated_sku_strategy(
+                k_1201_4k, 4096, 4096, 4096, 1, rdna_skinny_caps, true
+            ),
+            Some(GemmStrategy::Tile128)
+        );
+        assert_eq!(
+            tune_table::lookup_curated_sku_strategy(
+                k_1201, 512, 4096, 4096, 1, rdna_skinny_caps, true
+            ),
+            Some(GemmStrategy::Tile128)
+        );
+        for &(m, n, k) in &[
+            (18944u32, 512u32, 3584u32),
+            (3584, 512, 3584),
+            (4096, 256, 4096),
+            (4096, 128, 4096),
+        ] {
+            let k_sk = AutotuneKey {
+                m_bucket: tune_table::canonical_m_bucket(m),
+                n,
+                k,
+                ..k_1201
+            };
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(k_sk, m, n, k, 1, rdna_skinny_caps, true),
+                Some(GemmStrategy::Skinny128x64),
+                "expected Skinny128x64 on gfx1201 for {m}x{n}x{k}"
+            );
+        }
 
         // gfx950 (288 CU MI355X variant): curated table selects Asm256x256 on 4096^3 (avoiding 304-WG tail wave).
         let cdna_caps = GemmKernelCaps {

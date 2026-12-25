@@ -385,8 +385,24 @@ pub const TILE128_GEMM_LDS_BYTES: u32 = 2 * 2 * TILE128_LDS_BUF_ELEMS * 2;
 /// LDS bytes per RDNA3/4 `128x128` XOR-swizzled double-buffered workgroup: `2 * 2 * 128 * 32 * 2 = 32,768 B`
 /// (fits `2 WGs/CU` = `16 Wave32s/CU` on `64 KiB` LDS RDNA3/4 CUs).
 pub const TILE128_DB_GEMM_LDS_BYTES: u32 = 2 * 2 * (128 * 32) * 2;
+/// LDS bytes per RDNA3/4 `128x64` XOR-swizzled double-buffered workgroup:
+/// `2 * ((128 * 32) + (64 * 32)) * 2 = 24,576 B` (`2 WGs/CU` = `16 Wave32s/CU` on `64 KiB` LDS CUs).
+pub const TILE_SKINNY_128X64_RDNA_LDS_BYTES: u32 = 2 * ((128 * 32) + (64 * 32)) * 2;
 /// LDS bytes per Wave64 GEMV workgroup (`[32 x float]` cross-half-wave scratch = 128 B).
 pub const TILE_GEMV_LDS_BYTES: u32 = 32 * 4;
+
+const fn fp8_elem_suffix(elem: GlobalElem) -> Option<&'static str> {
+    match elem {
+        GlobalElem::E4m3 => Some("e4m3"),
+        GlobalElem::E5m2 => Some("e5m2"),
+        GlobalElem::F16 | GlobalElem::Bf16 => None,
+    }
+}
+
+/// Exported kernel name for an RDNA4 `32 KiB` XOR-swizzled double-buffered FP8 `128x128x64` `cublasLt` kernel.
+pub fn tile128_db_lt_kernel_name(a_suffix: &str, b_suffix: &str) -> String {
+    format!("amda_tile128_db_gemm_lt_{a_suffix}_{b_suffix}")
+}
 
 fn make_tile_meta(name: &str, kernarg_bytes: u32, lds_bytes: u32, args: Vec<KernelArgMetadata>) -> KernelMetadata {
     KernelMetadata {
@@ -428,6 +444,26 @@ pub fn tile128_db_gemm_kernel_metadata(name: &str) -> KernelMetadata {
         TILE_GEMM_KERNARG_BYTES,
         TILE128_DB_GEMM_LDS_BYTES,
         tile_gemm_kernel_args(),
+    )
+}
+
+/// Baseline metadata for a 17-arg RDNA3/4 `24 KiB` XOR-swizzled double-buffered 128x64 WMMA kernel.
+pub fn tile_skinny_128x64_rdna_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(
+        name,
+        TILE_GEMM_KERNARG_BYTES,
+        TILE_SKINNY_128X64_RDNA_LDS_BYTES,
+        tile_gemm_kernel_args(),
+    )
+}
+
+/// Baseline metadata for a 21-arg RDNA4 `32 KiB` XOR-swizzled double-buffered FP8 128x128x64 `cublasLt` kernel.
+pub fn tile128_db_lt_gemm_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(
+        name,
+        TILE_LT_GEMM_KERNARG_BYTES,
+        TILE128_DB_GEMM_LDS_BYTES,
+        tile_lt_gemm_kernel_args(),
     )
 }
 
@@ -478,8 +514,23 @@ pub fn tile_module_kernel_metadata_list_for_target(
     }
     if tile_wmma_supported(target) {
         out.push(tile128_db_gemm_kernel_metadata(TILE128_DB_GEMM_F16));
+        out.push(tile_skinny_128x64_rdna_kernel_metadata(
+            crate::tile_m8::TILE_SKINNY_128X64_F16,
+        ));
         if bf16.is_some() {
             out.push(tile128_db_gemm_kernel_metadata(TILE128_DB_GEMM_BF16));
+            out.push(tile_skinny_128x64_rdna_kernel_metadata(
+                crate::tile_m8::TILE_SKINNY_128X64_BF16,
+            ));
+        }
+    }
+    if crate::tile_m8::tile_fp8_wmma_supported(target) {
+        for &(_, _, a_elem, b_elem) in &LT_TILE_PAIRS {
+            if let (Some(asfx), Some(bsfx)) = (fp8_elem_suffix(a_elem), fp8_elem_suffix(b_elem)) {
+                out.push(tile128_db_lt_gemm_kernel_metadata(
+                    &tile128_db_lt_kernel_name(asfx, bsfx),
+                ));
+            }
         }
     }
     for &(name64, name128, _, _) in &LT_TILE_PAIRS {
@@ -658,6 +709,15 @@ pub fn emit_tile_gemm_module_llvm_ir(
             &mut out,
             TILE128_DB_GEMM_F16,
             arch,
+            128,
+            GlobalElem::F16,
+            MfmaKind::F16,
+        );
+        emit_tile128_db_rdna_kernel(
+            &mut out,
+            crate::tile_m8::TILE_SKINNY_128X64_F16,
+            arch,
+            64,
             GlobalElem::F16,
             MfmaKind::F16,
         );
@@ -666,9 +726,26 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 &mut out,
                 TILE128_DB_GEMM_BF16,
                 arch,
+                128,
                 GlobalElem::Bf16,
                 MfmaKind::Bf16(abi),
             );
+            emit_tile128_db_rdna_kernel(
+                &mut out,
+                crate::tile_m8::TILE_SKINNY_128X64_BF16,
+                arch,
+                64,
+                GlobalElem::Bf16,
+                MfmaKind::Bf16(abi),
+            );
+        }
+    }
+    if arch == MatrixArch::Gfx12Wmma {
+        for &(_, _, a_elem, b_elem) in &LT_TILE_PAIRS {
+            if let (Some(asfx), Some(bsfx)) = (fp8_elem_suffix(a_elem), fp8_elem_suffix(b_elem)) {
+                let db_name = tile128_db_lt_kernel_name(asfx, bsfx);
+                emit_tile128_db_rdna_fp8_lt_kernel(&mut out, &db_name, a_elem, b_elem);
+            }
         }
     }
     for &(name64, name128, a_elem, b_elem) in &LT_TILE_PAIRS {
@@ -1635,43 +1712,51 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     let _ = writeln!(out, "{prev_next}:\n  ret void\n}}\n");
 }
 
-/// Emits an RDNA3/4 (`Wave32`, 8 waves = `4x2`, 256 threads) `128x128x32` double-buffered WMMA
-/// GEMM kernel with:
-/// * Zero-padding XOR-swizzled `[128][32]` LDS layout (`32,768 B` total -> `2 WGs/CU` on `64 KiB`
-///   LDS CUs, `16 B`-aligned `ds_write_b128`/`ds_read_b128` traffic).
-/// * `WGM=8` L2/MALL spatial tile swizzling over the standard `[ceil(m/128), ceil(n/128), batch]` grid.
+/// Emits an RDNA3/4 (`Wave32`, 8 waves = `4x2`, 256 threads) `128x{bn}x32` (`bn ∈ {128, 64}`)
+/// double-buffered WMMA GEMM kernel with:
+/// * Zero-padding XOR-swizzled `[M][32]` / `[N][32]` LDS layout (`32,768 B` for `128x128`,
+///   `24,576 B` for `128x64` -> `2 WGs/CU` on `64 KiB` LDS CUs, `16 B`-aligned `ds_write_b128`/`ds_read_b128`).
+/// * `WGM=8` L2/MALL spatial tile swizzling over the standard `[ceil(m/128), ceil(n/bn), batch]` grid.
 /// * Branchless straight-line fast-path steady-state K-loop for aligned interior tiles (`TN` with
-///   `k % 32 == 0`), overlapping 4 `global_load_dwordx4` prefetches directly with 16 `v_wmma`s and
+///   `k % 32 == 0`), overlapping `global_load_dwordx4` prefetches directly with `v_wmma`s and
 ///   1 `s_barrier` per K=32 slab, plus a general predicated fallback path for ragged/transposed tiles.
 fn emit_tile128_db_rdna_kernel(
     out: &mut String,
     name: &str,
     arch: MatrixArch,
+    bn: u32,
     elem: GlobalElem,
     mfma: MfmaKind,
 ) {
     debug_assert!(matches!(arch, MatrixArch::Gfx11Wmma | MatrixArch::Gfx12Wmma));
+    debug_assert!(bn == 128 || bn == 64);
     debug_assert!(matches!(elem, GlobalElem::F16 | GlobalElem::Bf16));
     let st = mfma.lds_ty();
     let gt = elem.global_ty();
     let ga = elem.global_align();
     let zero = mfma.lds_zero();
     let acc_lanes = arch.acc_lanes(); // 8
+    let bn_shift = if bn == 128 { 7u32 } else { 6u32 };
+    let bn_mask = bn - 1;
+    let a_chunks = 2u32;
+    let b_chunks = bn / 64;
     let sub_m = 2u32;
-    let sub_n = 4u32;
-    let chunks = 2u32;
-    let lds_buf_elems = 128u32 * 32u32; // 4096 elems = 8192 B per operand per stage
+    let sub_n = (bn / 2) / 16;
+    let lds_a_elems = 128u32 * 32u32; // 4096 elems = 8192 B per stage
+    let lds_b_elems = bn * 32u32; // 4096 (128) or 2048 (64) elems per stage
+    let lds_b_shift = if bn == 128 { 12u32 } else { 11u32 };
     let _ = writeln!(
         out,
-        "@{name}.lds_a = internal addrspace(3) global [{lds} x {st}] undef, align 16\n\
-         @{name}.lds_b = internal addrspace(3) global [{lds} x {st}] undef, align 16\n\
+        "@{name}.lds_a = internal addrspace(3) global [{lds_a} x {st}] undef, align 16\n\
+         @{name}.lds_b = internal addrspace(3) global [{lds_b} x {st}] undef, align 16\n\
          define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
          i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
          i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_f32) #0 {{",
-        lds = 2 * lds_buf_elems
+        lds_a = 2 * lds_a_elems,
+        lds_b = 2 * lds_b_elems
     );
 
-    // Entry: guard empty M/N, WGM=8 L2 swizzle over [ceil(m/128), ceil(n/128), batch].
+    // Entry: guard empty M/N, WGM=8 L2 swizzle over [ceil(m/128), ceil(n/bn), batch].
     let _ = write!(
         out,
         "entry:\n\
@@ -1688,8 +1773,8 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
          \x20 %grid_m0 = add i32 %m, 127\n\
          \x20 %grid_m = lshr i32 %grid_m0, 7\n\
-         \x20 %grid_n0 = add i32 %n, 127\n\
-         \x20 %grid_n = lshr i32 %grid_n0, 7\n\
+         \x20 %grid_n0 = add i32 %n, {bn_mask}\n\
+         \x20 %grid_n = lshr i32 %grid_n0, {bn_shift}\n\
          \x20 %pid0 = mul i32 %by, %grid_m\n\
          \x20 %pid = add i32 %pid0, %bx\n\
          \x20 %grp_sz = shl i32 %grid_n, 3\n\
@@ -1702,7 +1787,7 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %tn_id = udiv i32 %grp_rem, %grp_m\n\
          \x20 %tm_id = add i32 %first_m, %tm_off\n\
          \x20 %row_base = shl i32 %tm_id, 7\n\
-         \x20 %col_base = shl i32 %tn_id, 7\n\
+         \x20 %col_base = shl i32 %tn_id, {bn_shift}\n\
          \x20 %bz64 = zext i32 %bz to i64\n\
          \x20 %a_off = mul i64 %bz64, %sa\n\
          \x20 %b_off = mul i64 %bz64, %sb\n\
@@ -1750,7 +1835,7 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %b_kq64 = zext i32 %b_kq to i64\n"
     );
 
-    for c in 0..chunks {
+    for c in 0..a_chunks {
         let line_off = c * 64;
         let _ = write!(
             out,
@@ -1767,8 +1852,14 @@ fn emit_tile128_db_rdna_kernel(
              \x20 %a{c}_wswzm = shl i32 %a{c}_wrm3, 3\n\
              \x20 %a{c}_wswzk = xor i32 %a_kq, %a{c}_wswzm\n\
              \x20 %a{c}_st_r = shl i32 %a{c}_row, 5\n\
-             \x20 %a{c}_st_idx = or i32 %a{c}_st_r, %a{c}_wswzk\n\
-             \x20 %b{c}_col = add i32 %b_col0, {line_off}\n\
+             \x20 %a{c}_st_idx = or i32 %a{c}_st_r, %a{c}_wswzk\n"
+        );
+    }
+    for c in 0..b_chunks {
+        let line_off = c * 64;
+        let _ = write!(
+            out,
+            "  %b{c}_col = add i32 %b_col0, {line_off}\n\
              \x20 %b{c}_col_g = add i32 %col_base, %b{c}_col\n\
              \x20 %b{c}_col_ok = icmp ult i32 %b{c}_col_g, %n\n\
              \x20 %b{c}_vbase_ok = and i1 %b_vec_cfg, %b{c}_col_ok\n\
@@ -1785,7 +1876,24 @@ fn emit_tile128_db_rdna_kernel(
         );
     }
 
-    emit_tile_lane_mapping(out, arch, 128, false);
+    let wn_shift = bn_shift - 1;
+    let lk_expr = if arch == MatrixArch::Gfx12Wmma {
+        "shl i32 %lg, 3"
+    } else {
+        "add i32 0, 0"
+    };
+    let _ = write!(
+        out,
+        "  %wave = lshr i32 %tid, 5\n\
+         \x20 %lane = and i32 %tid, 31\n\
+         \x20 %l16 = and i32 %lane, 15\n\
+         \x20 %lg = lshr i32 %lane, 4\n\
+         \x20 %lk = {lk_expr}\n\
+         \x20 %w_m = and i32 %wave, 3\n\
+         \x20 %wm = shl i32 %w_m, 5\n\
+         \x20 %w_n = lshr i32 %wave, 2\n\
+         \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+    );
     for (op, count, base_reg) in [("a", sub_m, "%wm"), ("b", sub_n, "%wn")] {
         for idx in 0..count {
             let off = idx * 16;
@@ -1829,81 +1937,86 @@ fn emit_tile128_db_rdna_kernel(
     let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
                    fence syncscope(\"workgroup\") acquire\n";
 
-    let emit_wmma_slab =
-        |out: &mut String, pfx: &str, buf_off: &str, init_accs: &[String], out_accs: &[String]| {
-            let mut cur = init_accs.to_vec();
-            for ks in 0..2u32 {
-                let k_xor = ks * 16;
-                for (op, count) in [("a", sub_m), ("b", sub_n)] {
-                    for idx in 0..count {
-                        let tag = format!("{op}{idx}");
-                        let f = format!("{pfx}_{tag}k{ks}");
-                        if arch == MatrixArch::Gfx12Wmma {
-                            let _ = write!(
-                                out,
-                                "  %{f}_x = xor i32 %{tag}_idx, {k_xor}\n\
-                                 \x20 %{f}_i = add i32 %{f}_x, {buf_off}\n\
-                                 \x20 %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i\n\
-                                 \x20 %{f}_f = load <8 x {st}>, ptr addrspace(3) %{f}_fp, align 16\n"
-                            );
-                        } else {
-                            let k_xor_hi = k_xor ^ 8;
-                            let _ = write!(
-                                out,
-                                "  %{f}_x0 = xor i32 %{tag}_idx, {k_xor}\n\
-                                 \x20 %{f}_i0 = add i32 %{f}_x0, {buf_off}\n\
-                                 \x20 %{f}_p0 = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i0\n\
-                                 \x20 %{f}_h0 = load <8 x {st}>, ptr addrspace(3) %{f}_p0, align 16\n\
-                                 \x20 %{f}_x1 = xor i32 %{tag}_idx, {k_xor_hi}\n\
-                                 \x20 %{f}_i1 = add i32 %{f}_x1, {buf_off}\n\
-                                 \x20 %{f}_p1 = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i1\n\
-                                 \x20 %{f}_h1 = load <8 x {st}>, ptr addrspace(3) %{f}_p1, align 16\n\
-                                 \x20 %{f}_f = shufflevector <8 x {st}> %{f}_h0, <8 x {st}> %{f}_h1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n"
-                            );
-                        }
-                        if is_bfloat {
-                            let _ = writeln!(
-                                out,
-                                "  %{f}_fb = bitcast <{frag_lanes} x {st}> %{f}_f to {opty}"
-                            );
-                        }
-                    }
-                }
-                let frag = |op: &str, idx: u32| {
-                    if is_bfloat {
-                        format!("%{pfx}_{op}{idx}k{ks}_fb")
+    let emit_wmma_slab = |out: &mut String,
+                          pfx: &str,
+                          buf_a_off: &str,
+                          buf_b_off: &str,
+                          init_accs: &[String],
+                          out_accs: &[String]| {
+        let mut cur = init_accs.to_vec();
+        for ks in 0..2u32 {
+            let k_xor = ks * 16;
+            for (op, count, buf_off) in [("a", sub_m, buf_a_off), ("b", sub_n, buf_b_off)] {
+                for idx in 0..count {
+                    let tag = format!("{op}{idx}");
+                    let f = format!("{pfx}_{tag}k{ks}");
+                    if arch == MatrixArch::Gfx12Wmma {
+                        let _ = write!(
+                            out,
+                            "  %{f}_x = xor i32 %{tag}_idx, {k_xor}\n\
+                             \x20 %{f}_i = add i32 %{f}_x, {buf_off}\n\
+                             \x20 %{f}_fp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i\n\
+                             \x20 %{f}_f = load <8 x {st}>, ptr addrspace(3) %{f}_fp, align 16\n"
+                        );
                     } else {
-                        format!("%{pfx}_{op}{idx}k{ks}_f")
+                        let k_xor_hi = k_xor ^ 8;
+                        let _ = write!(
+                            out,
+                            "  %{f}_x0 = xor i32 %{tag}_idx, {k_xor}\n\
+                             \x20 %{f}_i0 = add i32 %{f}_x0, {buf_off}\n\
+                             \x20 %{f}_p0 = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i0\n\
+                             \x20 %{f}_h0 = load <8 x {st}>, ptr addrspace(3) %{f}_p0, align 16\n\
+                             \x20 %{f}_x1 = xor i32 %{tag}_idx, {k_xor_hi}\n\
+                             \x20 %{f}_i1 = add i32 %{f}_x1, {buf_off}\n\
+                             \x20 %{f}_p1 = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i1\n\
+                             \x20 %{f}_h1 = load <8 x {st}>, ptr addrspace(3) %{f}_p1, align 16\n\
+                             \x20 %{f}_f = shufflevector <8 x {st}> %{f}_h0, <8 x {st}> %{f}_h1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n"
+                        );
                     }
-                };
-                for mi in 0..sub_m {
-                    for ni in 0..sub_n {
-                        let slot = (mi * sub_n + ni) as usize;
-                        let dst = if ks == 1 {
-                            out_accs[slot].clone()
-                        } else {
-                            format!("%{pfx}_m{mi}{ni}")
-                        };
+                    if is_bfloat {
                         let _ = writeln!(
                             out,
-                            "  {dst} = call <{acc_lanes} x float> @{intr}({opty} {}, {opty} {}, <{acc_lanes} x float> {})",
-                            frag("a", mi),
-                            frag("b", ni),
-                            cur[slot]
+                            "  %{f}_fb = bitcast <{frag_lanes} x {st}> %{f}_f to {opty}"
                         );
-                        cur[slot] = dst;
                     }
                 }
             }
-        };
+            let frag = |op: &str, idx: u32| {
+                if is_bfloat {
+                    format!("%{pfx}_{op}{idx}k{ks}_fb")
+                } else {
+                    format!("%{pfx}_{op}{idx}k{ks}_f")
+                }
+            };
+            for mi in 0..sub_m {
+                for ni in 0..sub_n {
+                    let slot = (mi * sub_n + ni) as usize;
+                    let dst = if ks == 1 {
+                        out_accs[slot].clone()
+                    } else {
+                        format!("%{pfx}_m{mi}{ni}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = call <{acc_lanes} x float> @{intr}({opty} {}, {opty} {}, <{acc_lanes} x float> {})",
+                        frag("a", mi),
+                        frag("b", ni),
+                        cur[slot]
+                    );
+                    cur[slot] = dst;
+                }
+            }
+        }
+    };
 
     // Branch zero-K directly to epilogue; otherwise dispatch aligned TN fast path vs general path.
-    out.push_str(
+    let _ = write!(
+        out,
         "  %k_zero = icmp eq i32 %k, 0\n\
          \x20 br i1 %k_zero, label %epi, label %path_chk\n\n\
          path_chk:\n\
          \x20 %row_end = add i32 %row_base, 128\n\
-         \x20 %col_end = add i32 %col_base, 128\n\
+         \x20 %col_end = add i32 %col_base, {bn}\n\
          \x20 %m_full = icmp ule i32 %row_end, %m\n\
          \x20 %n_full = icmp ule i32 %col_end, %n\n\
          \x20 %k_rem = and i32 %k, 31\n\
@@ -1913,11 +2026,11 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %fp0 = and i1 %mn_full, %k_alg\n\
          \x20 %use_fast = and i1 %fp0, %ab_vec\n\
          \x20 br i1 %use_fast, label %fast_pro, label %gen_pro\n\n\
-         fast_pro:\n",
+         fast_pro:\n"
     );
 
     // Fast path prologue: unpredicated global_load_dwordx4 -> ds_write_b128 into buf 0.
-    for (op, base) in [("a", "%A"), ("b", "%B")] {
+    for (op, base, chunks) in [("a", "%A", a_chunks), ("b", "%B", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("fp_{op}{c}");
             let _ = write!(
@@ -1927,7 +2040,7 @@ fn emit_tile128_db_rdna_kernel(
             );
         }
     }
-    for op in ["a", "b"] {
+    for (op, chunks) in [("a", a_chunks), ("b", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("fp_{op}{c}");
             let _ = write!(
@@ -1954,7 +2067,7 @@ fn emit_tile128_db_rdna_kernel(
         }
     }
     out.push_str("  %fk0n = add i32 %fk0, 32\n  %fk0n64 = zext i32 %fk0n to i64\n");
-    for (op, base) in [("a", "%A"), ("b", "%B")] {
+    for (op, base, chunks) in [("a", "%A", a_chunks), ("b", "%B", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("pf_{op}{c}");
             let _ = write!(
@@ -1965,21 +2078,33 @@ fn emit_tile128_db_rdna_kernel(
             );
         }
     }
-    out.push_str("  %fbuf_off = shl i32 %fbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %fbuf_a_off = shl i32 %fbuf, 12\n\
+         \x20 %fbuf_b_off = shl i32 %fbuf, {lds_b_shift}"
+    );
     let f_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%facc{mi}{ni}")))
         .collect();
     let f_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%fn{mi}{ni}")))
         .collect();
-    emit_wmma_slab(out, "fs", "%fbuf_off", &f_in, &f_out);
-    out.push_str("  %fbufn = xor i32 %fbuf, 1\n  %fnbuf_off = shl i32 %fbufn, 12\n");
-    for op in ["a", "b"] {
+    emit_wmma_slab(out, "fs", "%fbuf_a_off", "%fbuf_b_off", &f_in, &f_out);
+    let _ = writeln!(
+        out,
+        "  %fbufn = xor i32 %fbuf, 1\n\
+         \x20 %fnbuf_a_off = shl i32 %fbufn, 12\n\
+         \x20 %fnbuf_b_off = shl i32 %fbufn, {lds_b_shift}"
+    );
+    for (op, chunks, nbuf_off) in [
+        ("a", a_chunks, "%fnbuf_a_off"),
+        ("b", b_chunks, "%fnbuf_b_off"),
+    ] {
         for c in 0..chunks {
             let tag = format!("pf_{op}{c}");
             let _ = write!(
                 out,
-                "  %{tag}_si = add i32 %{op}{c}_st_idx, %fnbuf_off\n\
+                "  %{tag}_si = add i32 %{op}{c}_st_idx, {nbuf_off}\n\
                  \x20 %{tag}_sp = getelementptr inbounds {st}, ptr addrspace(3) @{name}.lds_{op}, i32 %{tag}_si\n\
                  \x20 store <8 x {st}> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
             );
@@ -2001,23 +2126,27 @@ fn emit_tile128_db_rdna_kernel(
             );
         }
     }
-    out.push_str("  %lbuf_off = shl i32 %lbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %lbuf_a_off = shl i32 %lbuf, 12\n\
+         \x20 %lbuf_b_off = shl i32 %lbuf, {lds_b_shift}"
+    );
     let l_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%lacc{mi}{ni}")))
         .collect();
     let l_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%flast{mi}{ni}")))
         .collect();
-    emit_wmma_slab(out, "fl", "%lbuf_off", &l_in, &l_out);
+    emit_wmma_slab(out, "fl", "%lbuf_a_off", "%lbuf_b_off", &l_in, &l_out);
     out.push_str("  br label %epi\n\n");
 
     // General path (handles NN/NT/TN/TT, unaligned pointers/strides, and ragged M/N/K tiles).
     let emit_gen_stage = |out: &mut String, pfx: &str, kbase: &str| {
         let _ = writeln!(out, "  br label %{pfx}_s0\n{pfx}_s0:");
         let mut cur_lbl = format!("{pfx}_s0");
-        for (op, base, off, kq, tr) in [
-            ("a", "%A", "%a_off", "%a_kq", "%ta_nz"),
-            ("b", "%B", "%b_off", "%b_kq", "%tb_nz"),
+        for (op, base, off, kq, tr, chunks) in [
+            ("a", "%A", "%a_off", "%a_kq", "%ta_nz", a_chunks),
+            ("b", "%B", "%b_off", "%b_kq", "%tb_nz", b_chunks),
         ] {
             let ld = if op == "a" { "%lda64" } else { "%ldb64" };
             for c in 0..chunks {
@@ -2107,8 +2236,8 @@ fn emit_tile128_db_rdna_kernel(
             }
         }
     };
-    let emit_gen_store = |out: &mut String, pfx: &str, buf_off: &str| {
-        for op in ["a", "b"] {
+    let emit_gen_store = |out: &mut String, pfx: &str, buf_a_off: &str, buf_b_off: &str| {
+        for (op, chunks, buf_off) in [("a", a_chunks, buf_a_off), ("b", b_chunks, buf_b_off)] {
             for c in 0..chunks {
                 let tag = format!("{pfx}{op}c{c}");
                 let _ = write!(
@@ -2123,7 +2252,7 @@ fn emit_tile128_db_rdna_kernel(
 
     out.push_str("gen_pro:\n");
     emit_gen_stage(out, "gp", "0");
-    emit_gen_store(out, "gp", "0");
+    emit_gen_store(out, "gp", "0", "0");
     out.push_str(barrier);
     out.push_str(
         "  br label %gen_pro_end\n\ngen_pro_end:\n  br label %gkloop\n\n\
@@ -2146,16 +2275,25 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %gk0n = add i32 %gk0, 32\n",
     );
     emit_gen_stage(out, "gn", "%gk0n");
-    out.push_str("  %gbuf_off = shl i32 %gbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %gbuf_a_off = shl i32 %gbuf, 12\n\
+         \x20 %gbuf_b_off = shl i32 %gbuf, {lds_b_shift}"
+    );
     let g_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gacc{mi}{ni}")))
         .collect();
     let g_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gn{mi}{ni}")))
         .collect();
-    emit_wmma_slab(out, "gs", "%gbuf_off", &g_in, &g_out);
-    out.push_str("  %gbufn = xor i32 %gbuf, 1\n  %gnbuf_off = shl i32 %gbufn, 12\n");
-    emit_gen_store(out, "gn", "%gnbuf_off");
+    emit_wmma_slab(out, "gs", "%gbuf_a_off", "%gbuf_b_off", &g_in, &g_out);
+    let _ = writeln!(
+        out,
+        "  %gbufn = xor i32 %gbuf, 1\n\
+         \x20 %gnbuf_a_off = shl i32 %gbufn, 12\n\
+         \x20 %gnbuf_b_off = shl i32 %gbufn, {lds_b_shift}"
+    );
+    emit_gen_store(out, "gn", "%gnbuf_a_off", "%gnbuf_b_off");
     out.push_str(barrier);
     out.push_str("  br label %gkbody_end\n\ngkbody_end:\n  br label %gkloop\n\n");
 
@@ -2204,6 +2342,555 @@ fn emit_tile128_db_rdna_kernel(
                     MatrixArch::CdnaMfma => unreachable!(),
                 };
                 emit_epilogue_elem(out, &t, &acc, acc_lanes, e, elem_row_off, tn, false);
+                prev_next = format!("nx{t}");
+            }
+        }
+    }
+    let _ = writeln!(out, "{prev_next}:\n  ret void\n}}\n");
+}
+
+/// Emits an RDNA4 (`gfx1200`/`gfx1201`, `Wave32`, 8 waves = `4x2`, 256 threads) `128x128x64`
+/// native OCP FP8 double-buffered WMMA `cublasLt` GEMM kernel with:
+/// * Zero-padding XOR-swizzled `[128][32]` `i16` LDS layout (`32,768 B` total -> `2 WGs/CU` on
+///   `64 KiB` LDS RDNA4 CUs, `16 B`-aligned `ds_write_b128` stores and `8 B`-aligned `ds_read_b64` loads).
+/// * `WGM=8` L2/MALL spatial tile swizzling over `[ceil(m/128), ceil(n/128), batch]`.
+/// * Branchless straight-line fast-path steady-state K-loop for aligned interior tiles (`TN` with
+///   `k % 64 == 0`), overlapping 4 `global_load_dwordx4` prefetches directly with 32 FP8 WMMAs and
+///   1 `s_barrier` per K=64 slab, plus a general predicated fallback path for ragged/transposed tiles.
+fn emit_tile128_db_rdna_fp8_lt_kernel(
+    out: &mut String,
+    name: &str,
+    a_elem: GlobalElem,
+    b_elem: GlobalElem,
+) {
+    debug_assert!(a_elem.is_fp8() && b_elem.is_fp8());
+    let acc_lanes = 8u32;
+    let sub_m = 2u32;
+    let sub_n = 4u32;
+    let chunks = 2u32;
+    let lds_buf_elems = 128u32 * 32u32; // 4096 i16 = 8192 B per operand per stage (32 KiB total)
+    let intr = format!(
+        "llvm.amdgcn.wmma.f32.16x16x16.{}.{}.v8f32.v2i32",
+        crate::tile_m8::fp8_intr_fmt(a_elem),
+        crate::tile_m8::fp8_intr_fmt(b_elem)
+    );
+    let _ = writeln!(
+        out,
+        "@{name}.lds_a = internal addrspace(3) global [{lds} x i16] undef, align 16\n\
+         @{name}.lds_b = internal addrspace(3) global [{lds} x i16] undef, align 16\n\
+         define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
+         i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
+         i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_kind, ptr addrspace(1) %bias_ptr, \
+         ptr addrspace(1) %a_scale_ptr, ptr addrspace(1) %b_scale_ptr, i32 %flags) #0 {{",
+        lds = 2 * lds_buf_elems
+    );
+
+    out.push_str(
+        "entry:\n\
+         \x20 %m_z = icmp eq i32 %m, 0\n\
+         \x20 %n_z = icmp eq i32 %n, 0\n\
+         \x20 %mn_z = or i1 %m_z, %n_z\n\
+         \x20 br i1 %mn_z, label %exit_early, label %entry_ok\n\n\
+         exit_early:\n\
+         \x20 ret void\n\n\
+         entry_ok:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %by = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %grid_m0 = add i32 %m, 127\n\
+         \x20 %grid_m = lshr i32 %grid_m0, 7\n\
+         \x20 %grid_n0 = add i32 %n, 127\n\
+         \x20 %grid_n = lshr i32 %grid_n0, 7\n\
+         \x20 %pid0 = mul i32 %by, %grid_m\n\
+         \x20 %pid = add i32 %pid0, %bx\n\
+         \x20 %grp_sz = shl i32 %grid_n, 3\n\
+         \x20 %grp_id = udiv i32 %pid, %grp_sz\n\
+         \x20 %grp_rem = urem i32 %pid, %grp_sz\n\
+         \x20 %first_m = shl i32 %grp_id, 3\n\
+         \x20 %rem_m = sub i32 %grid_m, %first_m\n\
+         \x20 %grp_m = call i32 @llvm.umin.i32(i32 %rem_m, i32 8)\n\
+         \x20 %tm_off = urem i32 %grp_rem, %grp_m\n\
+         \x20 %tn_id = udiv i32 %grp_rem, %grp_m\n\
+         \x20 %tm_id = add i32 %first_m, %tm_off\n\
+         \x20 %row_base = shl i32 %tm_id, 7\n\
+         \x20 %col_base = shl i32 %tn_id, 7\n\
+         \x20 %bz64 = zext i32 %bz to i64\n\
+         \x20 %a_off = mul i64 %bz64, %sa\n\
+         \x20 %b_off = mul i64 %bz64, %sb\n\
+         \x20 %c_off = mul i64 %bz64, %sc\n\
+         \x20 %ta_nz = icmp ne i32 %ta, 0\n\
+         \x20 %tb_nz = icmp ne i32 %tb, 0\n\
+         \x20 %tb_z = icmp eq i32 %tb, 0\n\
+         \x20 %lda64 = zext i32 %lda to i64\n\
+         \x20 %ldb64 = zext i32 %ldb to i64\n\
+         \x20 %ldc64 = zext i32 %ldc to i64\n\
+         \x20 %a_pi = ptrtoint ptr addrspace(1) %A to i64\n\
+         \x20 %a_pm = and i64 %a_pi, 15\n\
+         \x20 %a_pok = icmp eq i64 %a_pm, 0\n\
+         \x20 %a_ldm = and i32 %lda, 15\n\
+         \x20 %a_ldok = icmp eq i32 %a_ldm, 0\n\
+         \x20 %a_ofm = and i64 %a_off, 15\n\
+         \x20 %a_ofok = icmp eq i64 %a_ofm, 0\n\
+         \x20 %a_vc0 = and i1 %ta_nz, %a_pok\n\
+         \x20 %a_vc1 = and i1 %a_ldok, %a_ofok\n\
+         \x20 %a_vec_cfg = and i1 %a_vc0, %a_vc1\n\
+         \x20 %b_pi = ptrtoint ptr addrspace(1) %B to i64\n\
+         \x20 %b_pm = and i64 %b_pi, 15\n\
+         \x20 %b_pok = icmp eq i64 %b_pm, 0\n\
+         \x20 %b_ldm = and i32 %ldb, 15\n\
+         \x20 %b_ldok = icmp eq i32 %b_ldm, 0\n\
+         \x20 %b_ofm = and i64 %b_off, 15\n\
+         \x20 %b_ofok = icmp eq i64 %b_ofm, 0\n\
+         \x20 %b_vc0 = and i1 %tb_z, %b_pok\n\
+         \x20 %b_vc1 = and i1 %b_ldok, %b_ofok\n\
+         \x20 %b_vec_cfg = and i1 %b_vc0, %b_vc1\n\
+         \x20 %tid_d4 = lshr i32 %tid, 2\n\
+         \x20 %tid_m4 = and i32 %tid, 3\n\
+         \x20 %kq_c = shl i32 %tid_m4, 4\n\
+         \x20 %lkq_c = shl i32 %tid_m4, 3\n\
+         \x20 %tid_m64 = and i32 %tid, 63\n\
+         \x20 %tid_d64 = lshr i32 %tid, 6\n\
+         \x20 %kq_s = shl i32 %tid_d64, 4\n\
+         \x20 %lkq_s = shl i32 %tid_d64, 3\n\
+         \x20 %a_row0 = select i1 %ta_nz, i32 %tid_d4, i32 %tid_m64\n\
+         \x20 %a_kq = select i1 %ta_nz, i32 %kq_c, i32 %kq_s\n\
+         \x20 %a_lkq = select i1 %ta_nz, i32 %lkq_c, i32 %lkq_s\n\
+         \x20 %a_kq_end = add i32 %a_kq, 16\n\
+         \x20 %a_kq64 = zext i32 %a_kq to i64\n\
+         \x20 %b_col0 = select i1 %tb_nz, i32 %tid_m64, i32 %tid_d4\n\
+         \x20 %b_kq = select i1 %tb_nz, i32 %kq_s, i32 %kq_c\n\
+         \x20 %b_lkq = select i1 %tb_nz, i32 %lkq_s, i32 %lkq_c\n\
+         \x20 %b_kq_end = add i32 %b_kq, 16\n\
+         \x20 %b_kq64 = zext i32 %b_kq to i64\n",
+    );
+
+    for c in 0..chunks {
+        let line_off = c * 64;
+        let _ = write!(
+            out,
+            "  %a{c}_row = add i32 %a_row0, {line_off}\n\
+             \x20 %a{c}_row_g = add i32 %row_base, %a{c}_row\n\
+             \x20 %a{c}_row_ok = icmp ult i32 %a{c}_row_g, %m\n\
+             \x20 %a{c}_vbase_ok = and i1 %a_vec_cfg, %a{c}_row_ok\n\
+             \x20 %a{c}_row_g64 = zext i32 %a{c}_row_g to i64\n\
+             \x20 %a{c}_row_ld = mul i64 %a{c}_row_g64, %lda64\n\
+             \x20 %a{c}_vic0 = add i64 %a{c}_row_ld, %a_off\n\
+             \x20 %a{c}_vic_base = add i64 %a{c}_vic0, %a_kq64\n\
+             \x20 %a{c}_wrs1 = lshr i32 %a{c}_row, 1\n\
+             \x20 %a{c}_wrm3 = and i32 %a{c}_wrs1, 3\n\
+             \x20 %a{c}_wswzm = shl i32 %a{c}_wrm3, 3\n\
+             \x20 %a{c}_wswzk = xor i32 %a_lkq, %a{c}_wswzm\n\
+             \x20 %a{c}_st_r = shl i32 %a{c}_row, 5\n\
+             \x20 %a{c}_st_idx = or i32 %a{c}_st_r, %a{c}_wswzk\n\
+             \x20 %b{c}_col = add i32 %b_col0, {line_off}\n\
+             \x20 %b{c}_col_g = add i32 %col_base, %b{c}_col\n\
+             \x20 %b{c}_col_ok = icmp ult i32 %b{c}_col_g, %n\n\
+             \x20 %b{c}_vbase_ok = and i1 %b_vec_cfg, %b{c}_col_ok\n\
+             \x20 %b{c}_col_g64 = zext i32 %b{c}_col_g to i64\n\
+             \x20 %b{c}_col_ld = mul i64 %b{c}_col_g64, %ldb64\n\
+             \x20 %b{c}_vic0 = add i64 %b{c}_col_ld, %b_off\n\
+             \x20 %b{c}_vic_base = add i64 %b{c}_vic0, %b_kq64\n\
+             \x20 %b{c}_wcs1 = lshr i32 %b{c}_col, 1\n\
+             \x20 %b{c}_wcm3 = and i32 %b{c}_wcs1, 3\n\
+             \x20 %b{c}_wswzm = shl i32 %b{c}_wcm3, 3\n\
+             \x20 %b{c}_wswzk = xor i32 %b_lkq, %b{c}_wswzm\n\
+             \x20 %b{c}_st_r = shl i32 %b{c}_col, 5\n\
+             \x20 %b{c}_st_idx = or i32 %b{c}_st_r, %b{c}_wswzk\n"
+        );
+    }
+
+    emit_tile_lane_mapping(out, MatrixArch::Gfx12Wmma, 128, true);
+    for (op, count, base_reg) in [("a", sub_m, "%wm"), ("b", sub_n, "%wn")] {
+        for idx in 0..count {
+            let off = idx * 16;
+            let tag = format!("{op}{idx}");
+            let _ = write!(
+                out,
+                "  %{tag}_r0 = add i32 {base_reg}, %l16\n\
+                 \x20 %{tag}_r = add i32 %{tag}_r0, {off}\n\
+                 \x20 %{tag}_rs1 = lshr i32 %{tag}_r, 1\n\
+                 \x20 %{tag}_rm3 = and i32 %{tag}_rs1, 3\n\
+                 \x20 %{tag}_swzm = shl i32 %{tag}_rm3, 3\n\
+                 \x20 %{tag}_sr32 = shl i32 %{tag}_r, 5\n\
+                 \x20 %{tag}_kbase = xor i32 %lk, %{tag}_swzm\n\
+                 \x20 %{tag}_idx = or i32 %{tag}_sr32, %{tag}_kbase\n"
+            );
+        }
+    }
+
+    out.push_str(
+        "  %as_i = ptrtoint ptr addrspace(1) %a_scale_ptr to i64\n\
+         \x20 %as_nz = icmp ne i64 %as_i, 0\n\
+         \x20 br i1 %as_nz, label %as_ld, label %bs_chk\n\
+         as_ld:\n\
+         \x20 %as_v = load float, ptr addrspace(1) %a_scale_ptr, align 4\n\
+         \x20 %al_a = fmul float %alpha_in, %as_v\n\
+         \x20 br label %bs_chk\n\
+         bs_chk:\n\
+         \x20 %al1 = phi float [ %alpha_in, %entry_ok ], [ %al_a, %as_ld ]\n\
+         \x20 %bs_i = ptrtoint ptr addrspace(1) %b_scale_ptr to i64\n\
+         \x20 %bs_nz = icmp ne i64 %bs_i, 0\n\
+         \x20 br i1 %bs_nz, label %bs_ld, label %k_chk\n\
+         bs_ld:\n\
+         \x20 %bs_v = load float, ptr addrspace(1) %b_scale_ptr, align 4\n\
+         \x20 %al_b = fmul float %al1, %bs_v\n\
+         \x20 br label %k_chk\n\
+         k_chk:\n\
+         \x20 %alpha0 = phi float [ %al1, %bs_chk ], [ %al_b, %bs_ld ]\n\
+         \x20 %alpha = fadd float %alpha0, 0.0\n\
+         \x20 %k_zero = icmp eq i32 %k, 0\n\
+         \x20 br i1 %k_zero, label %epi, label %path_chk\n\n\
+         path_chk:\n\
+         \x20 %row_end = add i32 %row_base, 128\n\
+         \x20 %col_end = add i32 %col_base, 128\n\
+         \x20 %m_full = icmp ule i32 %row_end, %m\n\
+         \x20 %n_full = icmp ule i32 %col_end, %n\n\
+         \x20 %k_rem = and i32 %k, 63\n\
+         \x20 %k_alg = icmp eq i32 %k_rem, 0\n\
+         \x20 %mn_full = and i1 %m_full, %n_full\n\
+         \x20 %ab_vec = and i1 %a_vec_cfg, %b_vec_cfg\n\
+         \x20 %fp0 = and i1 %mn_full, %k_alg\n\
+         \x20 %use_fast = and i1 %fp0, %ab_vec\n\
+         \x20 br i1 %use_fast, label %fast_pro, label %gen_pro\n\n\
+         fast_pro:\n",
+    );
+
+    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+                   fence syncscope(\"workgroup\") acquire\n";
+
+    let emit_fp8_wmma_slab =
+        |out: &mut String, pfx: &str, buf_off: &str, init_accs: &[String], out_accs: &[String]| {
+            let mut cur = init_accs.to_vec();
+            for ks in 0..4u32 {
+                let k_xor = ks * 8;
+                for (op, count) in [("a", sub_m), ("b", sub_n)] {
+                    for idx in 0..count {
+                        let tag = format!("{op}{idx}");
+                        let f = format!("{pfx}_{tag}k{ks}");
+                        let _ = write!(
+                            out,
+                            "  %{f}_x = xor i32 %{tag}_idx, {k_xor}\n\
+                             \x20 %{f}_i = add i32 %{f}_x, {buf_off}\n\
+                             \x20 %{f}_fp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{f}_i\n\
+                             \x20 %{f}_f = load <4 x i16>, ptr addrspace(3) %{f}_fp, align 8\n\
+                             \x20 %{f}_fb = bitcast <4 x i16> %{f}_f to <2 x i32>\n"
+                        );
+                    }
+                }
+                for mi in 0..sub_m {
+                    for ni in 0..sub_n {
+                        let slot = (mi * sub_n + ni) as usize;
+                        let dst = if ks == 3 {
+                            out_accs[slot].clone()
+                        } else {
+                            format!("%{pfx}_m{ks}_{mi}{ni}")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {dst} = call <{acc_lanes} x float> @{intr}(<2 x i32> %{pfx}_a{mi}k{ks}_fb, <2 x i32> %{pfx}_b{ni}k{ks}_fb, <{acc_lanes} x float> {})",
+                            cur[slot]
+                        );
+                        cur[slot] = dst;
+                    }
+                }
+            }
+        };
+
+    // Fast path prologue: 4 unpredicated 16B loads -> bitcast <8 x i16> -> ds_write_b128 into buf 0.
+    for (op, base) in [("a", "%A"), ("b", "%B")] {
+        for c in 0..chunks {
+            let tag = format!("fp_{op}{c}");
+            let _ = write!(
+                out,
+                "  %{tag}_p = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{op}{c}_vic_base\n\
+                 \x20 %{tag}_v8 = load <16 x i8>, ptr addrspace(1) %{tag}_p, align 16\n\
+                 \x20 %{tag}_v = bitcast <16 x i8> %{tag}_v8 to <8 x i16>\n"
+            );
+        }
+    }
+    for op in ["a", "b"] {
+        for c in 0..chunks {
+            let tag = format!("fp_{op}{c}");
+            let _ = write!(
+                out,
+                "  %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{op}{c}_st_idx\n\
+                 \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
+            );
+        }
+    }
+    out.push_str(barrier);
+    out.push_str(
+        "  %fast_multi = icmp ugt i32 %k, 64\n\
+         \x20 br i1 %fast_multi, label %fk_steady, label %fk_last\n\n\
+         fk_steady:\n\
+         \x20 %fk0 = phi i32 [ 0, %fast_pro ], [ %fk0n, %fk_steady ]\n\
+         \x20 %fbuf = phi i32 [ 0, %fast_pro ], [ %fbufn, %fk_steady ]\n",
+    );
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
+            let _ = writeln!(
+                out,
+                "  %facc{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %fast_pro ], [ %fn{mi}{ni}, %fk_steady ]"
+            );
+        }
+    }
+    out.push_str("  %fk0n = add i32 %fk0, 64\n  %fk0n64 = zext i32 %fk0n to i64\n");
+    for (op, base) in [("a", "%A"), ("b", "%B")] {
+        for c in 0..chunks {
+            let tag = format!("pf_{op}{c}");
+            let _ = write!(
+                out,
+                "  %{tag}_gi = add i64 %{op}{c}_vic_base, %fk0n64\n\
+                 \x20 %{tag}_p = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{tag}_gi\n\
+                 \x20 %{tag}_v8 = load <16 x i8>, ptr addrspace(1) %{tag}_p, align 16\n\
+                 \x20 %{tag}_v = bitcast <16 x i8> %{tag}_v8 to <8 x i16>\n"
+            );
+        }
+    }
+    out.push_str("  %fbuf_off = shl i32 %fbuf, 12\n");
+    let f_in: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%facc{mi}{ni}")))
+        .collect();
+    let f_out: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%fn{mi}{ni}")))
+        .collect();
+    emit_fp8_wmma_slab(out, "fs", "%fbuf_off", &f_in, &f_out);
+    out.push_str("  %fbufn = xor i32 %fbuf, 1\n  %fnbuf_off = shl i32 %fbufn, 12\n");
+    for op in ["a", "b"] {
+        for c in 0..chunks {
+            let tag = format!("pf_{op}{c}");
+            let _ = write!(
+                out,
+                "  %{tag}_si = add i32 %{op}{c}_st_idx, %fnbuf_off\n\
+                 \x20 %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{tag}_si\n\
+                 \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
+            );
+        }
+    }
+    out.push_str(barrier);
+    out.push_str(
+        "  %fk_next_end = add i32 %fk0n, 64\n\
+         \x20 %fk_more = icmp ult i32 %fk_next_end, %k\n\
+         \x20 br i1 %fk_more, label %fk_steady, label %fk_last\n\n\
+         fk_last:\n\
+         \x20 %lbuf = phi i32 [ 0, %fast_pro ], [ %fbufn, %fk_steady ]\n",
+    );
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
+            let _ = writeln!(
+                out,
+                "  %lacc{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %fast_pro ], [ %fn{mi}{ni}, %fk_steady ]"
+            );
+        }
+    }
+    out.push_str("  %lbuf_off = shl i32 %lbuf, 12\n");
+    let l_in: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%lacc{mi}{ni}")))
+        .collect();
+    let l_out: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%flast{mi}{ni}")))
+        .collect();
+    emit_fp8_wmma_slab(out, "fl", "%lbuf_off", &l_in, &l_out);
+    out.push_str("  br label %epi\n\n");
+
+    // General path (handles NN/NT/TN/TT, unaligned pointers/strides, and ragged M/N/K tiles).
+    let emit_gen_stage = |out: &mut String, pfx: &str, kbase: &str| {
+        let _ = writeln!(out, "  br label %{pfx}_s0\n{pfx}_s0:");
+        let mut cur_lbl = format!("{pfx}_s0");
+        for (op, base, off, kq, tr) in [
+            ("a", "%A", "%a_off", "%a_kq", "%ta_nz"),
+            ("b", "%B", "%b_off", "%b_kq", "%tb_nz"),
+        ] {
+            let ld = if op == "a" { "%lda64" } else { "%ldb64" };
+            for c in 0..chunks {
+                let tag = format!("{pfx}{op}c{c}");
+                let line_ok = if op == "a" {
+                    format!("%a{c}_row_ok")
+                } else {
+                    format!("%b{c}_col_ok")
+                };
+                let line_ld = if op == "a" {
+                    format!("%a{c}_row_ld")
+                } else {
+                    format!("%b{c}_col_ld")
+                };
+                let gidx = if op == "a" {
+                    format!("%a{c}_row_g64")
+                } else {
+                    format!("%b{c}_col_g64")
+                };
+                let _ = write!(
+                    out,
+                    "  %{tag}_kin = icmp ult i32 {kbase}, %k\n\
+                     \x20 br i1 %{tag}_kin, label %{tag}_act, label %{tag}_end\n\
+                     {tag}_act:\n\
+                     \x20 %{tag}_kend = add i32 {kbase}, %{op}_kq_end\n\
+                     \x20 %{tag}_kle = icmp ule i32 %{tag}_kend, %k\n\
+                     \x20 %{tag}_vok = and i1 %{op}{c}_vbase_ok, %{tag}_kle\n\
+                     \x20 br i1 %{tag}_vok, label %{tag}_vec, label %{tag}_scl\n\
+                     {tag}_vec:\n\
+                     \x20 %{tag}_kb64 = zext i32 {kbase} to i64\n\
+                     \x20 %{tag}_vi = add i64 %{op}{c}_vic_base, %{tag}_kb64\n\
+                     \x20 %{tag}_vp = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{tag}_vi\n\
+                     \x20 %{tag}_vraw8 = load <16 x i8>, ptr addrspace(1) %{tag}_vp, align 16\n\
+                     \x20 %{tag}_vraw = bitcast <16 x i8> %{tag}_vraw8 to <8 x i16>\n\
+                     \x20 br label %{tag}_end\n\
+                     {tag}_scl:\n"
+                );
+                for e in 0..16u32 {
+                    let v = format!("{tag}_e{e}");
+                    let _ = write!(
+                        out,
+                        "  %{v}_kl = add i32 {kq}, {e}\n\
+                         \x20 %{v}_k = add i32 {kbase}, %{v}_kl\n\
+                         \x20 %{v}_kok = icmp ult i32 %{v}_k, %k\n\
+                         \x20 %{v}_ok = and i1 {line_ok}, %{v}_kok\n\
+                         \x20 %{v}_k64 = zext i32 %{v}_k to i64\n\
+                         \x20 %{v}_ic = add i64 {line_ld}, %{v}_k64\n\
+                         \x20 %{v}_ks = mul i64 %{v}_k64, {ld}\n\
+                         \x20 %{v}_is = add i64 %{v}_ks, {gidx}\n"
+                    );
+                    if op == "a" {
+                        let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_ic, i64 %{v}_is");
+                    } else {
+                        let _ = writeln!(out, "  %{v}_i0 = select i1 {tr}, i64 %{v}_is, i64 %{v}_ic");
+                    }
+                    let _ = write!(
+                        out,
+                        "  %{v}_i1 = add i64 %{v}_i0, {off}\n\
+                         \x20 %{v}_i = select i1 %{v}_ok, i64 %{v}_i1, i64 {off}\n\
+                         \x20 %{v}_p = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{v}_i\n\
+                         \x20 %{v}_ld = load i8, ptr addrspace(1) %{v}_p, align 1\n\
+                         \x20 %{v}_val = select i1 %{v}_ok, i8 %{v}_ld, i8 0\n"
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "  %{tag}_sv0 = insertelement <16 x i8> poison, i8 %{tag}_e0_val, i32 0"
+                );
+                for e in 1..16u32 {
+                    let dst = if e == 15 {
+                        format!("%{tag}_sv_raw")
+                    } else {
+                        format!("%{tag}_sv{e}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = insertelement <16 x i8> %{tag}_sv{}, i8 %{tag}_e{e}_val, i32 {e}",
+                        e - 1
+                    );
+                }
+                let _ = write!(
+                    out,
+                    "  %{tag}_sv = bitcast <16 x i8> %{tag}_sv_raw to <8 x i16>\n\
+                     \x20 br label %{tag}_end\n\
+                     {tag}_end:\n\
+                     \x20 %{tag}_v = phi <8 x i16> [ zeroinitializer, %{cur_lbl} ], [ %{tag}_vraw, %{tag}_vec ], [ %{tag}_sv, %{tag}_scl ]\n"
+                );
+                cur_lbl = format!("{tag}_end");
+            }
+        }
+    };
+    let emit_gen_store = |out: &mut String, pfx: &str, buf_off: &str| {
+        for op in ["a", "b"] {
+            for c in 0..chunks {
+                let tag = format!("{pfx}{op}c{c}");
+                let _ = write!(
+                    out,
+                    "  %{tag}_si = add i32 %{op}{c}_st_idx, {buf_off}\n\
+                     \x20 %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{tag}_si\n\
+                     \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
+                );
+            }
+        }
+    };
+
+    out.push_str("gen_pro:\n");
+    emit_gen_stage(out, "gp", "0");
+    emit_gen_store(out, "gp", "0");
+    out.push_str(barrier);
+    out.push_str(
+        "  br label %gen_pro_end\n\ngen_pro_end:\n  br label %gkloop\n\n\
+         gkloop:\n\
+         \x20 %gk0 = phi i32 [ 0, %gen_pro_end ], [ %gk0n, %gkbody_end ]\n\
+         \x20 %gbuf = phi i32 [ 0, %gen_pro_end ], [ %gbufn, %gkbody_end ]\n",
+    );
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
+            let _ = writeln!(
+                out,
+                "  %gacc{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %gen_pro_end ], [ %gn{mi}{ni}, %gkbody_end ]"
+            );
+        }
+    }
+    out.push_str(
+        "  %gkdone = icmp uge i32 %gk0, %k\n\
+         \x20 br i1 %gkdone, label %epi, label %gkbody\n\n\
+         gkbody:\n\
+         \x20 %gk0n = add i32 %gk0, 64\n",
+    );
+    emit_gen_stage(out, "gn", "%gk0n");
+    out.push_str("  %gbuf_off = shl i32 %gbuf, 12\n");
+    let g_in: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gacc{mi}{ni}")))
+        .collect();
+    let g_out: Vec<String> = (0..sub_m)
+        .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gn{mi}{ni}")))
+        .collect();
+    emit_fp8_wmma_slab(out, "gs", "%gbuf_off", &g_in, &g_out);
+    out.push_str("  %gbufn = xor i32 %gbuf, 1\n  %gnbuf_off = shl i32 %gbufn, 12\n");
+    emit_gen_store(out, "gn", "%gnbuf_off");
+    out.push_str(barrier);
+    out.push_str("  br label %gkbody_end\n\ngkbody_end:\n  br label %gkloop\n\n");
+
+    // Epilogue: merge zero-K (%k_chk), fast-path, and general-path accumulators with cublasLt epilogue.
+    out.push_str("epi:\n");
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
+            let _ = writeln!(
+                out,
+                "  %f{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %k_chk ], [ %flast{mi}{ni}, %fk_last ], [ %gacc{mi}{ni}, %gkloop ]"
+            );
+        }
+    }
+    out.push_str(
+        "  %beta_nz = fcmp une float %beta, 0.0\n\
+         \x20 %row_w = add i32 %row_base, %wm\n\
+         \x20 %col_w = add i32 %col_base, %wn\n\
+         \x20 %lrow_off = shl i32 %lg, 3\n\
+         \x20 %of32 = icmp eq i32 %out_kind, 1\n\
+         \x20 %obf16 = icmp eq i32 %out_kind, 2\n\
+         \x20 %fl_bi = and i32 %flags, 16\n\
+         \x20 %bp_i = ptrtoint ptr addrspace(1) %bias_ptr to i64\n\
+         \x20 %bp_nz = icmp ne i64 %bp_i, 0\n\
+         \x20 %fl_bi_nz = icmp ne i32 %fl_bi, 0\n\
+         \x20 %has_bias = and i1 %fl_bi_nz, %bp_nz\n\
+         \x20 %bty_s = lshr i32 %flags, 5\n\
+         \x20 %bty = and i32 %bty_s, 3\n\
+         \x20 %bi_16 = icmp ne i32 %bty, 0\n\
+         \x20 %bi_bf16 = icmp eq i32 %bty, 2\n\
+         \x20 %fl_bc = and i32 %flags, 128\n\
+         \x20 %bi_col = icmp ne i32 %fl_bc, 0\n\
+         \x20 %act = and i32 %flags, 15\n\
+         \x20 %is_relu = icmp eq i32 %act, 1\n\
+         \x20 %is_gelu = icmp eq i32 %act, 2\n",
+    );
+    let mut first = true;
+    let mut prev_next = String::new();
+    for mi in 0..sub_m {
+        for ni in 0..sub_n {
+            let acc = format!("{mi}{ni}");
+            let tm = mi * 16;
+            let tn = ni * 16;
+            for e in 0..acc_lanes {
+                let t = format!("{acc}_{e}");
+                if !first {
+                    let _ = writeln!(out, "{prev_next}:");
+                }
+                first = false;
+                let elem_row_off = tm + e;
+                emit_epilogue_elem(out, &t, &acc, acc_lanes, e, elem_row_off, tn, true);
                 prev_next = format!("nx{t}");
             }
         }
@@ -2872,6 +3559,50 @@ mod tests {
                 assert_eq!(meta.kernarg_segment_size, TILE_GEMM_KERNARG_BYTES);
                 assert_eq!(meta.wavefront_size, 32);
                 assert_eq!(meta.max_flat_workgroup_size, 256);
+            }
+            for name in [
+                crate::tile_m8::TILE_SKINNY_128X64_F16,
+                crate::tile_m8::TILE_SKINNY_128X64_BF16,
+            ] {
+                assert!(
+                    w_ir.contains(&format!("define amdgpu_kernel void @{name}(")),
+                    "{rdna_target} missing {name}"
+                );
+                let meta = metas
+                    .iter()
+                    .find(|m| m.name == name)
+                    .expect("rdna skinny_128x64 metadata");
+                assert_eq!(meta.group_segment_fixed_size, 24_576);
+                assert_eq!(meta.kernarg_segment_size, TILE_GEMM_KERNARG_BYTES);
+                assert_eq!(meta.wavefront_size, 32);
+                assert_eq!(meta.max_flat_workgroup_size, 256);
+            }
+            let fp8_db_expected = rdna_target == IsaTarget::Gfx1201;
+            for (a_s, b_s) in [
+                ("e4m3", "e4m3"),
+                ("e4m3", "e5m2"),
+                ("e5m2", "e4m3"),
+                ("e5m2", "e5m2"),
+            ] {
+                let db_name = tile128_db_lt_kernel_name(a_s, b_s);
+                assert_eq!(
+                    w_ir.contains(&format!("define amdgpu_kernel void @{db_name}(")),
+                    fp8_db_expected,
+                    "{rdna_target} fp8 db presence mismatch for {db_name}"
+                );
+                assert_eq!(metas.iter().any(|m| m.name == db_name), fp8_db_expected);
+                if fp8_db_expected {
+                    let meta = metas.iter().find(|m| m.name == db_name).unwrap();
+                    assert_eq!(meta.group_segment_fixed_size, 32_768);
+                    assert_eq!(meta.kernarg_segment_size, TILE_LT_GEMM_KERNARG_BYTES);
+                    assert_eq!(meta.wavefront_size, 32);
+                    assert_eq!(meta.max_flat_workgroup_size, 256);
+                    assert!(w_ir.contains(&format!(
+                        "@llvm.amdgcn.wmma.f32.16x16x16.{}.{}.v8f32.v2i32",
+                        if a_s == "e4m3" { "fp8" } else { "bf8" },
+                        if b_s == "e4m3" { "fp8" } else { "bf8" }
+                    )));
+                }
             }
             // Verify XOR-swizzled 32 KiB LDS and WGM=8 + branchless fast-path loop.
             assert!(w_ir.contains("global [8192 x half] undef, align 16"));

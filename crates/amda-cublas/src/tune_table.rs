@@ -776,6 +776,9 @@ pub(crate) fn lookup_curated_sku_strategy(
             // Prefer Tile256 / Skinny128x64 / Tile128 on 4096^3 and LLM prefill shapes where
             // the 304-CU `tiles >= 256` threshold previously dropped 64-240-WG grids to Tile64.
             let cu_goal = u64::from(key.cu_count.max(32)) / 2;
+            let tiles_128x64 = u64::from(m.div_ceil(128))
+                .saturating_mul(u64::from(n.div_ceil(64)))
+                .saturating_mul(u64::from(batch.max(1)));
             if m >= 1024 && n >= 1024 && k >= 128 {
                 return pick_first_supported(
                     &[
@@ -790,11 +793,25 @@ pub(crate) fn lookup_curated_sku_strategy(
                     include_tile64,
                 );
             }
-            if m >= 128 && n >= 128 && k >= 256 && tiles_128 >= cu_goal {
+            if m >= 128 && (64..=512).contains(&n) && k >= 256 && tiles_128x64 >= cu_goal {
                 return pick_first_supported(
                     &[
                         GemmStrategy::Skinny128x64,
                         GemmStrategy::Tile128,
+                        GemmStrategy::Tile256,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
+            if m >= 128 && n > 512 && k >= 256 && tiles_128 >= cu_goal {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Tile128,
+                        GemmStrategy::Skinny128x64,
                         GemmStrategy::Tile256,
                     ],
                     m,

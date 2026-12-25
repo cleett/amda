@@ -15,13 +15,15 @@
 use crate::cache::write_bytes_atomic;
 use crate::error::CompileError;
 use crate::tile::{
-    tile128_lt_kernel_name, tile_bf16_supported, tile_lt_kernel_name, tile_matrix_core_supported,
-    tile_wmma_supported, TileElemType, TileShape, TileSpec, TILE128_DB_GEMM_BF16,
-    TILE128_DB_GEMM_F16, TILE128_GEMM_BF16, TILE128_GEMM_F16, TILE_GEMM_BF16, TILE_GEMM_F16,
+    tile128_db_lt_kernel_name, tile128_lt_kernel_name, tile_bf16_supported, tile_lt_kernel_name,
+    tile_matrix_core_supported, tile_wmma_supported, TileElemType, TileShape, TileSpec,
+    TILE128_DB_GEMM_BF16, TILE128_DB_GEMM_F16, TILE128_GEMM_BF16, TILE128_GEMM_F16, TILE_GEMM_BF16,
+    TILE_GEMM_F16,
 };
 use crate::tile_m8::{
-    tile256_lt_kernel_name, tile_fp8_native_supported, tile_persist_sk_128x64_lt_kernel_name,
-    tile_pingpong_supported, tile_skinny_128x64_lt_kernel_name, tile_skinny_64x64_lt_kernel_name,
+    tile256_lt_kernel_name, tile_fp8_native_supported, tile_fp8_wmma_supported,
+    tile_persist_sk_128x64_lt_kernel_name, tile_pingpong_supported,
+    tile_skinny_128x64_lt_kernel_name, tile_skinny_64x64_lt_kernel_name,
     tile_streamk_lt_kernel_name, TILE256_GEMM_BF16, TILE256_GEMM_F16,
     TILE_PERSIST_SK_128X64_BF16, TILE_PERSIST_SK_128X64_F16, TILE_SKINNY_128X64_BF16,
     TILE_SKINNY_128X64_F16, TILE_SKINNY_64X64_BF16, TILE_SKINNY_64X64_F16,
@@ -546,7 +548,9 @@ impl TileConfig {
             TileStrategyKind::Tile128Db => match dtype {
                 TuneDtype::F16 => Some(TILE128_DB_GEMM_F16.to_owned()),
                 TuneDtype::Bf16 => Some(TILE128_DB_GEMM_BF16.to_owned()),
-                _ => None,
+                _ => dtype
+                    .lt_pair_suffixes()
+                    .map(|(a, b)| tile128_db_lt_kernel_name(a, b)),
             },
             TileStrategyKind::Tile128 => match dtype {
                 TuneDtype::F16 => Some(TILE128_GEMM_F16.to_owned()),
@@ -708,10 +712,17 @@ pub fn is_tile_config_feasible(
             return Err(TilePruneReason::AsmFp8ShapeUnsupported(cfg.strategy));
         }
     }
-    if cfg.strategy.is_cdna_pingpong() && !tile_pingpong_supported(isa) {
+    let allow_rdna_skinny_128x64 = cfg.strategy == TileStrategyKind::Skinny128x64
+        && tile_wmma_supported(isa)
+        && cfg.elem_bytes == 2;
+    if cfg.strategy.is_cdna_pingpong() && !tile_pingpong_supported(isa) && !allow_rdna_skinny_128x64
+    {
         return Err(TilePruneReason::CdnaPingPongUnsupportedOnIsa(isa));
     }
-    if cfg.strategy == TileStrategyKind::Tile128Db && !tile_wmma_supported(isa) {
+    if cfg.strategy == TileStrategyKind::Tile128Db
+        && (!tile_wmma_supported(isa)
+            || (cfg.elem_bytes == 1 && !tile_fp8_wmma_supported(isa)))
+    {
         return Err(TilePruneReason::Tile128DbUnsupportedOnIsa(isa));
     }
     if cfg.elem_bytes == 1 && !tile_fp8_native_supported(isa) {
@@ -840,20 +851,36 @@ pub fn enumerate_candidate_tile_configs_with_stats(
                 m8_elem,
             ));
         }
-        for stages in [2u8, 3] {
+        if tile_wmma_supported(isa) && matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) {
             raw_candidates.push(TileConfig::new(
                 TileStrategyKind::Skinny128x64,
                 128,
                 64,
                 32,
-                2,
+                4,
                 2,
                 active_wave,
-                stages,
+                2,
                 0,
                 TileGridPolicy::DataParallel,
                 m8_elem,
             ));
+        } else {
+            for stages in [2u8, 3] {
+                raw_candidates.push(TileConfig::new(
+                    TileStrategyKind::Skinny128x64,
+                    128,
+                    64,
+                    32,
+                    2,
+                    2,
+                    active_wave,
+                    stages,
+                    0,
+                    TileGridPolicy::DataParallel,
+                    m8_elem,
+                ));
+            }
         }
     }
     if m >= 64 && n >= 64 {
@@ -909,6 +936,20 @@ pub fn enumerate_candidate_tile_configs_with_stats(
                 0,
                 TileGridPolicy::DataParallel,
                 tile_elem,
+            ));
+        } else if tile_fp8_wmma_supported(isa) && dtype.is_fp8() {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Tile128Db,
+                128,
+                128,
+                64,
+                wm_256t,
+                wn_256t,
+                active_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                1,
             ));
         }
         for stages in [2u8, 3] {
@@ -1592,6 +1633,27 @@ mod tests {
         assert!(c1201
             .iter()
             .any(|c| c.strategy == TileStrategyKind::Tile128Db && c.required_lds_bytes() == 32_768));
+        assert!(c1201.iter().any(|c| {
+            c.strategy == TileStrategyKind::Skinny128x64
+                && c.required_lds_bytes() == 24_576
+                && c.kernel_symbol_for_dtype(TuneDtype::F16).as_deref()
+                    == Some(TILE_SKINNY_128X64_F16)
+        }));
+        let (c1201_fp8, _) = enumerate_candidate_tile_configs_with_stats(
+            IsaTarget::Gfx1201,
+            64,
+            65_536,
+            TuneDtype::Fp8E4m3,
+            4096,
+            4096,
+            4096,
+        );
+        assert!(c1201_fp8.iter().any(|c| {
+            c.strategy == TileStrategyKind::Tile128Db
+                && c.required_lds_bytes() == 32_768
+                && c.kernel_symbol_for_dtype(TuneDtype::Fp8E4m3).as_deref()
+                    == Some("amda_tile128_db_gemm_lt_e4m3_e4m3")
+        }));
         assert!(!c950.iter().any(|c| c.strategy == TileStrategyKind::Tile128Db));
         assert!(!c942.iter().any(|c| c.strategy == TileStrategyKind::Tile128Db));
         assert!(c1030.is_empty());

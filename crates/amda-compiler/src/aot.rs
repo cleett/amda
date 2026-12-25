@@ -701,16 +701,39 @@ mod tests {
             } else if crate::tile_m8::tile_pingpong_supported(target) {
                 67
             } else if target == IsaTarget::Gfx1201 {
-                22
+                28
+            } else if target == IsaTarget::Gfx1200 {
+                26
             } else {
-                20
+                22
             };
             assert_eq!(parsed_tile.kernels.len(), expected_tile_kernels);
             if crate::tile::tile_wmma_supported(target) {
                 for sym in [
                     crate::tile::TILE128_DB_GEMM_F16,
                     crate::tile::TILE128_DB_GEMM_BF16,
+                    crate::tile_m8::TILE_SKINNY_128X64_F16,
+                    crate::tile_m8::TILE_SKINNY_128X64_BF16,
                 ] {
+                    let k = parsed_tile
+                        .kernels
+                        .iter()
+                        .find(|k| k.name == sym)
+                        .unwrap_or_else(|| panic!("missing {sym} in {target} tile HSACO"));
+                    assert_eq!(
+                        k.private_segment_fixed_size, 0,
+                        "scratch spill detected in {sym} on {target}"
+                    );
+                }
+            }
+            if crate::tile_m8::tile_fp8_wmma_supported(target) {
+                for (a_s, b_s) in [
+                    ("e4m3", "e4m3"),
+                    ("e4m3", "e5m2"),
+                    ("e5m2", "e4m3"),
+                    ("e5m2", "e5m2"),
+                ] {
+                    let sym = crate::tile::tile128_db_lt_kernel_name(a_s, b_s);
                     let k = parsed_tile
                         .kernels
                         .iter()
