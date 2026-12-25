@@ -6,7 +6,7 @@ Run unmodified NVIDIA CUDA binaries on AMD GPUs without ROCm, `nvcc`, or externa
 
 AMDA is a clean-room GPU runtime and compiler written in `std`-only Rust. Point `LD_LIBRARY_PATH` at it (or wrap a command with `amda-run`) and unmodified CUDA, cuBLAS, cuBLASLt, NCCL, and NVML binaries talk straight to the Linux kernel through `/dev/kfd`, 64-byte HSA AQL queues, and xGMI or PCIe peer mappings.
 
-You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is `19.75 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `11.40 MiB` as a Debian/Ubuntu `.deb`, with `51` pre-compiled multi-SKU AMDGPU HSACO modules (`9.0 MiB` LZ4 across 7 ISA targets) embedded inside. Existing `sm_61` through `sm_90` CUDA binaries and upstream wheels (`PyTorch 2.16` `cu130`, `Triton 3.9`, `vLLM 0.35` V1, `llama.cpp`, and custom `.cu`/PTX apps) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, `libnvrtc.so.12`/`.13`, `libcurand.so.10`, `libcudnn.so.9`, `libcufft.so.{11,12}`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
+You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is `12.99 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `6.18 MiB` as a Debian/Ubuntu `.deb`, with `51` pre-compiled multi-SKU AMDGPU HSACO modules (`9.0 MiB` LZ4 across 7 ISA targets) shipped once under `share/amda/aot/`. Existing `sm_61` through `sm_90` CUDA binaries and upstream wheels (`PyTorch 2.16` `cu130`, `Triton 3.9`, `vLLM 0.35` V1, `llama.cpp`, and custom `.cu`/PTX apps) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, `libnvrtc.so.12`/`.13`, `libcurand.so.10`, `libcudnn.so.9`, `libcufft.so.{11,12}`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
 
 Cold kernel compilation goes through a pure-Rust Tier 0 native ISA JIT in `54–134 µs`, and pre-baked single-doorbell AQL graphs dispatch in roughly `4.8 µs`. Heavy math paths use hand-scheduled CDNA3 `.s` (`SIA3`) GEMMs, INT8-MFMA `MMQ` kernels, whole-layer LLM graph fusion, and direct 8-rank xGMI4 collectives.
 
@@ -78,8 +78,8 @@ You can also install a standalone `.deb`, run the installer script on any `x86_6
 
 ```bash
 # Direct .deb on Debian / Ubuntu
-curl -LO https://github.com/cleett/amda/releases/download/261225.197/amda_261225.197_amd64.deb
-sudo apt install ./amda_261225.197_amd64.deb
+curl -LO https://github.com/cleett/amda/releases/download/261225.199/amda_261225.199_amd64.deb
+sudo apt install ./amda_261225.199_amd64.deb
 
 # Generic Linux x86_64 installer
 curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash
