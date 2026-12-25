@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # package_release.sh — Build AMDA's Two-Layer Distribution:
-#   Layer 1: dist/amda-core-<os>-<arch>.tar.gz  (hard gate: < 25 MiB compressed)
+#   Layer 1: dist/amda-core-<os>-<arch>.tar.gz  (hard gate: < 20 MiB compressed)
 #            Contains stripped drop-in CUDA/cuBLAS/cuBLASLt/NCCL/NVML/NVRTC/compat shims, `amda` CLI,
-#            embedded multi-SKU LZ4 AOT HSACO bundle, Tier 0 native ISA JIT, and headers.
+#            single shared multi-SKU LZ4 AOT HSACO bundle (`share/amda/aot/core_builtin.amda-aot`),
+#            Tier 0 native ISA JIT, and headers.
 #            Requires ZERO `/opt/rocm` userspace and ZERO host LLVM (`llc` / `ld.lld`).
 #   Layer 2: dist/amda-llvm-sidecar-<os>-<arch>.tar.gz  (optional Tier 1 LLVM Sidecar)
 #            Extracts into the same prefix (`sidecar/bin/{opt,llc,ld.lld}` + `sidecar/lib/`)
@@ -35,8 +36,13 @@ ARCH_NAME="$(uname -m)"
 PLATFORM="${OS_NAME}-${ARCH_NAME}"
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    echo "==> Building release workspace..."
-    cargo build --release --workspace
+    if [[ "${AMDA_EMBED_AOT:-0}" == "1" ]]; then
+        echo "==> Building release workspace (with embedded AOT bundle)..."
+        cargo build --release --workspace
+    else
+        echo "==> Building release workspace (deduplicated share/amda/aot bundle)..."
+        AMDA_NO_EMBED_AOT=1 cargo build --release --workspace
+    fi
 fi
 
 CORE_NAME="amda-core-${PLATFORM}"
@@ -62,6 +68,9 @@ cp "${REPO_ROOT}/scripts/amda-run" "${CORE_STAGE}/bin/amda-run"
 chmod +x "${CORE_STAGE}/bin/amda-run"
 cp "${REPO_ROOT}/LICENSE" "${CORE_STAGE}/share/doc/amda/LICENSE"
 cp "${REPO_ROOT}/NOTICE" "${CORE_STAGE}/share/doc/amda/NOTICE"
+if [[ "${AMDA_EMBED_AOT:-0}" != "1" ]]; then
+    cp "${REPO_ROOT}/crates/amda-compiler/assets/core_builtin.amda-aot" "${CORE_STAGE}/share/amda/aot/core_builtin.amda-aot"
+fi
 
 if [[ "${OS_NAME}" == "darwin" ]]; then
     LIB_EXT="dylib"
@@ -153,17 +162,17 @@ tar -C "${DIST_DIR}" -czf "${CORE_TAR}" "${CORE_NAME}"
 CORE_BYTES="$(wc -c < "${CORE_TAR}" | tr -d ' ')"
 CORE_MIB="$(awk -v b="${CORE_BYTES}" 'BEGIN { printf "%.2f", b / (1024.0 * 1024.0) }')"
 CORE_UNCOMP_KB="$(du -sk "${CORE_STAGE}" | awk '{print $1}')"
-MAX_CORE_BYTES=$((25 * 1024 * 1024))
+MAX_CORE_BYTES=$((20 * 1024 * 1024))
 
 echo "==> Layer 1 Core Package: ${CORE_TAR}"
 echo "    Unpacked directory : ${CORE_UNCOMP_KB} KiB"
 echo "    Compressed tarball : ${CORE_BYTES} bytes (${CORE_MIB} MiB)"
 
 if [[ "${CORE_BYTES}" -ge "${MAX_CORE_BYTES}" ]]; then
-    echo "ERROR: Core package (${CORE_BYTES} B) exceeds 25 MiB gate (${MAX_CORE_BYTES} B)!" >&2
+    echo "ERROR: Core package (${CORE_BYTES} B) exceeds 20 MiB gate (${MAX_CORE_BYTES} B)!" >&2
     exit 1
 fi
-echo "    [<25 MiB Core Gate : PASS]"
+echo "    [<20 MiB Core Gate : PASS]"
 
 if [[ "${CORE_ONLY}" -eq 1 ]]; then
     exit 0

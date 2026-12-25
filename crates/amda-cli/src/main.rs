@@ -2271,6 +2271,12 @@ fn cmd_doctor() -> Result<(), String> {
         (aot.embedded_bytes as f64) / 1024.0,
         aot.external_bundles.len()
     );
+    for (pack_path, entries, bytes) in &aot.external_bundles {
+        println!(
+            "  {}",
+            format_external_aot_pack_line(pack_path, *entries, *bytes)
+        );
+    }
     println!(
         "  Tier 1 Sidecar  : ready={} (llc={}, lld={})",
         tc.has_codegen_tools() && !tc_disabled,

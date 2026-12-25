@@ -23,8 +23,18 @@ pub const AOT_VERSION: u8 = 1;
 const AOT_HEADER_BYTES: usize = 16;
 const AOT_ENTRY_BYTES: usize = 52;
 
-/// Embedded core AOT HSACO bundle compiled into `amda-compiler` (`<1 MB` LZ4-compressed).
+/// Embedded core AOT HSACO bundle compiled into `amda-compiler` (`<10 MiB` LZ4-compressed).
+///
+/// Packaged releases set `AMDA_NO_EMBED_AOT=1` so `core_builtin.amda-aot` is shipped once under
+/// `<prefix>/share/amda/aot/core_builtin.amda-aot` instead of being duplicated inside both
+/// `bin/amda` and `lib/libamda_cuda.so`.
+#[cfg(not(amda_external_core_aot))]
 pub static CORE_BUILTIN_AOT_BYTES: &[u8] = include_bytes!("../assets/core_builtin.amda-aot");
+
+/// Empty sentinel when built with `AMDA_NO_EMBED_AOT=1`; the bundle is loaded from
+/// `<prefix>/share/amda/aot/core_builtin.amda-aot` via [`discover_external_bundle_paths`].
+#[cfg(amda_external_core_aot)]
+pub static CORE_BUILTIN_AOT_BYTES: &[u8] = &[];
 
 /// Computes the LLVM-independent 32-byte AOT lookup key for `(epoch, target, tier, source)`.
 ///
@@ -661,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(amda_external_core_aot))]
     fn embedded_core_aot_bundle_loads_multi_sku_without_external_llvm() {
         let idx = embedded_aot().expect("embedded core_builtin.amda-aot must parse");
         assert!(idx.len() >= 24, "expected >= 24 embedded AOT entries, got {}", idx.len());

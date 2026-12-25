@@ -97,7 +97,7 @@ Homepage: https://github.com/cleett/amda
 Description: Zero-ROCm Rust CUDA runtime & compiler for AMD GPUs
  AMDA runs unmodified CUDA/cuBLAS/cuBLASLt/NCCL/NVML binaries directly over
  Linux /dev/kfd HSA AQL queues and xGMI/PCIe P2P with zero /opt/rocm
- userspace dependencies and an embedded multi-SKU AOT HSACO bundle.
+ userspace dependencies and a shared multi-SKU AOT HSACO bundle.
 EOF
 
 cat > "${CTRL_DIR}/postinst" <<'EOF'
