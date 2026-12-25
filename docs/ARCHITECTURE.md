@@ -1,12 +1,12 @@
 # AMDA architecture
 
-AMDA is a CUDA-compatible GPU runtime and compiler for AMD hardware, written from scratch in `std`-only Rust with zero external crate dependencies. It packages into a `12.99 MiB` tarball or a `6.18 MiB` `.deb` (`< 20 MiB` core gate, also published via a signed APT repository), requires no `/opt/rocm` userspace libraries, and enforces no GPU allowlists. On live Instinct silicon, we target lower latency and higher throughput than Stock ROCm 10.2 on the same GPU, and better tokens per dollar than NVIDIA CUDA 13.5 where AMD's HBM capacity and memory bandwidth pay off (see [ROADMAP.md](ROADMAP.md), [M10_PLAN.md](M10_PLAN.md), and [M11_PLAN.md](M11_PLAN.md)).
+AMDA is a CUDA-compatible GPU runtime and compiler for AMD hardware, written from scratch in `std`-only Rust with zero external crate dependencies. It packages into a `14.22 MiB` tarball or a `6.98 MiB` `.deb` (`< 20 MiB` core gate, also published via a signed APT repository), requires no `/opt/rocm` userspace libraries, and enforces no GPU allowlists. On live Instinct silicon, we target lower latency and higher throughput than Stock ROCm 10.2 on the same GPU, and better tokens per dollar than NVIDIA CUDA 13.5 where AMD's HBM capacity and memory bandwidth pay off (see [ROADMAP.md](ROADMAP.md), [M10_PLAN.md](M10_PLAN.md), and [M11_PLAN.md](M11_PLAN.md)).
 
 ## 1. Five-layer stack
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Layer 5: CUDA / cuBLAS / NCCL / NVML / NVRTC Shims (12.99 MiB Core)        │
+│ Layer 5: CUDA / cuBLAS / NCCL / NVML / NVRTC Shims (14.22 MiB Core)        │
 │  • libamda_cuda (crates/amda-cuda): CUDA 12/13.5 .symver, 1032B/1008B      │
 │    Prop, lazy VMM, zero-copy USERPTR/Managed, DMA-BUF IPC, & CUDA Graphs   │
 │  • libamda_cublas (crates/amda-cublas): .s CDNA3/4 GEMM + per-SKU tables,  │
