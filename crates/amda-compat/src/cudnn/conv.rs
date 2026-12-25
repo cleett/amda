@@ -176,20 +176,24 @@ impl Plan {
                 && z.as_ref().is_none_or(|b| b.s == y.s),
         )?;
         let point = w.dim[2..] == [1; 3] && stride == [1; 3] && pad == [0; 3] && post == [0; 3];
+        let (k, m) = (w.dim[0], y.dim[2..].iter().product::<usize>());
+        let r = w.count() / k;
         let gemm = [false, true].into_iter().find(|&last| {
-            ops.len() == 1
-                && groups == 1
-                && (point || last || w.dim[0] >= 16)
+            let group_ok = groups == 1
+                || (!last && op == 0 && x.dim[1] / groups >= 16 && w.dim[0] / groups >= 16);
+            (ops.len() == 1 || op == 0)
+                && group_ok
+                && (point || last || w.dim[0] >= 16 || r >= 64)
                 && x.dense(last)
                 && w.dense(last)
                 && y.dense(last)
         });
-        let (k, m) = (w.dim[0], y.dim[2..].iter().product::<usize>());
-        let r = w.count() / k;
-        // The images of a batch are blocks of rows. For the filter gradient they share one
-        // product, which NCHW needs to copy. It keeps low precision sums from rounding per image.
+        // The images of a batch are blocks of rows. For the filter gradient and forward NHWC
+        // they share one product. Filter gradient NCHW copies rows to keep low precision sums
+        // from rounding per image.
         let copies = op == 1 && x.dim[0] > 1 && gemm == Some(false);
-        let (mut rows, mut scratch) = (if op == 1 { m * x.dim[0] } else { m }, 0);
+        let batched = op == 1 || (op == 0 && gemm == Some(true));
+        let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
         if gemm.is_some() && (!point || copies) {
             let width = if copies { r + k } else { r };
             rows = rows.min((SCRATCH / width).max(1));
@@ -229,13 +233,15 @@ impl Plan {
         let dst = [yp, wp, xp][self.op];
         check([xp, wp, yp].iter().filter(|&&ptr| ptr == dst).count() == 1)?;
         let optional = |t: &Option<Tensor>| t.as_ref().map(|b| b.ptr(v)).unwrap_or(Ok(0));
+        let (zp, bp) = (optional(&self.z)?, optional(&self.bias)?);
+        check(bp == 0 || bp != dst)?;
         // Keep the argument order in sync with convolution in kernels.cu.
         let mut args = vec![
             xp,
             wp,
             yp,
-            optional(&self.z)?,
-            optional(&self.bias)?,
+            zp,
+            bp,
             [y, w, x][self.op].count(),
             x.ty,
             self.op,
@@ -261,105 +267,298 @@ impl Plan {
         ]);
         if let Some(last) = self.gemm {
             let work = v.val(1003).unwrap_or(0) as usize;
-            check(self.scratch == 0 || (work != 0 && ![xp, wp, yp].contains(&work)))?;
-            self.products([xp, wp, yp, work], last, stream)
+            check(
+                self.scratch == 0
+                    || (work != 0
+                        && ![xp, wp, yp].contains(&work)
+                        && (zp == 0 || work != zp)
+                        && (bp == 0 || work != bp)),
+            )?;
+            self.products([xp, wp, yp, zp, bp, work], last, stream)
         } else {
-            device::launch(c"convolution", stream, args[5], &mut args)
+            launch_kernel(c"convolution", stream, args[5], &mut args)
         }
     }
     /// Matrix products over blocks of rows. NCHW uses M x R columns and R x K weights.
     /// For NHWC both matrices and the output are stored transposed.
-    fn products(&self, [xp, wp, yp, work]: [usize; 4], last: bool, stream: usize) -> Result<()> {
+    fn products(
+        &self,
+        [xp, wp, yp, zp, bp, work]: [usize; 6],
+        last: bool,
+        stream: usize,
+    ) -> Result<()> {
         let (x, w, y) = (&self.x, &self.w, &self.y);
         let ty = x.ty;
-        let blas = device::Blas::new(stream)?;
+        let blas = BlasRunner::new(stream)?;
         let at = |ptr: usize, i: usize| ptr.wrapping_add(i * self.bytes());
-        let k = w.dim[0];
-        let r = w.count() / k;
-        let m = y.count() / y.dim[0] / k;
-        let (images, total) = if self.op == 1 || (last && self.scratch == 0) {
-            (1, m * y.dim[0])
+        let k_global = w.dim[0];
+        let cg = x.dim[1] / self.groups;
+        let kg = k_global / self.groups;
+        let r = (w.count() / self.groups) / kg;
+        let m = y.count() / y.dim[0] / k_global;
+        let fuse_z = self.op == 0 && self.z.is_some() && self.scale != 0.0;
+        let inplace_z = fuse_z && zp == yp;
+        let fwd_beta = if inplace_z { self.scale } else { 0.0 };
+        let (images, total, groups) = if self.op == 1 || (last && self.op == 0) {
+            (1, m * y.dim[0], 1)
         } else {
-            (y.dim[0], m)
+            (y.dim[0], m, self.groups)
+        };
+        let (c, k) = if groups > 1 {
+            (cg, kg)
+        } else {
+            (x.dim[1], k_global)
         };
         for image in 0..images {
-            let input = at(xp, image * x.s[0]);
-            let output = at(yp, image * y.s[0]);
-            let mut row = 0;
-            while row < total {
-                let n = if self.scratch == 0 {
-                    total
-                } else {
-                    self.rows.min(total - row)
-                };
-                let window = |name, count| {
-                    let mut args = vec![input, work, count, ty, last as usize];
-                    args.extend([(row > 0) as usize, row, n, x.dim[1]]);
-                    for t in [x, w, y] {
-                        args.extend(&t.dim[2..]);
-                    }
-                    args.extend(x.s);
-                    args.extend(self.stride);
-                    args.extend(self.dilation);
-                    args.extend(self.pad);
-                    device::launch(name, stream, count, &mut args)
-                };
-                let direct = self.scratch == 0;
-                let col = if direct { input } else { work };
-                if !direct && self.op != 2 {
-                    window(c"im2col", n * x.dim[1])?;
-                }
-                let (mut out, mut ld) = (at(output, if last { row * k } else { row }), total);
-                match (self.op, last) {
-                    (0, false) => {
-                        blas.mul(ty, [false; 2], [n, k, r], [col, wp, out], [n, r, ld], 0.)?
-                    }
-                    (0, true) => {
-                        blas.mul(ty, [true, false], [k, n, r], [wp, col, out], [r, r, k], 0.)?
-                    }
-                    (1, _) => {
-                        if !last && y.dim[0] > 1 {
-                            out = at(work, n * r);
-                            ld = n;
-                            let count = n * k;
-                            let mut args = [yp, out, count, ty, row, n, m, y.s[0], y.s[1]];
-                            device::launch(c"batch_rows", stream, count, &mut args)?;
+            for g in 0..groups {
+                let input = at(xp, image * x.s[0] + g * cg * x.s[1]);
+                let weights = at(wp, g * kg * w.s[0]);
+                let output = at(yp, image * y.s[0] + g * kg * y.s[1]);
+                let mut row = 0;
+                #[cfg(test)]
+                let chunk_cap = mock::max_rows().unwrap_or(self.rows);
+                #[cfg(not(test))]
+                let chunk_cap = self.rows;
+                while row < total {
+                    let n = if self.scratch == 0 {
+                        total
+                    } else {
+                        chunk_cap.min(total - row)
+                    };
+                    let window = |name, count| {
+                        let mut args = vec![input, work, count, ty, last as usize];
+                        args.extend([(row > 0) as usize, row, n, c]);
+                        for t in [x, w, y] {
+                            args.extend(&t.dim[2..]);
                         }
-                        let beta = if row > 0 { 1. } else { 0. };
-                        if last {
-                            blas.mul(
-                                ty,
-                                [false, true],
-                                [r, k, n],
-                                [col, out, wp],
-                                [r, k, r],
-                                beta,
-                            )?
-                        } else {
-                            blas.mul(
-                                ty,
-                                [true, false],
-                                [r, k, n],
-                                [col, out, wp],
-                                [n, ld, r],
-                                beta,
-                            )?
+                        args.extend(x.s);
+                        args.extend(self.stride);
+                        args.extend(self.dilation);
+                        args.extend(self.pad);
+                        launch_kernel(name, stream, count, &mut args)
+                    };
+                    let direct = self.scratch == 0;
+                    let col = if direct { input } else { work };
+                    if !direct && self.op != 2 {
+                        window(c"im2col", n * c)?;
+                    }
+                    let (mut out, mut ld) = (at(output, if last { row * k } else { row }), total);
+                    match (self.op, last) {
+                        (0, false) => blas.mul(
+                            ty,
+                            [false; 2],
+                            [n, k, r],
+                            [col, weights, out],
+                            [n, r, ld],
+                            fwd_beta,
+                        )?,
+                        (0, true) => blas.mul(
+                            ty,
+                            [true, false],
+                            [k, n, r],
+                            [weights, col, out],
+                            [r, r, k],
+                            fwd_beta,
+                        )?,
+                        (1, _) => {
+                            if !last && y.dim[0] > 1 {
+                                out = at(work, n * r);
+                                ld = n;
+                                let count = n * k;
+                                let mut args = [yp, out, count, ty, row, n, m, y.s[0], y.s[1]];
+                                launch_kernel(c"batch_rows", stream, count, &mut args)?;
+                            }
+                            let beta = if row > 0 { 1. } else { 0. };
+                            if last {
+                                blas.mul(
+                                    ty,
+                                    [false, true],
+                                    [r, k, n],
+                                    [col, out, weights],
+                                    [r, k, r],
+                                    beta,
+                                )?
+                            } else {
+                                blas.mul(
+                                    ty,
+                                    [true, false],
+                                    [r, k, n],
+                                    [col, out, weights],
+                                    [n, ld, r],
+                                    beta,
+                                )?
+                            }
                         }
+                        (2, false) => blas.mul(
+                            ty,
+                            [false, true],
+                            [n, r, k],
+                            [out, weights, col],
+                            [ld, r, n],
+                            0.,
+                        )?,
+                        (2, true) => blas.mul(
+                            ty,
+                            [false; 2],
+                            [r, n, k],
+                            [weights, out, col],
+                            [r, k, r],
+                            0.,
+                        )?,
+                        _ => return Err(UNSUP),
                     }
-                    (2, false) => {
-                        blas.mul(ty, [false, true], [n, r, k], [out, wp, col], [ld, r, n], 0.)?
+                    if !direct && self.op == 2 {
+                        window(c"fold", x.count() / x.dim[0])?;
                     }
-                    (2, true) => {
-                        blas.mul(ty, [false; 2], [r, n, k], [wp, out, col], [r, k, r], 0.)?
-                    }
-                    _ => return Err(UNSUP),
+                    row += n;
                 }
-                if !direct && self.op == 2 {
-                    window(c"fold", x.count() / x.dim[0])?;
-                }
-                row += n;
             }
         }
+        let epilogue_z = if fuse_z && !inplace_z { zp } else { 0 };
+        if self.op == 0 && (epilogue_z != 0 || self.bias.is_some() || self.relu) {
+            let count = y.count();
+            let mut args = [
+                yp,
+                epilogue_z,
+                bp,
+                count,
+                ty,
+                last as usize,
+                k_global,
+                m,
+                self.relu as usize,
+                self.scale.to_bits() as usize,
+                self.bias.as_ref().map_or(0, |b| b.s[1]),
+                self.bias.as_ref().map_or(0, |b| b.ty),
+            ];
+            launch_kernel(c"conv_epilogue", stream, count, &mut args)?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(not(test))]
+fn launch_kernel(
+    name: &'static std::ffi::CStr,
+    stream: usize,
+    count: usize,
+    args: &mut [usize],
+) -> Result<()> {
+    device::launch(name, stream, count, args)
+}
+
+#[cfg(not(test))]
+struct BlasRunner(device::Blas);
+#[cfg(not(test))]
+impl BlasRunner {
+    fn new(stream: usize) -> Result<Self> {
+        Ok(Self(device::Blas::new(stream)?))
+    }
+    fn mul(
+        &self,
+        ty: usize,
+        trans: [bool; 2],
+        mnk: [usize; 3],
+        ptrs: [usize; 3],
+        lds: [usize; 3],
+        beta: f32,
+    ) -> Result<()> {
+        self.0.mul(ty, trans, mnk, ptrs, lds, beta)
+    }
+}
+
+#[cfg(test)]
+fn launch_kernel(
+    name: &'static std::ffi::CStr,
+    stream: usize,
+    count: usize,
+    args: &mut [usize],
+) -> Result<()> {
+    mock::call_launch(name, stream, count, args)
+}
+
+#[cfg(test)]
+struct BlasRunner;
+#[cfg(test)]
+impl BlasRunner {
+    fn new(_stream: usize) -> Result<Self> {
+        Ok(Self)
+    }
+    fn mul(
+        &self,
+        ty: usize,
+        trans: [bool; 2],
+        mnk: [usize; 3],
+        ptrs: [usize; 3],
+        lds: [usize; 3],
+        beta: f32,
+    ) -> Result<()> {
+        mock::call_gemm(ty, trans, mnk, ptrs, lds, beta)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod mock {
+    use super::*;
+    use std::cell::RefCell;
+
+    pub type LaunchFn = dyn FnMut(&'static std::ffi::CStr, usize, usize, &mut [usize]) -> Result<()>;
+    pub type GemmFn =
+        dyn FnMut(usize, [bool; 2], [usize; 3], [usize; 3], [usize; 3], f32) -> Result<()>;
+
+    thread_local! {
+        static LAUNCH: RefCell<Option<Box<LaunchFn>>> = RefCell::new(None);
+        static GEMM: RefCell<Option<Box<GemmFn>>> = RefCell::new(None);
+        static MAX_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LAUNCH.with(|c| *c.borrow_mut() = None);
+            GEMM.with(|c| *c.borrow_mut() = None);
+            MAX_ROWS.with(|c| c.set(None));
+        }
+    }
+
+    pub fn install(launch: Box<LaunchFn>, gemm: Box<GemmFn>) -> Guard {
+        LAUNCH.with(|c| *c.borrow_mut() = Some(launch));
+        GEMM.with(|c| *c.borrow_mut() = Some(gemm));
+        MAX_ROWS.with(|c| c.set(None));
+        Guard
+    }
+
+    pub fn set_max_rows(cap: Option<usize>) {
+        MAX_ROWS.with(|c| c.set(cap));
+    }
+
+    pub(super) fn max_rows() -> Option<usize> {
+        MAX_ROWS.with(|c| c.get())
+    }
+
+    pub(super) fn call_launch(
+        name: &'static std::ffi::CStr,
+        stream: usize,
+        count: usize,
+        args: &mut [usize],
+    ) -> Result<()> {
+        LAUNCH.with(|c| {
+            let mut slot = c.borrow_mut();
+            slot.as_mut().expect("mock launch not installed")(name, stream, count, args)
+        })
+    }
+
+    pub(super) fn call_gemm(
+        ty: usize,
+        trans: [bool; 2],
+        mnk: [usize; 3],
+        ptrs: [usize; 3],
+        lds: [usize; 3],
+        beta: f32,
+    ) -> Result<()> {
+        GEMM.with(|c| {
+            let mut slot = c.borrow_mut();
+            slot.as_mut().expect("mock gemm not installed")(ty, trans, mnk, ptrs, lds, beta)
+        })
     }
 }

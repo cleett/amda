@@ -2933,3 +2933,169 @@ $L__BB7_22:
 	ret;
                                         // -- End function
 }
+	// .globl	conv_epilogue           // -- Begin function conv_epilogue
+.visible .entry conv_epilogue(
+	.param .u64 .ptr .align 1 conv_epilogue_param_0,
+	.param .u64 .ptr .align 1 conv_epilogue_param_1,
+	.param .u64 .ptr .align 1 conv_epilogue_param_2,
+	.param .u32 conv_epilogue_param_3,
+	.param .u32 conv_epilogue_param_4,
+	.param .u32 conv_epilogue_param_5,
+	.param .u32 conv_epilogue_param_6,
+	.param .u32 conv_epilogue_param_7,
+	.param .u32 conv_epilogue_param_8,
+	.param .f32 conv_epilogue_param_9,
+	.param .u32 conv_epilogue_param_10,
+	.param .u32 conv_epilogue_param_11
+)                                       // @conv_epilogue
+{
+	.reg .pred 	%p<15>;
+	.reg .b16 	%rs<6>;
+	.reg .b32 	%r<24>;
+	.reg .b64 	%rd<18>;
+
+// %bb.0:
+	ld.param.b64 	%rd1, [conv_epilogue_param_0];
+	cvta.to.global.u64 	%rd1, %rd1;
+	ld.param.b64 	%rd2, [conv_epilogue_param_1];
+	cvta.to.global.u64 	%rd2, %rd2;
+	ld.param.b64 	%rd3, [conv_epilogue_param_2];
+	cvta.to.global.u64 	%rd3, %rd3;
+	ld.param.b32 	%r1, [conv_epilogue_param_3];
+	mov.u32 	%r2, %ctaid.x;
+	shl.b32 	%r2, %r2, 7;
+	mov.u32 	%r3, %tid.x;
+	add.s32 	%r2, %r2, %r3;
+	setp.ge.u32 	%p1, %r2, %r1;
+	@%p1 bra 	$L__BB8_exit;
+// %bb.1:
+	ld.param.b32 	%r3, [conv_epilogue_param_4];
+	ld.param.b32 	%r4, [conv_epilogue_param_5];
+	ld.param.b32 	%r5, [conv_epilogue_param_6];
+	ld.param.b32 	%r6, [conv_epilogue_param_7];
+	ld.param.b32 	%r7, [conv_epilogue_param_8];
+	ld.param.b32 	%r8, [conv_epilogue_param_9];
+	ld.param.b32 	%r9, [conv_epilogue_param_10];
+	ld.param.b32 	%r10, [conv_epilogue_param_11];
+	setp.ne.b32 	%p2, %r4, 0;
+	@%p2 bra 	$L__BB8_k_last;
+// %bb.2:
+	div.u32 	%r11, %r2, %r6;
+	rem.u32 	%r12, %r11, %r5;
+	bra.uni 	$L__BB8_k_done;
+$L__BB8_k_last:
+	rem.u32 	%r12, %r2, %r5;
+$L__BB8_k_done:
+	cvt.u64.u32 	%rd4, %r2;
+	setp.ne.b32 	%p3, %r3, 0;
+	setp.eq.b32 	%p4, %r3, 9;
+	@%p3 bra 	$L__BB8_load_y_16;
+// %bb.3:
+	shl.b64 	%rd5, %rd4, 2;
+	add.s64 	%rd6, %rd1, %rd5;
+	ld.global.b32 	%r13, [%rd6];
+	bra.uni 	$L__BB8_load_y_done;
+$L__BB8_load_y_16:
+	shl.b64 	%rd5, %rd4, 1;
+	add.s64 	%rd6, %rd1, %rd5;
+	ld.global.b16 	%rs1, [%rd6];
+	@%p4 bra 	$L__BB8_load_y_bf16;
+// %bb.4:
+	// begin inline asm
+	cvt.f32.f16 %r13, %rs1;
+	// end inline asm
+	bra.uni 	$L__BB8_load_y_done;
+$L__BB8_load_y_bf16:
+	cvt.u32.u16 	%r14, %rs1;
+	shl.b32 	%r13, %r14, 16;
+$L__BB8_load_y_done:
+	mov.b64 	%rd7, 0;
+	cvta.to.global.u64 	%rd8, %rd7;
+	setp.ne.b64 	%p5, %rd2, %rd8;
+	setp.neu.f32 	%p6, %r8, 0f00000000;
+	and.pred 	%p7, %p5, %p6;
+	@!%p7 bra 	$L__BB8_no_z;
+// %bb.5:
+	@%p3 bra 	$L__BB8_load_z_16;
+// %bb.6:
+	shl.b64 	%rd9, %rd4, 2;
+	add.s64 	%rd10, %rd2, %rd9;
+	ld.global.b32 	%r15, [%rd10];
+	bra.uni 	$L__BB8_load_z_done;
+$L__BB8_load_z_16:
+	shl.b64 	%rd9, %rd4, 1;
+	add.s64 	%rd10, %rd2, %rd9;
+	ld.global.b16 	%rs2, [%rd10];
+	@%p4 bra 	$L__BB8_load_z_bf16;
+// %bb.7:
+	// begin inline asm
+	cvt.f32.f16 %r15, %rs2;
+	// end inline asm
+	bra.uni 	$L__BB8_load_z_done;
+$L__BB8_load_z_bf16:
+	cvt.u32.u16 	%r16, %rs2;
+	shl.b32 	%r15, %r16, 16;
+$L__BB8_load_z_done:
+	fma.rn.f32 	%r13, %r8, %r15, %r13;
+$L__BB8_no_z:
+	setp.eq.b64 	%p8, %rd3, %rd8;
+	@%p8 bra 	$L__BB8_no_bias;
+// %bb.8:
+	mul.wide.s32 	%rd11, %r12, %r9;
+	setp.ne.b32 	%p9, %r10, 0;
+	@%p9 bra 	$L__BB8_load_b_16;
+// %bb.9:
+	shl.b64 	%rd12, %rd11, 2;
+	add.s64 	%rd13, %rd3, %rd12;
+	ld.global.b32 	%r17, [%rd13];
+	bra.uni 	$L__BB8_load_b_done;
+$L__BB8_load_b_16:
+	shl.b64 	%rd12, %rd11, 1;
+	add.s64 	%rd13, %rd3, %rd12;
+	ld.global.b16 	%rs3, [%rd13];
+	setp.ne.b32 	%p10, %r10, 9;
+	@%p10 bra 	$L__BB8_load_b_f16;
+// %bb.10:
+	cvt.u32.u16 	%r18, %rs3;
+	shl.b32 	%r17, %r18, 16;
+	bra.uni 	$L__BB8_load_b_done;
+$L__BB8_load_b_f16:
+	// begin inline asm
+	cvt.f32.f16 %r17, %rs3;
+	// end inline asm
+$L__BB8_load_b_done:
+	add.f32 	%r13, %r13, %r17;
+$L__BB8_no_bias:
+	setp.ne.b32 	%p11, %r7, 0;
+	setp.lt.f32 	%p12, %r13, 0f00000000;
+	and.pred 	%p13, %p11, %p12;
+	selp.f32 	%r19, 0f00000000, %r13, %p13;
+	@%p4 bra 	$L__BB8_store_bf16;
+// %bb.11:
+	@%p3 bra 	$L__BB8_store_f16;
+// %bb.12:
+	shl.b64 	%rd14, %rd4, 2;
+	add.s64 	%rd15, %rd1, %rd14;
+	st.global.b32 	[%rd15], %r19;
+	bra.uni 	$L__BB8_exit;
+$L__BB8_store_bf16:
+	and.b32 	%r20, %r19, 2147483647;
+	setp.gt.u32 	%p14, %r20, 2139095040;
+	bfe.u32 	%r21, %r19, 16, 1;
+	add.s32 	%r22, %r19, %r21;
+	add.s32 	%r23, %r22, 32767;
+	{ .reg .b16 tmp; mov.b32 {tmp, %rs4}, %r23; }
+	selp.b16 	%rs5, 32704, %rs4, %p14;
+	bra.uni 	$L__BB8_store_16;
+$L__BB8_store_f16:
+	// begin inline asm
+	cvt.rn.f16.f32 %rs5, %r19;
+	// end inline asm
+$L__BB8_store_16:
+	shl.b64 	%rd16, %rd4, 1;
+	add.s64 	%rd17, %rd1, %rd16;
+	st.global.b16 	[%rd17], %rs5;
+$L__BB8_exit:
+	ret;
+                                        // -- End function
+}

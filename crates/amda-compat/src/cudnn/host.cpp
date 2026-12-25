@@ -98,6 +98,35 @@ int main() {
             }
         }
     }
+    // Fused conv_epilogue across NCHW/NHWC, FP32/FP16/BF16, z scale (including 0), bias stride/type, and ReLU.
+    for(int last:{0,1}) for(int type:{0,2,9}) for(int bt:{0,2,9}) {
+        const int N=2,K=3,SP=4,COUNT=N*K*SP,BS=2;
+        float yf[COUNT],zf[COUNT],bf[K*BS]={},ref[COUNT];
+        unsigned char yb[COUNT*4],zb[COUNT*4],bb[K*BS*4]={};
+        for(int i=0;i<COUNT;i++) {
+            yf[i]=float((i%7)-3)*0.5f;
+            zf[i]=float((i%5)-2)*0.25f;
+            store(yb,i,type,yf[i]);
+            store(zb,i,type,zf[i]);
+        }
+        for(int k=0;k<K;k++) {
+            bf[k*BS]=float(k-1)*0.5f;
+            store(bb,k*BS,bt,bf[k*BS]);
+        }
+        for(int relu:{0,1}) for(float scale:{0.f,0.75f}) {
+            unsigned char out[COUNT*4];
+            for(int i=0;i<COUNT;i++) store(out,i,type,load(yb,i,type));
+            for(index1=0;index1<COUNT+1;index1++)
+                conv_epilogue(out,zb,bb,COUNT,type,last,K,SP,relu,scale,BS,bt);
+            for(int i=0;i<COUNT;i++) {
+                int k=last?i%K:(i/SP)%K;
+                float sum=yf[i]+(scale!=0?scale*zf[i]:0.f)+bf[k*BS];
+                if(relu && sum<0) sum=0;
+                store(ref,i,type,sum);
+                assert(load(out,i,type)==load(ref,i,type));
+            }
+        }
+    }
     for(int type:{2,9}){
         Half buf[2];
         store(buf,1,type,-1.5f);

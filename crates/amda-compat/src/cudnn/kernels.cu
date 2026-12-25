@@ -153,6 +153,19 @@ ENTRY void batch_rows(const void *y,void *out,unsigned count,int type,unsigned r
     int k=i/rows,q=row0+i%rows;
     store(out,i,type,load(y,q/spatial*yn+k*yk+q%spatial,type));
 }
+// Fused forward convolution epilogue for dense NCHW (last == 0) or NHWC (last == 1) outputs.
+ENTRY void conv_epilogue(void *y,const void *z,const void *bias,
+    unsigned count,int type,int last,int K,int spatial,
+    int relu,float scale,int bs,int bt) {
+    unsigned i=INDEX;
+    if(i>=count) return;
+    int k=last?int(i%unsigned(K)):int((i/unsigned(spatial))%unsigned(K));
+    float sum=load(y,i,type);
+    if(z && scale!=0) sum+=scale*load(z,i,type);
+    if(bias) sum+=load(bias,k*bs,bt);
+    if(relu && sum<0) sum=0;
+    store(y,i,type,sum);
+}
 
 INLINE float sigmoid(float x) {
     float a=-1.4426950408889634f*x;
