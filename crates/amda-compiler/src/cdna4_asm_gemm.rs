@@ -30,10 +30,28 @@ pub const fn cdna4_is_double_buffered(shape: AsmGemmShape) -> bool {
     !matches!(shape, AsmGemmShape::Tile128x64)
 }
 
+/// Byte width of one K-slab on CDNA4 (`gfx950`), independent of CDNA3 `Tile128x64` tuning.
+const fn cdna4_bk_bytes(shape: AsmGemmShape) -> u32 {
+    match shape {
+        AsmGemmShape::Tile128x64 | AsmGemmShape::Tile64x64 => 256,
+        AsmGemmShape::Tile256x256
+        | AsmGemmShape::Tile256x224
+        | AsmGemmShape::Tile256x128
+        | AsmGemmShape::Tile128x128 => 128,
+    }
+}
+
+/// Single-stage LDS bytes for `shape` on CDNA4 (`gfx950`).
+const fn cdna4_lds_stage_bytes(shape: AsmGemmShape) -> u32 {
+    let bk = cdna4_bk_bytes(shape);
+    let step_rows = shape.threads() / (bk / 16);
+    (shape.bm() + shape.bn().next_multiple_of(step_rows)) * bk
+}
+
 /// Total LDS bytes reserved per workgroup for `shape` on CDNA4 (`gfx950`).
 pub const fn cdna4_lds_bytes(shape: AsmGemmShape) -> u32 {
     let stages = if cdna4_is_double_buffered(shape) { 2 } else { 1 };
-    shape.lds_stage_bytes() * stages
+    cdna4_lds_stage_bytes(shape) * stages
 }
 
 /// Returns the canonical symbol name for `(shape, dtype)`.
@@ -165,9 +183,9 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let lpfx = format!(".Lk{kid}");
     let bm = shape.bm();
     let bn = shape.bn();
-    let bk_bytes = shape.bk_bytes();
+    let bk_bytes = cdna4_bk_bytes(shape);
     let bk_shift = bk_bytes.trailing_zeros();
-    let bk_elems = shape.bk_elems(dtype);
+    let bk_elems = bk_bytes / dtype.elem_bytes();
     let bk_elems_shift = bk_elems.trailing_zeros();
     let bm_shift = bm.trailing_zeros();
     let threads = shape.threads();
@@ -207,7 +225,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         (true, false) => bk_bytes / 128,
     };
     let is_db = cdna4_is_double_buffered(shape);
-    let lds_stage_bytes = shape.lds_stage_bytes();
+    let lds_stage_bytes = cdna4_lds_stage_bytes(shape);
     // Double-buffer operands for all FP16/BF16 tiles AND for Tile256x256 FP8 (direct global->LDS
     // drops the 32-VGPR staging buffer so 24 + 96 = 120, total_vregs = 248 <= 256).
     // Tile256x224 FP8 stays single-buffered (2x88+16+112=304 > 256); Tile128x128 FP8 stays

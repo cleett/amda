@@ -716,10 +716,10 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
             || meta.name.starts_with("amda_asm_gemm_256x224_")
         {
             65_536
-        } else if meta.name.starts_with("amda_asm_gemm_256x128_")
-            || meta.name.starts_with("amda_asm_gemm_128x64_")
-        {
+        } else if meta.name.starts_with("amda_asm_gemm_256x128_") {
             49_152
+        } else if meta.name.starts_with("amda_asm_gemm_128x64_") {
+            24_576
         } else if meta.name.starts_with("amda_asm_gemm_128x128_")
             || meta.name.starts_with("amda_asm_gemm_64x64_")
         {
