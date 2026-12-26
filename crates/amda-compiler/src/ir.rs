@@ -11,6 +11,7 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+mod scalar_video;
 mod simd_video;
 
 /// Symbol suffix appended to Wave64 `2×32 -> 64-lane` warp-packed companion kernels.
@@ -2695,11 +2696,17 @@ fn lower_instruction_body(
         "shf" => {
             return lower_shf_inst(inst, pred, ctx, out);
         }
+        "slct" => {
+            return lower_slct_inst(inst, pred, ctx, out);
+        }
         "setp" => {
             return lower_setp_extended(inst, pred, inst_ty, ctx, out);
         }
         "copysign" => {
             return lower_copysign_inst(inst, pred, inst_ty, ctx, out);
+        }
+        op if scalar_video::is_scalar_video(op) => {
+            return scalar_video::lower_scalar_video(inst, pred, ctx, out);
         }
         op if simd_video::parse_opcode(op).is_some() => {
             return simd_video::lower_simd_video(inst, pred, ctx, out);
@@ -8818,6 +8825,65 @@ fn lower_shf_inst(
             dst_ty: IrType::U32,
             src_ty: IrType::U64,
             src: IrOperand::Reg(res64),
+        },
+    });
+    Ok(())
+}
+
+/// `slct{.ftz}.dtype.{s32,f32} d, a, b, c`: `d = (c >= 0) ? a : b`, with `b` for a NaN `c`.
+fn lower_slct_inst(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let unsupported = || {
+        CompileError::LoweringError(format!(
+            "unsupported form of 'slct.{}'",
+            inst.modifiers.join(".")
+        ))
+    };
+    let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+    let (ftz, dtype, ctype) = match mods.as_slice() {
+        ["ftz", d, "f32"] => (true, *d, IrType::F32),
+        [d, "f32"] => (false, *d, IrType::F32),
+        [d, "s32"] => (false, *d, IrType::I32),
+        _ => return Err(unsupported()),
+    };
+    let ty = infer_inst_type(&[dtype.to_owned()]).ok_or_else(unsupported)?;
+    let [d, a, b, c] = inst.operands.as_slice() else {
+        return Err(unsupported());
+    };
+    let dst_name = expect_reg_operand(core::slice::from_ref(d), 0, "slct dst")?;
+    let a = lower_op_ctx(a, pred, ctx, out, ty)?;
+    let b = lower_op_ctx(b, pred, ctx, out, ty)?;
+    let c = lower_op_ctx(c, pred, ctx, out, ctype)?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, ty);
+    let (cmp, zero) = match ctype {
+        // Every flushed negative subnormal lies above the largest negative normal number.
+        IrType::F32 if ftz => (CmpOp::Gt, IrOperand::ImmF64(-f64::from(f32::MIN_POSITIVE))),
+        IrType::F32 => (CmpOp::Ge, IrOperand::ImmF64(0.0)),
+        _ => (CmpOp::Ge, IrOperand::ImmI64(0)),
+    };
+    let sel = alloc_anon_reg(ctx, IrType::Pred);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Setp {
+            cmp,
+            dst: sel,
+            ty: ctype,
+            lhs: c,
+            rhs: zero,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst,
+            ty,
+            a,
+            b,
+            pred: sel,
         },
     });
     Ok(())

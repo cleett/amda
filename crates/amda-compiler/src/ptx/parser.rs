@@ -516,7 +516,9 @@ impl Parser {
                 return Some(mapped.clone());
             }
         }
-        None
+        // Byte or half-word selector on a scoped register (`%r1.b0`, `%r2.h1`).
+        let (reg, sel) = name.rsplit_once('.')?;
+        Some(format!("{}.{sel}", self.resolve_scoped_reg(reg)?))
     }
 
     fn bind_scoped_reg(&mut self, raw: &str, scope_id: Option<usize>) -> String {
