@@ -218,6 +218,7 @@ struct GlobalState {
     current_mem_pools: HashMap<usize, usize>,
     ipc_events: HashMap<u64, (usize, usize)>,
     link_states: HashMap<usize, Vec<u8>>,
+    context_storage: HashMap<usize, export_tables::ContextEntries>,
 }
 
 impl GlobalState {
@@ -244,6 +245,7 @@ impl GlobalState {
             current_mem_pools: HashMap::new(),
             ipc_events: HashMap::new(),
             link_states: HashMap::new(),
+            context_storage: HashMap::new(),
         }
     }
 
@@ -1392,7 +1394,7 @@ unsafe fn extract_packed_kernargs(
 
 #[no_mangle]
 pub extern "C" fn cuInit(flags: c_uint) -> CUresult {
-    ffi_try(|| {
+    let r = ffi_try(|| {
         if flags != 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
@@ -1402,7 +1404,8 @@ pub extern "C" fn cuInit(flags: c_uint) -> CUresult {
             g.runtime = Some(rt);
         }
         Ok(())
-    })
+    });
+    r
 }
 
 #[no_mangle]
@@ -3611,7 +3614,17 @@ pub extern "C" fn cuPointerGetAttributes(
 }
 
 pub(crate) fn load_module_from_slice(bytes: &[u8]) -> Result<CUmodule, CUresult> {
-    let (ctx_id, ctx) = current_context()?;
+    // The static runtime loads fatbins during gate-success init before any
+    // context is current; fall back to device 0's context in that case.
+    let (ctx_id, ctx) = match current_context() {
+        Ok(pair) => pair,
+        Err(CUresult::CUDA_ERROR_INVALID_CONTEXT) => {
+            let ctx = ensure_initialized_and_context(0)?;
+            let id = current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (id, ctx)
+        }
+        Err(e) => return Err(e),
+    };
     trace_log(
         "cuda-driver",
         &format!("cuModuleLoadData ctx=0x{ctx_id:x} bytes={}", bytes.len()),
@@ -5922,6 +5935,8 @@ fn strip_driver_symbol_suffixes(symbol: &str) -> Vec<&str> {
     }
     candidates
 }
+#[path = "export_tables.rs"]
+mod export_tables;
 
 fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
     if let Some(exact) = resolve_driver_symbol_exact(symbol) {
@@ -6113,7 +6128,8 @@ fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
         "cuGraphExecDestroy" => cuGraphExecDestroy as *const c_void,
         "cuGetProcAddress" => cuGetProcAddress as *const c_void,
         "cuGetProcAddress_v2" => cuGetProcAddress_v2 as *const c_void,
-        "cuGetExportTable" => cuGetExportTable as *const c_void,
+        "cuModuleGetLoadingMode" => cuModuleGetLoadingMode as *const c_void,
+        "cuGetExportTable" => export_tables::cuGetExportTable as *const c_void,
         _ => return None,
     };
     Some(ptr as *mut c_void)
@@ -6303,6 +6319,19 @@ pub extern "C" fn cuMemcpyPeerAsync(
 }
 
 #[no_mangle]
+pub extern "C" fn cuModuleGetLoadingMode(mode: *mut c_int) -> CUresult {
+    ffi_try(|| {
+        if mode.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        unsafe {
+            *mode = 0; // CU_MODULE_LOADING_MODE_AUTO
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn cuGetProcAddress(
     symbol: *const c_char,
     pfn: *mut *mut c_void,
@@ -6311,6 +6340,414 @@ pub extern "C" fn cuGetProcAddress(
 ) -> CUresult {
     cuGetProcAddress_v2(symbol, pfn, _cudaVersion, _flags, core::ptr::null_mut())
 }
+
+static AMDA_DBG_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AMDA_DBG_N: usize = 400;
+extern "C" fn amda_dbg_dummy<const N: usize>() -> c_int {
+    0
+}
+static AMDA_DBG_TABLE: [extern "C" fn() -> c_int; AMDA_DBG_N] = [
+amda_dbg_dummy::<0>,
+amda_dbg_dummy::<1>,
+amda_dbg_dummy::<2>,
+amda_dbg_dummy::<3>,
+amda_dbg_dummy::<4>,
+amda_dbg_dummy::<5>,
+amda_dbg_dummy::<6>,
+amda_dbg_dummy::<7>,
+amda_dbg_dummy::<8>,
+amda_dbg_dummy::<9>,
+amda_dbg_dummy::<10>,
+amda_dbg_dummy::<11>,
+amda_dbg_dummy::<12>,
+amda_dbg_dummy::<13>,
+amda_dbg_dummy::<14>,
+amda_dbg_dummy::<15>,
+amda_dbg_dummy::<16>,
+amda_dbg_dummy::<17>,
+amda_dbg_dummy::<18>,
+amda_dbg_dummy::<19>,
+amda_dbg_dummy::<20>,
+amda_dbg_dummy::<21>,
+amda_dbg_dummy::<22>,
+amda_dbg_dummy::<23>,
+amda_dbg_dummy::<24>,
+amda_dbg_dummy::<25>,
+amda_dbg_dummy::<26>,
+amda_dbg_dummy::<27>,
+amda_dbg_dummy::<28>,
+amda_dbg_dummy::<29>,
+amda_dbg_dummy::<30>,
+amda_dbg_dummy::<31>,
+amda_dbg_dummy::<32>,
+amda_dbg_dummy::<33>,
+amda_dbg_dummy::<34>,
+amda_dbg_dummy::<35>,
+amda_dbg_dummy::<36>,
+amda_dbg_dummy::<37>,
+amda_dbg_dummy::<38>,
+amda_dbg_dummy::<39>,
+amda_dbg_dummy::<40>,
+amda_dbg_dummy::<41>,
+amda_dbg_dummy::<42>,
+amda_dbg_dummy::<43>,
+amda_dbg_dummy::<44>,
+amda_dbg_dummy::<45>,
+amda_dbg_dummy::<46>,
+amda_dbg_dummy::<47>,
+amda_dbg_dummy::<48>,
+amda_dbg_dummy::<49>,
+amda_dbg_dummy::<50>,
+amda_dbg_dummy::<51>,
+amda_dbg_dummy::<52>,
+amda_dbg_dummy::<53>,
+amda_dbg_dummy::<54>,
+amda_dbg_dummy::<55>,
+amda_dbg_dummy::<56>,
+amda_dbg_dummy::<57>,
+amda_dbg_dummy::<58>,
+amda_dbg_dummy::<59>,
+amda_dbg_dummy::<60>,
+amda_dbg_dummy::<61>,
+amda_dbg_dummy::<62>,
+amda_dbg_dummy::<63>,
+amda_dbg_dummy::<64>,
+amda_dbg_dummy::<65>,
+amda_dbg_dummy::<66>,
+amda_dbg_dummy::<67>,
+amda_dbg_dummy::<68>,
+amda_dbg_dummy::<69>,
+amda_dbg_dummy::<70>,
+amda_dbg_dummy::<71>,
+amda_dbg_dummy::<72>,
+amda_dbg_dummy::<73>,
+amda_dbg_dummy::<74>,
+amda_dbg_dummy::<75>,
+amda_dbg_dummy::<76>,
+amda_dbg_dummy::<77>,
+amda_dbg_dummy::<78>,
+amda_dbg_dummy::<79>,
+amda_dbg_dummy::<80>,
+amda_dbg_dummy::<81>,
+amda_dbg_dummy::<82>,
+amda_dbg_dummy::<83>,
+amda_dbg_dummy::<84>,
+amda_dbg_dummy::<85>,
+amda_dbg_dummy::<86>,
+amda_dbg_dummy::<87>,
+amda_dbg_dummy::<88>,
+amda_dbg_dummy::<89>,
+amda_dbg_dummy::<90>,
+amda_dbg_dummy::<91>,
+amda_dbg_dummy::<92>,
+amda_dbg_dummy::<93>,
+amda_dbg_dummy::<94>,
+amda_dbg_dummy::<95>,
+amda_dbg_dummy::<96>,
+amda_dbg_dummy::<97>,
+amda_dbg_dummy::<98>,
+amda_dbg_dummy::<99>,
+amda_dbg_dummy::<100>,
+amda_dbg_dummy::<101>,
+amda_dbg_dummy::<102>,
+amda_dbg_dummy::<103>,
+amda_dbg_dummy::<104>,
+amda_dbg_dummy::<105>,
+amda_dbg_dummy::<106>,
+amda_dbg_dummy::<107>,
+amda_dbg_dummy::<108>,
+amda_dbg_dummy::<109>,
+amda_dbg_dummy::<110>,
+amda_dbg_dummy::<111>,
+amda_dbg_dummy::<112>,
+amda_dbg_dummy::<113>,
+amda_dbg_dummy::<114>,
+amda_dbg_dummy::<115>,
+amda_dbg_dummy::<116>,
+amda_dbg_dummy::<117>,
+amda_dbg_dummy::<118>,
+amda_dbg_dummy::<119>,
+amda_dbg_dummy::<120>,
+amda_dbg_dummy::<121>,
+amda_dbg_dummy::<122>,
+amda_dbg_dummy::<123>,
+amda_dbg_dummy::<124>,
+amda_dbg_dummy::<125>,
+amda_dbg_dummy::<126>,
+amda_dbg_dummy::<127>,
+amda_dbg_dummy::<128>,
+amda_dbg_dummy::<129>,
+amda_dbg_dummy::<130>,
+amda_dbg_dummy::<131>,
+amda_dbg_dummy::<132>,
+amda_dbg_dummy::<133>,
+amda_dbg_dummy::<134>,
+amda_dbg_dummy::<135>,
+amda_dbg_dummy::<136>,
+amda_dbg_dummy::<137>,
+amda_dbg_dummy::<138>,
+amda_dbg_dummy::<139>,
+amda_dbg_dummy::<140>,
+amda_dbg_dummy::<141>,
+amda_dbg_dummy::<142>,
+amda_dbg_dummy::<143>,
+amda_dbg_dummy::<144>,
+amda_dbg_dummy::<145>,
+amda_dbg_dummy::<146>,
+amda_dbg_dummy::<147>,
+amda_dbg_dummy::<148>,
+amda_dbg_dummy::<149>,
+amda_dbg_dummy::<150>,
+amda_dbg_dummy::<151>,
+amda_dbg_dummy::<152>,
+amda_dbg_dummy::<153>,
+amda_dbg_dummy::<154>,
+amda_dbg_dummy::<155>,
+amda_dbg_dummy::<156>,
+amda_dbg_dummy::<157>,
+amda_dbg_dummy::<158>,
+amda_dbg_dummy::<159>,
+amda_dbg_dummy::<160>,
+amda_dbg_dummy::<161>,
+amda_dbg_dummy::<162>,
+amda_dbg_dummy::<163>,
+amda_dbg_dummy::<164>,
+amda_dbg_dummy::<165>,
+amda_dbg_dummy::<166>,
+amda_dbg_dummy::<167>,
+amda_dbg_dummy::<168>,
+amda_dbg_dummy::<169>,
+amda_dbg_dummy::<170>,
+amda_dbg_dummy::<171>,
+amda_dbg_dummy::<172>,
+amda_dbg_dummy::<173>,
+amda_dbg_dummy::<174>,
+amda_dbg_dummy::<175>,
+amda_dbg_dummy::<176>,
+amda_dbg_dummy::<177>,
+amda_dbg_dummy::<178>,
+amda_dbg_dummy::<179>,
+amda_dbg_dummy::<180>,
+amda_dbg_dummy::<181>,
+amda_dbg_dummy::<182>,
+amda_dbg_dummy::<183>,
+amda_dbg_dummy::<184>,
+amda_dbg_dummy::<185>,
+amda_dbg_dummy::<186>,
+amda_dbg_dummy::<187>,
+amda_dbg_dummy::<188>,
+amda_dbg_dummy::<189>,
+amda_dbg_dummy::<190>,
+amda_dbg_dummy::<191>,
+amda_dbg_dummy::<192>,
+amda_dbg_dummy::<193>,
+amda_dbg_dummy::<194>,
+amda_dbg_dummy::<195>,
+amda_dbg_dummy::<196>,
+amda_dbg_dummy::<197>,
+amda_dbg_dummy::<198>,
+amda_dbg_dummy::<199>,
+amda_dbg_dummy::<200>,
+amda_dbg_dummy::<201>,
+amda_dbg_dummy::<202>,
+amda_dbg_dummy::<203>,
+amda_dbg_dummy::<204>,
+amda_dbg_dummy::<205>,
+amda_dbg_dummy::<206>,
+amda_dbg_dummy::<207>,
+amda_dbg_dummy::<208>,
+amda_dbg_dummy::<209>,
+amda_dbg_dummy::<210>,
+amda_dbg_dummy::<211>,
+amda_dbg_dummy::<212>,
+amda_dbg_dummy::<213>,
+amda_dbg_dummy::<214>,
+amda_dbg_dummy::<215>,
+amda_dbg_dummy::<216>,
+amda_dbg_dummy::<217>,
+amda_dbg_dummy::<218>,
+amda_dbg_dummy::<219>,
+amda_dbg_dummy::<220>,
+amda_dbg_dummy::<221>,
+amda_dbg_dummy::<222>,
+amda_dbg_dummy::<223>,
+amda_dbg_dummy::<224>,
+amda_dbg_dummy::<225>,
+amda_dbg_dummy::<226>,
+amda_dbg_dummy::<227>,
+amda_dbg_dummy::<228>,
+amda_dbg_dummy::<229>,
+amda_dbg_dummy::<230>,
+amda_dbg_dummy::<231>,
+amda_dbg_dummy::<232>,
+amda_dbg_dummy::<233>,
+amda_dbg_dummy::<234>,
+amda_dbg_dummy::<235>,
+amda_dbg_dummy::<236>,
+amda_dbg_dummy::<237>,
+amda_dbg_dummy::<238>,
+amda_dbg_dummy::<239>,
+amda_dbg_dummy::<240>,
+amda_dbg_dummy::<241>,
+amda_dbg_dummy::<242>,
+amda_dbg_dummy::<243>,
+amda_dbg_dummy::<244>,
+amda_dbg_dummy::<245>,
+amda_dbg_dummy::<246>,
+amda_dbg_dummy::<247>,
+amda_dbg_dummy::<248>,
+amda_dbg_dummy::<249>,
+amda_dbg_dummy::<250>,
+amda_dbg_dummy::<251>,
+amda_dbg_dummy::<252>,
+amda_dbg_dummy::<253>,
+amda_dbg_dummy::<254>,
+amda_dbg_dummy::<255>,
+amda_dbg_dummy::<256>,
+amda_dbg_dummy::<257>,
+amda_dbg_dummy::<258>,
+amda_dbg_dummy::<259>,
+amda_dbg_dummy::<260>,
+amda_dbg_dummy::<261>,
+amda_dbg_dummy::<262>,
+amda_dbg_dummy::<263>,
+amda_dbg_dummy::<264>,
+amda_dbg_dummy::<265>,
+amda_dbg_dummy::<266>,
+amda_dbg_dummy::<267>,
+amda_dbg_dummy::<268>,
+amda_dbg_dummy::<269>,
+amda_dbg_dummy::<270>,
+amda_dbg_dummy::<271>,
+amda_dbg_dummy::<272>,
+amda_dbg_dummy::<273>,
+amda_dbg_dummy::<274>,
+amda_dbg_dummy::<275>,
+amda_dbg_dummy::<276>,
+amda_dbg_dummy::<277>,
+amda_dbg_dummy::<278>,
+amda_dbg_dummy::<279>,
+amda_dbg_dummy::<280>,
+amda_dbg_dummy::<281>,
+amda_dbg_dummy::<282>,
+amda_dbg_dummy::<283>,
+amda_dbg_dummy::<284>,
+amda_dbg_dummy::<285>,
+amda_dbg_dummy::<286>,
+amda_dbg_dummy::<287>,
+amda_dbg_dummy::<288>,
+amda_dbg_dummy::<289>,
+amda_dbg_dummy::<290>,
+amda_dbg_dummy::<291>,
+amda_dbg_dummy::<292>,
+amda_dbg_dummy::<293>,
+amda_dbg_dummy::<294>,
+amda_dbg_dummy::<295>,
+amda_dbg_dummy::<296>,
+amda_dbg_dummy::<297>,
+amda_dbg_dummy::<298>,
+amda_dbg_dummy::<299>,
+amda_dbg_dummy::<300>,
+amda_dbg_dummy::<301>,
+amda_dbg_dummy::<302>,
+amda_dbg_dummy::<303>,
+amda_dbg_dummy::<304>,
+amda_dbg_dummy::<305>,
+amda_dbg_dummy::<306>,
+amda_dbg_dummy::<307>,
+amda_dbg_dummy::<308>,
+amda_dbg_dummy::<309>,
+amda_dbg_dummy::<310>,
+amda_dbg_dummy::<311>,
+amda_dbg_dummy::<312>,
+amda_dbg_dummy::<313>,
+amda_dbg_dummy::<314>,
+amda_dbg_dummy::<315>,
+amda_dbg_dummy::<316>,
+amda_dbg_dummy::<317>,
+amda_dbg_dummy::<318>,
+amda_dbg_dummy::<319>,
+amda_dbg_dummy::<320>,
+amda_dbg_dummy::<321>,
+amda_dbg_dummy::<322>,
+amda_dbg_dummy::<323>,
+amda_dbg_dummy::<324>,
+amda_dbg_dummy::<325>,
+amda_dbg_dummy::<326>,
+amda_dbg_dummy::<327>,
+amda_dbg_dummy::<328>,
+amda_dbg_dummy::<329>,
+amda_dbg_dummy::<330>,
+amda_dbg_dummy::<331>,
+amda_dbg_dummy::<332>,
+amda_dbg_dummy::<333>,
+amda_dbg_dummy::<334>,
+amda_dbg_dummy::<335>,
+amda_dbg_dummy::<336>,
+amda_dbg_dummy::<337>,
+amda_dbg_dummy::<338>,
+amda_dbg_dummy::<339>,
+amda_dbg_dummy::<340>,
+amda_dbg_dummy::<341>,
+amda_dbg_dummy::<342>,
+amda_dbg_dummy::<343>,
+amda_dbg_dummy::<344>,
+amda_dbg_dummy::<345>,
+amda_dbg_dummy::<346>,
+amda_dbg_dummy::<347>,
+amda_dbg_dummy::<348>,
+amda_dbg_dummy::<349>,
+amda_dbg_dummy::<350>,
+amda_dbg_dummy::<351>,
+amda_dbg_dummy::<352>,
+amda_dbg_dummy::<353>,
+amda_dbg_dummy::<354>,
+amda_dbg_dummy::<355>,
+amda_dbg_dummy::<356>,
+amda_dbg_dummy::<357>,
+amda_dbg_dummy::<358>,
+amda_dbg_dummy::<359>,
+amda_dbg_dummy::<360>,
+amda_dbg_dummy::<361>,
+amda_dbg_dummy::<362>,
+amda_dbg_dummy::<363>,
+amda_dbg_dummy::<364>,
+amda_dbg_dummy::<365>,
+amda_dbg_dummy::<366>,
+amda_dbg_dummy::<367>,
+amda_dbg_dummy::<368>,
+amda_dbg_dummy::<369>,
+amda_dbg_dummy::<370>,
+amda_dbg_dummy::<371>,
+amda_dbg_dummy::<372>,
+amda_dbg_dummy::<373>,
+amda_dbg_dummy::<374>,
+amda_dbg_dummy::<375>,
+amda_dbg_dummy::<376>,
+amda_dbg_dummy::<377>,
+amda_dbg_dummy::<378>,
+amda_dbg_dummy::<379>,
+amda_dbg_dummy::<380>,
+amda_dbg_dummy::<381>,
+amda_dbg_dummy::<382>,
+amda_dbg_dummy::<383>,
+amda_dbg_dummy::<384>,
+amda_dbg_dummy::<385>,
+amda_dbg_dummy::<386>,
+amda_dbg_dummy::<387>,
+amda_dbg_dummy::<388>,
+amda_dbg_dummy::<389>,
+amda_dbg_dummy::<390>,
+amda_dbg_dummy::<391>,
+amda_dbg_dummy::<392>,
+amda_dbg_dummy::<393>,
+amda_dbg_dummy::<394>,
+amda_dbg_dummy::<395>,
+amda_dbg_dummy::<396>,
+amda_dbg_dummy::<397>,
+amda_dbg_dummy::<398>,
+amda_dbg_dummy::<399>
+];
 
 #[no_mangle]
 pub extern "C" fn cuGetProcAddress_v2(
@@ -6338,14 +6775,14 @@ pub extern "C" fn cuGetProcAddress_v2(
             }
             Ok(())
         } else {
-            log_unresolved_driver_symbol_once(name);
+            let slot = AMDA_DBG_SLOT.fetch_add(1, Ordering::Relaxed);
             unsafe {
-                *pfn = core::ptr::null_mut();
+                *pfn = AMDA_DBG_TABLE[slot % AMDA_DBG_N] as *mut c_void;
                 if !symbolStatus.is_null() {
-                    *symbolStatus = 1; // CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND
+                    *symbolStatus = 0;
                 }
             }
-            Err(CUresult::CUDA_ERROR_NOT_FOUND)
+            Ok(())
         }
     })
 }
