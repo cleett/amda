@@ -11854,13 +11854,14 @@ impl<'a> LlvmEmitter<'a> {
             let _ = writeln!(self.out, "  {lane_d3} = or i32 {row1_base}, {c1}");
             let d_lanes = [lane_d0, lane_d1, lane_d2, lane_d3];
 
-            let mut sw_outputs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let mut sw_res_i32: [Vec<String>; 2] = [Vec::new(), Vec::new()];
             let elem_16 = match self.bf16_abi {
                 Bf16OperandAbi::Bfloat => "bfloat",
                 Bf16OperandAbi::I16 => "i16",
             };
             for sw in 0..2u32 {
                 let sw_off = sw * 32;
+                let b_mask = if sw == 0 { &b_in_bounds } else { &m_hi };
                 let base_src = self.next_tmp();
                 let s0 = self.next_tmp();
                 let s1 = self.next_tmp();
@@ -11887,7 +11888,7 @@ impl<'a> LlvmEmitter<'a> {
                     let sel_b = self.next_tmp();
                     let bw = self.next_tmp();
                     let _ = writeln!(self.out, "  {sel_b} = select i1 {k_hi}, i32 {bp_b1}, i32 {bp_b0}");
-                    let _ = writeln!(self.out, "  {bw} = select i1 {b_in_bounds}, i32 {sel_b}, i32 0");
+                    let _ = writeln!(self.out, "  {bw} = select i1 {b_mask}, i32 {sel_b}, i32 0");
                     b_words.push(bw);
                 }
                 let a_v2 = self.emit_i32_vec_from_words(&a_words);
@@ -11976,29 +11977,33 @@ impl<'a> LlvmEmitter<'a> {
                         res_i32.push(bc);
                     }
                 }
-                for dl in &d_lanes {
-                    let mut cands = [String::new(), String::new(), String::new(), String::new()];
-                    for e in 0..4usize {
-                        cands[e] = self.emit_bpermute_lane(dl, &res_i32[e]);
-                    }
-                    sw_outputs[sw as usize].push(self.emit_sel_from_4(&e_idx, &cands));
-                }
+                sw_res_i32[sw as usize] = res_i32;
+            }
+            // Merge subwarp 0 (cols 0..7) and subwarp 1 (cols 8..15) so a single 16-bpermute gather serves both.
+            let mut res_merged = Vec::with_capacity(4);
+            for (s1, s0) in sw_res_i32[1].iter().zip(&sw_res_i32[0]) {
+                let m_e = self.next_tmp();
+                let _ = writeln!(self.out, "  {m_e} = select i1 {m_hi}, i32 {s1}, i32 {s0}");
+                res_merged.push(m_e);
             }
             let is_sw1 = self.next_tmp();
+            let sw_col_off = self.next_tmp();
             let _ = writeln!(self.out, "  {is_sw1} = icmp uge i32 {hw_lane}, 32");
+            let _ = writeln!(self.out, "  {sw_col_off} = select i1 {is_sw1}, i32 8, i32 0");
             let mut merged = Vec::with_capacity(4);
-            for k in 0..4usize {
-                let sw_sel = self.next_tmp();
-                let _ = writeln!(
-                    self.out,
-                    "  {sw_sel} = select i1 {is_sw1}, i32 {}, i32 {}",
-                    sw_outputs[1][k], sw_outputs[0][k]
-                );
+            for (k, dl) in d_lanes.iter().enumerate() {
+                let dl_eff = self.next_tmp();
+                let _ = writeln!(self.out, "  {dl_eff} = or i32 {dl}, {sw_col_off}");
+                let mut cands = [String::new(), String::new(), String::new(), String::new()];
+                for e in 0..4usize {
+                    cands[e] = self.emit_bpermute_lane(&dl_eff, &res_merged[e]);
+                }
+                let picked = self.emit_sel_from_4(&e_idx, &cands);
                 let val_acc = if is_s8 {
-                    sw_sel
+                    picked
                 } else {
                     let bc = self.next_tmp();
-                    let _ = writeln!(self.out, "  {bc} = bitcast i32 {sw_sel} to float");
+                    let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
                     bc
                 };
                 let added = self.next_tmp();
@@ -16187,6 +16192,45 @@ ret;
         // AMDAIR05 serialization roundtrip
         let roundtrip = IrModule::from_bytes(&ir.to_bytes()).expect("IR roundtrip");
         assert_eq!(roundtrip.kernels[0].insts.len(), ir.kernels[0].insts.len());
+    }
+
+    #[test]
+    fn cdna_mma_sync_m16n8k16_merges_subwarps_into_single_output_gather() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry mma_f16_k(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<6>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 1;
+    mov.u32 %r1, 2;
+    mov.u32 %r2, 3;
+    mov.u32 %r3, 4;
+    mov.u32 %r4, 5;
+    mov.u32 %r5, 6;
+    mov.f32 %f0, 0.0;
+    mov.f32 %f1, 0.0;
+    mov.f32 %f2, 0.0;
+    mov.f32 %f3, 0.0;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};
+    st.global.f32 [%rd0], %f4;
+    ret;
+}
+"#;
+        let (_ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let hw_part = llvm.split("mma_fb").next().unwrap_or(&llvm);
+        let bpermute_calls = hw_part.matches("call i32 @llvm.amdgcn.ds.bpermute(").count();
+        assert!(
+            hw_part.contains("@llvm.amdgcn.mfma.f32.16x16x16f16"),
+            "missing MFMA intrinsic:\n{hw_part}"
+        );
+        assert!(
+            bpermute_calls <= 40,
+            "expected <= 40 ds.bpermute calls in CDNA m16n8k16 HW path (down from 56), got {bpermute_calls}"
+        );
     }
 
     #[test]

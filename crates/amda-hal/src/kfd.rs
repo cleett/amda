@@ -4753,8 +4753,8 @@ pub mod linux {
                 );
                 let q_props_ptr =
                     (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
-                let profiling_enabled = std::env::var("AMDA_PROFILE").as_deref() == Ok("1")
-                    || std::env::var_os("AMDA_PROFILE_JSON").is_some();
+                let profiling_enabled =
+                    std::env::var("AMDA_DISABLE_QUEUE_PROFILING").as_deref() != Ok("1");
                 let q_props = if profiling_enabled {
                     AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
                 } else {

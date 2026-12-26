@@ -4449,6 +4449,64 @@ mod tests {
                 "python3 hook check failed: {}",
                 String::from_utf8_lossy(&out_hook.stderr)
             );
+
+            let out_sdpa_optout = process::Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .env("AMDA_DISABLE_SDPA_SHIM", "1")
+                .args([
+                    "-c",
+                    "import sys, types; \
+                     t = types.ModuleType('torch'); \
+                     f = types.ModuleType('torch.nn.functional'); \
+                     orig = lambda *a, **kw: 'orig'; \
+                     f.scaled_dot_product_attention = orig; \
+                     sys.modules['torch'] = t; \
+                     sys.modules['torch.nn.functional'] = f; \
+                     import amda_wheel_shims as s; \
+                     assert s.install() is True; \
+                     assert getattr(f, '__amda_sdpa_shimmed__', False) is False; \
+                     assert f.scaled_dot_product_attention is orig",
+                ])
+                .output()
+                .expect("spawn python3 sdpa opt-out check");
+            assert!(
+                out_sdpa_optout.status.success(),
+                "python3 sdpa opt-out check failed: {}",
+                String::from_utf8_lossy(&out_sdpa_optout.stderr)
+            );
+
+            let out_sdpa_fb = process::Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .env_remove("AMDA_DISABLE_SDPA_SHIM")
+                .args([
+                    "-c",
+                    "import sys, types; \
+                     mk = lambda shape, dtype='f16': types.SimpleNamespace(shape=shape, ndim=len(shape), dtype=dtype, is_cuda=True, requires_grad=False); \
+                     t = types.ModuleType('torch'); \
+                     t.float16 = 'f16'; t.bfloat16 = 'bf16'; \
+                     t.is_grad_enabled = lambda: False; \
+                     f = types.ModuleType('torch.nn.functional'); \
+                     calls = []; \
+                     f.scaled_dot_product_attention = lambda q, k, v, **kw: (calls.append(kw) or 'orig'); \
+                     sys.modules['torch'] = t; \
+                     sys.modules['torch.nn.functional'] = f; \
+                     import amda_wheel_shims as s; \
+                     assert s.install() is True; \
+                     assert getattr(f, '__amda_sdpa_shimmed__', False) is True; \
+                     q = mk((1, 4, 8, 64)); k = mk((1, 4, 16, 64)); v = mk((1, 4, 16, 64)); \
+                     assert f.scaled_dot_product_attention(q, k, v, attn_mask=mk((1, 1, 8, 16))) == 'orig'; \
+                     assert f.scaled_dot_product_attention(q, k, v, is_causal=True) == 'orig'; \
+                     assert len(calls) == 2",
+                ])
+                .output()
+                .expect("spawn python3 sdpa fallback check");
+            assert!(
+                out_sdpa_fb.status.success(),
+                "python3 sdpa fallback check failed: {}",
+                String::from_utf8_lossy(&out_sdpa_fb.stderr)
+            );
         }
 
         // 4. `--no-op-shims` cleans up installed `.py` / `.pth` files.

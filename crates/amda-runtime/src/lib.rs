@@ -1196,6 +1196,25 @@ mod tests {
     }
 
     #[test]
+    fn event_elapsed_fallback_ignores_late_start_query_after_end_record() {
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).unwrap();
+        let ev0 = ctx.create_event(0).unwrap();
+        let ev1 = ctx.create_event(0).unwrap();
+        ctx.record_event(&ev0, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ctx.record_event(&ev1, None).unwrap();
+        let _ = ctx.query_event(&ev0).unwrap();
+        let ms = ctx.event_elapsed_ms(&ev0, &ev1).unwrap();
+        assert!(
+            ms >= 2.0,
+            "expected >= 2.0 ms when ev0.query() ran after ev1.record(), got {ms}"
+        );
+        ctx.destroy_event(ev0).unwrap();
+        ctx.destroy_event(ev1).unwrap();
+    }
+
+    #[test]
     fn dirty_queues_stay_async_across_launches_and_flush_on_host_ops_and_fusion_guards() {
         use amda_hal::{
             decode_aql_header, AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError,

@@ -257,6 +257,7 @@ import types
 
 _INSTALLED = False
 _AMDA_LIB = None
+_CUBLAS_HANDLES = {}
 
 _DTYPE_F16 = 0
 _DTYPE_BF16 = 1
@@ -333,6 +334,22 @@ def _configure_signatures(lib):
 
     lib.amdaBnbDequantMmInt32Fp16.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, vp]
     lib.amdaBnbDequantMmInt32Fp16.restype = ci
+
+    lib.cublasCreate_v2.argtypes = [ctypes.POINTER(vp)]
+    lib.cublasCreate_v2.restype = ci
+
+    lib.cublasSetStream_v2.argtypes = [vp, vp]
+    lib.cublasSetStream_v2.restype = ci
+
+    lib.amdaFlashAttentionF16.argtypes = [
+        vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, cf, ci
+    ]
+    lib.amdaFlashAttentionF16.restype = ci
+
+    lib.amdaFlashAttentionBf16.argtypes = [
+        vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, cf, ci
+    ]
+    lib.amdaFlashAttentionBf16.restype = ci
     return lib
 
 
@@ -408,6 +425,148 @@ def _ensure_last_dim_contiguous(t):
     if t is None:
         return None
     return t if t.stride(-1) == 1 else t.contiguous()
+
+
+def _get_cublas_handle(torch_mod, device_idx):
+    handle = _CUBLAS_HANDLES.get(device_idx)
+    if handle is not None:
+        return handle
+    lib = get_amda_cublas_lib()
+    h = ctypes.c_void_p(0)
+    with torch_mod.cuda.device(device_idx):
+        rc = lib.cublasCreate_v2(ctypes.byref(h))
+    _check_status(rc, "cublasCreate_v2")
+    _CUBLAS_HANDLES[device_idx] = h
+    return h
+
+
+def _patch_torch_nn_functional(mod):
+    if getattr(mod, "__amda_sdpa_shimmed__", False):
+        return mod
+    orig_sdpa = getattr(mod, "scaled_dot_product_attention", None)
+    if orig_sdpa is None:
+        return mod
+
+    def _amda_sdpa(
+        query,
+        key,
+        value,
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=None,
+        enable_gqa=False,
+        *args,
+        **kwargs,
+    ):
+        import torch
+        if (
+            args
+            or kwargs
+            or attn_mask is not None
+            or dropout_p != 0.0
+            or not (query.is_cuda and key.is_cuda and value.is_cuda)
+            or query.ndim != 4
+            or key.ndim != 4
+            or value.ndim != 4
+            or query.dtype not in (torch.float16, torch.bfloat16)
+            or key.dtype != query.dtype
+            or value.dtype != query.dtype
+            or (
+                torch.is_grad_enabled()
+                and (query.requires_grad or key.requires_grad or value.requires_grad)
+            )
+        ):
+            return orig_sdpa(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                enable_gqa=enable_gqa,
+                *args,
+                **kwargs,
+            )
+
+        b, nhq, sq, d = query.shape
+        bk, nhkv, skv, dk = key.shape
+        bv, nhv, sv, dv = value.shape
+        # PyTorch SDPA causal uses top-left alignment; amdaFlashAttention* uses bottom-right (q_off = skv - sq).
+        # They coincide iff sq == skv.
+        if (
+            b != bk
+            or b != bv
+            or nhkv != nhv
+            or skv != sv
+            or d != dk
+            or d != dv
+            or b <= 0
+            or sq <= 0
+            or skv <= 0
+            or d <= 0
+            or d > 128
+            or nhq <= 0
+            or nhkv <= 0
+            or (nhq % nhkv) != 0
+            or (nhq != nhkv and not enable_gqa)
+            or (is_causal and sq != skv)
+        ):
+            return orig_sdpa(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                enable_gqa=enable_gqa,
+            )
+
+        lib = get_amda_cublas_lib()
+        qc = query.contiguous()
+        kc = key.contiguous()
+        vc = value.contiguous()
+        out = torch.empty_like(qc)
+        sc = float(scale) if scale is not None else (1.0 / math.sqrt(d))
+        dev_idx = qc.device.index if qc.device.index is not None else torch.cuda.current_device()
+        handle = _get_cublas_handle(torch, dev_idx)
+        lib.cublasSetStream_v2(handle, _stream_ptr(torch, qc))
+        fn = lib.amdaFlashAttentionF16 if qc.dtype == torch.float16 else lib.amdaFlashAttentionBf16
+        rc = fn(
+            handle,
+            _ptr(qc),
+            _ptr(kc),
+            _ptr(vc),
+            _ptr(out),
+            int(b),
+            int(nhq),
+            int(nhkv),
+            int(sq),
+            int(skv),
+            int(d),
+            float(sc),
+            1 if is_causal else 0,
+        )
+        if rc == 0:
+            return out
+        _trace(f"SDPA fast path returned status={rc}; falling back to torch SDPA")
+        return orig_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+
+    mod.scaled_dot_product_attention = _amda_sdpa
+    mod.__amda_sdpa_shimmed__ = True
+    _trace("patched torch.nn.functional.scaled_dot_product_attention")
+    return mod
 
 
 # ============================================================================
@@ -1022,6 +1181,8 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_bitsandbytes_cext
         elif fullname == "bitsandbytes.functional" and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
             hook = _patch_bitsandbytes_functional
+        elif fullname == "torch.nn.functional" and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
+            hook = _patch_torch_nn_functional
 
         if hook is None:
             return None
@@ -1066,5 +1227,7 @@ def install():
         _patch_bitsandbytes_cext(sys.modules["bitsandbytes.cextension"])
     if "bitsandbytes.functional" in sys.modules and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
         _patch_bitsandbytes_functional(sys.modules["bitsandbytes.functional"])
+    if "torch.nn.functional" in sys.modules and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
+        _patch_torch_nn_functional(sys.modules["torch.nn.functional"])
     return True
 "#;

@@ -465,7 +465,8 @@ impl Event {
         };
 
         if let (Some(c0), Some(c1)) = (comp0, comp1) {
-            if use_start_completed && c1 >= c0 {
+            let start_comp_before_end_rec = rec1.is_none_or(|r1| c0 < r1);
+            if use_start_completed && start_comp_before_end_rec && c1 >= c0 {
                 return Ok((c1.saturating_duration_since(c0).as_secs_f64() * 1000.0) as f32);
             }
             if let Some(r0) = rec0 {
