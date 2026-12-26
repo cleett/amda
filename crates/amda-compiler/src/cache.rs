@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.9.0-m9";
 
 pub(crate) const NATIVE_CACHE_SALT: &[u8] = b"native-exec-v3-int1\0";
-pub(crate) const TIER1_PTX_CACHE_SALT: &[u8] = b"tier1-ptx-ir-v3-local\0";
+pub(crate) const TIER1_PTX_CACHE_SALT: &[u8] = b"tier1-ptx-ir-v4-local\0";
 
 /// Returns `true` when external LLVM codegen tools (`llc` + `ld.lld`) are available and enabled.
 pub fn tier1_has_external_llvm() -> bool {
