@@ -2111,6 +2111,17 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
     })
 }
 
+/// Reports `ENOMEM` from a KFD memory ioctl as [`HalError::OutOfMemory`]. Callers such as the
+/// PyTorch allocator only release cached memory and retry on `CUDA_ERROR_OUT_OF_MEMORY`.
+#[cfg(target_os = "linux")]
+fn kfd_memory_error(err: &std::io::Error, msg: String) -> HalError {
+    if err.kind() == std::io::ErrorKind::OutOfMemory {
+        HalError::OutOfMemory(msg)
+    } else {
+        HalError::KfdError(msg)
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
@@ -3219,9 +3230,10 @@ pub mod linux {
                 let err = std::io::Error::last_os_error();
                 unsafe { munmap(gpu_va as *mut c_void, va_reserve_len) };
                 self.free_gpu_va(device, gpu_va, va_reserve_len);
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (flags=0x{flags:08x}: {err})"
-                )));
+                return Err(kfd_memory_error(
+                    &err,
+                    format!("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (flags=0x{flags:08x}: {err})"),
+                ));
             }
 
             // Map host pointer over fixed GPUVM reservation BEFORE `AMDKFD_IOC_MAP_MEMORY_TO_GPU`
@@ -3321,10 +3333,13 @@ pub mod linux {
                     munmap(gpu_va as *mut c_void, va_reserve_len);
                 }
                 self.free_gpu_va(device, gpu_va, va_reserve_len);
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed (mapped {mapped_n}/{} GPUs: {err})",
-                    target_gpu_ids.len()
-                )));
+                return Err(kfd_memory_error(
+                    &err,
+                    format!(
+                        "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed (mapped {mapped_n}/{} GPUs: {err})",
+                        target_gpu_ids.len()
+                    ),
+                ));
             }
 
             static TRACE_KFD_VA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6995,6 +7010,17 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
 #[cfg(test)]
 mod topology_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kfd_enomem_is_out_of_memory() {
+        let map = |errno| {
+            let err = std::io::Error::from_raw_os_error(errno);
+            super::kfd_memory_error(&err, "alloc failed".to_owned())
+        };
+        assert!(matches!(map(12), super::HalError::OutOfMemory(_))); // ENOMEM
+        assert!(matches!(map(22), super::HalError::KfdError(_))); // EINVAL
+    }
 
     #[test]
     fn direct_and_indirect_peer_routes_are_directed_and_unique() {
