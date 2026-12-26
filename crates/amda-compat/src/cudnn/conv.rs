@@ -82,6 +82,16 @@ impl Tensor {
         Ok(ptr)
     }
 }
+#[cfg(not(test))]
+fn high_cu() -> bool {
+    device::is_high_cu_gpu()
+}
+
+#[cfg(test)]
+fn high_cu() -> bool {
+    false
+}
+
 /// Scratch limit in elements. Larger problems run in several blocks of rows.
 const SCRATCH: usize = 64 * 1024 * 1024;
 /// Smaller scratch cap for batched NHWC forward (`48 MiB` FP32) to stay inside RDNA2/CDNA3 LLC.
@@ -185,7 +195,7 @@ impl Plan {
                 || (!last && op == 0 && x.dim[1] / groups >= 64 && w.dim[0] / groups >= 64);
             (ops.len() == 1 || op == 0)
                 && group_ok
-                && (point || last || w.dim[0] >= 16)
+                && (point || last || w.dim[0] >= 16 || (r >= 64 && (w.dim[0] >= 8 || high_cu())))
                 && x.dense(last)
                 && w.dense(last)
                 && y.dense(last)

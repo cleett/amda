@@ -57,6 +57,45 @@ fn context() -> Result<(usize, &'static Driver)> {
     Ok((ctx, driver))
 }
 
+/// Returns `true` when the active CUDA device reports at least 128 multiprocessors/CUs
+/// (e.g. CDNA3/CDNA4 `gfx942`/`gfx950`), where skinny `im2col+GEMM` outperforms direct NCHW conv.
+#[cfg(not(test))]
+pub fn is_high_cu_gpu() -> bool {
+    const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
+    static HIGH_CU: OnceLock<bool> = OnceLock::new();
+    if let Some(&cached) = HIGH_CU.get() {
+        return cached;
+    }
+    let query = || -> Option<bool> {
+        let ctx_get_dev: unsafe extern "C" fn(*mut i32) -> i32 = symbol(c"cuCtxGetDevice").ok()?;
+        let dev_get_attr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 =
+            symbol(c"cuDeviceGetAttribute").ok()?;
+        let mut dev = 0i32;
+        let mut cus = 0i32;
+        unsafe {
+            if ctx_get_dev(&mut dev) != 0 {
+                return None;
+            }
+            if dev_get_attr(&mut cus, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != 0 {
+                return None;
+            }
+        }
+        Some(cus >= 128)
+    };
+    if let Some(is_high) = query() {
+        let _ = HIGH_CU.set(is_high);
+        is_high
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn is_high_cu_gpu() -> bool {
+    false
+}
+
 pub fn launch(name: &'static CStr, stream: usize, count: usize, args: &mut [usize]) -> Result<()> {
     type Cache = Mutex<HashMap<usize, (usize, HashMap<&'static CStr, usize>)>>;
     static MODULES: LazyLock<Cache> = LazyLock::new(Default::default);

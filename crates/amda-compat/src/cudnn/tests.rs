@@ -959,6 +959,18 @@ mod conv_gemm_tests {
             assert_eq!(tr.conv_launches, 1);
             assert_eq!(tr.gemm_calls, 0);
 
+            // C_out = 8, C_in = 3, 7x7 -> r = 147 >= 64, cout = 8 >= 8 -> uses GEMM everywhere.
+            let spec_3to8 = ConvSpec {
+                x_dims: &[1, 3, 7, 7],
+                w_dims: &[8, 3, 7, 7],
+                y_dims: &[1, 8, 7, 7],
+                pad: [3, 3],
+                ..spec_rgb
+            };
+            let tr = execute_and_check(&spec_3to8, false, None, "cout8_large_r_gemm");
+            assert_eq!(tr.conv_launches, 0);
+            assert_eq!(tr.gemm_calls, 1);
+
             // C_out = 3, C_in = 4, 3x3 -> r = 36 < 64 -> stays on scalar convolution.
             let spec_small = ConvSpec {
                 x_dims: &[1, 4, 4, 4],
