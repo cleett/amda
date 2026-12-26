@@ -983,9 +983,16 @@ impl AsmShapeIdx {
         }
     }
 
-    const fn bk_bytes(self) -> u32 {
+    const fn bk_bytes(self, is_cdna4: bool) -> u32 {
         match self {
-            Self::S128x64 | Self::S64x64 => 256,
+            Self::S64x64 => 256,
+            Self::S128x64 => {
+                if is_cdna4 {
+                    256
+                } else {
+                    128
+                }
+            }
             Self::S256x256 | Self::S256x224 | Self::S256x128 | Self::S128x128 => 128,
         }
     }
@@ -994,10 +1001,17 @@ impl AsmShapeIdx {
         512
     }
 
-    const fn wgs_per_cu(self) -> u32 {
+    const fn wgs_per_cu(self, is_cdna4: bool) -> u32 {
         match self {
             Self::S128x128 | Self::S64x64 => 2,
-            Self::S256x256 | Self::S256x224 | Self::S256x128 | Self::S128x64 => 1,
+            Self::S128x64 => {
+                if is_cdna4 {
+                    1
+                } else {
+                    2
+                }
+            }
+            Self::S256x256 | Self::S256x224 | Self::S256x128 => 1,
         }
     }
 
@@ -1051,6 +1065,7 @@ impl AsmDtypeIdx {
 fn compute_asm_split_k(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_cdna4: bool,
     m: u32,
     n: u32,
     k: u32,
@@ -1089,7 +1104,7 @@ fn compute_asm_split_k(
     } else {
         return (n_tiles, 1, false);
     };
-    let bk = shape.bk_bytes() / dtype.elem_bytes();
+    let bk = shape.bk_bytes(is_cdna4) / dtype.elem_bytes();
     let k_iters = (k / bk.max(1)).max(1);
     let max_by_k = (k_iters / 4).max(1);
     let max_sk = max_by_ws.min(max_by_k);
@@ -1109,7 +1124,7 @@ fn compute_asm_split_k(
             return (n_tiles, sk, use_sp);
         }
     }
-    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu());
+    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu(is_cdna4));
     let work = u64::from(m).saturating_mul(u64::from(n)).saturating_mul(u64::from(k));
     if (work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2) || n_tiles >= (slots * 2) / 3 {
         return (n_tiles, 1, use_sp);
@@ -1126,6 +1141,7 @@ fn compute_asm_split_k(
 fn asm_eligible_for_shape(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_cdna4: bool,
     d_a: u64,
     d_b: u64,
     d_c: u64,
@@ -1177,7 +1193,7 @@ fn asm_eligible_for_shape(
     if a_bytes >= 0xF000_0000 || b_bytes >= 0xF000_0000 {
         return false;
     }
-    let bk = shape.bk_bytes() / dtype.elem_bytes();
+    let bk = shape.bk_bytes(is_cdna4) / dtype.elem_bytes();
     k >= bk && k.is_multiple_of(bk)
 }
 
@@ -1197,6 +1213,7 @@ fn launch_asm_gemm_kernel(
     reduce_flat_fn: usize,
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_cdna4: bool,
     is_fnuz_fp8: bool,
     mut d_a: u64,
     mut d_b: u64,
@@ -1238,6 +1255,7 @@ fn launch_asm_gemm_kernel(
     let (n_tiles, mut split_k, use_sp) = compute_asm_split_k(
         shape,
         dtype,
+        is_cdna4,
         m,
         n,
         k,
@@ -1421,7 +1439,6 @@ fn select_gemm_strategy(
         if caps.has_asm_256x256
             && m >= 4096
             && n >= 4096
-            && m != n
             && n.is_multiple_of(256)
             && (m > 4096 || n > 4096)
         {
@@ -1445,11 +1462,11 @@ fn select_gemm_strategy(
         if caps.has_asm_256x128 && n <= 1024 && t_256x128 >= (cu * 3) / 4 {
             return GemmStrategy::Asm256x128;
         }
-        if caps.has_asm_128x64 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
-            return GemmStrategy::Asm128x64;
-        }
         if caps.has_asm_128 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
             return GemmStrategy::Asm128x128;
+        }
+        if caps.has_asm_128x64 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
+            return GemmStrategy::Asm128x64;
         }
         if caps.has_asm_128x64
             && n <= 1024
@@ -3489,6 +3506,7 @@ fn dispatch_gemm(
                 fast.splitk_reduce_flat,
                 shape,
                 dt,
+                kernels.isa_tag == "gfx950",
                 kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
@@ -4053,6 +4071,7 @@ fn dispatch_gemm(
             && asm_eligible_for_shape(
                 shape,
                 dt,
+                kernels.isa_tag == "gfx950",
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7256,6 +7275,7 @@ fn dispatch_gemm_lt(
             && asm_eligible_for_shape(
                 shape,
                 dt,
+                kernels.isa_tag == "gfx950",
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7352,6 +7372,7 @@ fn dispatch_gemm_lt(
                 kernels.fast.splitk_reduce_flat,
                 shape,
                 dt,
+                kernels.isa_tag == "gfx950",
                 kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
@@ -11474,12 +11495,29 @@ mod tests {
         };
         assert_eq!(select_gemm_strategy(1024, 1024, 1024, 1, 304, asm_caps), GemmStrategy::Asm64x64);
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x224);
-        assert_eq!(select_gemm_strategy(8192, 8192, 8192, 1, 304, asm_caps), GemmStrategy::Asm256x224);
+        assert_eq!(select_gemm_strategy(8192, 8192, 8192, 1, 304, asm_caps), GemmStrategy::Asm256x256);
         assert_eq!(select_gemm_strategy(4096, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x256);
-        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);
         assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(false), 128);
+        assert_eq!(AsmShapeIdx::S128x64.wgs_per_cu(false), 2);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(true), 256);
+        assert_eq!(AsmShapeIdx::S128x64.wgs_per_cu(true), 1);
+        let ws = ASM_SPLITK_WS_BYTES;
+        assert_eq!(
+            compute_asm_split_k(AsmShapeIdx::S128x128, AsmDtypeIdx::F16, false, 2048, 2048, 2048, 1, 304, ws, true, true),
+            (256, 2, true)
+        );
+        assert_eq!(
+            compute_asm_split_k(AsmShapeIdx::S128x64, AsmDtypeIdx::F16, false, 3584, 512, 3584, 1, 304, ws, true, true),
+            (224, 2, true)
+        );
+        assert_eq!(
+            compute_asm_split_k(AsmShapeIdx::S128x64, AsmDtypeIdx::F16, false, 4096, 256, 4096, 1, 304, ws, true, true),
+            (128, 4, true)
+        );
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, caps), GemmStrategy::Tile256);
         assert_eq!(select_gemm_strategy(8192, 8192, 4096, 1, 304, caps), GemmStrategy::Tile256);
         assert_eq!(

@@ -13,7 +13,7 @@
 //! * `amda_asm_gemm_128x128_{f16,bf16,e4m3_e4m3,e4m3_e5m2,e5m2_e4m3,e5m2_e5m2}`:
 //!   8-wave (`512`), `16x16` MFMA, `BK=128B` SB `32 KiB` LDS (`2 WGs/CU`), `108` regs.
 //! * `amda_asm_gemm_128x64_{f16,bf16}`:
-//!   8-wave (`512`), `16x16` MFMA, `BK=256B` SB `48 KiB` LDS (`1 WG/CU`), `92` regs.
+//!   8-wave (`512`), `16x16` MFMA, `BK=128B` SB `24 KiB` LDS (`2 WGs/CU`), `80` regs.
 //! * `amda_asm_gemm_64x64_{f16,bf16}`:
 //!   8-wave (`512`), `16x16` MFMA, `BK=256B` SB `32 KiB` LDS (`2 WGs/CU`), `72` regs.
 
@@ -146,8 +146,12 @@ impl AsmGemmShape {
 
     pub const fn bk_bytes(self) -> u32 {
         match self {
-            Self::Tile128x64 | Self::Tile64x64 => 256,
-            Self::Tile256x256 | Self::Tile256x224 | Self::Tile256x128 | Self::Tile128x128 => 128,
+            Self::Tile64x64 => 256,
+            Self::Tile256x256
+            | Self::Tile256x224
+            | Self::Tile256x128
+            | Self::Tile128x128
+            | Self::Tile128x64 => 128,
         }
     }
 
