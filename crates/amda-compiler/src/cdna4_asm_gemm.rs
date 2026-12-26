@@ -1575,7 +1575,7 @@ mod tests {
         let linked = amda_elf::append_amda_sections_to_hsaco(&hsaco, &metas, None)
             .expect("append amda metadata");
         let img = amda_elf::parse_hsaco(&linked).expect("parse linked HSACO");
-        assert_eq!(img.kernels.len(), 91);
+        assert_eq!(img.kernels.len(), 92);
         for k in &img.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,
