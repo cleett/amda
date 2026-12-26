@@ -738,6 +738,7 @@ struct FastKernels {
     splitk_reduce: usize,
     splitk_reduce_lt: usize,
     splitk_reduce_flat: usize,
+    transpose_u16: usize,
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
     lt_sets: [LtKernelSet; 7],
     tile_gemv_tn_f16: usize,
@@ -1664,6 +1665,7 @@ struct LoadedTileKernels {
     splitk_reduce: usize,
     splitk_reduce_lt: usize,
     splitk_reduce_flat: usize,
+    transpose_u16: usize,
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
     gemv_f16: usize,
     gemv_bf16: usize,
@@ -1800,6 +1802,7 @@ impl FastKernels {
                     splitk_reduce: tk.splitk_reduce,
                     splitk_reduce_lt: tk.splitk_reduce_lt,
                     splitk_reduce_flat: tk.splitk_reduce_flat,
+                    transpose_u16: tk.transpose_u16,
                     asm_handles: tk.asm_handles,
                     lt_sets,
                     tile_gemv_tn_f16: tk.gemv_f16,
@@ -1909,6 +1912,7 @@ impl FastKernels {
             splitk_reduce: get(c"amda_tile_splitk_reduce"),
             splitk_reduce_lt: get(c"amda_tile_splitk_reduce_lt"),
             splitk_reduce_flat: get(c"amda_tile_splitk_reduce_flat"),
+            transpose_u16: get(c"amda_tile_transpose_u16"),
             asm_handles,
             gemv_f16: get(c"amda_tile_gemv_tn_f16"),
             gemv_bf16: get(c"amda_tile_gemv_tn_bf16"),
@@ -2074,6 +2078,8 @@ struct HandleEntry {
     fa_ws_o_bytes: usize,
     fa_ws_ml: u64,
     fa_ws_ml_bytes: usize,
+    transpose_ws_ptr: u64,
+    transpose_ws_bytes: usize,
     kernels: Option<CachedKernels>,
 }
 
@@ -2521,6 +2527,154 @@ fn ensure_streamk_workspace(
     entry.sk_ws_flags = f_ptr;
     entry.sk_ws_num_wgs = num_wgs;
     Some((p_ptr, f_ptr, num_wgs))
+}
+
+const MAX_TRANSPOSE_WS_BYTES: usize = 512 * 1024 * 1024;
+
+fn ensure_transpose_workspace(
+    handle_id: usize,
+    ext: &ExtendedCudaApi,
+    needed_bytes: usize,
+) -> Option<u64> {
+    if needed_bytes == 0 || needed_bytes > MAX_TRANSPOSE_WS_BYTES {
+        return None;
+    }
+    {
+        let st = state().lock().expect("cublas state lock");
+        if let Some(entry) = st.handles.get(&handle_id) {
+            if entry.transpose_ws_ptr != 0 && entry.transpose_ws_bytes >= needed_bytes {
+                return Some(entry.transpose_ws_ptr);
+            }
+        } else {
+            return None;
+        }
+    }
+    let alloc = ext.cu_mem_alloc?;
+    let free = ext.cu_mem_free?;
+    let alloc_bytes = needed_bytes.next_multiple_of(4096);
+    let mut ptr: CUdeviceptr = 0;
+    if alloc(&mut ptr, alloc_bytes) != CUDA_SUCCESS {
+        return None;
+    }
+    let prev = {
+        let mut st = state().lock().expect("cublas state lock");
+        let Some(entry) = st.handles.get_mut(&handle_id) else {
+            let _ = free(ptr);
+            return None;
+        };
+        if entry.transpose_ws_ptr != 0 && entry.transpose_ws_bytes >= alloc_bytes {
+            let _ = free(ptr);
+            return Some(entry.transpose_ws_ptr);
+        }
+        let old = entry.transpose_ws_ptr;
+        entry.transpose_ws_ptr = ptr;
+        entry.transpose_ws_bytes = alloc_bytes;
+        old
+    };
+    if prev != 0 {
+        let _ = free(prev as CUdeviceptr);
+    }
+    Some(ptr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_transpose_to_asm_tn(
+    has_transpose_fn: bool,
+    has_any_asm_for_dt: bool,
+    ta: u32,
+    tb: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    ldc: u32,
+    d_c: u64,
+    batch: u32,
+    beta: f32,
+    bias_ptr: u64,
+    flags: u32,
+) -> Option<(usize, usize)> {
+    if !has_transpose_fn
+        || !has_any_asm_for_dt
+        || (ta == 1 && tb == 0)
+        || std::env::var("AMDA_CUBLAS_TRANSPOSE_ASM").as_deref() == Ok("0")
+        || std::env::var("AMDA_CUBLAS_ASM").as_deref() == Ok("0")
+        || batch != 1
+        || beta != 0.0
+        || bias_ptr != 0
+        || (flags & 0xFF) != 0
+        || m < 256
+        || n < 256
+        || k < 128
+        || !m.is_multiple_of(4)
+        || !ldc.is_multiple_of(4)
+        || !k.is_multiple_of(64)
+        || (d_c & 7) != 0
+    {
+        return None;
+    }
+    let work = u64::from(m)
+        .saturating_mul(u64::from(n))
+        .saturating_mul(u64::from(k));
+    if work < 256 * 256 * 256 {
+        return None;
+    }
+    let a_bytes = if ta == 0 {
+        usize::try_from(u64::from(m).saturating_mul(u64::from(k)).saturating_mul(2))
+            .ok()?
+            .next_multiple_of(256)
+    } else {
+        0
+    };
+    let b_bytes = if tb == 1 {
+        usize::try_from(u64::from(n).saturating_mul(u64::from(k)).saturating_mul(2))
+            .ok()?
+            .next_multiple_of(256)
+    } else {
+        0
+    };
+    let total = a_bytes.checked_add(b_bytes)?;
+    if total == 0 || total > MAX_TRANSPOSE_WS_BYTES {
+        return None;
+    }
+    Some((a_bytes, b_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_transpose_u16(
+    api: &CudaDispatchTable,
+    stream: CUstream,
+    fn_handle: usize,
+    mut src: u64,
+    mut dst: u64,
+    mut rows: u32,
+    mut cols: u32,
+    mut ld_src: u32,
+) -> Result<(), CublasStatusT> {
+    let mut params: [*mut c_void; 5] = [
+        (&mut src as *mut u64).cast(),
+        (&mut dst as *mut u64).cast(),
+        (&mut rows as *mut u32).cast(),
+        (&mut cols as *mut u32).cast(),
+        (&mut ld_src as *mut u32).cast(),
+    ];
+    let rc = (api.cu_launch_kernel)(
+        fn_handle as CUfunction,
+        rows.div_ceil(32),
+        cols.div_ceil(32),
+        1,
+        256,
+        1,
+        1,
+        0,
+        stream,
+        params.as_mut_ptr(),
+        core::ptr::null_mut(),
+    );
+    if rc == CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+    }
 }
 
 fn ensure_q4_splitk_workspace(handle_id: usize, ext: &ExtendedCudaApi) -> Option<u64> {
@@ -3109,8 +3263,8 @@ fn dispatch_gemm(
 
     let (kernels, stream) = ctx.kernels()?;
     let cached_sk_ws = ctx.sk_ws;
-    let ta_flag: u32 = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
-    let tb_flag: u32 = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
+    let mut ta_flag: u32 = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
+    let mut tb_flag: u32 = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
 
     let mut d_a = a_ptr as CUdeviceptr;
     let mut d_b = b_ptr as CUdeviceptr;
@@ -3476,6 +3630,59 @@ fn dispatch_gemm(
         }
         GemmPrecision::F32 => None,
     };
+    if let Some((dt, _)) = asm_prec {
+        let has_any_asm_dt = (0..NUM_ASM_SHAPES).any(|s| fast.asm_handles[s][dt as usize] != 0);
+        if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
+            fast.transpose_u16 != 0,
+            has_any_asm_dt,
+            ta_flag,
+            tb_flag,
+            arg_m,
+            arg_n,
+            arg_k,
+            arg_ldc,
+            d_c as u64,
+            gz,
+            beta,
+            0,
+            0,
+        ) {
+            if let Some(ws_base) = ensure_transpose_workspace(ctx.handle_id, ext, a_bytes + b_bytes)
+            {
+                if ta_flag == 0 {
+                    launch_transpose_u16(
+                        api,
+                        stream as CUstream,
+                        fast.transpose_u16,
+                        d_a as u64,
+                        ws_base,
+                        arg_m,
+                        arg_k,
+                        arg_lda,
+                    )?;
+                    d_a = ws_base as CUdeviceptr;
+                    arg_lda = arg_k;
+                    ta_flag = 1;
+                }
+                if tb_flag == 1 {
+                    let ws_b = ws_base + a_bytes as u64;
+                    launch_transpose_u16(
+                        api,
+                        stream as CUstream,
+                        fast.transpose_u16,
+                        d_b as u64,
+                        ws_b,
+                        arg_n,
+                        arg_k,
+                        arg_ldb,
+                    )?;
+                    d_b = ws_b as CUdeviceptr;
+                    arg_ldb = arg_k;
+                    tb_flag = 0;
+                }
+            }
+        }
+    }
     let launch_std = |strat: GemmStrategy,
                           sk_ws: Option<(u64, u64, u32)>,
                           cu_count: u32|
@@ -4173,6 +4380,8 @@ pub extern "C" fn cublasCreate_v2(handle: *mut CublasHandleT) -> CublasStatusT {
                 fa_ws_o_bytes: 0,
                 fa_ws_ml: 0,
                 fa_ws_ml_bytes: 0,
+                transpose_ws_ptr: 0,
+                transpose_ws_bytes: 0,
             },
         );
         unsafe {
@@ -4209,6 +4418,9 @@ pub extern "C" fn cublasDestroy_v2(handle: CublasHandleT) -> CublasStatusT {
             }
             if entry.fa_ws_ml != 0 {
                 let _ = free(entry.fa_ws_ml as CUdeviceptr);
+            }
+            if entry.transpose_ws_ptr != 0 {
+                let _ = free(entry.transpose_ws_ptr as CUdeviceptr);
             }
         }
         if let Some(k) = entry.kernels {
@@ -7245,6 +7457,63 @@ fn dispatch_gemm_lt(
         _ => None,
     };
     let allow_asm = std::env::var("AMDA_CUBLAS_ASM").as_deref() != Ok("0");
+    if matches!(asm_dt, Some(AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) {
+        if let Some(dt) = asm_dt {
+            let has_any_asm_dt =
+                (0..NUM_ASM_SHAPES).any(|s| kernels.fast.asm_handles[s][dt as usize] != 0);
+            if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
+                kernels.fast.transpose_u16 != 0,
+                has_any_asm_dt,
+                ta,
+                tb,
+                m,
+                n,
+                k,
+                ldc,
+                d_c as u64,
+                args.batch_count as u32,
+                beta,
+                bias,
+                flags,
+            ) {
+                if let Some(ws_base) =
+                    ensure_transpose_workspace(handle as usize, ext, a_bytes + b_bytes)
+                {
+                    if ta == 0 {
+                        launch_transpose_u16(
+                            api,
+                            stream as CUstream,
+                            kernels.fast.transpose_u16,
+                            d_a as u64,
+                            ws_base,
+                            m,
+                            k,
+                            lda,
+                        )?;
+                        d_a = ws_base as CUdeviceptr;
+                        lda = k;
+                        ta = 1;
+                    }
+                    if tb == 1 {
+                        let ws_b = ws_base + a_bytes as u64;
+                        launch_transpose_u16(
+                            api,
+                            stream as CUstream,
+                            kernels.fast.transpose_u16,
+                            d_b as u64,
+                            ws_b,
+                            n,
+                            k,
+                            ldb,
+                        )?;
+                        d_b = ws_b as CUdeviceptr;
+                        ldb = k;
+                        tb = 0;
+                    }
+                }
+            }
+        }
+    }
     let asm_lt_elig = |shape: AsmShapeIdx| -> bool {
         if !allow_asm {
             return false;
@@ -11480,6 +11749,27 @@ mod tests {
         assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        // Transpose-to-ASM TN eligibility for NN, NT, and TT (and TN skipped).
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 0, 0, 2048, 2048, 2048, 2048, 0x1000, 1, 0.0, 0, 0),
+            Some((2048 * 2048 * 2, 0))
+        );
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 0, 1, 2048, 2048, 2048, 2048, 0x1000, 1, 0.0, 0, 0),
+            Some((2048 * 2048 * 2, 2048 * 2048 * 2))
+        );
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 1, 1, 2048, 2048, 2048, 2048, 0x1000, 1, 0.0, 0, 0),
+            Some((0, 2048 * 2048 * 2))
+        );
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 1, 0, 2048, 2048, 2048, 2048, 0x1000, 1, 0.0, 0, 0),
+            None
+        );
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 0, 0, 128, 128, 128, 128, 0x1000, 1, 0.0, 0, 0),
+            None
+        );
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, caps), GemmStrategy::Tile256);
         assert_eq!(select_gemm_strategy(8192, 8192, 4096, 1, 304, caps), GemmStrategy::Tile256);
         assert_eq!(

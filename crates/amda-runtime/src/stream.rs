@@ -411,6 +411,12 @@ impl Event {
             ));
         }
 
+        let had_start_comp = start
+            .timing
+            .lock()
+            .expect("event timestamp lock")
+            .completed_at
+            .is_some();
         let start_done = start.query(backend)?;
         let end_done = end.query(backend)?;
         if !start_done || !end_done {
@@ -429,11 +435,19 @@ impl Event {
             }
         }
 
-        Self::elapsed_ms(start, end)
+        Self::elapsed_ms_inner(start, end, had_start_comp)
     }
 
     /// Computes elapsed milliseconds between `start` and `end` from host fallback timestamps.
     pub fn elapsed_ms(start: &Event, end: &Event) -> Result<f32, RuntimeError> {
+        Self::elapsed_ms_inner(start, end, true)
+    }
+
+    fn elapsed_ms_inner(
+        start: &Event,
+        end: &Event,
+        use_start_completed: bool,
+    ) -> Result<f32, RuntimeError> {
         if (start.flags & CU_EVENT_DISABLE_TIMING) != 0
             || (end.flags & CU_EVENT_DISABLE_TIMING) != 0
         {
@@ -451,7 +465,7 @@ impl Event {
         };
 
         if let (Some(c0), Some(c1)) = (comp0, comp1) {
-            if c1 >= c0 {
+            if use_start_completed && c1 >= c0 {
                 return Ok((c1.saturating_duration_since(c0).as_secs_f64() * 1000.0) as f32);
             }
             if let Some(r0) = rec0 {

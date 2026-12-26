@@ -43,6 +43,12 @@ pub const TILE_SPLITK_REDUCE_LT: &str = "amda_tile_splitk_reduce_lt";
 pub const TILE_SPLITK_REDUCE_FLAT: &str = "amda_tile_splitk_reduce_flat";
 /// Kernarg bytes for 10-arg flat Pass-2 Split-K reduce kernel (`56 B`).
 pub const TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES: u32 = 56;
+/// Bank-conflict-free `32x32` tiled `u16` matrix transpose (`2112 B` LDS, `256` threads/WG).
+pub const TILE_TRANSPOSE_U16: &str = "amda_tile_transpose_u16";
+/// LDS bytes for [`TILE_TRANSPOSE_U16`] (`32 * 33 * 2 = 2112 B`, padded to eliminate bank conflicts).
+pub const TILE_TRANSPOSE_U16_LDS_BYTES: u32 = 32 * 33 * 2;
+/// Kernarg bytes for 5-arg [`TILE_TRANSPOSE_U16`] (`src, dst, rows, cols, ld_src` = `28 -> 32 B`).
+pub const TILE_TRANSPOSE_U16_KERNARG_BYTES: u32 = 32;
 /// Fused `64x64x64` direct `Q4_0 x F32/F16 -> F32/F16` MFMA GEMM kernel name.
 pub const TILE_Q4_0_F32_MFMA_GEMM: &str = "amda_q4_0_f32_mfma_gemm";
 /// Fused `128x128x64` direct `Q4_0 x F32/F16 -> F32/F16` MFMA GEMM kernel name.
@@ -235,6 +241,17 @@ pub fn tile_splitk_reduce_flat_kernel_args() -> Vec<KernelArgMetadata> {
     ]
 }
 
+/// Returns kernarg metadata for [`TILE_TRANSPOSE_U16`] (`32 B`, 5 args).
+pub fn tile_transpose_u16_kernel_args() -> Vec<KernelArgMetadata> {
+    vec![
+        buf_arg("src", 0),
+        buf_arg("dst", 8),
+        byval_arg("rows", 16, 4),
+        byval_arg("cols", 20, 4),
+        byval_arg("ld_src", 24, 4),
+    ]
+}
+
 /// Kernel argument layout for 15-arg fused Q4_0 MFMA GEMM kernels (`80 B`).
 pub fn tile_q4_0_mfma_kernel_args() -> Vec<KernelArgMetadata> {
     vec![
@@ -395,6 +412,13 @@ pub fn append_m8_tile_kernel_metadata(
         tile_splitk_reduce_flat_kernel_args(),
     ));
     out.push(make_m8_meta(
+        TILE_TRANSPOSE_U16,
+        TILE_TRANSPOSE_U16_KERNARG_BYTES,
+        TILE_TRANSPOSE_U16_LDS_BYTES,
+        256,
+        tile_transpose_u16_kernel_args(),
+    ));
+    out.push(make_m8_meta(
         TILE_Q4_0_F32_MFMA_GEMM,
         TILE_Q4_0_MFMA_KERNARG_BYTES,
         TILE_Q4_0_MFMA_LDS_BYTES,
@@ -482,6 +506,7 @@ pub fn emit_m8_cdna_kernels(
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE, false);
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE_LT, true);
     emit_splitk_reduce_flat_kernel(out, TILE_SPLITK_REDUCE_FLAT);
+    emit_tile_transpose_u16_kernel(out, TILE_TRANSPOSE_U16);
     emit_q4_0_f32_mfma_kernel(out, TILE_Q4_0_F32_MFMA_GEMM);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_128_MFMA_GEMM, false);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_256_MFMA_GEMM, true);
@@ -2903,6 +2928,81 @@ fn emit_splitk_reduce_kernel(out: &mut String, name: &str, is_lt: bool) {
     }
 
     out.push_str("epi_exit:\n  ret void\n}\n\n");
+}
+
+/// Bank-conflict-free `32x32` tiled `u16` matrix transpose (`2112 B` LDS, `256` threads/WG):
+/// Transposes column-major `(rows, cols)` with leading dimension `ld_src` into contiguous
+/// column-major `(cols, rows)` with leading dimension `cols` (`dst[r * cols + c] = src[c * ld_src + r]`).
+fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str) {
+    let lds_sym = format!("@{name}_lds");
+    let _ = write!(
+        out,
+        "{lds_sym} = internal addrspace(3) global [32 x [33 x i16]] undef, align 16\n\
+         define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %src, \
+         ptr addrspace(1) noalias writeonly %dst, i32 %rows, i32 %cols, i32 %ld_src) #0 {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %by = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %tx = and i32 %tid, 31\n\
+         \x20 %ty = lshr i32 %tid, 5\n\
+         \x20 %bx32 = shl i32 %bx, 5\n\
+         \x20 %by32 = shl i32 %by, 5\n\
+         \x20 %r = add i32 %bx32, %tx\n\
+         \x20 %r_ok = icmp ult i32 %r, %rows\n\
+         \x20 %ld64 = zext i32 %ld_src to i64\n\
+         \x20 %r64 = zext i32 %r to i64\n\
+         \x20 %cols64 = zext i32 %cols to i64\n"
+    );
+    for s in 0..4u32 {
+        let off = s * 8;
+        let _ = write!(
+            out,
+            "  %ly_{s} = add i32 %ty, {off}\n\
+             \x20 %c_{s} = add i32 %by32, %ly_{s}\n\
+             \x20 %c_ok_{s} = icmp ult i32 %c_{s}, %cols\n\
+             \x20 %ld_ok_{s} = and i1 %r_ok, %c_ok_{s}\n\
+             \x20 br i1 %ld_ok_{s}, label %ld_b_{s}, label %ld_a_{s}\n\
+             ld_b_{s}:\n\
+             \x20 %c64_{s} = zext i32 %c_{s} to i64\n\
+             \x20 %cm_{s} = mul i64 %c64_{s}, %ld64\n\
+             \x20 %si_{s} = add i64 %cm_{s}, %r64\n\
+             \x20 %sp_{s} = getelementptr inbounds i16, ptr addrspace(1) %src, i64 %si_{s}\n\
+             \x20 %sv_{s} = load i16, ptr addrspace(1) %sp_{s}, align 2\n\
+             \x20 %lp_{s} = getelementptr inbounds [32 x [33 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %ly_{s}, i32 %tx\n\
+             \x20 store i16 %sv_{s}, ptr addrspace(3) %lp_{s}, align 2\n\
+             \x20 br label %ld_a_{s}\n\
+             ld_a_{s}:\n"
+        );
+    }
+    out.push_str(
+        "  fence syncscope(\"workgroup\") release\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 fence syncscope(\"workgroup\") acquire\n\
+         \x20 %c2 = add i32 %by32, %tx\n\
+         \x20 %c2_ok = icmp ult i32 %c2, %cols\n\
+         \x20 %c2_64 = zext i32 %c2 to i64\n",
+    );
+    for s in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %r2_{s} = add i32 %bx32, %ly_{s}\n\
+             \x20 %r2_ok_{s} = icmp ult i32 %r2_{s}, %rows\n\
+             \x20 %st_ok_{s} = and i1 %c2_ok, %r2_ok_{s}\n\
+             \x20 br i1 %st_ok_{s}, label %st_b_{s}, label %st_a_{s}\n\
+             st_b_{s}:\n\
+             \x20 %rlp_{s} = getelementptr inbounds [32 x [33 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %tx, i32 %ly_{s}\n\
+             \x20 %lv_{s} = load i16, ptr addrspace(3) %rlp_{s}, align 2\n\
+             \x20 %r2_64_{s} = zext i32 %r2_{s} to i64\n\
+             \x20 %rm_{s} = mul i64 %r2_64_{s}, %cols64\n\
+             \x20 %di_{s} = add i64 %rm_{s}, %c2_64\n\
+             \x20 %dp_{s} = getelementptr inbounds i16, ptr addrspace(1) %dst, i64 %di_{s}\n\
+             \x20 store i16 %lv_{s}, ptr addrspace(1) %dp_{s}, align 2\n\
+             \x20 br label %st_a_{s}\n\
+             st_a_{s}:\n"
+        );
+    }
+    out.push_str("  ret void\n}\n\n");
 }
 
 /// Flat Pass-2 Split-K reduction kernel (`0 B` LDS, `256` threads/WG):

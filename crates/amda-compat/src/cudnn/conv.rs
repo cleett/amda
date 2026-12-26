@@ -84,6 +84,8 @@ impl Tensor {
 }
 /// Scratch limit in elements. Larger problems run in several blocks of rows.
 const SCRATCH: usize = 64 * 1024 * 1024;
+/// Smaller scratch cap for batched NHWC forward (`48 MiB` FP32) to stay inside RDNA2/CDNA3 LLC.
+const NHWC_SCRATCH: usize = 12 * 1024 * 1024;
 pub struct Plan {
     x: Tensor,
     w: Tensor,
@@ -180,10 +182,10 @@ impl Plan {
         let r = w.count() / k;
         let gemm = [false, true].into_iter().find(|&last| {
             let group_ok = groups == 1
-                || (!last && op == 0 && x.dim[1] / groups >= 16 && w.dim[0] / groups >= 16);
+                || (!last && op == 0 && x.dim[1] / groups >= 64 && w.dim[0] / groups >= 64);
             (ops.len() == 1 || op == 0)
                 && group_ok
-                && (point || last || w.dim[0] >= 16 || r >= 64)
+                && (point || last || w.dim[0] >= 16)
                 && x.dense(last)
                 && w.dense(last)
                 && y.dense(last)
@@ -196,7 +198,12 @@ impl Plan {
         let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
         if gemm.is_some() && (!point || copies) {
             let width = if copies { r + k } else { r };
-            rows = rows.min((SCRATCH / width).max(1));
+            let cap = if op == 0 && gemm == Some(true) {
+                (NHWC_SCRATCH / width).max(m).min((SCRATCH / width).max(1))
+            } else {
+                (SCRATCH / width).max(1)
+            };
+            rows = rows.min(cap);
             scratch = rows * width;
         }
         Ok(Self {

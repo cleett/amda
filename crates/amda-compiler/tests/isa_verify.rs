@@ -738,6 +738,8 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
             amda_compiler::TILE_Q4_0_128_MFMA_LDS_BYTES
         } else if meta.name == amda_compiler::TILE_Q4_0_256_MFMA_GEMM {
             amda_compiler::TILE_Q4_0_256_MFMA_LDS_BYTES
+        } else if meta.name == amda_compiler::TILE_TRANSPOSE_U16 {
+            amda_compiler::TILE_TRANSPOSE_U16_LDS_BYTES
         } else if meta.name.starts_with("amda_tile_splitk_reduce")
             || meta.name == amda_compiler::TILE_Q4_0_SPLITK_REDUCE
         {
@@ -778,6 +780,9 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
         } else if meta.name == amda_compiler::TILE_SPLITK_REDUCE_FLAT {
             assert!(meta.kernarg_segment_size >= 56);
             assert_eq!(offsets, vec![0, 8, 16, 24, 32, 36, 40, 44, 48, 52]);
+        } else if meta.name == amda_compiler::TILE_TRANSPOSE_U16 {
+            assert!(meta.kernarg_segment_size >= 28);
+            assert_eq!(offsets, vec![0, 8, 16, 20, 24]);
         } else if meta.name.starts_with("amda_asm_gemm_") {
             assert!(meta.kernarg_segment_size >= amda_compiler::AMDA_ASM_GEMM_KERNARG_BYTES);
             assert_eq!(
@@ -1066,9 +1071,9 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
         assert_eq!(tile_img.isa, target);
         let expected_tile_kernels = if target == IsaTarget::Gfx950 && tc.has_asm_tools() {
-            91
+            92
         } else if amda_compiler::tile_pingpong_supported(target) {
-            67
+            68
         } else if target == IsaTarget::Gfx1201 {
             28
         } else if target == IsaTarget::Gfx1200 {

@@ -939,7 +939,8 @@ mod conv_gemm_tests {
     #[test]
     fn small_cout_large_r_and_batched_nhwc_multichunk() {
         for ty in [0, 2, 9] {
-            // C_out = 3, C_in = 128, 3x3 -> r = 1152 >= 64 -> GEMM!
+            // C_out = 3, C_in = 128, 3x3 (Issue #197): stays on scalar convolution so skinny GEMM
+            // does not regress tiny-output NCHW convolutions.
             let spec_rgb = ConvSpec {
                 ty,
                 last: false,
@@ -955,10 +956,8 @@ mod conv_gemm_tests {
                 relu: false,
             };
             let tr = execute_and_check(&spec_rgb, false, None, "small_cout_large_r");
-            assert_eq!(tr.conv_launches, 0);
-            assert_eq!(tr.gemm_calls, 1);
-            assert_eq!(tr.im2col_launches, 1);
-            assert_eq!(tr.epilogue_launches, 1);
+            assert_eq!(tr.conv_launches, 1);
+            assert_eq!(tr.gemm_calls, 0);
 
             // C_out = 3, C_in = 4, 3x3 -> r = 36 < 64 -> stays on scalar convolution.
             let spec_small = ConvSpec {
@@ -997,13 +996,13 @@ mod conv_gemm_tests {
     #[test]
     fn grouped_nchw_conv_gemm_and_fallbacks() {
         for ty in [0, 2, 9] {
-            // Grouped NCHW 3x3 (groups=2, cg=16, kg=16) with fused z + bias + relu.
+            // Grouped NCHW 3x3 (groups=2, cg=64, kg=64) with fused z + bias + relu -> GEMM.
             let spec_g3 = ConvSpec {
                 ty,
                 last: false,
-                x_dims: &[2, 32, 3, 3],
-                w_dims: &[32, 16, 3, 3],
-                y_dims: &[2, 32, 3, 3],
+                x_dims: &[2, 128, 3, 3],
+                w_dims: &[128, 64, 3, 3],
+                y_dims: &[2, 128, 3, 3],
                 stride: [1, 1],
                 pad: [1, 1],
                 has_z: true,
@@ -1020,7 +1019,7 @@ mod conv_gemm_tests {
 
             // Grouped NCHW 1x1 direct with in-place z == y.
             let spec_g1 = ConvSpec {
-                w_dims: &[32, 16, 1, 1],
+                w_dims: &[128, 64, 1, 1],
                 pad: [0, 0],
                 bias_ty: None,
                 relu: false,
@@ -1033,11 +1032,11 @@ mod conv_gemm_tests {
             assert_eq!(tr.epilogue_launches, 0);
             assert!(tr.gemm_betas.iter().all(|&b| b == 0.5));
 
-            // Grouped NCHW with cg < 16 stays on scalar convolution.
+            // Grouped NCHW with cg=32, kg=32 (< 64, Issue #197) stays on scalar convolution.
             let spec_small_g = ConvSpec {
-                x_dims: &[1, 16, 3, 3],
-                w_dims: &[32, 8, 3, 3],
-                y_dims: &[1, 32, 3, 3],
+                x_dims: &[1, 64, 3, 3],
+                w_dims: &[64, 32, 3, 3],
+                y_dims: &[1, 64, 3, 3],
                 ..spec_g3
             };
             let tr = execute_and_check(&spec_small_g, false, None, "grouped_nchw_small_cg");
