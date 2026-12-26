@@ -11105,6 +11105,17 @@ impl<'a> LlvmEmitter<'a> {
                     ATOMIC_ORD_RELEASE => "release",
                     _ => "acq_rel",
                 };
+                if *space == AddressSpace::Shared {
+                    // Lanes of a warp communicate through shared atomics without a barrier (one
+                    // lane clears a slot, all add to it, one reads the sum). A convergent marker
+                    // stops LLVM from duplicating this block for the two sides of a branch, which
+                    // would run the whole sequence for one side before the other. It claims no
+                    // access to visible memory, so it does not hold up other loads and stores.
+                    self.out.push_str(
+                        "  call void asm sideeffect \"\", \"\"() convergent nocallback nofree nounwind \
+                         willreturn memory(inaccessiblemem: readwrite)\n",
+                    );
+                }
                 if *op == AtomicOp::Cas {
                     let cval = cmp
                         .as_ref()
