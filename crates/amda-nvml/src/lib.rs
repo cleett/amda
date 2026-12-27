@@ -63,23 +63,34 @@ pub struct NvmlConfComputeSystemStateT {
 
 const NVML_P2P_STATUS_OK: c_int = 0;
 const NVML_P2P_STATUS_NOSUPPORT: c_int = 2;
+const NVML_DEVICE_ARCH_PASCAL: c_uint = 4;
+const NVML_DEVICE_ARCH_VOLTA: c_uint = 5;
+const NVML_DEVICE_ARCH_TURING: c_uint = 6;
 const NVML_DEVICE_ARCH_AMPERE: c_uint = 7;
 const NVML_DEVICE_ARCH_ADA: c_uint = 8;
 const NVML_DEVICE_ARCH_HOPPER: c_uint = 9;
+const NVML_DEVICE_ARCH_BLACKWELL: c_uint = 10;
 
-/// Parses an `AMDA_CUDA_ARCH` override string (`61|80|89|90`, with optional `sm_` or `.`).
+/// Parses an `AMDA_CUDA_ARCH` override string (`61|70|75|80|86|89|90|100|120`, with optional `sm_` or `.`).
 fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
-    match raw.trim().trim_start_matches("sm_") {
-        "61" | "6.1" => (6, 1),
-        "80" | "8.0" | "8" => (8, 0),
-        "90" | "9.0" | "90a" | "9" => (9, 0),
-        _ => (8, 9),
-    }
+    amda_hal::parse_cuda_arch_override(raw).unwrap_or((8, 9))
 }
 
-/// Returns the reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
-/// and honoring `AMDA_CUDA_ARCH=61|80|89|90` (or `6.1|8.0|8.9|9.0`).
+/// Returns the reported CUDA compute capability `(major, minor)` for device 0,
+/// derived from its [`amda_hal::HardwareFeatures`] and honoring `AMDA_CUDA_ARCH`.
 pub fn reported_cuda_compute_capability() -> (c_int, c_int) {
+    if let Ok(guard) = state().lock() {
+        if let Some(devs) = guard.devices.as_ref() {
+            if let Some(first) = devs.first() {
+                return first.features.reported_cuda_compute_capability();
+            }
+        }
+    }
+    if let Ok(devs) = discover_nvml_devices() {
+        if let Some(first) = devs.first() {
+            return first.features.reported_cuda_compute_capability();
+        }
+    }
     parse_cuda_arch(&std::env::var("AMDA_CUDA_ARCH").unwrap_or_else(|_| "89".to_owned()))
 }
 
@@ -888,8 +899,8 @@ pub extern "C" fn nvmlDeviceGetCudaComputeCapability(
         if major.is_null() || minor.is_null() {
             return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
         }
-        let _ = get_runtime_and_device(device)?;
-        let (maj, min) = reported_cuda_compute_capability();
+        let (_, dev_info) = get_runtime_and_device(device)?;
+        let (maj, min) = dev_info.features.reported_cuda_compute_capability();
         unsafe {
             *major = maj;
             *minor = min;
@@ -907,11 +918,16 @@ pub extern "C" fn nvmlDeviceGetArchitecture(
         if arch.is_null() {
             return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
         }
-        let _ = get_runtime_and_device(device)?;
-        let (maj, min) = reported_cuda_compute_capability();
+        let (_, dev_info) = get_runtime_and_device(device)?;
+        let (maj, min) = dev_info.features.reported_cuda_compute_capability();
         let val = match (maj, min) {
-            (8, 0) => NVML_DEVICE_ARCH_AMPERE,
+            (6, _) => NVML_DEVICE_ARCH_PASCAL,
+            (7, 0) => NVML_DEVICE_ARCH_VOLTA,
+            (7, _) => NVML_DEVICE_ARCH_TURING,
+            (8, 9) => NVML_DEVICE_ARCH_ADA,
+            (8, _) => NVML_DEVICE_ARCH_AMPERE,
             (9, _) => NVML_DEVICE_ARCH_HOPPER,
+            (10 | 12, _) => NVML_DEVICE_ARCH_BLACKWELL,
             _ => NVML_DEVICE_ARCH_ADA,
         };
         unsafe {

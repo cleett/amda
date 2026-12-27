@@ -860,7 +860,7 @@ macro_rules! fill_common_device_props {
         $out.maxThreadsDim = [1024, 1024, 64];
         $out.maxGridSize = [2_147_483_647, 65_535, 65_535];
         $out.totalConstMem = 64 * 1024;
-        let (cc_major, cc_minor) = crate::driver::reported_cuda_compute_capability();
+        let (cc_major, cc_minor) = crate::driver::reported_cuda_compute_capability_for(&$info);
         $out.major = cc_major;
         $out.minor = cc_minor;
         $out.textureAlignment = 512;
@@ -3119,9 +3119,9 @@ pub extern "C" fn cudaFuncSetAttribute(
         ) && direct_attention_template(func, &ctx).is_some()
             && ctx.registered_attention_kernel().is_some()
         {
-            return if value >= 0
-                && (value as usize) <= ctx.device_info().features.lds_bytes_per_cu as usize
-            {
+            let max_allowed = (ctx.device_info().features.lds_bytes_per_cu as usize)
+                .max(amda_compiler::lds_spill::LDS_SPILL_MAX_SHARED_BYTES as usize);
+            return if value >= 0 && (value as usize) <= max_allowed {
                 CudaErrorT::CudaSuccess
             } else {
                 CudaErrorT::CudaErrorInvalidValue
@@ -4719,8 +4719,8 @@ mod tests {
         assert!(guard.prop.multiProcessorCount > 0);
         assert!(guard.prop.warpSize > 0);
         assert!(guard.prop.sharedMemPerBlock > 0);
-        assert_eq!(guard.prop.major, 8);
-        assert_eq!(guard.prop.minor, 9);
+        let expected_cc = crate::driver::reported_cuda_compute_capability();
+        assert_eq!((guard.prop.major, guard.prop.minor), expected_cc);
         assert_eq!(guard.canary, [0xA5; 32]);
 
         let mut prop_v2 = CudaDeviceProp13::default();
@@ -4750,10 +4750,13 @@ mod tests {
         };
         assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
 
-        // 1. Default sm_89 capability
+        // 1. HardwareFeatures-derived default capability (`sm_80` on default `gfx1100` mock, `sm_89` on FP8 targets)
         let mut prop = CudaDeviceProp::default();
         assert_eq!(cudaGetDeviceProperties(&mut prop, 0), CudaErrorT::CudaSuccess);
-        assert_eq!((prop.major, prop.minor), (8, 9));
+        assert_eq!(
+            (prop.major, prop.minor),
+            crate::driver::reported_cuda_compute_capability()
+        );
 
         // 2. VMM 2 MiB recommended granularity + POSIX FD handle create/retain/get_access
         let alloc_prop = CUmemAllocationProp {
@@ -4986,13 +4989,22 @@ mod tests {
             cuModuleGetFunction(&mut hfunc, hmod, kname.as_ptr()),
             CUresult::CUDA_SUCCESS
         );
-        // Uncovered kernel must reject > 64 KiB dynamic smem and report 0 occupancy.
+        // Non-fatal up to `max(lds_bytes_per_cu, 99 KiB)` (#47), while rejecting > 99 KiB on 64 KiB SKUs
+        // and still reporting 0 occupancy for uncovered kernels exceeding hardware LDS.
         let over = 96 * 1024;
         assert_eq!(
             cuFuncSetAttribute(
                 hfunc,
                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 over as c_int
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuFuncSetAttribute(
+                hfunc,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                (100 * 1024) as c_int
             ),
             CUresult::CUDA_ERROR_INVALID_VALUE
         );

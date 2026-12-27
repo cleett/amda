@@ -15,13 +15,14 @@ use amda_compiler::{
     parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol,
     parse_ggml_moe_weighted_reduction_symbol, parse_ggml_quantize_mmq_symbol,
     parse_ggml_ssm_conv_state_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256,
-    CompileError, CompileTier, Compiler, DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType,
-    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
-    ParsedGgmlDsv4HcPostSymbol, ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol,
-    ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol,
-    ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
-    ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlQuantizeMmqSymbol,
+    unpack_fatbin_candidates_for_target, CompileError, CompileTier, Compiler,
+    DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant,
+    MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol,
+    ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
+    ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol,
+    ParsedGgmlMmvqSymbol, ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlQuantizeMmqSymbol,
     ParsedGgmlSsmConvStateSymbol, ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
+    UnpackedFatbin,
     GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
     GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
     GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
@@ -566,11 +567,32 @@ impl KernelFunction {
     }
 }
 
+struct LazyFallbackCandidate {
+    ptx_src: Arc<str>,
+    entries: Arc<Vec<(String, usize, usize)>>,
+    fallback_ptx_mod: OnceLock<PtxModule>,
+    module_digest: [u8; 32],
+}
+
+impl LazyFallbackCandidate {
+    fn from_unpacked(u: &UnpackedFatbin) -> Self {
+        let entries = scan_ptx_entries_fast(&u.ptx);
+        let module_digest = sha256(u.ptx.as_bytes());
+        Self {
+            ptx_src: Arc::from(u.ptx.as_str()),
+            entries: Arc::new(entries),
+            fallback_ptx_mod: OnceLock::new(),
+            module_digest,
+        }
+    }
+}
+
 struct LazyPtxModule {
     ptx_src: Arc<str>,
     entries: Arc<Vec<(String, usize, usize)>>,
     fallback_ptx_mod: OnceLock<PtxModule>,
     module_digest: [u8; 32],
+    fallback_candidates: Vec<LazyFallbackCandidate>,
     backend: Arc<dyn DeviceBackend>,
     compiler: Arc<Compiler>,
     device: usize,
@@ -587,7 +609,10 @@ fn ptx_arch(src: &str) -> Option<i32> {
     for line in src.lines() {
         let mut words = line.split_ascii_whitespace();
         if words.next() == Some(".target") {
-            let sm = words.next()?.strip_prefix("sm_")?;
+            let tok = words.next()?;
+            let sm = tok
+                .strip_prefix("sm_")
+                .or_else(|| tok.strip_prefix("compute_"))?;
             return sm.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
         }
     }
@@ -636,50 +661,170 @@ impl LoadedModule {
             .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
         if !eager_forced {
             let extracted = inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco)?;
-            let maybe_ptx = match &extracted {
-                ExtractedInput::RawPtx(s) => Some(*s),
-                ExtractedInput::FatbinPtx(s) => Some(s.as_str()),
-                ExtractedInput::Hsaco(_) | ExtractedInput::FatbinHsaco(_) => None,
-            };
-            if let Some(ptx_src) = maybe_ptx {
-                if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
-                    let entries = scan_ptx_entries_fast(ptx_src);
-                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD
-                        || (entries.len() > 1 && ptx_src.len() > 256 * 1024)
-                    {
-                        let module_digest = sha256(ptx_src.as_bytes());
-                        let policy = TierPolicy::from_env();
-                        let tier = match policy {
-                            TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
-                            TierPolicy::ForceTier1 | TierPolicy::Auto => CompileTier::Tier1Optimizing,
-                        };
-                        return Ok(Self {
-                            ptx_arch: ptx_arch(ptx_src),
-                            code_object: CodeObjectId(0),
-                            tier,
-                            kernels: HashMap::new(),
-                            lazy: Some(LazyPtxModule {
-                                ptx_src: Arc::from(ptx_src),
-                                entries: Arc::new(entries),
-                                fallback_ptx_mod: OnceLock::new(),
-                                module_digest,
-                                backend: Arc::clone(backend),
-                                compiler: Arc::clone(compiler),
-                                device,
-                                isa,
-                                policy,
-                                compiled_kernels: Mutex::new(HashMap::new()),
-                                failed_kernels: Mutex::new(HashMap::new()),
-                                code_objects: Mutex::new(Vec::new()),
-                            }),
-                        });
+            match extracted {
+                ExtractedInput::FatbinPtx(_) => {
+                    let candidates = unpack_fatbin_candidates_for_target(data, isa)?;
+                    if let Some((first, rest)) = candidates.split_first() {
+                        if !compiler.has_tier1_aot_or_cached(isa, first.ptx.as_bytes()) {
+                            let entries = scan_ptx_entries_fast(&first.ptx);
+                            if entries.len() > LAZY_PTX_KERNEL_THRESHOLD
+                                || (entries.len() > 1 && first.ptx.len() > 256 * 1024)
+                            {
+                                let module_digest = sha256(first.ptx.as_bytes());
+                                let policy = TierPolicy::from_env();
+                                let tier = match policy {
+                                    TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
+                                    TierPolicy::ForceTier1 | TierPolicy::Auto => {
+                                        CompileTier::Tier1Optimizing
+                                    }
+                                };
+                                let fallback_candidates = rest
+                                    .iter()
+                                    .map(LazyFallbackCandidate::from_unpacked)
+                                    .collect();
+                                return Ok(Self {
+                                    ptx_arch: ptx_arch(&first.ptx).or(Some(first.arch as i32)),
+                                    code_object: CodeObjectId(0),
+                                    tier,
+                                    kernels: HashMap::new(),
+                                    lazy: Some(LazyPtxModule {
+                                        ptx_src: Arc::from(first.ptx.as_str()),
+                                        entries: Arc::new(entries),
+                                        fallback_ptx_mod: OnceLock::new(),
+                                        module_digest,
+                                        fallback_candidates,
+                                        backend: Arc::clone(backend),
+                                        compiler: Arc::clone(compiler),
+                                        device,
+                                        isa,
+                                        policy,
+                                        compiled_kernels: Mutex::new(HashMap::new()),
+                                        failed_kernels: Mutex::new(HashMap::new()),
+                                        code_objects: Mutex::new(Vec::new()),
+                                    }),
+                                });
+                            }
+                        }
+                        return Self::load_eager_from_fatbin_candidates(
+                            &**backend,
+                            compiler,
+                            device,
+                            isa,
+                            &candidates,
+                            Some((Arc::clone(backend), Arc::clone(compiler))),
+                        );
                     }
                 }
-                // Reuse the selected PTX instead of unpacking the fatbin again.
-                return Self::load_eager(&**backend, compiler, device, isa, ptx_src.as_bytes());
+                ExtractedInput::RawPtx(ptx_src) => {
+                    if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
+                        let entries = scan_ptx_entries_fast(ptx_src);
+                        if entries.len() > LAZY_PTX_KERNEL_THRESHOLD
+                            || (entries.len() > 1 && ptx_src.len() > 256 * 1024)
+                        {
+                            let module_digest = sha256(ptx_src.as_bytes());
+                            let policy = TierPolicy::from_env();
+                            let tier = match policy {
+                                TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
+                                TierPolicy::ForceTier1 | TierPolicy::Auto => {
+                                    CompileTier::Tier1Optimizing
+                                }
+                            };
+                            return Ok(Self {
+                                ptx_arch: ptx_arch(ptx_src),
+                                code_object: CodeObjectId(0),
+                                tier,
+                                kernels: HashMap::new(),
+                                lazy: Some(LazyPtxModule {
+                                    ptx_src: Arc::from(ptx_src),
+                                    entries: Arc::new(entries),
+                                    fallback_ptx_mod: OnceLock::new(),
+                                    module_digest,
+                                    fallback_candidates: Vec::new(),
+                                    backend: Arc::clone(backend),
+                                    compiler: Arc::clone(compiler),
+                                    device,
+                                    isa,
+                                    policy,
+                                    compiled_kernels: Mutex::new(HashMap::new()),
+                                    failed_kernels: Mutex::new(HashMap::new()),
+                                    code_objects: Mutex::new(Vec::new()),
+                                }),
+                            });
+                        }
+                    }
+                    return Self::load_eager(&**backend, compiler, device, isa, ptx_src.as_bytes());
+                }
+                ExtractedInput::Hsaco(_) | ExtractedInput::FatbinHsaco(_) => {}
             }
         }
         Self::load_eager(&**backend, compiler, device, isa, data)
+    }
+
+    fn load_eager_from_fatbin_candidates(
+        backend: &dyn DeviceBackend,
+        compiler: &Compiler,
+        device: usize,
+        isa: IsaTarget,
+        candidates: &[UnpackedFatbin],
+        shared_handles: Option<(Arc<dyn DeviceBackend>, Arc<Compiler>)>,
+    ) -> Result<Self, RuntimeError> {
+        let mut first_err: Option<CompileError> = None;
+        for (idx, cand) in candidates.iter().enumerate() {
+            match compiler.compile_module_artifact_with_mode(cand.ptx.as_bytes(), isa, false) {
+                Ok(artifact) => {
+                    let chosen_arch = ptx_arch(&cand.ptx).or(Some(cand.arch as i32));
+                    let mut loaded = Self::load_from_compiled_artifact(
+                        backend,
+                        device,
+                        artifact,
+                        chosen_arch,
+                    )?;
+                    let remaining = &candidates[idx + 1..];
+                    if !remaining.is_empty() {
+                        if let Some((backend_arc, compiler_arc)) = shared_handles {
+                            let fallback_candidates = remaining
+                                .iter()
+                                .map(LazyFallbackCandidate::from_unpacked)
+                                .collect();
+                            loaded.lazy = Some(LazyPtxModule {
+                                ptx_src: Arc::from(""),
+                                entries: Arc::new(Vec::new()),
+                                fallback_ptx_mod: OnceLock::new(),
+                                module_digest: [0u8; 32],
+                                fallback_candidates,
+                                backend: backend_arc,
+                                compiler: compiler_arc,
+                                device,
+                                isa,
+                                policy: TierPolicy::from_env(),
+                                compiled_kernels: Mutex::new(HashMap::new()),
+                                failed_kernels: Mutex::new(HashMap::new()),
+                                code_objects: Mutex::new(Vec::new()),
+                            });
+                        }
+                    }
+                    return Ok(loaded);
+                }
+                Err(e) => {
+                    if crate::trace::trace_enabled() && idx + 1 < candidates.len() {
+                        crate::trace::trace_log(
+                            "module",
+                            &format!(
+                                "fatbin candidate sm_{} failed on {isa} ({e}); falling back to sm_{}",
+                                cand.arch,
+                                candidates[idx + 1].arch
+                            ),
+                        );
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(RuntimeError::Compile(
+            first_err.unwrap_or(CompileError::MissingPtxInFatbin),
+        ))
     }
 
     fn load_eager(
@@ -693,18 +838,40 @@ impl LoadedModule {
             .devices()
             .get(device)
             .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
-        let artifact =
-            compiler.compile_module_artifact_with_mode(data, isa, prefer_native_hsaco)?;
-        let ptx_arch = match inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco) {
-            Ok(ExtractedInput::RawPtx(src)) => ptx_arch(src),
-            Ok(ExtractedInput::FatbinPtx(src)) => ptx_arch(&src),
+        let inspected = inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco)?;
+        if matches!(inspected, ExtractedInput::FatbinPtx(_)) {
+            let candidates = unpack_fatbin_candidates_for_target(data, isa)?;
+            if !candidates.is_empty() {
+                return Self::load_eager_from_fatbin_candidates(
+                    backend, compiler, device, isa, &candidates, None,
+                );
+            }
+        }
+        let detected_ptx_arch = match &inspected {
+            ExtractedInput::RawPtx(src) => ptx_arch(src),
+            ExtractedInput::FatbinPtx(src) => ptx_arch(src),
             _ => None,
         };
+        let artifact =
+            compiler.compile_module_artifact_with_mode(data, isa, prefer_native_hsaco)?;
+        Self::load_from_compiled_artifact(backend, device, artifact, detected_ptx_arch)
+    }
+
+    fn load_from_compiled_artifact(
+        backend: &dyn DeviceBackend,
+        device: usize,
+        artifact: amda_compiler::CompiledArtifact,
+        ptx_arch: Option<i32>,
+    ) -> Result<Self, RuntimeError> {
         let image = parse_hsaco(&artifact.hsaco)?;
-        let ir_mod = image
-            .amda_ir_payload
-            .as_deref()
-            .and_then(|bytes| IrModule::from_bytes(bytes).ok());
+        let ir_mod = if !artifact.ir.kernels.is_empty() {
+            Some(artifact.ir)
+        } else {
+            image
+                .amda_ir_payload
+                .as_deref()
+                .and_then(|bytes| IrModule::from_bytes(bytes).ok())
+        };
 
         let code_object = backend.load_code_object(device, &artifact.hsaco)?;
         let mut raw_handles = HashMap::with_capacity(image.kernels.len());
@@ -732,7 +899,7 @@ impl LoadedModule {
         }
 
         let mut kernels = HashMap::with_capacity(non_wp_metas.len());
-        for (handle, resolved_meta) in non_wp_metas {
+        for (handle, mut resolved_meta) in non_wp_metas {
             let wp_name = format!("{}{WARP_PACK64_SUFFIX}", resolved_meta.name);
             let warp_packed_handle = raw_handles.get(&wp_name).copied();
             let warp_packed_lds_bytes = wp_lds_map.get(&wp_name).copied().unwrap_or(0);
@@ -745,6 +912,10 @@ impl LoadedModule {
                     .cloned()
                     .map(Arc::new)
             });
+            if let Some(ir_k) = ir_kernel.as_deref() {
+                resolved_meta.group_segment_fixed_size =
+                    resolved_meta.group_segment_fixed_size.max(ir_k.shared_bytes);
+            }
             let regalloc = artifact
                 .regalloc
                 .iter()
@@ -882,7 +1053,12 @@ impl LoadedModule {
         {
             return Ok(existing);
         }
-        if !lazy.entries.iter().any(|(k, _, _)| k == name) {
+        let in_primary = lazy.entries.iter().any(|(k, _, _)| k == name);
+        let in_fallback = lazy
+            .fallback_candidates
+            .iter()
+            .any(|fb| fb.entries.iter().any(|(k, _, _)| k == name));
+        if !in_primary && !in_fallback {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
         if let Some(cached_err) = lazy
@@ -909,17 +1085,59 @@ impl LoadedModule {
             }
         }
 
-        let artifact = match lazy.compiler.compile_ptx_single_kernel_lazy(
-            &lazy.ptx_src,
-            &lazy.entries,
-            &lazy.fallback_ptx_mod,
-            &lazy.module_digest,
-            name,
-            lazy.isa,
-            lazy.policy,
-        ) {
-            Ok(art) => art,
-            Err(e) => {
+        let mut primary_err: Option<CompileError> = None;
+        let mut compiled_art = if in_primary {
+            match lazy.compiler.compile_ptx_single_kernel_lazy(
+                &lazy.ptx_src,
+                &lazy.entries,
+                &lazy.fallback_ptx_mod,
+                &lazy.module_digest,
+                name,
+                lazy.isa,
+                lazy.policy,
+            ) {
+                Ok(art) => Some(art),
+                Err(e) => {
+                    primary_err = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if compiled_art.is_none() {
+            for fb in &lazy.fallback_candidates {
+                if !fb.entries.iter().any(|(k, _, _)| k == name) {
+                    continue;
+                }
+                match lazy.compiler.compile_ptx_single_kernel_lazy(
+                    &fb.ptx_src,
+                    &fb.entries,
+                    &fb.fallback_ptx_mod,
+                    &fb.module_digest,
+                    name,
+                    lazy.isa,
+                    lazy.policy,
+                ) {
+                    Ok(art) => {
+                        compiled_art = Some(art);
+                        break;
+                    }
+                    Err(e) => {
+                        if primary_err.is_none() {
+                            primary_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let artifact = match compiled_art {
+            Some(art) => art,
+            None => {
+                let e = primary_err
+                    .unwrap_or_else(|| CompileError::LoweringError(format!("kernel '{name}' not found")));
                 if !matches!(e, CompileError::CacheIo(_)) {
                     lazy.failed_kernels
                         .lock()
@@ -930,7 +1148,7 @@ impl LoadedModule {
             }
         };
         let code_object = lazy.backend.load_code_object(lazy.device, &artifact.hsaco)?;
-        let (handle, resolved_meta) = match lazy.backend.get_kernel(code_object, name) {
+        let (handle, mut resolved_meta) = match lazy.backend.get_kernel(code_object, name) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = lazy.backend.unload_code_object(code_object);
@@ -944,6 +1162,10 @@ impl LoadedModule {
             .find(|k| k.name == resolved_meta.name)
             .cloned()
             .map(Arc::new);
+        if let Some(ir_k) = ir_kernel.as_deref() {
+            resolved_meta.group_segment_fixed_size =
+                resolved_meta.group_segment_fixed_size.max(ir_k.shared_bytes);
+        }
         let regalloc = artifact
             .regalloc
             .iter()
@@ -1365,5 +1587,160 @@ mod tests {
             "> 256-thread launch must select primary 1,1024 handle"
         );
         ctx.unload_module(loaded).expect("unload module");
+    }
+
+    fn build_test_multi_arch_fatbin(entries_in: &[(u32, &str)]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        for &(arch, ptx) in entries_in {
+            let mut raw = ptx.as_bytes().to_vec();
+            raw.push(0);
+            let comp = amda_compiler::lz4_compress_block(&raw);
+            let actual_len = comp.len();
+            let pad_len = (8 - (actual_len % 8)) % 8;
+            let padded_len = actual_len + pad_len;
+            let mut hdr = [0u8; 64];
+            hdr[0..2].copy_from_slice(&1u16.to_le_bytes()); // FATBIN_KIND_PTX
+            hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
+            hdr[4..8].copy_from_slice(&64u32.to_le_bytes());
+            hdr[8..16].copy_from_slice(&(padded_len as u64).to_le_bytes());
+            hdr[16..20].copy_from_slice(&(actual_len as u32).to_le_bytes());
+            hdr[28..32].copy_from_slice(&arch.to_le_bytes());
+            hdr[40..48].copy_from_slice(&0x2000u64.to_le_bytes()); // LZ4
+            hdr[56..64].copy_from_slice(&(raw.len() as u64).to_le_bytes());
+            entries.extend_from_slice(&hdr);
+            entries.extend_from_slice(&comp);
+            entries.resize(entries.len() + pad_len, 0);
+        }
+        let mut fb = Vec::with_capacity(16 + entries.len());
+        fb.extend_from_slice(&amda_compiler::fatbin::FATBIN_MAGIC.to_le_bytes());
+        fb.extend_from_slice(&1u16.to_le_bytes());
+        fb.extend_from_slice(&16u16.to_le_bytes());
+        fb.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        fb.extend_from_slice(&entries);
+        fb
+    }
+
+    #[test]
+    fn target_aware_fatbin_selects_sm61_on_gfx1030_sm80_on_gfx1100_and_sm89_on_gfx942() {
+        if std::env::var_os("AMDA_CUDA_ARCH").is_some() {
+            return;
+        }
+        let mk_ptx = |sm: &str, val: u32| {
+            format!(
+                ".version 8.7\n.target {sm}\n.address_size 64\n\
+                 .visible .entry which_arch(.param .u64 out_p) {{\n\
+                   .reg .u64 %rd<2>;\n\
+                   ld.param.u64 %rd0, [out_p];\n\
+                   cvta.to.global.u64 %rd1, %rd0;\n\
+                   st.global.u32 [%rd1], {val};\n\
+                   ret;\n\
+                 }}\n"
+            )
+        };
+        let ptx61 = mk_ptx("sm_61", 61);
+        let ptx80 = mk_ptx("sm_80", 80);
+        let ptx89 = mk_ptx("sm_89", 89);
+        let fb = build_test_multi_arch_fatbin(&[(61, &ptx61), (80, &ptx80), (89, &ptx89)]);
+
+        for (isa, expected) in [
+            (IsaTarget::Gfx1030, 61u32),
+            (IsaTarget::Gfx1100, 80u32),
+            (IsaTarget::Gfx942, 89u32),
+            (IsaTarget::Gfx950, 89u32),
+            (IsaTarget::Gfx1201, 89u32),
+        ] {
+            let backend: Arc<dyn DeviceBackend> = Arc::new(MockBackend::with_isa(isa));
+            let rt = crate::Runtime::with_backend(backend);
+            let ctx = rt.create_context(0).expect("ctx");
+            let module = ctx.load_module(&fb).expect("load multi-arch fatbin");
+            assert_eq!(module.ptx_arch, Some(expected as i32), "{isa}");
+            let kf = module.get_function("which_arch").expect("which_arch");
+            let d_out = ctx.alloc(4).expect("alloc");
+            let arg = d_out.to_le_bytes();
+            ctx.launch_kernel(&kf, [1, 1, 1], [1, 1, 1], 0, None, &[&arg])
+                .expect("launch");
+            ctx.synchronize().expect("sync");
+            let mut raw = [0u8; 4];
+            ctx.copy_dtoh(&mut raw, d_out).expect("dtoh");
+            assert_eq!(u32::from_le_bytes(raw), expected, "wrong PTX arch executed on {isa}");
+            ctx.free(d_out).expect("free");
+            ctx.unload_module(module).expect("unload");
+        }
+    }
+
+    #[test]
+    fn multi_arch_fatbin_falls_back_from_unsupported_cluster_ops_both_eager_and_lazy() {
+        if std::env::var_os("AMDA_CUDA_ARCH").is_some() {
+            return;
+        }
+        // 1. `{sm_80, sm_100a}` fatbin where `sm_100a` uses unsupported multi-CTA cluster ops.
+        let ptx80 = ".version 8.7\n.target sm_80\n.address_size 64\n\
+            .visible .entry run_k(.param .u64 out_p) {\n\
+              .reg .u64 %rd<2>;\n\
+              ld.param.u64 %rd0, [out_p];\n\
+              cvta.to.global.u64 %rd1, %rd0;\n\
+              st.global.u32 [%rd1], 80;\n\
+              ret;\n\
+            }\n";
+        let ptx100a_cluster = ".version 9.0\n.target sm_100a\n.address_size 64\n\
+            .visible .entry run_k(.param .u64 out_p) .cluster_dim 2, 1, 1 {\n\
+              .reg .u32 %r0;\n\
+              .reg .u64 %rd<2>;\n\
+              mov.u32 %r0, %cluster_ctarank;\n\
+              clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes [0], [0];\n\
+              ld.param.u64 %rd0, [out_p];\n\
+              cvta.to.global.u64 %rd1, %rd0;\n\
+              st.global.u32 [%rd1], %r0;\n\
+              ret;\n\
+            }\n";
+        let fb_80_100a = build_test_multi_arch_fatbin(&[(100, ptx100a_cluster), (80, ptx80)]);
+
+        // 2. `{sm_100a, sm_120a}` fatbin where `sm_100a` IS ranked higher than `sm_120a` (100 > 120)
+        // and fails lowering due to `clusterlaunchcontrol` / `.cluster_dim 2, 1, 1`, forcing real
+        // compile-error fallback to `sm_120a` on both eager and >8-kernel lazy paths!
+        let ptx120a_ok = ".version 9.0\n.target sm_120a\n.address_size 64\n\
+            .visible .entry run_k(.param .u64 out_p) {\n\
+              .reg .u64 %rd<2>;\n\
+              ld.param.u64 %rd0, [out_p];\n\
+              cvta.to.global.u64 %rd1, %rd0;\n\
+              st.global.u32 [%rd1], 120;\n\
+              ret;\n\
+            }\n";
+        let fb_100a_120a =
+            build_test_multi_arch_fatbin(&[(100, ptx100a_cluster), (120, ptx120a_ok)]);
+
+        let mut lazy_100a = String::from(ptx100a_cluster);
+        let mut lazy_120a = String::from(ptx120a_ok);
+        for i in 0..10 {
+            let stub = format!(".visible .entry extra_k{i}(.param .u64 p) {{ ret; }}\n");
+            lazy_100a.push_str(&stub);
+            lazy_120a.push_str(&stub);
+        }
+        let fb_lazy_100a_120a =
+            build_test_multi_arch_fatbin(&[(100, &lazy_100a), (120, &lazy_120a)]);
+
+        let backend: Arc<dyn DeviceBackend> = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = crate::Runtime::with_backend(backend);
+        let ctx = rt.create_context(0).expect("ctx");
+
+        for (fb, expected_val) in [
+            (&fb_80_100a, 80u32),
+            (&fb_100a_120a, 120u32),
+            (&fb_lazy_100a_120a, 120u32),
+        ] {
+            let module = ctx.load_module(fb).expect("fatbin fallback must succeed");
+            let kf = module.get_function("run_k").expect("run_k must compile via fallback");
+            assert!(module.is_function_compiled("run_k"), "fallback compilation must be cached");
+            let d_out = ctx.alloc(4).expect("alloc");
+            let arg = d_out.to_le_bytes();
+            ctx.launch_kernel(&kf, [1, 1, 1], [1, 1, 1], 0, None, &[&arg])
+                .expect("launch fallback kernel");
+            ctx.synchronize().expect("sync");
+            let mut raw = [0u8; 4];
+            ctx.copy_dtoh(&mut raw, d_out).expect("dtoh");
+            assert_eq!(u32::from_le_bytes(raw), expected_val);
+            ctx.free(d_out).expect("free");
+            ctx.unload_module(module).expect("unload");
+        }
     }
 }

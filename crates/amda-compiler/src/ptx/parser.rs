@@ -20,6 +20,15 @@ pub fn parse_ptx(src: &str) -> Result<PtxModule, CompileError> {
     parser.parse_module()
 }
 
+struct BlockDecls<'a> {
+    regs: &'a mut Vec<PtxRegDecl>,
+    shared_decls: &'a mut Vec<PtxSharedDecl>,
+    const_decls: &'a mut Vec<PtxConstDecl>,
+    local_decls: &'a mut Vec<PtxLocalDecl>,
+    statements: &'a mut Vec<PtxStatement>,
+    cluster_dim: &'a mut Option<[u32; 3]>,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -117,7 +126,8 @@ impl Parser {
                     }
                     ".target" => {
                         self.advance();
-                        target = self.expect_ident()?;
+                        let raw_target = self.expect_ident()?;
+                        target = normalize_ptx_target(&raw_target);
                         while matches!(self.peek().kind, TokenKind::Comma) {
                             self.advance();
                             self.advance();
@@ -425,6 +435,7 @@ impl Parser {
 
         let mut reqntid = None;
         let mut maxntid = None;
+        let mut cluster_dim = None;
         while !matches!(
             self.peek().kind,
             TokenKind::LBrace | TokenKind::Semicolon | TokenKind::Eof
@@ -449,7 +460,7 @@ impl Parser {
                 }
                 TokenKind::Directive(d) if d == ".cluster_dim" => {
                     self.advance();
-                    let _ = self.parse_ntid_triple()?;
+                    cluster_dim = Some(self.parse_ntid_triple()?);
                 }
                 TokenKind::Directive(d) if d == ".pragma" => {
                     self.advance();
@@ -472,6 +483,7 @@ impl Parser {
                 params,
                 reqntid,
                 maxntid,
+                cluster_dim,
                 regs: Vec::new(),
                 shared_decls: Vec::new(),
                 const_decls: Vec::new(),
@@ -488,12 +500,15 @@ impl Parser {
         let mut local_decls = Vec::new();
         let mut statements = Vec::new();
 
-        self.parse_block_body(
-            &mut regs,
-            &mut shared_decls,
-            &mut const_decls,
-            &mut local_decls,
-            &mut statements,
+        self.parse_block_body_with_cluster(
+            BlockDecls {
+                regs: &mut regs,
+                shared_decls: &mut shared_decls,
+                const_decls: &mut const_decls,
+                local_decls: &mut local_decls,
+                statements: &mut statements,
+                cluster_dim: &mut cluster_dim,
+            },
         )?;
 
         Ok(PtxKernel {
@@ -502,6 +517,7 @@ impl Parser {
             params,
             reqntid,
             maxntid,
+            cluster_dim,
             regs,
             shared_decls,
             const_decls,
@@ -548,6 +564,21 @@ impl Parser {
         local_decls: &mut Vec<PtxLocalDecl>,
         statements: &mut Vec<PtxStatement>,
     ) -> Result<(), CompileError> {
+        let mut ignored_cluster_dim = None;
+        self.parse_block_body_with_cluster(BlockDecls {
+            regs,
+            shared_decls,
+            const_decls,
+            local_decls,
+            statements,
+            cluster_dim: &mut ignored_cluster_dim,
+        })
+    }
+
+    fn parse_block_body_with_cluster(
+        &mut self,
+        mut decls: BlockDecls<'_>,
+    ) -> Result<(), CompileError> {
         let scope_id = if self.reg_scopes.is_empty() {
             None
         } else {
@@ -556,14 +587,7 @@ impl Parser {
             Some(sid)
         };
         self.reg_scopes.push(HashMap::new());
-        let res = self.parse_block_body_inner(
-            scope_id,
-            regs,
-            shared_decls,
-            const_decls,
-            local_decls,
-            statements,
-        );
+        let res = self.parse_block_body_inner(scope_id, &mut decls);
         self.reg_scopes.pop();
         res
     }
@@ -571,11 +595,7 @@ impl Parser {
     fn parse_block_body_inner(
         &mut self,
         scope_id: Option<usize>,
-        regs: &mut Vec<PtxRegDecl>,
-        shared_decls: &mut Vec<PtxSharedDecl>,
-        const_decls: &mut Vec<PtxConstDecl>,
-        local_decls: &mut Vec<PtxLocalDecl>,
-        statements: &mut Vec<PtxStatement>,
+        decls: &mut BlockDecls<'_>,
     ) -> Result<(), CompileError> {
         while !matches!(self.peek().kind, TokenKind::RBrace) {
             if self.at_eof() {
@@ -585,37 +605,44 @@ impl Parser {
             match &self.peek().kind {
                 TokenKind::LBrace => {
                     self.advance();
-                    self.parse_block_body(regs, shared_decls, const_decls, local_decls, statements)?;
+                    self.parse_block_body_with_cluster(BlockDecls {
+                        regs: decls.regs,
+                        shared_decls: decls.shared_decls,
+                        const_decls: decls.const_decls,
+                        local_decls: decls.local_decls,
+                        statements: decls.statements,
+                        cluster_dim: decls.cluster_dim,
+                    })?;
                 }
                 TokenKind::Directive(d) => match d.as_str() {
                     ".reg" => {
                         self.advance();
-                        regs.extend(self.parse_reg_decls(scope_id)?);
+                        decls.regs.extend(self.parse_reg_decls(scope_id)?);
                     }
                     ".extern" => {
                         self.advance();
                         if matches!(&self.peek().kind, TokenKind::Directive(n) if n == ".shared") {
                             self.advance();
-                            shared_decls.push(self.parse_shared_decl(true)?);
+                            decls.shared_decls.push(self.parse_shared_decl(true)?);
                         } else if matches!(&self.peek().kind, TokenKind::Directive(n) if n == ".const")
                         {
                             self.advance();
-                            const_decls.push(self.parse_const_decl(true, false, false)?);
+                            decls.const_decls.push(self.parse_const_decl(true, false, false)?);
                         } else {
                             self.skip_until_semicolon();
                         }
                     }
                     ".shared" => {
                         self.advance();
-                        shared_decls.push(self.parse_shared_decl(false)?);
+                        decls.shared_decls.push(self.parse_shared_decl(false)?);
                     }
                     ".const" => {
                         self.advance();
-                        const_decls.push(self.parse_const_decl(false, false, false)?);
+                        decls.const_decls.push(self.parse_const_decl(false, false, false)?);
                     }
                     ".local" => {
                         self.advance();
-                        local_decls.push(self.parse_local_decl()?);
+                        decls.local_decls.push(self.parse_local_decl()?);
                     }
                     ".param" => {
                         let tok = self.advance();
@@ -635,7 +662,7 @@ impl Parser {
                             p.ty
                         };
                         let mapped_param = self.bind_scoped_reg(&p.name, scope_id);
-                        regs.push(PtxRegDecl {
+                        decls.regs.push(PtxRegDecl {
                             ty: reg_ty,
                             prefix: mapped_param,
                             count: None,
@@ -668,7 +695,7 @@ impl Parser {
                     }
                     ".cluster_dim" => {
                         self.advance();
-                        let _ = self.parse_ntid_triple()?;
+                        *decls.cluster_dim = Some(self.parse_ntid_triple()?);
                         if matches!(self.peek().kind, TokenKind::Semicolon) {
                             self.advance();
                         }
@@ -684,11 +711,11 @@ impl Parser {
                     let label = label.clone();
                     self.advance();
                     self.advance();
-                    statements.push(PtxStatement::Label(label));
+                    decls.statements.push(PtxStatement::Label(label));
                 }
                 TokenKind::At | TokenKind::Ident(_) => {
                     let inst = self.parse_instruction()?;
-                    statements.push(PtxStatement::Instruction(inst));
+                    decls.statements.push(PtxStatement::Instruction(inst));
                 }
                 TokenKind::Semicolon => {
                     self.advance();
@@ -1192,7 +1219,18 @@ impl Parser {
 
         let mut parts = full_op.split('.');
         let opcode = parts.next().unwrap_or("").to_owned();
-        let modifiers: Vec<String> = parts.map(|p| p.to_owned()).collect();
+        let mut modifiers: Vec<String> = parts.map(|p| p.to_owned()).collect();
+        while let TokenKind::Directive(d) = &self.peek().kind {
+            let trimmed = d.trim_start_matches('.').to_owned();
+            self.advance();
+            modifiers.extend(trimmed.split('.').map(ToOwned::to_owned));
+        }
+        if matches!(
+            opcode.as_str(),
+            "ld" | "st" | "cp" | "wmma" | "atom" | "red" | "prefetch" | "prefetchu"
+        ) {
+            modifiers.retain(|m| !is_benign_memory_cache_hint(m));
+        }
 
         let mut operands = Vec::new();
         while !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
@@ -1386,6 +1424,39 @@ impl Parser {
             other => self.err(tok.span, format!("unexpected operand token {other:?}")),
         }
     }
+}
+
+fn normalize_ptx_target(raw: &str) -> String {
+    for prefix in ["sm_", "compute_"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            if let Some(digits) = rest.strip_suffix(['a', 'f']) {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return format!("{prefix}{digits}");
+                }
+            }
+        }
+    }
+    raw.to_owned()
+}
+
+fn is_benign_memory_cache_hint(m: &str) -> bool {
+    matches!(
+        m,
+        "L1::evict_first"
+            | "L1::evict_last"
+            | "L1::evict_normal"
+            | "L1::evict_unchanged"
+            | "L1::no_allocate"
+            | "L2::evict_first"
+            | "L2::evict_last"
+            | "L2::evict_normal"
+            | "L2::evict_unchanged"
+            | "L2::64B"
+            | "L2::128B"
+            | "L2::256B"
+            | "level::eviction_priority"
+            | "level::prefetch_size"
+    )
 }
 
 fn encode_f16_bits(v: f32) -> u16 {

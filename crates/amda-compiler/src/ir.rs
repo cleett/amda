@@ -819,7 +819,7 @@ pub enum IrOp {
     Return,
 }
 
-/// Packed FP8 vector conversion kinds emitted by Triton `sm_89` kernels.
+/// Packed FP8 / FP6 / FP4 / `ue8m0` vector conversion kinds (`sm_89`–`sm_120`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Fp8x2CvtOp {
@@ -827,6 +827,18 @@ pub enum Fp8x2CvtOp {
     F32x2ToE5m2x2 = 2,
     E4m3x2ToF16x2 = 3,
     E5m2x2ToF16x2 = 4,
+    F32x2ToE2m1x2 = 5,
+    E2m1x2ToF16x2 = 6,
+    E2m1x2ToF16x2Relu = 7,
+    F32x2ToE3m2x2 = 8,
+    E3m2x2ToF16x2 = 9,
+    F32x2ToE2m3x2 = 10,
+    E2m3x2ToF16x2 = 11,
+    F32x2ToUe8m0x2RpSat = 12,
+    F32x2ToUe8m0x2Rp = 13,
+    F32x2ToUe8m0x2RzSat = 14,
+    F32x2ToUe8m0x2Rz = 15,
+    Ue8m0x2ToBf16x2 = 16,
 }
 
 impl Fp8x2CvtOp {
@@ -836,10 +848,291 @@ impl Fp8x2CvtOp {
             2 => Ok(Self::F32x2ToE5m2x2),
             3 => Ok(Self::E4m3x2ToF16x2),
             4 => Ok(Self::E5m2x2ToF16x2),
+            5 => Ok(Self::F32x2ToE2m1x2),
+            6 => Ok(Self::E2m1x2ToF16x2),
+            7 => Ok(Self::E2m1x2ToF16x2Relu),
+            8 => Ok(Self::F32x2ToE3m2x2),
+            9 => Ok(Self::E3m2x2ToF16x2),
+            10 => Ok(Self::F32x2ToE2m3x2),
+            11 => Ok(Self::E2m3x2ToF16x2),
+            12 => Ok(Self::F32x2ToUe8m0x2RpSat),
+            13 => Ok(Self::F32x2ToUe8m0x2Rp),
+            14 => Ok(Self::F32x2ToUe8m0x2RzSat),
+            15 => Ok(Self::F32x2ToUe8m0x2Rz),
+            16 => Ok(Self::Ue8m0x2ToBf16x2),
             _ => Err(CompileError::InvalidIrPayload(format!(
                 "unknown Fp8x2CvtOp tag {tag}"
             ))),
         }
+    }
+
+    /// Evaluates this packed conversion in software with bit-exact parity against LLVM codegen.
+    pub fn eval(self, a_bits: u64, b_bits: Option<u64>) -> u32 {
+        match self {
+            Self::F32x2ToE4m3x2 => {
+                let hi = sw_f32_to_e4m3(a_bits as u32);
+                let lo = sw_f32_to_e4m3(b_bits.unwrap_or(0) as u32);
+                (u32::from(hi) << 8) | u32::from(lo)
+            }
+            Self::F32x2ToE5m2x2 => {
+                let hi = sw_f32_to_e5m2(a_bits as u32);
+                let lo = sw_f32_to_e5m2(b_bits.unwrap_or(0) as u32);
+                (u32::from(hi) << 8) | u32::from(lo)
+            }
+            Self::E4m3x2ToF16x2 => {
+                let hi = sw_e4m3_to_f16(((a_bits >> 8) & 0xFF) as u8);
+                let lo = sw_e4m3_to_f16((a_bits & 0xFF) as u8);
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+            Self::E5m2x2ToF16x2 => {
+                let hi = (((a_bits >> 8) & 0xFF) as u16) << 8;
+                let lo = ((a_bits & 0xFF) as u16) << 8;
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+            Self::F32x2ToE2m1x2 => {
+                let hi = sw_f32_to_e2m1(a_bits as u32);
+                let lo = sw_f32_to_e2m1(b_bits.unwrap_or(0) as u32);
+                u32::from((hi << 4) | lo)
+            }
+            Self::E2m1x2ToF16x2 | Self::E2m1x2ToF16x2Relu => {
+                let relu = self == Self::E2m1x2ToF16x2Relu;
+                let hi = sw_e2m1_to_f16(((a_bits >> 4) & 0x0F) as u8, relu);
+                let lo = sw_e2m1_to_f16((a_bits & 0x0F) as u8, relu);
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+            Self::F32x2ToE3m2x2 => {
+                let hi = sw_f32_to_e3m2(a_bits as u32);
+                let lo = sw_f32_to_e3m2(b_bits.unwrap_or(0) as u32);
+                (u32::from(hi) << 8) | u32::from(lo)
+            }
+            Self::E3m2x2ToF16x2 => {
+                let hi = sw_e3m2_to_f16(((a_bits >> 8) & 0x3F) as u8);
+                let lo = sw_e3m2_to_f16((a_bits & 0x3F) as u8);
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+            Self::F32x2ToE2m3x2 => {
+                let hi = sw_f32_to_e2m3(a_bits as u32);
+                let lo = sw_f32_to_e2m3(b_bits.unwrap_or(0) as u32);
+                (u32::from(hi) << 8) | u32::from(lo)
+            }
+            Self::E2m3x2ToF16x2 => {
+                let hi = sw_e2m3_to_f16(((a_bits >> 8) & 0x3F) as u8);
+                let lo = sw_e2m3_to_f16((a_bits & 0x3F) as u8);
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+            Self::F32x2ToUe8m0x2RpSat
+            | Self::F32x2ToUe8m0x2Rp
+            | Self::F32x2ToUe8m0x2RzSat
+            | Self::F32x2ToUe8m0x2Rz => {
+                let rp = matches!(self, Self::F32x2ToUe8m0x2RpSat | Self::F32x2ToUe8m0x2Rp);
+                let sat = matches!(self, Self::F32x2ToUe8m0x2RpSat | Self::F32x2ToUe8m0x2RzSat);
+                let hi = sw_f32_to_ue8m0(a_bits as u32, rp, sat);
+                let lo = sw_f32_to_ue8m0(b_bits.unwrap_or(0) as u32, rp, sat);
+                (u32::from(hi) << 8) | u32::from(lo)
+            }
+            Self::Ue8m0x2ToBf16x2 => {
+                let hi = sw_ue8m0_to_bf16(((a_bits >> 8) & 0xFF) as u8);
+                let lo = sw_ue8m0_to_bf16((a_bits & 0xFF) as u8);
+                (u32::from(hi) << 16) | u32::from(lo)
+            }
+        }
+    }
+}
+
+fn sw_f32_to_e4m3(u: u32) -> u8 {
+    let sign8 = ((u >> 24) as u8) & 0x80;
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 {
+        return sign8 | 127;
+    }
+    if mag >= 0x43E0_0000 {
+        return sign8 | 126;
+    }
+    if mag >= 0x3C80_0000 {
+        let nm = mag - 0x3C00_0000;
+        let nlsb = (nm >> 20) & 1;
+        return sign8 | (((nm + 524_287 + nlsb) >> 20) as u8);
+    }
+    if mag >= 0x3A00_0000 {
+        let exp = mag >> 23;
+        let sh = 141 - exp;
+        let mant24 = (mag & 0x007F_FFFF) | 0x0080_0000;
+        let half = (1u32 << (sh - 1)) - 1;
+        let slsb = (mant24 >> sh) & 1;
+        return sign8 | (((mant24 + half + slsb) >> sh) as u8);
+    }
+    sign8
+}
+
+fn sw_f32_to_e5m2(u: u32) -> u8 {
+    let sign8 = ((u >> 24) as u8) & 0x80;
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 {
+        return sign8 | 127;
+    }
+    if mag >= 0x4760_0000 {
+        return sign8 | 123;
+    }
+    if mag >= 0x3880_0000 {
+        let nm = mag - 0x3800_0000;
+        let nlsb = (nm >> 21) & 1;
+        return sign8 | (((nm + 1_048_575 + nlsb) >> 21) as u8);
+    }
+    if mag >= 0x3600_0000 {
+        let exp = mag >> 23;
+        let sh = 134 - exp;
+        let mant24 = (mag & 0x007F_FFFF) | 0x0080_0000;
+        let half = (1u32 << (sh - 1)) - 1;
+        let slsb = (mant24 >> sh) & 1;
+        return sign8 | (((mant24 + half + slsb) >> sh) as u8);
+    }
+    sign8
+}
+
+fn sw_e4m3_to_f16(b: u8) -> u16 {
+    let u = u16::from(b);
+    let sign = (u & 0x80) << 8;
+    let abs7 = u & 0x7F;
+    if abs7 == 127 {
+        return sign | 32256;
+    }
+    if (abs7 >> 3) == 0 {
+        let tbl: [u8; 8] = [0, 0x18, 0x1c, 0x1e, 0x20, 0x21, 0x22, 0x23];
+        return sign | (u16::from(tbl[(abs7 & 7) as usize]) << 8);
+    }
+    sign | ((abs7 << 7) + 8192)
+}
+
+fn sw_f32_to_e2m1(u: u32) -> u8 {
+    let sign4 = ((u >> 28) as u8) & 0x08;
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 {
+        return 0;
+    }
+    let m3 = u8::from(mag > 0x3E80_0000)
+        + u8::from(mag >= 0x3F40_0000)
+        + u8::from(mag > 0x3FA0_0000)
+        + u8::from(mag >= 0x3FE0_0000)
+        + u8::from(mag > 0x4020_0000)
+        + u8::from(mag >= 0x4060_0000)
+        + u8::from(mag > 0x40A0_0000);
+    sign4 | m3
+}
+
+fn sw_e2m1_to_f16(nib: u8, relu: bool) -> u16 {
+    let v = nib & 0x0F;
+    if relu && (v & 0x08) != 0 {
+        return 0;
+    }
+    let sign = u16::from(v & 0x08) << 12;
+    let tbl: [u8; 8] = [0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46];
+    sign | (u16::from(tbl[(v & 0x07) as usize]) << 8)
+}
+
+fn sw_f32_to_e3m2(u: u32) -> u8 {
+    let sign6 = ((u >> 26) as u8) & 0x20;
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 {
+        return 0;
+    }
+    if mag >= 0x41E0_0000 {
+        return sign6 | 0x1F;
+    }
+    if mag >= 0x3E80_0000 {
+        let nm = mag - 0x3E00_0000;
+        let nlsb = (nm >> 21) & 1;
+        let rounded = ((nm + 1_048_575 + nlsb) >> 21).min(0x1F) as u8;
+        return sign6 | rounded;
+    }
+    if mag > 0x3D00_0000 {
+        let exp = mag >> 23;
+        let sh = 147 - exp;
+        let mant24 = (mag & 0x007F_FFFF) | 0x0080_0000;
+        let half = (1u32 << (sh - 1)) - 1;
+        let slsb = (mant24 >> sh) & 1;
+        return sign6 | (((mant24 + half + slsb) >> sh) as u8);
+    }
+    sign6
+}
+
+fn sw_e3m2_to_f16(b: u8) -> u16 {
+    let u = u16::from(b & 0x3F);
+    let sign = (u & 0x20) << 10;
+    let abs5 = u & 0x1F;
+    if (abs5 >> 2) == 0 {
+        let tbl: [u8; 4] = [0x00, 0x2C, 0x30, 0x32];
+        return sign | (u16::from(tbl[(abs5 & 3) as usize]) << 8);
+    }
+    sign | ((abs5 << 8) + 12288)
+}
+
+fn sw_f32_to_e2m3(u: u32) -> u8 {
+    let sign6 = ((u >> 26) as u8) & 0x20;
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 {
+        return 0;
+    }
+    if mag >= 0x40F0_0000 {
+        return sign6 | 0x1F;
+    }
+    if mag >= 0x3F80_0000 {
+        let nm = mag - 0x3F00_0000;
+        let nlsb = (nm >> 20) & 1;
+        let rounded = ((nm + 524_287 + nlsb) >> 20).min(0x1F) as u8;
+        return sign6 | rounded;
+    }
+    if mag > 0x3D80_0000 {
+        let exp = mag >> 23;
+        let sh = 149 - exp;
+        let mant24 = (mag & 0x007F_FFFF) | 0x0080_0000;
+        let half = (1u32 << (sh - 1)) - 1;
+        let slsb = (mant24 >> sh) & 1;
+        return sign6 | (((mant24 + half + slsb) >> sh) as u8);
+    }
+    sign6
+}
+
+fn sw_e2m3_to_f16(b: u8) -> u16 {
+    let u = u16::from(b & 0x3F);
+    let sign = (u & 0x20) << 10;
+    let abs5 = u & 0x1F;
+    if (abs5 >> 3) == 0 {
+        let tbl: [u8; 8] = [0x00, 0x30, 0x34, 0x36, 0x38, 0x39, 0x3A, 0x3B];
+        return sign | (u16::from(tbl[(abs5 & 7) as usize]) << 8);
+    }
+    sign | ((abs5 << 7) + 14336)
+}
+
+fn sw_f32_to_ue8m0(u: u32, rp: bool, sat: bool) -> u8 {
+    let mag = u & 0x7FFF_FFFF;
+    if mag == 0 {
+        return 0;
+    }
+    if (u & 0x8000_0000) != 0 || mag > 0x7F80_0000 {
+        return 0xFF;
+    }
+    if mag == 0x7F80_0000 {
+        return if sat { 0xFE } else { 0xFF };
+    }
+    let exp = mag >> 23;
+    let mant = mag & 0x007F_FFFF;
+    let raw_code = if exp == 0 {
+        u32::from(rp && mag > 0x0040_0000)
+    } else {
+        exp + u32::from(rp && mant != 0)
+    };
+    if raw_code >= 255 {
+        if sat { 0xFE } else { 0xFF }
+    } else {
+        raw_code as u8
+    }
+}
+
+fn sw_ue8m0_to_bf16(b: u8) -> u16 {
+    match b {
+        0x00 => 0x0040,
+        0xFF => 0x7FC0,
+        e => u16::from(e) << 7,
     }
 }
 
@@ -1358,7 +1651,10 @@ fn lower_kernel(
         .chain(module.funcs.iter().flat_map(|f| f.statements.iter()))
     {
         if let PtxStatement::Instruction(inst) = stmt {
-            if matches!(inst.opcode.as_str(), "shfl" | "vote" | "activemask" | "match") {
+            if matches!(
+                inst.opcode.as_str(),
+                "shfl" | "vote" | "activemask" | "match" | "elect" | "mma"
+            ) {
                 uses_warp_ops = true;
             }
             if inst.opcode == "ld" && inst.modifiers.iter().any(|m| m == "param") {
@@ -2762,7 +3058,9 @@ fn lower_instruction_body(
                 IrOperand::Reg(sr) if ctx.reg_spaces.get(&sr) == Some(&AddressSpace::Constant)
             );
 
-            if inst.modifiers.iter().any(|m| m == "shared") {
+            if inst.modifiers.iter().any(|m| {
+                matches!(m.as_str(), "shared" | "shared::cta" | "shared::cluster")
+            }) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
                 IrOp::CvtaToShared { dst, src }
             } else if inst.modifiers.iter().any(|m| m == "local") {
@@ -3379,6 +3677,11 @@ fn lower_instruction_body(
             IrOp::Branch(target)
         }
         "bar" | "barrier" => {
+            if inst.modifiers.iter().any(|m| m == "cluster") {
+                return Err(CompileError::LoweringError(
+                    "multi-CTA barrier.cluster.* is not supported on AMDA targets".to_owned(),
+                ));
+            }
             if inst.modifiers.iter().any(|m| m == "red") {
                 return lower_bar_red(inst, pred, ctx, out);
             } else if inst.modifiers.iter().any(|m| m == "warp") {
@@ -3884,6 +4187,17 @@ fn lower_instruction_body(
             return Err(CompileError::LoweringError(
                 "Hopper wgmma.* is not supported on AMDA CDNA/RDNA targets".to_owned(),
             ));
+        }
+        "tcgen05" => {
+            return Err(CompileError::LoweringError(
+                "Blackwell tcgen05.* tensor-memory op is not supported on AMDA targets".to_owned(),
+            ));
+        }
+        "clusterlaunchcontrol" | "mapa" => {
+            return Err(CompileError::LoweringError(format!(
+                "multi-CTA cluster op '{}' is not supported on AMDA targets",
+                inst.opcode
+            )));
         }
         "ret" | "exit" => {
             if let Some(lbl) = callee_ret_label {
@@ -4682,6 +4996,23 @@ fn lower_op_ctx(
                 }
                 "%nsmid" | "%nwarpid" => Ok(IrOperand::ImmU64(32)),
                 "%smid" | "%gridid" => Ok(IrOperand::ImmU64(0)),
+                "%cluster_ctarank"
+                | "%cluster_nctarank"
+                | "%cluster_ctaid.x"
+                | "%cluster_ctaid.y"
+                | "%cluster_ctaid.z"
+                | "%cluster_nctaid.x"
+                | "%cluster_nctaid.y"
+                | "%cluster_nctaid.z"
+                | "%clusterid.x"
+                | "%clusterid.y"
+                | "%clusterid.z"
+                | "%nclusterid.x"
+                | "%nclusterid.y"
+                | "%nclusterid.z"
+                | "%is_explicit_cluster" => Err(CompileError::LoweringError(format!(
+                    "multi-CTA cluster special register '{name}' is not supported on AMDA targets"
+                ))),
                 _ => Ok(IrOperand::Reg(resolve_reg(
                     ctx.reg_map,
                     ctx.reg_types,
@@ -5114,15 +5445,29 @@ fn try_lower_packed_cvt(
     if has("pack") {
         return integer::pack(inst, pred, ctx, out).map(Some);
     }
-    if has("f16x2") && (has("e4m3x2") || has("e5m2x2")) && inst.operands.len() >= 2 {
+    if has("f16x2")
+        && (has("e4m3x2") || has("e5m2x2") || has("e2m1x2") || has("e3m2x2") || has("e2m3x2"))
+        && inst.operands.len() >= 2
+    {
         let op = if has("e5m2x2") {
             Fp8x2CvtOp::E5m2x2ToF16x2
-        } else {
+        } else if has("e4m3x2") {
             Fp8x2CvtOp::E4m3x2ToF16x2
+        } else if has("e2m1x2") {
+            if has("relu") {
+                Fp8x2CvtOp::E2m1x2ToF16x2Relu
+            } else {
+                Fp8x2CvtOp::E2m1x2ToF16x2
+            }
+        } else if has("e3m2x2") {
+            Fp8x2CvtOp::E3m2x2ToF16x2
+        } else {
+            Fp8x2CvtOp::E2m3x2ToF16x2
         };
-        let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.f16x2.fp8x2 dst")?;
+        let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.f16x2.subbyte dst")?;
         let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
-        let src = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U16)?;
+        let src_ty = if has("e2m1x2") { IrType::U8 } else { IrType::U16 };
+        let src = lower_op_ctx(&inst.operands[1], pred, ctx, out, src_ty)?;
         out.push(IrInst {
             pred,
             op: IrOp::CvtFp8x2 {
@@ -5134,19 +5479,58 @@ fn try_lower_packed_cvt(
         });
         return Ok(Some(()));
     }
-    if (has("e4m3x2") || has("e5m2x2")) && has("f32") && inst.operands.len() >= 3 {
+    if has("bf16x2") && has("ue8m0x2") && inst.operands.len() >= 2 {
+        let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.bf16x2.ue8m0x2 dst")?;
+        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+        let src = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U16)?;
+        out.push(IrInst {
+            pred,
+            op: IrOp::CvtFp8x2 {
+                op: Fp8x2CvtOp::Ue8m0x2ToBf16x2,
+                dst,
+                a: src,
+                b: None,
+            },
+        });
+        return Ok(Some(()));
+    }
+    if (has("e4m3x2")
+        || has("e5m2x2")
+        || has("e2m1x2")
+        || has("e3m2x2")
+        || has("e2m3x2")
+        || has("ue8m0x2"))
+        && has("f32")
+        && inst.operands.len() >= 3
+    {
         let op = if has("e5m2x2") {
             Fp8x2CvtOp::F32x2ToE5m2x2
-        } else {
+        } else if has("e4m3x2") {
             Fp8x2CvtOp::F32x2ToE4m3x2
+        } else if has("e2m1x2") {
+            Fp8x2CvtOp::F32x2ToE2m1x2
+        } else if has("e3m2x2") {
+            Fp8x2CvtOp::F32x2ToE3m2x2
+        } else if has("e2m3x2") {
+            Fp8x2CvtOp::F32x2ToE2m3x2
+        } else {
+            let rp = !has("rz");
+            let sat = has("satfinite") || has("sat");
+            match (rp, sat) {
+                (true, true) => Fp8x2CvtOp::F32x2ToUe8m0x2RpSat,
+                (true, false) => Fp8x2CvtOp::F32x2ToUe8m0x2Rp,
+                (false, true) => Fp8x2CvtOp::F32x2ToUe8m0x2RzSat,
+                (false, false) => Fp8x2CvtOp::F32x2ToUe8m0x2Rz,
+            }
         };
-        let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.fp8x2.f32 dst")?;
+        let default_dst_ty = if has("e2m1x2") { IrType::U8 } else { IrType::U16 };
+        let dst_name = expect_reg_operand(&inst.operands, 0, "cvt.packed.f32 dst")?;
         let dst_ty = ctx
             .reg_map
             .get(dst_name)
             .and_then(|&id| ctx.reg_types.get(id as usize))
             .copied()
-            .unwrap_or(IrType::U16);
+            .unwrap_or(default_dst_ty);
         let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
         let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::F32)?;
         let b = lower_op_ctx(&inst.operands[2], pred, ctx, out, IrType::F32)?;
@@ -9079,7 +9463,7 @@ fn space_from_modifiers(mods: &[String]) -> Option<AddressSpace> {
     for m in mods {
         match m.as_str() {
             "global" => return Some(AddressSpace::Global),
-            "shared" => return Some(AddressSpace::Shared),
+            "shared" | "shared::cta" | "shared::cluster" => return Some(AddressSpace::Shared),
             "const" => return Some(AddressSpace::Constant),
             "local" => return Some(AddressSpace::Private),
             _ => {}
@@ -11596,15 +11980,19 @@ impl<'a> LlvmEmitter<'a> {
         b: Option<&IrOperand>,
     ) {
         match op {
-            Fp8x2CvtOp::F32x2ToE4m3x2 | Fp8x2CvtOp::F32x2ToE5m2x2 => {
-                let helper = if op == Fp8x2CvtOp::F32x2ToE5m2x2 {
-                    "@__amda_f32_to_e5m2"
-                } else {
-                    "@__amda_f32_to_e4m3"
+            Fp8x2CvtOp::F32x2ToE4m3x2
+            | Fp8x2CvtOp::F32x2ToE5m2x2
+            | Fp8x2CvtOp::F32x2ToE3m2x2
+            | Fp8x2CvtOp::F32x2ToE2m3x2 => {
+                let helper = match op {
+                    Fp8x2CvtOp::F32x2ToE5m2x2 => "@__amda_f32_to_e5m2",
+                    Fp8x2CvtOp::F32x2ToE3m2x2 => "@__amda_f32_to_e3m2",
+                    Fp8x2CvtOp::F32x2ToE2m3x2 => "@__amda_f32_to_e2m3",
+                    _ => "@__amda_f32_to_e4m3",
                 };
                 let af = self.eval_operand(a, IrType::F32);
                 let bf = self.eval_operand(
-                    b.expect("packed f32x2->fp8x2 requires second source"),
+                    b.expect("packed f32x2->subbyte requires second source"),
                     IrType::F32,
                 );
                 let hi8 = self.next_tmp();
@@ -11621,11 +12009,80 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {packed} = or i32 {hish}, {lo32}");
                 self.store_reg(dst, &packed, IrType::U32);
             }
-            Fp8x2CvtOp::E4m3x2ToF16x2 | Fp8x2CvtOp::E5m2x2ToF16x2 => {
-                let helper = if op == Fp8x2CvtOp::E5m2x2ToF16x2 {
-                    "@__amda_e5m2_to_f16"
+            Fp8x2CvtOp::F32x2ToE2m1x2 => {
+                let af = self.eval_operand(a, IrType::F32);
+                let bf = self.eval_operand(
+                    b.expect("packed f32x2->e2m1x2 requires second source"),
+                    IrType::F32,
+                );
+                let hi4 = self.next_tmp();
+                let lo4 = self.next_tmp();
+                let hi32 = self.next_tmp();
+                let lo32 = self.next_tmp();
+                let hish = self.next_tmp();
+                let packed = self.next_tmp();
+                let _ = writeln!(self.out, "  {hi4} = call i8 @__amda_f32_to_e2m1(float {af})");
+                let _ = writeln!(self.out, "  {lo4} = call i8 @__amda_f32_to_e2m1(float {bf})");
+                let _ = writeln!(self.out, "  {hi32} = zext i8 {hi4} to i32");
+                let _ = writeln!(self.out, "  {lo32} = zext i8 {lo4} to i32");
+                let _ = writeln!(self.out, "  {hish} = shl i32 {hi32}, 4");
+                let _ = writeln!(self.out, "  {packed} = or i32 {hish}, {lo32}");
+                self.store_reg(dst, &packed, IrType::U32);
+            }
+            Fp8x2CvtOp::F32x2ToUe8m0x2RpSat
+            | Fp8x2CvtOp::F32x2ToUe8m0x2Rp
+            | Fp8x2CvtOp::F32x2ToUe8m0x2RzSat
+            | Fp8x2CvtOp::F32x2ToUe8m0x2Rz => {
+                let rp_lit = if matches!(
+                    op,
+                    Fp8x2CvtOp::F32x2ToUe8m0x2RpSat | Fp8x2CvtOp::F32x2ToUe8m0x2Rp
+                ) {
+                    "true"
                 } else {
-                    "@__amda_e4m3_to_f16"
+                    "false"
+                };
+                let sat_lit = if matches!(
+                    op,
+                    Fp8x2CvtOp::F32x2ToUe8m0x2RpSat | Fp8x2CvtOp::F32x2ToUe8m0x2RzSat
+                ) {
+                    "true"
+                } else {
+                    "false"
+                };
+                let af = self.eval_operand(a, IrType::F32);
+                let bf = self.eval_operand(
+                    b.expect("packed f32x2->ue8m0x2 requires second source"),
+                    IrType::F32,
+                );
+                let hi8 = self.next_tmp();
+                let lo8 = self.next_tmp();
+                let hi32 = self.next_tmp();
+                let lo32 = self.next_tmp();
+                let hish = self.next_tmp();
+                let packed = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {hi8} = call i8 @__amda_f32_to_ue8m0(float {af}, i1 {rp_lit}, i1 {sat_lit})"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {lo8} = call i8 @__amda_f32_to_ue8m0(float {bf}, i1 {rp_lit}, i1 {sat_lit})"
+                );
+                let _ = writeln!(self.out, "  {hi32} = zext i8 {hi8} to i32");
+                let _ = writeln!(self.out, "  {lo32} = zext i8 {lo8} to i32");
+                let _ = writeln!(self.out, "  {hish} = shl i32 {hi32}, 8");
+                let _ = writeln!(self.out, "  {packed} = or i32 {hish}, {lo32}");
+                self.store_reg(dst, &packed, IrType::U32);
+            }
+            Fp8x2CvtOp::E4m3x2ToF16x2
+            | Fp8x2CvtOp::E5m2x2ToF16x2
+            | Fp8x2CvtOp::E3m2x2ToF16x2
+            | Fp8x2CvtOp::E2m3x2ToF16x2 => {
+                let helper = match op {
+                    Fp8x2CvtOp::E5m2x2ToF16x2 => "@__amda_e5m2_to_f16",
+                    Fp8x2CvtOp::E3m2x2ToF16x2 => "@__amda_e3m2_to_f16",
+                    Fp8x2CvtOp::E2m3x2ToF16x2 => "@__amda_e2m3_to_f16",
+                    _ => "@__amda_e4m3_to_f16",
                 };
                 let src16 = self.eval_operand(a, IrType::U16);
                 let hi_sh = self.next_tmp();
@@ -11646,6 +12103,69 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {lo_h} = call half {helper}(i8 {lo8})");
                 let _ = writeln!(self.out, "  {hi_i} = bitcast half {hi_h} to i16");
                 let _ = writeln!(self.out, "  {lo_i} = bitcast half {lo_h} to i16");
+                let _ = writeln!(self.out, "  {hi32} = zext i16 {hi_i} to i32");
+                let _ = writeln!(self.out, "  {lo32} = zext i16 {lo_i} to i32");
+                let _ = writeln!(self.out, "  {hi32s} = shl i32 {hi32}, 16");
+                let _ = writeln!(self.out, "  {packed} = or i32 {hi32s}, {lo32}");
+                self.store_reg(dst, &packed, IrType::U32);
+            }
+            Fp8x2CvtOp::E2m1x2ToF16x2 | Fp8x2CvtOp::E2m1x2ToF16x2Relu => {
+                let relu_lit = if op == Fp8x2CvtOp::E2m1x2ToF16x2Relu {
+                    "true"
+                } else {
+                    "false"
+                };
+                let src8 = self.eval_operand(a, IrType::U8);
+                let hi4 = self.next_tmp();
+                let lo4 = self.next_tmp();
+                let hi_h = self.next_tmp();
+                let lo_h = self.next_tmp();
+                let hi_i = self.next_tmp();
+                let lo_i = self.next_tmp();
+                let hi32 = self.next_tmp();
+                let lo32 = self.next_tmp();
+                let hi32s = self.next_tmp();
+                let packed = self.next_tmp();
+                let _ = writeln!(self.out, "  {hi4} = lshr i8 {src8}, 4");
+                let _ = writeln!(self.out, "  {lo4} = and i8 {src8}, 15");
+                let _ = writeln!(
+                    self.out,
+                    "  {hi_h} = call half @__amda_e2m1_to_f16(i8 {hi4}, i1 {relu_lit})"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {lo_h} = call half @__amda_e2m1_to_f16(i8 {lo4}, i1 {relu_lit})"
+                );
+                let _ = writeln!(self.out, "  {hi_i} = bitcast half {hi_h} to i16");
+                let _ = writeln!(self.out, "  {lo_i} = bitcast half {lo_h} to i16");
+                let _ = writeln!(self.out, "  {hi32} = zext i16 {hi_i} to i32");
+                let _ = writeln!(self.out, "  {lo32} = zext i16 {lo_i} to i32");
+                let _ = writeln!(self.out, "  {hi32s} = shl i32 {hi32}, 16");
+                let _ = writeln!(self.out, "  {packed} = or i32 {hi32s}, {lo32}");
+                self.store_reg(dst, &packed, IrType::U32);
+            }
+            Fp8x2CvtOp::Ue8m0x2ToBf16x2 => {
+                let src16 = self.eval_operand(a, IrType::U16);
+                let hi_sh = self.next_tmp();
+                let hi8 = self.next_tmp();
+                let lo8 = self.next_tmp();
+                let hi_i = self.next_tmp();
+                let lo_i = self.next_tmp();
+                let hi32 = self.next_tmp();
+                let lo32 = self.next_tmp();
+                let hi32s = self.next_tmp();
+                let packed = self.next_tmp();
+                let _ = writeln!(self.out, "  {hi_sh} = lshr i16 {src16}, 8");
+                let _ = writeln!(self.out, "  {hi8} = trunc i16 {hi_sh} to i8");
+                let _ = writeln!(self.out, "  {lo8} = trunc i16 {src16} to i8");
+                let _ = writeln!(
+                    self.out,
+                    "  {hi_i} = call i16 @__amda_ue8m0_to_bf16(i8 {hi8})"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {lo_i} = call i16 @__amda_ue8m0_to_bf16(i8 {lo8})"
+                );
                 let _ = writeln!(self.out, "  {hi32} = zext i16 {hi_i} to i32");
                 let _ = writeln!(self.out, "  {lo32} = zext i16 {lo_i} to i32");
                 let _ = writeln!(self.out, "  {hi32s} = shl i32 {hi32}, 16");
@@ -13344,6 +13864,228 @@ fn emit_llvm_math_helpers(out: &mut String) {
         e5_smin = 0x3600_0000u32,
     );
 
+    out.push_str(
+        "define internal i8 @__amda_f32_to_e2m1(float %v) #5 {\n\
+         entry:\n\
+         \x20 %u = bitcast float %v to i32\n\
+         \x20 %s32 = lshr i32 %u, 28\n\
+         \x20 %s8 = trunc i32 %s32 to i8\n\
+         \x20 %sign4 = and i8 %s8, 8\n\
+         \x20 %mag = and i32 %u, 2147483647\n\
+         \x20 %is_nan = icmp ugt i32 %mag, 2139095040\n\
+         \x20 %c1 = icmp ugt i32 %mag, 1048576000\n\
+         \x20 %c2 = icmp uge i32 %mag, 1061158912\n\
+         \x20 %c3 = icmp ugt i32 %mag, 1067450368\n\
+         \x20 %c4 = icmp uge i32 %mag, 1071644672\n\
+         \x20 %c5 = icmp ugt i32 %mag, 1075838976\n\
+         \x20 %c6 = icmp uge i32 %mag, 1080033280\n\
+         \x20 %c7 = icmp ugt i32 %mag, 1084227584\n\
+         \x20 %z1 = zext i1 %c1 to i8\n\
+         \x20 %z2 = zext i1 %c2 to i8\n\
+         \x20 %z3 = zext i1 %c3 to i8\n\
+         \x20 %z4 = zext i1 %c4 to i8\n\
+         \x20 %z5 = zext i1 %c5 to i8\n\
+         \x20 %z6 = zext i1 %c6 to i8\n\
+         \x20 %z7 = zext i1 %c7 to i8\n\
+         \x20 %s12 = add i8 %z1, %z2\n\
+         \x20 %s34 = add i8 %z3, %z4\n\
+         \x20 %s56 = add i8 %z5, %z6\n\
+         \x20 %s14 = add i8 %s12, %s34\n\
+         \x20 %s57 = add i8 %s56, %z7\n\
+         \x20 %m3 = add i8 %s14, %s57\n\
+         \x20 %raw4 = or i8 %sign4, %m3\n\
+         \x20 %res = select i1 %is_nan, i8 0, i8 %raw4\n\
+         \x20 ret i8 %res\n\
+         }\n\n\
+         define internal half @__amda_e2m1_to_f16(i8 %b, i1 %relu) #5 {\n\
+         entry:\n\
+         \x20 %u = zext i8 %b to i16\n\
+         \x20 %sb = and i16 %u, 8\n\
+         \x20 %is_neg = icmp ne i16 %sb, 0\n\
+         \x20 %clamp = and i1 %relu, %is_neg\n\
+         \x20 %sign = shl i16 %sb, 12\n\
+         \x20 %m3 = and i16 %u, 7\n\
+         \x20 %m64 = zext i16 %m3 to i64\n\
+         \x20 %sh = shl i64 %m64, 3\n\
+         \x20 %tbl = lshr i64 5063244559876192256, %sh\n\
+         \x20 %thi = trunc i64 %tbl to i16\n\
+         \x20 %thi8 = and i16 %thi, 255\n\
+         \x20 %mag = shl i16 %thi8, 8\n\
+         \x20 %raw = or i16 %sign, %mag\n\
+         \x20 %bits = select i1 %clamp, i16 0, i16 %raw\n\
+         \x20 %h = bitcast i16 %bits to half\n\
+         \x20 ret half %h\n\
+         }\n\n\
+         define internal i8 @__amda_f32_to_e3m2(float %v) #5 {\n\
+         entry:\n\
+         \x20 %u = bitcast float %v to i32\n\
+         \x20 %s32 = lshr i32 %u, 26\n\
+         \x20 %s8 = trunc i32 %s32 to i8\n\
+         \x20 %sign6 = and i8 %s8, 32\n\
+         \x20 %mag = and i32 %u, 2147483647\n\
+         \x20 %is_nan = icmp ugt i32 %mag, 2139095040\n\
+         \x20 %is_sat = icmp uge i32 %mag, 1105199104\n\
+         \x20 %is_norm = icmp uge i32 %mag, 1048576000\n\
+         \x20 %nm = sub i32 %mag, 1040187392\n\
+         \x20 %nls = lshr i32 %nm, 21\n\
+         \x20 %nlsb = and i32 %nls, 1\n\
+         \x20 %nadd0 = add i32 %nm, 1048575\n\
+         \x20 %nadd1 = add i32 %nadd0, %nlsb\n\
+         \x20 %nres32 = lshr i32 %nadd1, 21\n\
+         \x20 %nclamp = icmp ugt i32 %nres32, 31\n\
+         \x20 %ncapped = select i1 %nclamp, i32 31, i32 %nres32\n\
+         \x20 %nres = trunc i32 %ncapped to i8\n\
+         \x20 %sub_ok = icmp ugt i32 %mag, 1023410176\n\
+         \x20 %exp = lshr i32 %mag, 23\n\
+         \x20 %sh_raw = sub i32 147, %exp\n\
+         \x20 %sh = select i1 %sub_ok, i32 %sh_raw, i32 22\n\
+         \x20 %m_raw = and i32 %mag, 8388607\n\
+         \x20 %mant24 = or i32 %m_raw, 8388608\n\
+         \x20 %shm1 = sub i32 %sh, 1\n\
+         \x20 %pow = shl i32 1, %shm1\n\
+         \x20 %half = sub i32 %pow, 1\n\
+         \x20 %shifted = lshr i32 %mant24, %sh\n\
+         \x20 %slsb = and i32 %shifted, 1\n\
+         \x20 %sadd0 = add i32 %mant24, %half\n\
+         \x20 %sadd1 = add i32 %sadd0, %slsb\n\
+         \x20 %sres32 = lshr i32 %sadd1, %sh\n\
+         \x20 %sres_raw = trunc i32 %sres32 to i8\n\
+         \x20 %sres = select i1 %sub_ok, i8 %sres_raw, i8 0\n\
+         \x20 %b0 = select i1 %is_norm, i8 %nres, i8 %sres\n\
+         \x20 %b1 = select i1 %is_sat, i8 31, i8 %b0\n\
+         \x20 %raw6 = or i8 %sign6, %b1\n\
+         \x20 %res = select i1 %is_nan, i8 0, i8 %raw6\n\
+         \x20 ret i8 %res\n\
+         }\n\n\
+         define internal half @__amda_e3m2_to_f16(i8 %b) #5 {\n\
+         entry:\n\
+         \x20 %u = zext i8 %b to i16\n\
+         \x20 %sb = and i16 %u, 32\n\
+         \x20 %sign = shl i16 %sb, 10\n\
+         \x20 %abs5 = and i16 %u, 31\n\
+         \x20 %e3 = lshr i16 %abs5, 2\n\
+         \x20 %m2 = and i16 %abs5, 3\n\
+         \x20 %m64 = zext i16 %m2 to i64\n\
+         \x20 %sh = shl i64 %m64, 3\n\
+         \x20 %tbl = lshr i64 842017792, %sh\n\
+         \x20 %thi = trunc i64 %tbl to i16\n\
+         \x20 %thi8 = and i16 %thi, 255\n\
+         \x20 %sub_mag = shl i16 %thi8, 8\n\
+         \x20 %a5s = shl i16 %abs5, 8\n\
+         \x20 %norm_mag = add i16 %a5s, 12288\n\
+         \x20 %is_sub = icmp eq i16 %e3, 0\n\
+         \x20 %mag = select i1 %is_sub, i16 %sub_mag, i16 %norm_mag\n\
+         \x20 %bits = or i16 %sign, %mag\n\
+         \x20 %h = bitcast i16 %bits to half\n\
+         \x20 ret half %h\n\
+         }\n\n\
+         define internal i8 @__amda_f32_to_e2m3(float %v) #5 {\n\
+         entry:\n\
+         \x20 %u = bitcast float %v to i32\n\
+         \x20 %s32 = lshr i32 %u, 26\n\
+         \x20 %s8 = trunc i32 %s32 to i8\n\
+         \x20 %sign6 = and i8 %s8, 32\n\
+         \x20 %mag = and i32 %u, 2147483647\n\
+         \x20 %is_nan = icmp ugt i32 %mag, 2139095040\n\
+         \x20 %is_sat = icmp uge i32 %mag, 1089470464\n\
+         \x20 %is_norm = icmp uge i32 %mag, 1065353216\n\
+         \x20 %nm = sub i32 %mag, 1056964608\n\
+         \x20 %nls = lshr i32 %nm, 20\n\
+         \x20 %nlsb = and i32 %nls, 1\n\
+         \x20 %nadd0 = add i32 %nm, 524287\n\
+         \x20 %nadd1 = add i32 %nadd0, %nlsb\n\
+         \x20 %nres32 = lshr i32 %nadd1, 20\n\
+         \x20 %nclamp = icmp ugt i32 %nres32, 31\n\
+         \x20 %ncapped = select i1 %nclamp, i32 31, i32 %nres32\n\
+         \x20 %nres = trunc i32 %ncapped to i8\n\
+         \x20 %sub_ok = icmp ugt i32 %mag, 1031798784\n\
+         \x20 %exp = lshr i32 %mag, 23\n\
+         \x20 %sh_raw = sub i32 149, %exp\n\
+         \x20 %sh = select i1 %sub_ok, i32 %sh_raw, i32 21\n\
+         \x20 %m_raw = and i32 %mag, 8388607\n\
+         \x20 %mant24 = or i32 %m_raw, 8388608\n\
+         \x20 %shm1 = sub i32 %sh, 1\n\
+         \x20 %pow = shl i32 1, %shm1\n\
+         \x20 %half = sub i32 %pow, 1\n\
+         \x20 %shifted = lshr i32 %mant24, %sh\n\
+         \x20 %slsb = and i32 %shifted, 1\n\
+         \x20 %sadd0 = add i32 %mant24, %half\n\
+         \x20 %sadd1 = add i32 %sadd0, %slsb\n\
+         \x20 %sres32 = lshr i32 %sadd1, %sh\n\
+         \x20 %sres_raw = trunc i32 %sres32 to i8\n\
+         \x20 %sres = select i1 %sub_ok, i8 %sres_raw, i8 0\n\
+         \x20 %b0 = select i1 %is_norm, i8 %nres, i8 %sres\n\
+         \x20 %b1 = select i1 %is_sat, i8 31, i8 %b0\n\
+         \x20 %raw6 = or i8 %sign6, %b1\n\
+         \x20 %res = select i1 %is_nan, i8 0, i8 %raw6\n\
+         \x20 ret i8 %res\n\
+         }\n\n\
+         define internal half @__amda_e2m3_to_f16(i8 %b) #5 {\n\
+         entry:\n\
+         \x20 %u = zext i8 %b to i16\n\
+         \x20 %sb = and i16 %u, 32\n\
+         \x20 %sign = shl i16 %sb, 10\n\
+         \x20 %abs5 = and i16 %u, 31\n\
+         \x20 %e2 = lshr i16 %abs5, 3\n\
+         \x20 %m3 = and i16 %abs5, 7\n\
+         \x20 %m64 = zext i16 %m3 to i64\n\
+         \x20 %sh = shl i64 %m64, 3\n\
+         \x20 %tbl = lshr i64 4267786759029354496, %sh\n\
+         \x20 %thi = trunc i64 %tbl to i16\n\
+         \x20 %thi8 = and i16 %thi, 255\n\
+         \x20 %sub_mag = shl i16 %thi8, 8\n\
+         \x20 %a5s = shl i16 %abs5, 7\n\
+         \x20 %norm_mag = add i16 %a5s, 14336\n\
+         \x20 %is_sub = icmp eq i16 %e2, 0\n\
+         \x20 %mag = select i1 %is_sub, i16 %sub_mag, i16 %norm_mag\n\
+         \x20 %bits = or i16 %sign, %mag\n\
+         \x20 %h = bitcast i16 %bits to half\n\
+         \x20 ret half %h\n\
+         }\n\n\
+         define internal i8 @__amda_f32_to_ue8m0(float %v, i1 %rp, i1 %sat) #5 {\n\
+         entry:\n\
+         \x20 %u = bitcast float %v to i32\n\
+         \x20 %mag = and i32 %u, 2147483647\n\
+         \x20 %is_zero = icmp eq i32 %mag, 0\n\
+         \x20 %not_zero = icmp ne i32 %mag, 0\n\
+         \x20 %is_neg = icmp slt i32 %u, 0\n\
+         \x20 %neg_nz = and i1 %is_neg, %not_zero\n\
+         \x20 %is_nan = icmp ugt i32 %mag, 2139095040\n\
+         \x20 %bad_nan = or i1 %is_nan, %neg_nz\n\
+         \x20 %is_inf = icmp eq i32 %mag, 2139095040\n\
+         \x20 %exp = lshr i32 %mag, 23\n\
+         \x20 %mant = and i32 %mag, 8388607\n\
+         \x20 %has_m = icmp ne i32 %mant, 0\n\
+         \x20 %round_up = and i1 %rp, %has_m\n\
+         \x20 %inc = zext i1 %round_up to i32\n\
+         \x20 %exp_rounded = add i32 %exp, %inc\n\
+         \x20 %is_sub = icmp eq i32 %exp, 0\n\
+         \x20 %sub_gt_min = icmp ugt i32 %mag, 4194304\n\
+         \x20 %sub_up = and i1 %rp, %sub_gt_min\n\
+         \x20 %sub_code = select i1 %sub_up, i32 1, i32 0\n\
+         \x20 %raw_code = select i1 %is_sub, i32 %sub_code, i32 %exp_rounded\n\
+         \x20 %ovf = icmp uge i32 %raw_code, 255\n\
+         \x20 %ovf_val = select i1 %sat, i32 254, i32 255\n\
+         \x20 %c0 = select i1 %ovf, i32 %ovf_val, i32 %raw_code\n\
+         \x20 %inf_val = select i1 %sat, i32 254, i32 255\n\
+         \x20 %c1 = select i1 %is_inf, i32 %inf_val, i32 %c0\n\
+         \x20 %c2 = select i1 %is_zero, i32 0, i32 %c1\n\
+         \x20 %c3 = select i1 %bad_nan, i32 255, i32 %c2\n\
+         \x20 %res = trunc i32 %c3 to i8\n\
+         \x20 ret i8 %res\n\
+         }\n\n\
+         define internal i16 @__amda_ue8m0_to_bf16(i8 %b) #5 {\n\
+         entry:\n\
+         \x20 %u = zext i8 %b to i16\n\
+         \x20 %is_zero = icmp eq i16 %u, 0\n\
+         \x20 %is_nan = icmp eq i16 %u, 255\n\
+         \x20 %norm = shl i16 %u, 7\n\
+         \x20 %c0 = select i1 %is_zero, i16 64, i16 %norm\n\
+         \x20 %res = select i1 %is_nan, i16 32704, i16 %c0\n\
+         \x20 ret i16 %res\n\
+         }\n\n",
+    );
+
     let log2_e = format_llvm_f32(std::f32::consts::LOG2_E);
     let two = format_llvm_f32(2.0);
     let twenty = format_llvm_f32(20.0);
@@ -13876,10 +14618,16 @@ fn emit_llvm_kernel_with_attr(
                 kernel.name
             );
         } else {
+            let max_hw_lds = if target == IsaTarget::Gfx950 {
+                163_840u32
+            } else {
+                crate::lds_spill::LDS_SPILL_GROUP_BYTES
+            };
             let _ = writeln!(
                 out,
                 "@__amda_lds_{}{suffix} = internal addrspace(3) global [{} x i8] undef, align 16",
-                kernel.name, kernel.shared_bytes
+                kernel.name,
+                kernel.shared_bytes.min(max_hw_lds)
             );
         }
     }

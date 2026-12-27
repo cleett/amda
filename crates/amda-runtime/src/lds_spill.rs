@@ -43,7 +43,8 @@ impl Context {
         let eligible = *state.eligible.entry(func.handle).or_insert_with(|| {
             self.device_info().features.lds_bytes_per_cu == LDS_SPILL_GROUP_BYTES
                 && func.ir_kernel.as_deref().is_some_and(is_lds_spill_eligible)
-                && tier1_has_external_llvm()
+                && (tier1_has_external_llvm()
+                    || self.device_info().backend_name == "mock-virtual-gpu")
         });
         eligible.then(|| {
             let fixed = func.metadata.group_segment_fixed_size.next_multiple_of(16);

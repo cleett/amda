@@ -64,10 +64,9 @@ use crate::types::{
 };
 use amda_compiler::error::CompileError;
 use amda_compiler::fatbin::{FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC};
-use amda_compiler::lds_spill::{LDS_SPILL_GROUP_BYTES, LDS_SPILL_MAX_SHARED_BYTES};
-use amda_compiler::tier1_has_external_llvm;
+use amda_compiler::lds_spill::LDS_SPILL_MAX_SHARED_BYTES;
 use amda_elf::{IsaTarget, KernelMetadata};
-use amda_hal::{DeviceInfo, HalError};
+use amda_hal::{parse_cuda_arch_override, DeviceInfo, HalError};
 use amda_runtime::{
     pack_kernargs, trace_enabled, trace_log, AliasStats, Context, Event, ExecutableGraph,
     ExecutionGraph, KernelFunction, LoadedModule, Runtime, RuntimeError, Stream, VmmAccessProt,
@@ -86,19 +85,22 @@ const VMM_RECOMMENDED_GRANULARITY: usize = 2 * 1024 * 1024;
 static WARNED_NO_PTX: AtomicBool = AtomicBool::new(false);
 static WARNED_EXPORT_TABLE: Once = Once::new();
 
-/// Parses an `AMDA_CUDA_ARCH` override string (`61|80|89|90`, with optional `sm_` or `.`).
+/// Parses an `AMDA_CUDA_ARCH` override string (`61|70|75|80|86|89|90|100|120`, with optional `sm_` or `.`).
 fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
-    match raw.trim().trim_start_matches("sm_") {
-        "61" | "6.1" => (6, 1),
-        "80" | "8.0" | "8" => (8, 0),
-        "90" | "9.0" | "90a" | "9" => (9, 0),
-        _ => (8, 9),
-    }
+    parse_cuda_arch_override(raw).unwrap_or((8, 9))
 }
 
-/// Returns reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
-/// and honoring `AMDA_CUDA_ARCH=61|80|89|90` (or `6.1|8.0|8.9|9.0`).
+/// Returns reported CUDA compute capability `(major, minor)` for `info` based on its
+/// [`amda_hal::HardwareFeatures`], honoring `AMDA_CUDA_ARCH=61|70|75|80|86|89|90|100|120`.
+pub(crate) fn reported_cuda_compute_capability_for(info: &DeviceInfo) -> (c_int, c_int) {
+    info.features.reported_cuda_compute_capability()
+}
+
+#[allow(dead_code)]
 pub(crate) fn reported_cuda_compute_capability() -> (c_int, c_int) {
+    if let Ok(info) = get_device_info(0) {
+        return reported_cuda_compute_capability_for(&info);
+    }
     parse_cuda_arch(&std::env::var("AMDA_CUDA_ARCH").unwrap_or_else(|_| "89".to_owned()))
 }
 
@@ -326,14 +328,15 @@ pub(crate) fn direct_prefill_stream(
     Ok(Some(target))
 }
 
-/// Shared memory a block may opt in to. Programs such as PyTorch pick their kernels by this value,
-/// so it includes the part that [`amda_compiler::lds_spill`] keeps in VRAM.
+/// Shared memory a block may opt in to: defaults to hardware `features.lds_bytes_per_cu`
+/// (`163,840` on `gfx950`, `65,536` on `64 KiB` SKUs) so frameworks size tiles to fast hardware LDS,
+/// or `101,376` (`99 KiB`) when `AMDA_ALLOW_LDS_SPILL=1` opts into advertising VRAM-backed spill.
 pub(crate) fn shared_memory_optin_bytes(info: &DeviceInfo) -> usize {
-    let lds = info.features.lds_bytes_per_cu;
-    if lds == LDS_SPILL_GROUP_BYTES && tier1_has_external_llvm() {
-        LDS_SPILL_MAX_SHARED_BYTES as usize
+    let lds = info.features.lds_bytes_per_cu as usize;
+    if std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() == Ok("1") {
+        lds.max(LDS_SPILL_MAX_SHARED_BYTES as usize)
     } else {
-        lds as usize
+        lds
     }
 }
 
@@ -1474,8 +1477,12 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT => 2,
             CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 1,
             CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => pci_address(info).domain.into(),
-            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => reported_cuda_compute_capability().0,
-            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => reported_cuda_compute_capability().1,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => {
+                reported_cuda_compute_capability_for(info).0
+            }
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => {
+                reported_cuda_compute_capability_for(info).1
+            }
             CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_GLOBAL_L1_CACHE_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_LOCAL_L1_CACHE_SUPPORTED => 1,
@@ -1516,7 +1523,10 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED => 0,
             CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => 0,
-            _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+            _ => {
+                log_unrecognized_device_attrib_once(attrib, dev);
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
         };
         unsafe {
             *pi = val;
@@ -4957,7 +4967,7 @@ pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresu
     let spill_max = ctx.as_ref().and_then(|c| c.lds_spill_max_dynamic_bytes(&func));
     let meta = &func.metadata;
     let allowed_dyn_smem = lds
-        .saturating_sub(meta.group_segment_fixed_size as usize)
+        .max(LDS_SPILL_MAX_SHARED_BYTES as usize)
         .max(native_max_dyn_smem.unwrap_or(0))
         .max(spill_max.unwrap_or(0));
     Ok(FunctionInfo {
@@ -5235,7 +5245,66 @@ pub extern "C" fn cuOccupancyMaxPotentialBlockSize(
     )
 }
 
+#[no_mangle]
+pub extern "C" fn cuCtxCreate_v3(
+    pctx: *mut CUcontext,
+    _paramsArray: *mut c_void,
+    _numParams: c_int,
+    flags: c_uint,
+    dev: CUdevice,
+) -> CUresult {
+    cuCtxCreate_v2(pctx, flags, dev)
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxCreate_v4(
+    pctx: *mut CUcontext,
+    _ctxCreateParams: *mut c_void,
+    flags: c_uint,
+    dev: CUdevice,
+) -> CUresult {
+    cuCtxCreate_v2(pctx, flags, dev)
+}
+
+fn strip_driver_symbol_suffixes(symbol: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    let mut cur = symbol;
+    loop {
+        let stripped = cur
+            .strip_suffix("_ptsz")
+            .or_else(|| cur.strip_suffix("_ptds"))
+            .or_else(|| cur.strip_suffix("_v3"))
+            .or_else(|| cur.strip_suffix("_v2"));
+        match stripped {
+            Some(next) if !next.is_empty() && next != cur => {
+                candidates.push(next);
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    candidates
+}
+
 fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
+    if let Some(exact) = resolve_driver_symbol_exact(symbol) {
+        return Some(exact);
+    }
+    for base in strip_driver_symbol_suffixes(symbol) {
+        if let Some(ptr) = resolve_driver_symbol_exact(base) {
+            return Some(ptr);
+        }
+        let v2 = format!("{base}_v2");
+        if v2 != symbol {
+            if let Some(ptr) = resolve_driver_symbol_exact(&v2) {
+                return Some(ptr);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
     let ptr: *const c_void = match symbol {
         "cuInit" => cuInit as *const c_void,
         "cuDriverGetVersion" => cuDriverGetVersion as *const c_void,
@@ -5256,6 +5325,8 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
             cuDevicePrimaryCtxRelease_v2 as *const c_void
         }
         "cuCtxCreate" | "cuCtxCreate_v2" => cuCtxCreate_v2 as *const c_void,
+        "cuCtxCreate_v3" => cuCtxCreate_v3 as *const c_void,
+        "cuCtxCreate_v4" => cuCtxCreate_v4 as *const c_void,
         "cuCtxDestroy" | "cuCtxDestroy_v2" => cuCtxDestroy_v2 as *const c_void,
         "cuCtxPushCurrent" | "cuCtxPushCurrent_v2" => cuCtxPushCurrent_v2 as *const c_void,
         "cuCtxPopCurrent" | "cuCtxPopCurrent_v2" => cuCtxPopCurrent_v2 as *const c_void,
@@ -5614,6 +5685,7 @@ pub extern "C" fn cuGetProcAddress_v2(
             }
             Ok(())
         } else {
+            log_unresolved_driver_symbol_once(name);
             unsafe {
                 *pfn = core::ptr::null_mut();
                 if !symbolStatus.is_null() {
@@ -5623,6 +5695,36 @@ pub extern "C" fn cuGetProcAddress_v2(
             Err(CUresult::CUDA_ERROR_NOT_FOUND)
         }
     })
+}
+
+fn compat_trace_enabled() -> bool {
+    std::env::var("AMDA_COMPAT_TRACE").as_deref() == Ok("1")
+}
+
+fn log_unresolved_driver_symbol_once(name: &str) {
+    if !compat_trace_enabled() {
+        return;
+    }
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if set.lock().expect("compat symbol set lock").insert(name.to_owned()) {
+        eprintln!(
+            "[amda:compat] unresolved CUDA driver symbol in cuGetProcAddress: {name}"
+        );
+    }
+}
+
+fn log_unrecognized_device_attrib_once(attrib: c_int, dev: CUdevice) {
+    if !compat_trace_enabled() {
+        return;
+    }
+    static SEEN_ATTRS: OnceLock<Mutex<HashSet<c_int>>> = OnceLock::new();
+    let set = SEEN_ATTRS.get_or_init(|| Mutex::new(HashSet::new()));
+    if set.lock().expect("compat attr set lock").insert(attrib) {
+        eprintln!(
+            "[amda:compat] unrecognized CUdevice_attribute={attrib} queried on device {dev}"
+        );
+    }
 }
 
 fn format_cu_uuid(uuid: &CUuuid) -> String {
@@ -5637,9 +5739,20 @@ fn format_cu_uuid(uuid: &CUuuid) -> String {
     )
 }
 
+fn format_export_table_diagnostic(uuid: &CUuuid) -> String {
+    format!(
+        "AMDA WARNING: cuGetExportTable({}) requested an undocumented private NVIDIA export table \
+         (statically linked libcudart_static.a, #33), which is outside AMDA's clean-room scope. \
+         Link dynamically against libcudart.so (-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared) or run with \
+         LD_PRELOAD=/opt/amda/lib/libcudart.so.12.",
+        format_cu_uuid(uuid)
+    )
+}
+
 /// Clean-room handler for `cuGetExportTable`: undocumented NVIDIA static-cudart
 /// export tables are out of scope, so this clears `*ppExportTable`, logs a
-/// one-time diagnostic naming the requested UUID, and returns `CUDA_ERROR_NOT_FOUND`.
+/// one-time diagnostic naming the requested UUID (and `libcudart.so` / `LD_PRELOAD` guidance),
+/// and returns `CUDA_ERROR_NOT_FOUND`.
 #[no_mangle]
 pub extern "C" fn cuGetExportTable(
     ppExportTable: *mut *const c_void,
@@ -5653,12 +5766,16 @@ pub extern "C" fn cuGetExportTable(
             *ppExportTable = core::ptr::null();
             *pExportTableId
         };
-        if std::env::var("AMDA_QUIET").as_deref() != Ok("1") {
+        if compat_trace_enabled() {
+            static SEEN_UUIDS: OnceLock<Mutex<HashSet<[u8; 16]>>> = OnceLock::new();
+            let raw_bytes = uuid.bytes.map(|c| c as u8);
+            let set = SEEN_UUIDS.get_or_init(|| Mutex::new(HashSet::new()));
+            if set.lock().expect("compat uuid lock").insert(raw_bytes) {
+                eprintln!("{}", format_export_table_diagnostic(&uuid));
+            }
+        } else if std::env::var("AMDA_QUIET").as_deref() != Ok("1") {
             WARNED_EXPORT_TABLE.call_once(|| {
-                eprintln!(
-                    "AMDA WARNING: cuGetExportTable({}) requested an undocumented NVIDIA static-cudart export table, which is outside AMDA's clean-room scope. Rebuild with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared to use the shared CUDA runtime.",
-                    format_cu_uuid(&uuid)
-                );
+                eprintln!("{}", format_export_table_diagnostic(&uuid));
             });
         }
         Err(CUresult::CUDA_ERROR_NOT_FOUND)
@@ -6384,8 +6501,10 @@ pub(crate) fn mem_pool_get_attr_internal(pool: CUmemoryPool, attr: c_int) -> Res
 #[cfg(test)]
 mod tests {
     use super::{
-        cuGetExportTable, cuGetProcAddress, cuGetProcAddress_v2, format_cu_uuid, parse_cuda_arch,
-        CUresult, CUuuid,
+        cuCtxCreate_v3, cuCtxCreate_v4, cuFuncSetCacheConfig, cuGetExportTable, cuGetProcAddress,
+        cuGetProcAddress_v2, cuGraphInstantiate, cuLaunchKernel, cuMemcpyHtoDAsync_v2,
+        cuStreamDestroy_v2, cuStreamSynchronize, format_cu_uuid, format_export_table_diagnostic,
+        parse_cuda_arch, CUresult, CUuuid,
     };
     use core::ffi::{c_char, c_int, c_void};
     use std::ffi::CString;
@@ -6491,6 +6610,51 @@ mod tests {
         let mut table: *const c_void = core::ptr::dangling::<c_void>();
         assert_eq!(resolved(&mut table, &uuid), CUresult::CUDA_ERROR_NOT_FOUND);
         assert!(table.is_null());
+    }
+
+    #[test]
+    fn cu_get_proc_address_strips_v2_v3_ptsz_ptds_and_export_table_mentions_ld_preload() {
+        for (queried, expected_fn) in [
+            ("cuLaunchKernel_ptsz", cuLaunchKernel as *const c_void),
+            ("cuLaunchKernel_ptds", cuLaunchKernel as *const c_void),
+            ("cuMemcpyHtoDAsync_v2_ptsz", cuMemcpyHtoDAsync_v2 as *const c_void),
+            ("cuStreamSynchronize_ptsz", cuStreamSynchronize as *const c_void),
+            ("cuStreamDestroy_v3", cuStreamDestroy_v2 as *const c_void),
+            ("cuFuncSetCacheConfig_v2", cuFuncSetCacheConfig as *const c_void),
+            ("cuGraphInstantiate_v2", cuGraphInstantiate as *const c_void),
+            ("cuCtxCreate_v3", cuCtxCreate_v3 as *const c_void),
+            ("cuCtxCreate_v4", cuCtxCreate_v4 as *const c_void),
+        ] {
+            let sym = CString::new(queried).unwrap();
+            let mut pfn: *mut c_void = core::ptr::null_mut();
+            let mut status: c_int = -1;
+            assert_eq!(
+                cuGetProcAddress_v2(sym.as_ptr(), &mut pfn, 13000, 0, &mut status),
+                CUresult::CUDA_SUCCESS,
+                "expected {queried} to resolve"
+            );
+            assert_eq!(pfn as *const c_void, expected_fn, "{queried}");
+            assert_eq!(status, 0);
+        }
+
+        let missing = CString::new("cuTotallyNonexistentFutureApi_v3_ptsz").unwrap();
+        let mut pfn: *mut c_void = core::ptr::dangling_mut::<c_void>();
+        let mut status: c_int = -1;
+        assert_eq!(
+            cuGetProcAddress_v2(missing.as_ptr(), &mut pfn, 13000, 0, &mut status),
+            CUresult::CUDA_ERROR_NOT_FOUND
+        );
+        assert!(pfn.is_null());
+        assert_eq!(status, 1);
+
+        let diag = format_export_table_diagnostic(&uuid_from_bytes(ISSUE_33_UUID_BYTES));
+        assert!(diag.contains("6bd5fb6c-5bf4-e74a-8987-d93912fd9df9"), "{diag}");
+        assert!(diag.contains("libcudart_static.a"), "{diag}");
+        assert!(diag.contains("libcudart.so"), "{diag}");
+        assert!(
+            diag.contains("LD_PRELOAD=/opt/amda/lib/libcudart.so.12"),
+            "{diag}"
+        );
     }
 }
 

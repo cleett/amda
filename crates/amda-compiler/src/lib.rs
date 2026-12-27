@@ -98,7 +98,9 @@ pub use fatbin::{
     build_uncompressed_ptx_fatbin, build_zlib_ptx_fatbin, build_zstd_ptx_fatbin,
     extract_and_link_rdc_ptx_from_nv_fatbin_section, fatbin_has_ptx, inspect_module_bytes,
     inspect_module_bytes_for_target, link_ptx_modules, lz4_compress_block, lz4_decompress_block,
-    scan_fatbin_stream, unpack_fatbin, ExtractedInput, FatbinScanSummary, FATBIN_KIND_AMDGPU_ELF,
+    ptx_arch_rank_for_target, scan_fatbin_stream, unpack_fatbin, unpack_fatbin_candidates_for_target,
+    unpack_fatbin_for_target, ExtractedInput, FatbinScanSummary, UnpackedFatbin,
+    FATBIN_KIND_AMDGPU_ELF,
 };
 pub use fusion::{
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
@@ -189,9 +191,9 @@ pub use hybrid_ops::{
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
     is_wave64_warp_pack_eligible, is_wg256_companion_eligible, lower_ptx_to_ir, validate_llvm_ir,
-    AddressSpace, AtomicOp, BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp,
-    IrOperand, IrParam, IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp,
-    VoteMode, WaveMode, LOCAL_APERTURE_MIN, WARP_PACK64_SUFFIX, WG256_SUFFIX,
+    AddressSpace, AtomicOp, BinOp, CmpOp, Fp8x2CvtOp, FusionCandidate, IrInst, IrKernel, IrModule,
+    IrOp, IrOperand, IrParam, IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg,
+    UnaryMathOp, VoteMode, WaveMode, LOCAL_APERTURE_MIN, WARP_PACK64_SUFFIX, WG256_SUFFIX,
 };
 pub use q4_gemv::{
     decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_glu_q8_1_kernel_name,

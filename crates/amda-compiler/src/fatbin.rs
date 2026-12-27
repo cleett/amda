@@ -36,6 +36,15 @@ pub enum ExtractedInput<'a> {
     Hsaco(&'a [u8]),
 }
 
+/// Single PTX entry unpacked from an NVIDIA fatbin container, paired with its numeric SM code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpackedFatbin {
+    /// Numeric SM / virtual compute architecture code in the fatbin entry header (e.g. `80`).
+    pub arch: u32,
+    /// Unpacked UTF-8 PTX assembly text.
+    pub ptx: String,
+}
+
 /// Inspects raw module bytes passed to `cuModuleLoadData` and identifies/unpacks them.
 pub fn inspect_module_bytes(data: &[u8]) -> Result<ExtractedInput<'_>, CompileError> {
     inspect_module_bytes_for_target(data, None, true)
@@ -287,6 +296,24 @@ pub fn unpack_fatbin(data: &[u8]) -> Result<String, CompileError> {
     extract_ptx_from_fatbin(data)
 }
 
+/// Unpacks the best-ranked PTX entry for `target` from a `0xBA55ED50` fatbin or `__fatBinC_Wrapper_t`.
+pub fn unpack_fatbin_for_target(data: &[u8], target: IsaTarget) -> Result<String, CompileError> {
+    unpack_fatbin_candidates_for_target(data, target)?
+        .into_iter()
+        .next()
+        .map(|entry| entry.ptx)
+        .ok_or(CompileError::MissingPtxInFatbin)
+}
+
+/// Unpacks all deduplicated PTX entries from a `0xBA55ED50` fatbin or `__fatBinC_Wrapper_t`,
+/// ordered best-first for `target` according to [`ptx_arch_rank_for_target`] (and `AMDA_CUDA_ARCH`).
+pub fn unpack_fatbin_candidates_for_target(
+    data: &[u8],
+    target: IsaTarget,
+) -> Result<Vec<UnpackedFatbin>, CompileError> {
+    unpack_fatbin_candidates_for_target_with_max(data, target, cuda_arch_override())
+}
+
 fn decompress_fatbin_payload(
     compressed: &[u8],
     uncompressed_size: usize,
@@ -317,22 +344,80 @@ fn decompress_fatbin_payload(
     lz4_decompress_block(compressed, expected)
 }
 
-/// Ranks embedded `FATBIN_KIND_PTX` architectures so multi-arch fatbins (such as official
-/// `llama.cpp` CUDA 12.8 / 13.5 archives) skip legacy Maxwell `sm_50` and Pascal `sm_61`
-/// (where `llama.cpp` compiles `mul_mat_f<half2>` as a `vprintf` + `trap;` stub) as well as
-/// unsupported Turing `sm_75` (`m8n8k16`), preferring Ampere `sm_80` (`m16n8k16/k32` + `cp.async`).
-const fn ptx_arch_rank(arch: u32) -> u8 {
-    match arch {
-        80 => 100,                  // Ampere: real mmf kernels + m16n8k16/k32 + cp.async
-        89 => 95,                   // Ada: adds FP8 mma.sync without Hopper wgmma/TMA
-        70 => 85,                   // Volta: real mmf kernels without Turing m8n8k16
-        61 => 70,                   // Pascal: clean dp4a fallback (stubbed mmf<half2> in llama.cpp)
-        90 => 65,                   // Hopper: fallback when sm_80/sm_89/sm_70 absent
-        120 | 121 => 60,            // Blackwell: fallback when older PTX absent
-        50 | 52 | 53 | 60 | 62 => 50,
-        75 => 10,                   // Turing: emits m8n8k16 (unsupported) — last resort
-        _ => 20,
+/// Ranks embedded `FATBIN_KIND_PTX` architectures for a specific AMD [`IsaTarget`]:
+/// - `Gfx1030` (non-matrix-core `dp4a`, #44): `61 > 62 > 70 > 75 > 60 > 52 > 50 > 80 > 86 > 89 > 90 > 100 > 120`
+/// - `Gfx908`/`Gfx90a`/`Gfx1100`..`Gfx1151` (FP16/BF16 matrix-core): `80 > 86 > 87 > 89 > 75 > 70 > 61 > 90 > 100 > 120`
+/// - `Gfx942`/`Gfx950`/`Gfx1200`/`Gfx1201` (FP8 matrix-core): `89 > 80 > 86 > 87 > 90 > 75 > 70 > 61 > 100 > 103 > 120`
+pub const fn ptx_arch_rank_for_target(arch: u32, target: IsaTarget) -> u32 {
+    match target {
+        IsaTarget::Gfx1030 => match arch {
+            61 => 130,
+            62 => 125,
+            70 => 120,
+            75 => 115,
+            60 => 110,
+            52 => 105,
+            50 => 100,
+            53 => 95,
+            80 => 90,
+            86 => 85,
+            87 => 82,
+            89 => 80,
+            90 => 70,
+            100 => 60,
+            103 => 55,
+            120 | 121 => 50,
+            _ => 20,
+        },
+        IsaTarget::Gfx908
+        | IsaTarget::Gfx90a
+        | IsaTarget::Gfx1100
+        | IsaTarget::Gfx1101
+        | IsaTarget::Gfx1102
+        | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151 => match arch {
+            80 => 130,
+            86 => 125,
+            87 => 120,
+            89 => 115,
+            75 => 105,
+            70 => 100,
+            61 => 90,
+            62 => 85,
+            60 => 80,
+            52 => 75,
+            50 | 53 => 72,
+            90 => 65,
+            100 => 55,
+            103 => 52,
+            120 | 121 => 50,
+            _ => 20,
+        },
+        IsaTarget::Gfx942
+        | IsaTarget::Gfx950
+        | IsaTarget::Gfx1200
+        | IsaTarget::Gfx1201 => match arch {
+            89 => 130,
+            80 => 125,
+            86 => 120,
+            87 => 115,
+            90 => 105,
+            75 => 95,
+            70 => 90,
+            61 => 80,
+            62 => 75,
+            50 | 52 | 53 | 60 => 70,
+            100 => 60,
+            103 => 55,
+            120 | 121 => 50,
+            _ => 20,
+        },
     }
+}
+
+const fn ptx_arch_rank(arch: u32) -> u32 {
+    ptx_arch_rank_for_target(arch, IsaTarget::Gfx942)
 }
 
 /// Returns the PTX architecture of an explicit `AMDA_CUDA_ARCH` override.
@@ -340,11 +425,24 @@ const fn ptx_arch_rank(arch: u32) -> u8 {
 /// The host code of a CUDA application selects its launch parameters for the reported
 /// architecture, so the device code must not come from a newer PTX entry.
 fn cuda_arch_override() -> Option<u32> {
-    match std::env::var("AMDA_CUDA_ARCH").ok()?.trim().trim_start_matches("sm_") {
+    let raw = std::env::var("AMDA_CUDA_ARCH").ok()?;
+    let s = raw
+        .trim()
+        .trim_start_matches("sm_")
+        .trim_start_matches("compute_")
+        .trim_end_matches(['a', 'f']);
+    match s {
         "61" | "6.1" => Some(61),
+        "70" | "7.0" | "7" => Some(70),
+        "75" | "7.5" => Some(75),
         "80" | "8.0" | "8" => Some(80),
+        "86" | "8.6" => Some(86),
+        "87" | "8.7" => Some(87),
         "89" | "8.9" => Some(89),
-        "90" | "9.0" | "90a" | "9" => Some(90),
+        "90" | "9.0" | "9" => Some(90),
+        "100" | "10.0" | "10" => Some(100),
+        "103" | "10.3" => Some(103),
+        "120" | "12.0" | "12" => Some(120),
         _ => None,
     }
 }
@@ -378,8 +476,9 @@ fn extract_module_from_fatbin<'a>(
 
     let mut matched_hsaco: Option<Vec<u8>> = None;
     let mut first_hsaco: Option<Vec<u8>> = None;
-    let mut best_ptx: Option<((bool, u8), String)> = None;
+    let mut best_ptx: Option<((bool, u32), String)> = None;
     let mut cubin_archs: Vec<u32> = Vec::new();
+    let rank_target = target.unwrap_or(IsaTarget::Gfx942);
 
     let mut pos = header_size;
     while pos + 48 <= end {
@@ -444,7 +543,7 @@ fn extract_module_from_fatbin<'a>(
         } else if kind == FATBIN_KIND_PTX {
             // Entries newer than `max_ptx_arch` are only a fallback.
             let supported = max_ptx_arch.is_none_or(|max| arch_code <= max);
-            let rank = (supported, ptx_arch_rank(arch_code));
+            let rank = (supported, ptx_arch_rank_for_target(arch_code, rank_target));
             let is_better = match &best_ptx {
                 None => true,
                 Some((best_rank, _)) => rank > *best_rank,
@@ -503,6 +602,135 @@ fn extract_module_from_fatbin<'a>(
          for PyTorch C++ extensions, build with `TORCH_CUDA_ARCH_LIST=\"8.9+PTX\"`; \
          for custom CUDA builds, compile with `CMAKE_CUDA_COMPILER=amda-nvcc` (`amda cc`) or `nvcc -gencode arch=compute_80,code=[sm_80,compute_80]`"
     )))
+}
+
+fn unpack_fatbin_candidates_for_target_with_max(
+    data: &[u8],
+    target: IsaTarget,
+    max_ptx_arch: Option<u32>,
+) -> Result<Vec<UnpackedFatbin>, CompileError> {
+    let slice = if data.len() >= 4 && read_u32_le(data, 0)? == FATBIN_WRAPPER_MAGIC {
+        let pos = find_fatbin_magic(data).ok_or_else(|| {
+            CompileError::InvalidFatbin(
+                "fatbin wrapper does not contain an inline fatbin container".to_owned(),
+            )
+        })?;
+        &data[pos..]
+    } else {
+        data
+    };
+    if slice.len() < 16 {
+        return Err(CompileError::InvalidFatbin(
+            "truncated fatbin header".to_owned(),
+        ));
+    }
+    let magic = read_u32_le(slice, 0)?;
+    if magic != FATBIN_MAGIC {
+        return Err(CompileError::InvalidFatbin(format!(
+            "unexpected fatbin magic 0x{magic:08x}"
+        )));
+    }
+    let header_size = usize::from(read_u16_le(slice, 6)?);
+    let fat_size = read_u64_le(slice, 8)? as usize;
+    let end = header_size
+        .checked_add(fat_size)
+        .ok_or_else(|| CompileError::InvalidFatbin("fatbin size overflow".to_owned()))?;
+    if header_size < 16 || end > slice.len() {
+        return Err(CompileError::InvalidFatbin(
+            "fatbin payload extends past end of buffer".to_owned(),
+        ));
+    }
+
+    let mut ranked: Vec<((bool, u32), UnpackedFatbin)> = Vec::new();
+    let mut cubin_archs: Vec<u32> = Vec::new();
+    let mut pos = header_size;
+    while pos + 48 <= end {
+        let kind = read_u16_le(slice, pos)?;
+        let entry_hdr_size = read_u32_le(slice, pos + 4)? as usize;
+        let padded_payload_size = read_u64_le(slice, pos + 8)? as usize;
+        let payload_size = read_u32_le(slice, pos + 16)? as usize;
+        let arch_code = read_u32_le(slice, pos + 28)?;
+        let flags = read_u64_le(slice, pos + 40)?;
+        let uncompressed_size = if entry_hdr_size >= 64 && pos + 64 <= end {
+            read_u64_le(slice, pos + 56)? as usize
+        } else {
+            0
+        };
+        if entry_hdr_size < 48 {
+            return Err(CompileError::InvalidFatbin(
+                "invalid fatbin entry header size".to_owned(),
+            ));
+        }
+        let payload_start = pos
+            .checked_add(entry_hdr_size)
+            .ok_or_else(|| CompileError::InvalidFatbin("entry offset overflow".to_owned()))?;
+        let payload_end = payload_start
+            .checked_add(padded_payload_size)
+            .ok_or_else(|| CompileError::InvalidFatbin("entry payload overflow".to_owned()))?;
+        if payload_end > end {
+            return Err(CompileError::InvalidFatbin(
+                "fatbin entry extends past fatbin payload".to_owned(),
+            ));
+        }
+        let actual_len = if payload_size > 0 {
+            payload_size.min(padded_payload_size)
+        } else {
+            padded_payload_size
+        };
+        let raw = &slice[payload_start..payload_start + actual_len];
+        if kind == FATBIN_KIND_PTX {
+            let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
+                decode_utf8_ptx(&decompressed)?
+            } else {
+                decode_utf8_ptx(raw)?
+            };
+            let supported = max_ptx_arch.is_none_or(|max| arch_code <= max);
+            let key = (supported, ptx_arch_rank_for_target(arch_code, target));
+            ranked.push((
+                key,
+                UnpackedFatbin {
+                    arch: arch_code,
+                    ptx,
+                },
+            ));
+        } else if kind == FATBIN_KIND_ELF {
+            cubin_archs.push(arch_code);
+        }
+        pos = payload_end;
+    }
+
+    if ranked.is_empty() {
+        cubin_archs.sort_unstable();
+        cubin_archs.dedup();
+        let arch_detail = if cubin_archs.is_empty() {
+            "fatbin has no PTX or AMDGPU ELF entries".to_owned()
+        } else {
+            let sm_list: Vec<String> = cubin_archs
+                .iter()
+                .map(|arch| format!("sm_{arch}"))
+                .collect();
+            format!(
+                "fatbin contains only NVIDIA SASS cubin entries ([{}]) and no PTX or AMDGPU ELF entries",
+                sm_list.join(", ")
+            )
+        };
+        return Err(CompileError::InvalidFatbin(format!(
+            "{arch_detail} (raw NVIDIA SASS cubin without embedded PTX is unsupported by design): \
+             for stripped-PTX Python wheels (flash-attn, vllm, bitsandbytes), run `amda python-setup`; \
+             for PyTorch C++ extensions, build with `TORCH_CUDA_ARCH_LIST=\"8.9+PTX\"`; \
+             for custom CUDA builds, compile with `CMAKE_CUDA_COMPILER=amda-nvcc` (`amda cc`) or `nvcc -gencode arch=compute_80,code=[sm_80,compute_80]`"
+        )));
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<UnpackedFatbin> = Vec::with_capacity(ranked.len());
+    for (_, item) in ranked {
+        if !out.iter().any(|existing| existing.ptx == item.ptx) {
+            out.push(item);
+        }
+    }
+    Ok(out)
 }
 
 /// Summary of `0xBA55ED50` fatbin containers discovered when stream-scanning an ELF shared library.
@@ -860,7 +1088,7 @@ pub fn link_ptx_modules(modules: &[String]) -> Result<String, CompileError> {
     }
 
     let mut best_version: Option<(u32, u32)> = None;
-    let mut best_target: Option<(u8, u32, String)> = None;
+    let mut best_target: Option<(u32, u32, String)> = None;
     let mut address_size: Option<u32> = None;
     let mut items: Vec<PtxItem> = Vec::new();
     let mut defined_syms: HashSet<String> = HashSet::new();
@@ -1559,6 +1787,102 @@ mod tests {
                     && msg.contains("amda cc"),
                 "missing custom build guidance in: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn target_aware_fatbin_ranking_and_candidate_ordering() {
+        // Verify exact preference chains across all three capability tiers.
+        let assert_strictly_decreasing = |target: IsaTarget, chain: &[u32]| {
+            for pair in chain.windows(2) {
+                let r0 = ptx_arch_rank_for_target(pair[0], target);
+                let r1 = ptx_arch_rank_for_target(pair[1], target);
+                assert!(
+                    r0 > r1,
+                    "expected sm_{} ({r0}) > sm_{} ({r1}) on {target}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        };
+        assert_strictly_decreasing(
+            IsaTarget::Gfx1030,
+            &[61, 62, 70, 75, 60, 52, 50, 80, 86, 89, 90, 100, 120],
+        );
+        for target in [
+            IsaTarget::Gfx908,
+            IsaTarget::Gfx90a,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1151,
+        ] {
+            assert_strictly_decreasing(
+                target,
+                &[80, 86, 87, 89, 75, 70, 61, 90, 100, 120],
+            );
+        }
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1200,
+            IsaTarget::Gfx1201,
+        ] {
+            assert_strictly_decreasing(
+                target,
+                &[89, 80, 86, 87, 90, 75, 70, 61, 100, 103, 120],
+            );
+        }
+
+        // Build a multi-arch `{sm_61, sm_80, sm_89, sm_100}` fatbin plus duplicate PTX payload.
+        let mut entries = Vec::new();
+        for (arch, tag) in [
+            (61u32, "sm_61"),
+            (80, "sm_80"),
+            (89, "sm_89"),
+            (100, "sm_100a"),
+            (80, "sm_80"), // duplicate PTX should be deduplicated
+        ] {
+            let ptx = format!(".version 9.0\n.target {tag}\n.address_size 64\n.visible .entry k() {{ ret; }}\n");
+            let mut raw = ptx.into_bytes();
+            raw.push(0);
+            let comp = lz4_compress_block(&raw);
+            append_fatbin_entry(&mut entries, FATBIN_KIND_PTX, arch, &comp, FATBIN_FLAG_LZ4, raw.len());
+        }
+        let mut fb = Vec::with_capacity(16 + entries.len());
+        fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        fb.extend_from_slice(&1u16.to_le_bytes());
+        fb.extend_from_slice(&16u16.to_le_bytes());
+        fb.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        fb.extend_from_slice(&entries);
+
+        let c_1030 = unpack_fatbin_candidates_for_target_with_max(&fb, IsaTarget::Gfx1030, None)
+            .expect("gfx1030 candidates");
+        assert_eq!(
+            c_1030.iter().map(|c| c.arch).collect::<Vec<_>>(),
+            vec![61, 80, 89, 100]
+        );
+        let c_1100 = unpack_fatbin_candidates_for_target_with_max(&fb, IsaTarget::Gfx1100, None)
+            .expect("gfx1100 candidates");
+        assert_eq!(
+            c_1100.iter().map(|c| c.arch).collect::<Vec<_>>(),
+            vec![80, 89, 61, 100]
+        );
+        let c_942 = unpack_fatbin_candidates_for_target_with_max(&fb, IsaTarget::Gfx942, None)
+            .expect("gfx942 candidates");
+        assert_eq!(
+            c_942.iter().map(|c| c.arch).collect::<Vec<_>>(),
+            vec![89, 80, 61, 100]
+        );
+
+        if std::env::var_os("AMDA_CUDA_ARCH").is_none() {
+            assert!(unpack_fatbin_for_target(&fb, IsaTarget::Gfx1030)
+                .unwrap()
+                .contains(".target sm_61"));
+            assert!(unpack_fatbin_for_target(&fb, IsaTarget::Gfx1100)
+                .unwrap()
+                .contains(".target sm_80"));
+            assert!(unpack_fatbin_for_target(&fb, IsaTarget::Gfx942)
+                .unwrap()
+                .contains(".target sm_89"));
         }
     }
 }

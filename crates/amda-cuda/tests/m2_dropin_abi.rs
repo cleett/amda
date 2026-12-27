@@ -1,6 +1,5 @@
 use amda_compiler::build_lz4_ptx_fatbin;
 use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
-use amda_compiler::tier1_has_external_llvm;
 use amda_cuda::{
     __cudaRegisterFatBinary, __cudaRegisterFatBinaryEnd, __cudaRegisterFunction, __cudaRegisterVar,
     __cudaUnregisterFatBinary, cuDeviceGetAttribute, cuGetProcAddress, cuInit, cuLaunchKernel,
@@ -554,7 +553,9 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         ),
         CudaErrorT::CudaSuccess
     );
-    // Reject requests above `lds_limit - static_smem` (e.g. b13146 Q8_0 mmq-few requests 69,632 B on 64 KiB LDS).
+    // By default (`AMDA_ALLOW_LDS_SPILL` unset), `sharedMemPerBlockOptin` reports true hardware LDS
+    // (`65,536` on 64 KiB SKUs, `163,840` on `gfx950`), while `cudaFuncSetAttribute` tolerates
+    // dynamic shared-memory opt-in requests up to `max(lds_bytes_per_cu, 99 KiB)` (#44, #47).
     let mut smem_prop = CudaDeviceProp::default();
     assert_eq!(cudaGetDeviceProperties(&mut smem_prop, 0), CudaErrorT::CudaSuccess);
     assert_eq!(smem_prop.reservedSharedMemPerBlock, 0);
@@ -563,9 +564,12 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         max_dyn + fattr.sharedSizeBytes as c_int,
         smem_prop.sharedMemPerBlock as c_int
     );
-    // Without external LLVM nothing beyond the LDS can be kept in VRAM.
-    let optin = if tier1_has_external_llvm() { 99 * 1024 } else { smem_prop.sharedMemPerBlock };
-    assert_eq!(smem_prop.sharedMemPerBlockOptin, optin);
+    let expected_optin = if std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() == Ok("1") {
+        smem_prop.sharedMemPerBlock.max(99 * 1024)
+    } else {
+        smem_prop.sharedMemPerBlock
+    };
+    assert_eq!(smem_prop.sharedMemPerBlockOptin, expected_optin);
     assert_eq!(
         cudaFuncSetAttribute(
             host_vec_add_attr_stub as *const c_void,
@@ -578,16 +582,24 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         cudaFuncSetAttribute(
             host_vec_add_attr_stub as *const c_void,
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
-            max_dyn + 1
+            69_632
         ),
-        CudaErrorT::CudaErrorInvalidValue
+        CudaErrorT::CudaSuccess
     );
-    // The kernel uses no shared memory, so it has no variant that keeps the excess in VRAM.
+    let allowed_ceiling = smem_prop.sharedMemPerBlock.max(99 * 1024) as c_int;
     assert_eq!(
         cudaFuncSetAttribute(
             host_vec_add_attr_stub as *const c_void,
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
-            69_632
+            allowed_ceiling
+        ),
+        CudaErrorT::CudaSuccess
+    );
+    assert_eq!(
+        cudaFuncSetAttribute(
+            host_vec_add_attr_stub as *const c_void,
+            CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
+            allowed_ceiling + 1
         ),
         CudaErrorT::CudaErrorInvalidValue
     );

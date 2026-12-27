@@ -9,6 +9,9 @@ use crate::backend::{
 };
 use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
+use amda_compiler::lds_spill::{
+    lds_spill_data_offset, LDS_SPILL_LIMIT_BYTES, LDS_SPILL_SLOT_BYTES,
+};
 use amda_compiler::ir::LOCAL_TAG;
 use amda_compiler::{
     AddressSpace, AtomicOp, BinOp, CmpOp, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrType,
@@ -578,6 +581,32 @@ impl MockBackend {
             }
         }
 
+        let lds_spill_slot_base = if ir
+            .params
+            .last()
+            .is_some_and(|p| p.name == "__amda_lds_spill_slab")
+        {
+            let p = ir.params.last().expect("checked last param");
+            let start = p.offset as usize;
+            let raw = kernarg_bytes.get(start..start + 8).ok_or_else(|| {
+                HalError::ExecutionError("lds_spill slab kernarg out of bounds".to_owned())
+            })?;
+            let slab_va = u64::from_le_bytes(raw.try_into().expect("8 bytes"));
+            let slots = {
+                let mmu = self.mmu.read().expect("mmu read lock");
+                let hdr = mmu.lookup_slice(slab_va, 4)?;
+                u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]])
+            };
+            if slots == 0 {
+                return Err(HalError::ExecutionError(
+                    "lds_spill slab has 0 slots".to_owned(),
+                ));
+            }
+            Some((slab_va + u64::from(lds_spill_data_offset(slots)), slots))
+        } else {
+            None
+        };
+
         let lds_size = (pkt.group_segment_size.max(ir.shared_bytes)) as usize;
         let grid_dims = [num_wg_x, num_wg_y, num_wg_z];
         let block_dims = [wg_x, wg_y, wg_z];
@@ -585,11 +614,16 @@ impl MockBackend {
         for gz in 0..num_wg_z {
             for gy in 0..num_wg_y {
                 for gx in 0..num_wg_x {
+                    let wg_spill_slot = lds_spill_slot_base.map(|(data_va, slots)| {
+                        let slot_idx = (gx.wrapping_add(gy.wrapping_mul(7)).wrapping_add(gz.wrapping_mul(13))) % slots;
+                        data_va + u64::from(slot_idx) * u64::from(LDS_SPILL_SLOT_BYTES)
+                    });
                     self.execute_workgroup(
                         &ir,
                         &label_pcs,
                         &kernarg_bytes,
                         lds_size,
+                        wg_spill_slot,
                         [gx, gy, gz],
                         block_dims,
                         grid_dims,
@@ -608,6 +642,7 @@ impl MockBackend {
         label_pcs: &HashMap<&str, usize>,
         kernarg_bytes: &[u8],
         lds_size: usize,
+        lds_spill_slot: Option<u64>,
         cta_id: [u32; 3],
         block_dims: [u32; 3],
         grid_dims: [u32; 3],
@@ -689,6 +724,11 @@ impl MockBackend {
                             thread.waiting = WaitKind::Finished;
                             break;
                         }
+                        IrOp::MemBar => {
+                            // Yield thread slice on CTA/agent fence so mbarrier spin-waits make progress.
+                            thread.pc += 1;
+                            break;
+                        }
                         _ => {
                             let next_pc = self.exec_thread_inst(
                                 kernel,
@@ -697,6 +737,7 @@ impl MockBackend {
                                 label_pcs,
                                 kernarg_bytes,
                                 &mut lds,
+                                lds_spill_slot,
                                 cta_id,
                                 block_dims,
                                 grid_dims,
@@ -998,6 +1039,7 @@ impl MockBackend {
         label_pcs: &HashMap<&str, usize>,
         kernarg_bytes: &[u8],
         lds: &mut [u8],
+        lds_spill_slot: Option<u64>,
         cta_id: [u32; 3],
         block_dims: [u32; 3],
         grid_dims: [u32; 3],
@@ -1033,15 +1075,29 @@ impl MockBackend {
                 let addr = base_addr.wrapping_add_signed(*offset);
                 let size = ty.byte_size() as usize;
                 let val = if *space == AddressSpace::Shared {
-                    let start = addr as usize;
-                    let slice = lds.get(start..start + size).ok_or_else(|| {
-                        HalError::MemoryAccessFault {
-                            addr,
-                            size,
-                            reason: "LDS shared load out of bounds".to_owned(),
+                    if let Some(slot_va) = lds_spill_slot.filter(|_| addr >= u64::from(LDS_SPILL_LIMIT_BYTES)) {
+                        let spill_off = addr - u64::from(LDS_SPILL_LIMIT_BYTES);
+                        if spill_off.saturating_add(size as u64) > u64::from(LDS_SPILL_SLOT_BYTES) {
+                            return Err(HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "spilled LDS shared load exceeds 99 KiB slot".to_owned(),
+                            });
                         }
-                    })?;
-                    decode_le_bits(slice)
+                        let mmu = self.mmu.read().expect("mmu read lock");
+                        let slice = mmu.lookup_slice(slot_va + spill_off, size)?;
+                        decode_le_bits(slice)
+                    } else {
+                        let start = addr as usize;
+                        let slice = lds.get(start..start + size).ok_or_else(|| {
+                            HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "LDS shared load out of bounds".to_owned(),
+                            }
+                        })?;
+                        decode_le_bits(slice)
+                    }
                 } else if *space == AddressSpace::Constant && !kernel.const_data.is_empty() {
                     let start = addr as usize;
                     let slice = kernel.const_data.get(start..start + size).ok_or_else(|| {
@@ -1084,15 +1140,29 @@ impl MockBackend {
                 let bits = eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
                 let raw = encode_le_bits(bits, size);
                 if *space == AddressSpace::Shared {
-                    let start = addr as usize;
-                    let slice = lds.get_mut(start..start + size).ok_or_else(|| {
-                        HalError::MemoryAccessFault {
-                            addr,
-                            size,
-                            reason: "LDS shared store out of bounds".to_owned(),
+                    if let Some(slot_va) = lds_spill_slot.filter(|_| addr >= u64::from(LDS_SPILL_LIMIT_BYTES)) {
+                        let spill_off = addr - u64::from(LDS_SPILL_LIMIT_BYTES);
+                        if spill_off.saturating_add(size as u64) > u64::from(LDS_SPILL_SLOT_BYTES) {
+                            return Err(HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "spilled LDS shared store exceeds 99 KiB slot".to_owned(),
+                            });
                         }
-                    })?;
-                    slice.copy_from_slice(&raw[..size]);
+                        let mut mmu = self.mmu.write().expect("mmu write lock");
+                        let slice = mmu.lookup_slice_mut(slot_va + spill_off, size)?;
+                        slice.copy_from_slice(&raw[..size]);
+                    } else {
+                        let start = addr as usize;
+                        let slice = lds.get_mut(start..start + size).ok_or_else(|| {
+                            HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "LDS shared store out of bounds".to_owned(),
+                            }
+                        })?;
+                        slice.copy_from_slice(&raw[..size]);
+                    }
                 } else if *space == AddressSpace::Private
                     || (*space == AddressSpace::Generic && addr >= LOCAL_TAG)
                 {
@@ -1258,18 +1328,35 @@ impl MockBackend {
                     .map(|c| eval_operand_typed_bits(c, *ty, t, cta_id, block_dims, grid_dims))
                     .unwrap_or(0);
                 let old_bits = if *space == AddressSpace::Shared {
-                    let start = addr as usize;
-                    let slice = lds.get_mut(start..start + size).ok_or_else(|| {
-                        HalError::MemoryAccessFault {
-                            addr,
-                            size,
-                            reason: "LDS shared atomic out of bounds".to_owned(),
+                    if let Some(slot_va) = lds_spill_slot.filter(|_| addr >= u64::from(LDS_SPILL_LIMIT_BYTES)) {
+                        let spill_off = addr - u64::from(LDS_SPILL_LIMIT_BYTES);
+                        if spill_off.saturating_add(size as u64) > u64::from(LDS_SPILL_SLOT_BYTES) {
+                            return Err(HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "spilled LDS shared atomic exceeds 99 KiB slot".to_owned(),
+                            });
                         }
-                    })?;
-                    let old = decode_le_bits(slice);
-                    let new_v = eval_atomic(*op, *ty, old, vbits, cbits);
-                    slice.copy_from_slice(&encode_le_bits(new_v, size)[..size]);
-                    old
+                        let mut mmu = self.mmu.write().expect("mmu write lock");
+                        let slice = mmu.lookup_slice_mut(slot_va + spill_off, size)?;
+                        let old = decode_le_bits(slice);
+                        let new_v = eval_atomic(*op, *ty, old, vbits, cbits);
+                        slice.copy_from_slice(&encode_le_bits(new_v, size)[..size]);
+                        old
+                    } else {
+                        let start = addr as usize;
+                        let slice = lds.get_mut(start..start + size).ok_or_else(|| {
+                            HalError::MemoryAccessFault {
+                                addr,
+                                size,
+                                reason: "LDS shared atomic out of bounds".to_owned(),
+                            }
+                        })?;
+                        let old = decode_le_bits(slice);
+                        let new_v = eval_atomic(*op, *ty, old, vbits, cbits);
+                        slice.copy_from_slice(&encode_le_bits(new_v, size)[..size]);
+                        old
+                    }
                 } else {
                     let mut mmu = self.mmu.write().expect("mmu write lock");
                     let slice = mmu.lookup_slice_mut(addr, size)?;
@@ -1287,12 +1374,22 @@ impl MockBackend {
                     HalError::ExecutionError(format!("branch target '{lbl}' not found"))
                 })?;
             }
+            IrOp::CvtFp8x2 { op, dst, a, b } => {
+                let va = if b.is_some() {
+                    eval_operand_typed_bits(a, IrType::F32, t, cta_id, block_dims, grid_dims)
+                } else {
+                    eval_operand_u64(a, t, cta_id, block_dims, grid_dims)
+                };
+                let vb = b.as_ref().map(|op_b| {
+                    eval_operand_typed_bits(op_b, IrType::F32, t, cta_id, block_dims, grid_dims)
+                });
+                t.regs[*dst as usize] = u64::from(op.eval(va, vb));
+            }
             IrOp::Barrier
             | IrOp::MemBar
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
-            | IrOp::CvtFp8x2 { .. }
             | IrOp::Call { .. }
             | IrOp::Return => {}
         }

@@ -16,7 +16,7 @@ pub use aql::{
     FenceScope, KernelDispatchPacket,
 };
 pub use backend::{CodeObjectId, DeviceBackend, ExportedDmabuf, KernelHandle, QueueId, SignalId};
-pub use device::{DeviceInfo, HardwareFeatures};
+pub use device::{parse_cuda_arch_override, DeviceInfo, HardwareFeatures};
 pub use error::HalError;
 pub use kfd::{
     aql_ring_has_space, build_kfd_sdma_create_queue_args, compute_hsaco_load_layout,
