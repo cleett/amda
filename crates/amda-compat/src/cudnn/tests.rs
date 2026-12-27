@@ -1607,14 +1607,19 @@ mod conv_gemm_tests {
 
     #[test]
     fn cdna34_mfma_igemm_routing_and_direct_kg4_retention() {
-        let execute_mfma = |spec: &ConvSpec<'_>, groups: usize, label: &str| -> Trace {
+        let execute_mfma = |spec: &ConvSpec<'_>, groups: usize, expect_zero_ws: bool, label: &str| -> Trace {
             let mut handle = null_mut();
             assert_eq!(cudnnCreate(&mut handle), 0);
             let (guard, trace) = install_cpu_mock();
             conv::mock::set_mfma_available(true);
             MFMA_GROUPS.with(|g| g.set(groups));
             let (plan, out_uid, workspace, to_destroy) = build_exec_plan(handle, spec);
-            assert_eq!(workspace, 0, "{label}: expected zero workspace");
+            if expect_zero_ws {
+                assert_eq!(workspace, 0, "{label}: expected zero workspace");
+            } else {
+                assert!(workspace > 0, "{label}: expected im2col workspace");
+            }
+            let mut work = vec![0u64; (workspace.max(8) as usize).div_ceil(8)];
             let elem_bytes = if spec.ty == 0 { 4 } else { 2 };
             let x_n = count_elems(spec.x_dims);
             let w_n = count_elems(spec.w_dims);
@@ -1651,6 +1656,9 @@ mod conv_gemm_tests {
             let pack = create(16);
             set(pack, 1000, 3, &uids);
             set(pack, 1001, 6, &ptrs);
+            if workspace > 0 {
+                set(pack, 1003, 6, &[work.as_mut_ptr() as i64]);
+            }
             assert_eq!(cudnnBackendFinalize(pack), 0);
             assert_eq!(cudnnBackendExecute(handle, plan, pack), 0, "{label}");
             drop(guard);
@@ -1696,6 +1704,7 @@ mod conv_gemm_tests {
                     relu: false,
                 },
                 1,
+                true,
                 "i197_3to64_7x7_nhwc",
             );
             assert_eq!(tr.mfma_launches, 1);
@@ -1720,6 +1729,7 @@ mod conv_gemm_tests {
                     relu: false,
                 },
                 8,
+                true,
                 "i197_256g8_3x3_nchw",
             );
             assert_eq!(tr.mfma_launches, 1);
@@ -1743,6 +1753,7 @@ mod conv_gemm_tests {
                 relu: false,
             },
             4,
+            true,
             "conv3x3_grp4_nchw_f16",
         );
         assert_eq!(tr.mfma_launches, 1);
@@ -1764,12 +1775,36 @@ mod conv_gemm_tests {
                 relu: true,
             },
             1,
+            true,
             "conv3x3_fused_add_relu_f16",
         );
         assert_eq!(tr.mfma_launches, 1);
         assert_eq!(tr.epilogue_launches, 0);
 
-        // unet_{320,640,1280}_nchw_f16 shape routing (reduced C for fast CPU mock, real K)
+        // conv3x3_fused_add_relu_f16 (groups=1, cg=64, fused epilogue) -> MFMA iGEMM
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 2,
+                last: false,
+                x_dims: &[1, 64, 3, 3],
+                w_dims: &[64, 64, 3, 3],
+                y_dims: &[1, 64, 3, 3],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: true,
+                z_scale: 0.75,
+                bias_ty: Some(0),
+                bias_stride: 1,
+                relu: true,
+            },
+            1,
+            true,
+            "conv3x3_fused_add_relu_cg64_f16",
+        );
+        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.epilogue_launches, 0);
+
+        // small-C (cg=16, groups=1) with real UNet K values stays on MFMA iGEMM
         for k in [320i64, 640, 1280] {
             let tr = execute_mfma(
                 &ConvSpec {
@@ -1787,10 +1822,38 @@ mod conv_gemm_tests {
                     relu: false,
                 },
                 1,
-                "unet_nchw_f16",
+                true,
+                "small_c_high_k_nchw_f16",
             );
             assert_eq!(tr.mfma_launches, 1);
             assert_eq!(tr.im2col_tn_launches, 0);
+        }
+
+        // Unfused large-C (groups=1, cg >= 64) shapes must route to im2col + cublas GEMM
+        for (label, c, k) in [
+            ("conv3x3_nchw_f16_64", 64i64, 64i64),
+            ("unet_320_nchw_f16", 320, 320),
+        ] {
+            let tr = execute_mfma(
+                &ConvSpec {
+                    ty: 2,
+                    last: false,
+                    x_dims: &[1, c, 3, 3],
+                    w_dims: &[k, c, 3, 3],
+                    y_dims: &[1, k, 3, 3],
+                    stride: [1, 1],
+                    pad: [1, 1],
+                    has_z: false,
+                    z_scale: 1.0,
+                    bias_ty: None,
+                    bias_stride: 1,
+                    relu: false,
+                },
+                1,
+                false,
+                label,
+            );
+            assert_eq!(tr.mfma_launches, 0, "{label} should bypass MFMA iGEMM");
         }
 
         // i197_128to4_3x3_nchw_f32 (kg=4 < 16) MUST stay on fast conv_nchw_direct_3x3_kg4_f32!
@@ -1810,6 +1873,7 @@ mod conv_gemm_tests {
                 relu: false,
             },
             1,
+            true,
             "i197_128to4_3x3_nchw_f32",
         );
         assert_eq!(tr.mfma_launches, 0);

@@ -910,6 +910,7 @@ mod tests {
 
     #[test]
     fn conv_igemm_module_assembles_no_swappc_no_spill() {
+        let _llvm_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         if !crate::cache::tier1_has_external_llvm() {
             return;
         }

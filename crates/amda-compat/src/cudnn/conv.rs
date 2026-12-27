@@ -239,12 +239,16 @@ impl Plan {
         let allow_mfma = std::env::var("AMDA_CUDNN_MFMA_IGEMM").as_deref() != Ok("0");
         let allow_igemm = std::env::var("AMDA_CUDNN_IGEMM").as_deref() != Ok("0");
         let allow_d3x3 = std::env::var("AMDA_CUDNN_DIRECT_3X3").as_deref() != Ok("0");
+        let cg = x.dim[1] / groups;
         let kg = w.dim[0] / groups;
+        let has_fused_epilogue = z.is_some() || bias.is_some() || relu;
+        let mfma_shape_ok = groups > 1 || cg <= 32 || (has_fused_epilogue && cg <= 64);
         let mfma_layout = if is_2d
             && allow_mfma
             && !point
             && matches!(x.ty, 0 | 2 | 9)
             && kg >= 16
+            && mfma_shape_ok
         {
             if x.dense(true) && w.dense(true) && y.dense(true) {
                 Some(true)
