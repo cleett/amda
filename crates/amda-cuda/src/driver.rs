@@ -328,15 +328,22 @@ pub(crate) fn direct_prefill_stream(
     Ok(Some(target))
 }
 
-/// Shared memory a block may opt in to: defaults to hardware `features.lds_bytes_per_cu`
-/// (`163,840` on `gfx950`, `65,536` on `64 KiB` SKUs) so frameworks size tiles to fast hardware LDS,
-/// or `101,376` (`99 KiB`) when `AMDA_ALLOW_LDS_SPILL=1` opts into advertising VRAM-backed spill.
+/// Shared memory a block may opt in to:
+/// - `AMDA_ALLOW_LDS_SPILL=0` forces strict physical hardware `features.lds_bytes_per_cu`.
+/// - `AMDA_ALLOW_LDS_SPILL=1` always advertises at least `101,376` (`99 KiB`) via `lds_spill`.
+/// - Default (unset): matrix-core `sm_80`/`sm_89` targets (`mfma` or `wmma`) advertise
+///   `lds.max(101_376)` so PyTorch `cutlassF` FP32 SDPA and Triton FA2 (`90,112 B`) launch via
+///   transparent `lds_spill` on `64 KiB` SKUs (live MI300X `634353042`), while non-matrix-core
+///   `dp4a`-only SKUs (`gfx1030`, `sm_61`, #44) report strict hardware `65,536 B`.
 pub(crate) fn shared_memory_optin_bytes(info: &DeviceInfo) -> usize {
     let lds = info.features.lds_bytes_per_cu as usize;
-    if std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() == Ok("1") {
-        lds.max(LDS_SPILL_MAX_SHARED_BYTES as usize)
-    } else {
-        lds
+    match std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() {
+        Ok("0") => lds,
+        Ok("1") => lds.max(LDS_SPILL_MAX_SHARED_BYTES as usize),
+        _ if info.features.mfma || info.features.wmma => {
+            lds.max(LDS_SPILL_MAX_SHARED_BYTES as usize)
+        }
+        _ => lds,
     }
 }
 
@@ -6693,5 +6700,38 @@ mod pci_identity_tests {
         let a = gpu(0, 0xc300, 0);
         assert_eq!(device_uuid(&a), device_uuid(&gpu(1, 0xc300, 0)));
         assert_ne!(device_uuid(&a), device_uuid(&gpu(0, 0xa300, 0)));
+    }
+
+    #[test]
+    fn shared_memory_optin_bytes_respects_matrix_core_and_env_override() {
+        let make_dev = |gfx_ver: u32, lds_kb: u32| {
+            let props = parse_kfd_topology_properties(&format!(
+                "simd_count 256\ngfx_target_version {gfx_ver}\nlds_size_in_kb {lds_kb}\n"
+            ))
+            .unwrap();
+            device_info_from_kfd(0, &props).unwrap()
+        };
+        let gfx942 = make_dev(90402, 64);
+        let gfx950 = make_dev(90500, 160);
+        let gfx1030 = make_dev(100300, 64);
+
+        let prev = std::env::var_os("AMDA_ALLOW_LDS_SPILL");
+        std::env::remove_var("AMDA_ALLOW_LDS_SPILL");
+        assert_eq!(shared_memory_optin_bytes(&gfx942), 101_376);
+        assert_eq!(shared_memory_optin_bytes(&gfx950), 163_840);
+        assert_eq!(shared_memory_optin_bytes(&gfx1030), 65_536);
+
+        std::env::set_var("AMDA_ALLOW_LDS_SPILL", "0");
+        assert_eq!(shared_memory_optin_bytes(&gfx942), 65_536);
+        assert_eq!(shared_memory_optin_bytes(&gfx950), 163_840);
+        assert_eq!(shared_memory_optin_bytes(&gfx1030), 65_536);
+
+        std::env::set_var("AMDA_ALLOW_LDS_SPILL", "1");
+        assert_eq!(shared_memory_optin_bytes(&gfx1030), 101_376);
+
+        match prev {
+            Some(v) => std::env::set_var("AMDA_ALLOW_LDS_SPILL", v),
+            None => std::env::remove_var("AMDA_ALLOW_LDS_SPILL"),
+        }
     }
 }

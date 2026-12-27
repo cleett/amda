@@ -553,9 +553,9 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         ),
         CudaErrorT::CudaSuccess
     );
-    // By default (`AMDA_ALLOW_LDS_SPILL` unset), `sharedMemPerBlockOptin` reports true hardware LDS
-    // (`65,536` on 64 KiB SKUs, `163,840` on `gfx950`), while `cudaFuncSetAttribute` tolerates
-    // dynamic shared-memory opt-in requests up to `max(lds_bytes_per_cu, 99 KiB)` (#44, #47).
+    // By default (`AMDA_ALLOW_LDS_SPILL` unset), matrix-core SKUs advertise `max(lds, 99 KiB)`
+    // so PyTorch `cutlassF` FP32 SDPA and Triton FA2 launch via transparent `lds_spill`, while
+    // `AMDA_ALLOW_LDS_SPILL=0` restricts `sharedMemPerBlockOptin` to strict hardware LDS.
     let mut smem_prop = CudaDeviceProp::default();
     assert_eq!(cudaGetDeviceProperties(&mut smem_prop, 0), CudaErrorT::CudaSuccess);
     assert_eq!(smem_prop.reservedSharedMemPerBlock, 0);
@@ -564,10 +564,9 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         max_dyn + fattr.sharedSizeBytes as c_int,
         smem_prop.sharedMemPerBlock as c_int
     );
-    let expected_optin = if std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() == Ok("1") {
-        smem_prop.sharedMemPerBlock.max(99 * 1024)
-    } else {
-        smem_prop.sharedMemPerBlock
+    let expected_optin = match std::env::var("AMDA_ALLOW_LDS_SPILL").as_deref() {
+        Ok("0") => smem_prop.sharedMemPerBlock,
+        _ => smem_prop.sharedMemPerBlock.max(99 * 1024),
     };
     assert_eq!(smem_prop.sharedMemPerBlockOptin, expected_optin);
     assert_eq!(
