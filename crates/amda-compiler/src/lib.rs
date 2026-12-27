@@ -37,7 +37,9 @@ pub use aot::{
 };
 pub use clang::{
     build_cu_target, compile_cu_to_fatbin, compile_cu_to_hsaco, compile_cu_to_ptx,
-    ClangBuildOptions, ClangBuildSummary, ClangDeviceMode, ClangOutputKind,
+    materialize_clean_room_cuda_headers, parse_nvcc_cli_args, split_nvcc_comma_options,
+    ClangBuildOptions, ClangBuildSummary, ClangDeviceMode, ClangOutputKind, NvccCliAction,
+    AMDA_NVCC_VERSION_BANNER, CLEAN_ROOM_CUDA_HEADERS,
 };
 pub use attention::{
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,

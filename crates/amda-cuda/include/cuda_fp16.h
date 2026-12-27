@@ -1,0 +1,136 @@
+/*
+ * Copyright 2026 AMDA Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Clean-room IEEE-754 binary16 (`__half`, `__half2`) arithmetic, conversions,
+ * and C++ operators (`cuda_fp16.h`).
+ */
+#ifndef AMDA_STD_CUDA_FP16_H
+#define AMDA_STD_CUDA_FP16_H
+
+#include "amda_cuda_device.h"
+
+#ifdef __cplusplus
+
+__host__ __device__ __forceinline__ __half __ushort_as_half(unsigned short u) {
+    return __half(__half_raw{u});
+}
+__host__ __device__ __forceinline__ unsigned short __half_as_ushort(__half h) {
+    return h.__x;
+}
+__host__ __device__ __forceinline__ short __half_as_short(__half h) {
+    return (short)h.__x;
+}
+__host__ __device__ __forceinline__ __half __short_as_half(short s) {
+    return __half(__half_raw{(unsigned short)s});
+}
+
+__host__ __device__ __forceinline__ __half2 __floats2half2_rn(float a, float b) {
+    return __half2(__float2half(a), __float2half(b));
+}
+__host__ __device__ __forceinline__ __half2 __float22half2_rn(float2 a) {
+    return __floats2half2_rn(a.x, a.y);
+}
+__host__ __device__ __forceinline__ __half __low2half(__half2 a) { return a.x; }
+__host__ __device__ __forceinline__ __half __high2half(__half2 a) { return a.y; }
+__host__ __device__ __forceinline__ __half2 make_half2(__half a, __half b) { return __half2(a, b); }
+
+__host__ __device__ __forceinline__ __half __hadd(__half a, __half b) {
+    return __float2half(__half2float(a) + __half2float(b));
+}
+__host__ __device__ __forceinline__ __half __hsub(__half a, __half b) {
+    return __float2half(__half2float(a) - __half2float(b));
+}
+__host__ __device__ __forceinline__ __half __hmul(__half a, __half b) {
+    return __float2half(__half2float(a) * __half2float(b));
+}
+__host__ __device__ __forceinline__ __half __hdiv(__half a, __half b) {
+    return __float2half(__half2float(a) / __half2float(b));
+}
+__host__ __device__ __forceinline__ __half __hneg(__half a) {
+    return __half(__half_raw{(unsigned short)(a.__x ^ 0x8000u)});
+}
+__host__ __device__ __forceinline__ __half __habs(__half a) {
+    return __half(__half_raw{(unsigned short)(a.__x & 0x7FFFu)});
+}
+__host__ __device__ __forceinline__ __half __hfma(__half a, __half b, __half c) {
+    return __float2half(__builtin_fmaf(__half2float(a), __half2float(b), __half2float(c)));
+}
+__host__ __device__ __forceinline__ __half __hmax(__half a, __half b) {
+    return __float2half(__builtin_fmaxf(__half2float(a), __half2float(b)));
+}
+__host__ __device__ __forceinline__ __half __hmin(__half a, __half b) {
+    return __float2half(__builtin_fminf(__half2float(a), __half2float(b)));
+}
+
+__host__ __device__ __forceinline__ bool __heq(__half a, __half b) { return __half2float(a) == __half2float(b); }
+__host__ __device__ __forceinline__ bool __hne(__half a, __half b) { return __half2float(a) != __half2float(b); }
+__host__ __device__ __forceinline__ bool __hlt(__half a, __half b) { return __half2float(a) <  __half2float(b); }
+__host__ __device__ __forceinline__ bool __hle(__half a, __half b) { return __half2float(a) <= __half2float(b); }
+__host__ __device__ __forceinline__ bool __hgt(__half a, __half b) { return __half2float(a) >  __half2float(b); }
+__host__ __device__ __forceinline__ bool __hge(__half a, __half b) { return __half2float(a) >= __half2float(b); }
+__host__ __device__ __forceinline__ bool __hisnan(__half a) {
+    return ((a.__x & 0x7C00u) == 0x7C00u) && ((a.__x & 0x03FFu) != 0u);
+}
+__host__ __device__ __forceinline__ int __hisinf(__half a) {
+    if ((a.__x & 0x7FFFu) != 0x7C00u) return 0;
+    return (a.__x & 0x8000u) ? -1 : 1;
+}
+
+__host__ __device__ __forceinline__ __half2 __hadd2(__half2 a, __half2 b) {
+    return __half2(__hadd(a.x, b.x), __hadd(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hsub2(__half2 a, __half2 b) {
+    return __half2(__hsub(a.x, b.x), __hsub(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hmul2(__half2 a, __half2 b) {
+    return __half2(__hmul(a.x, b.x), __hmul(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __h2div(__half2 a, __half2 b) {
+    return __half2(__hdiv(a.x, b.x), __hdiv(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hfma2(__half2 a, __half2 b, __half2 c) {
+    return __half2(__hfma(a.x, b.x, c.x), __hfma(a.y, b.y, c.y));
+}
+__host__ __device__ __forceinline__ __half2 __hneg2(__half2 a) {
+    return __half2(__hneg(a.x), __hneg(a.y));
+}
+__host__ __device__ __forceinline__ __half2 __habs2(__half2 a) {
+    return __half2(__habs(a.x), __habs(a.y));
+}
+
+#ifndef __CUDA_NO_HALF_OPERATORS__
+__host__ __device__ __forceinline__ __half operator+(__half a, __half b) { return __hadd(a, b); }
+__host__ __device__ __forceinline__ __half operator-(__half a, __half b) { return __hsub(a, b); }
+__host__ __device__ __forceinline__ __half operator*(__half a, __half b) { return __hmul(a, b); }
+__host__ __device__ __forceinline__ __half operator/(__half a, __half b) { return __hdiv(a, b); }
+__host__ __device__ __forceinline__ __half operator-(__half a) { return __hneg(a); }
+__host__ __device__ __forceinline__ __half &operator+=(__half &a, const __half &b) { a = __hadd(a, b); return a; }
+__host__ __device__ __forceinline__ __half &operator-=(__half &a, const __half &b) { a = __hsub(a, b); return a; }
+__host__ __device__ __forceinline__ __half &operator*=(__half &a, const __half &b) { a = __hmul(a, b); return a; }
+__host__ __device__ __forceinline__ __half &operator/=(__half &a, const __half &b) { a = __hdiv(a, b); return a; }
+__host__ __device__ __forceinline__ bool operator==(__half a, __half b) { return __heq(a, b); }
+__host__ __device__ __forceinline__ bool operator!=(__half a, __half b) { return __hne(a, b); }
+__host__ __device__ __forceinline__ bool operator<(__half a, __half b)  { return __hlt(a, b); }
+__host__ __device__ __forceinline__ bool operator<=(__half a, __half b) { return __hle(a, b); }
+__host__ __device__ __forceinline__ bool operator>(__half a, __half b)  { return __hgt(a, b); }
+__host__ __device__ __forceinline__ bool operator>=(__half a, __half b) { return __hge(a, b); }
+#endif /* __CUDA_NO_HALF_OPERATORS__ */
+
+#ifndef __CUDA_NO_HALF2_OPERATORS__
+__host__ __device__ __forceinline__ __half2 operator+(__half2 a, __half2 b) { return __hadd2(a, b); }
+__host__ __device__ __forceinline__ __half2 operator-(__half2 a, __half2 b) { return __hsub2(a, b); }
+__host__ __device__ __forceinline__ __half2 operator*(__half2 a, __half2 b) { return __hmul2(a, b); }
+__host__ __device__ __forceinline__ __half2 operator/(__half2 a, __half2 b) { return __h2div(a, b); }
+__host__ __device__ __forceinline__ __half2 operator-(__half2 a) { return __hneg2(a); }
+__host__ __device__ __forceinline__ __half2 &operator+=(__half2 &a, const __half2 &b) { a = __hadd2(a, b); return a; }
+__host__ __device__ __forceinline__ __half2 &operator-=(__half2 &a, const __half2 &b) { a = __hsub2(a, b); return a; }
+__host__ __device__ __forceinline__ __half2 &operator*=(__half2 &a, const __half2 &b) { a = __hmul2(a, b); return a; }
+__host__ __device__ __forceinline__ __half2 &operator/=(__half2 &a, const __half2 &b) { a = __h2div(a, b); return a; }
+__host__ __device__ __forceinline__ bool operator==(__half2 a, __half2 b) { return __heq(a.x, b.x) && __heq(a.y, b.y); }
+__host__ __device__ __forceinline__ bool operator!=(__half2 a, __half2 b) { return !(__heq(a.x, b.x) && __heq(a.y, b.y)); }
+#endif /* __CUDA_NO_HALF2_OPERATORS__ */
+
+#endif /* __cplusplus */
+
+#endif /* AMDA_STD_CUDA_FP16_H */

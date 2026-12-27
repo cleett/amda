@@ -14229,7 +14229,7 @@ mod tests {
         let compiler = Compiler::with_cache_dir(None);
         let toolchain = LlvmToolchain::discover();
         let ptx_mod = parse_ptx(ptx_src).expect("wheel shim PTX parse");
-        assert_eq!(ptx_mod.kernels.len(), 11);
+        assert_eq!(ptx_mod.kernels.len(), 16);
         for target in [
             IsaTarget::Gfx942,
             IsaTarget::Gfx950,
@@ -14258,7 +14258,7 @@ mod tests {
             }
 
             let native = compile_tier0_native(&ir, target).expect("Tier 0 wheel shim compile");
-            assert_eq!(native.kernels.len(), 11);
+            assert_eq!(native.kernels.len(), 16);
             for nk in &native.kernels {
                 let decoded = verify_encoded_machine_code(&nk.machine_code, target)
                     .expect("wheel shim AMDGPU ISA verify");
@@ -15231,6 +15231,472 @@ mod tests {
         for p in [d_ia, d_ib, d_ic, d_rs, d_cs, d_fp16_out] {
             let _ = cudaFree(p);
         }
+    }
+
+    #[test]
+    fn m12_wheel_ops_moe_fp8_and_gelu_match_reference_and_capture_graph() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        register_amda_cuda_for_tests();
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+        let mut stream: amda_cuda::CudaStreamT = core::ptr::null_mut();
+        assert_eq!(
+            amda_cuda::cudaStreamCreate(&mut stream),
+            CudaErrorT::CudaSuccess
+        );
+
+        let upload = |bytes: &[u8]| -> *mut c_void {
+            let mut d: *mut c_void = core::ptr::null_mut();
+            assert_eq!(cudaMalloc(&mut d, bytes.len().max(16)), CudaErrorT::CudaSuccess);
+            if !bytes.is_empty() {
+                assert_eq!(
+                    cudaMemcpy(
+                        d,
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        CudaMemcpyKind::HostToDevice
+                    ),
+                    CudaErrorT::CudaSuccess
+                );
+            }
+            d
+        };
+
+        // 1. `amda_wheel_gelu_and_mul` & `amda_wheel_gelu_tanh_and_mul`
+        let erf_ref = |u: f32| -> f32 {
+            let sign = if u < 0.0 { -1.0f32 } else { 1.0f32 };
+            let a = u.abs();
+            let t = 1.0 / (1.0 + 0.327_591_1 * a);
+            let p = (((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t - 0.284_496_74)
+                * t
+                + 0.254_829_6)
+                * t)
+                * (-a * a).exp();
+            sign * (1.0 - p)
+        };
+        let (toks, d_dim) = (3usize, 5usize);
+        let h_in: Vec<f32> = (0..toks * 2 * d_dim)
+            .map(|i| ((i as f32) - 14.0) * 0.25)
+            .collect();
+        let d_in = upload(unsafe {
+            core::slice::from_raw_parts(h_in.as_ptr().cast::<u8>(), h_in.len() * 4)
+        });
+        let d_out_exact = upload(&vec![0u8; toks * d_dim * 4]);
+        let d_out_tanh = upload(&vec![0u8; toks * d_dim * 4]);
+        assert_eq!(
+            unsafe {
+                amda_wheel_gelu_and_mul(
+                    d_out_exact,
+                    d_in,
+                    toks as c_int,
+                    d_dim as c_int,
+                    (2 * d_dim) as c_longlong,
+                    d_dim as c_longlong,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                amda_wheel_gelu_tanh_and_mul(
+                    d_out_tanh,
+                    d_in,
+                    toks as c_int,
+                    d_dim as c_int,
+                    (2 * d_dim) as c_longlong,
+                    d_dim as c_longlong,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_exact = vec![0.0f32; toks * d_dim];
+        let mut got_tanh = vec![0.0f32; toks * d_dim];
+        assert_eq!(
+            cudaMemcpy(
+                got_exact.as_mut_ptr().cast(),
+                d_out_exact,
+                got_exact.len() * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                got_tanh.as_mut_ptr().cast(),
+                d_out_tanh,
+                got_tanh.len() * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        for t in 0..toks {
+            for j in 0..d_dim {
+                let x = h_in[t * 2 * d_dim + j];
+                let y = h_in[t * 2 * d_dim + d_dim + j];
+                let want_exact = 0.5 * x * (1.0 + erf_ref(x * std::f32::consts::FRAC_1_SQRT_2)) * y;
+                let z = 0.797_884_6 * (x + 0.044_715 * x * x * x);
+                let want_tanh = 0.5 * x * (1.0 + z.tanh()) * y;
+                assert!(
+                    (got_exact[t * d_dim + j] - want_exact).abs() < 2e-4,
+                    "gelu_and_mul[{t},{j}] got {} != {want_exact}",
+                    got_exact[t * d_dim + j]
+                );
+                assert!(
+                    (got_tanh[t * d_dim + j] - want_tanh).abs() < 2e-4,
+                    "gelu_tanh_and_mul[{t},{j}] got {} != {want_tanh}",
+                    got_tanh[t * d_dim + j]
+                );
+            }
+        }
+        let _ = cudaFree(d_in);
+        let _ = cudaFree(d_out_exact);
+        let _ = cudaFree(d_out_tanh);
+
+        // 2. `amda_wheel_topk_softmax` (num_tokens=2, num_experts=6, topk=3, renormalize=1)
+        let h_gate: [f32; 12] = [
+            -1.0, 2.5, 0.5, 2.5, -3.0, 1.25, // tie at experts 1 and 3 -> 1 then 3 then 5
+            0.2, -0.4, 3.1, 1.7, 2.2, -1.5,  // experts 2, 4, 3
+        ];
+        let d_gate = upload(unsafe {
+            core::slice::from_raw_parts(h_gate.as_ptr().cast::<u8>(), h_gate.len() * 4)
+        });
+        let d_tk_w = upload(&[0u8; 2 * 3 * 4]);
+        let d_tk_i = upload(&[0u8; 2 * 3 * 4]);
+        assert_eq!(
+            unsafe {
+                amda_wheel_topk_softmax(
+                    d_tk_w.cast(),
+                    d_tk_i.cast(),
+                    d_gate,
+                    2,
+                    6,
+                    3,
+                    1, // renormalize = true
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_w = [0.0f32; 6];
+        let mut got_i = [0i32; 6];
+        assert_eq!(
+            cudaMemcpy(got_w.as_mut_ptr().cast(), d_tk_w, 24, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(got_i.as_mut_ptr().cast(), d_tk_i, 24, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(&got_i[0..3], &[1, 3, 5]);
+        assert_eq!(&got_i[3..6], &[2, 4, 3]);
+        for row in 0..2 {
+            let sum_w: f32 = got_w[row * 3..row * 3 + 3].iter().sum();
+            assert!((sum_w - 1.0).abs() < 1e-5, "renormalized weights must sum to 1, got {sum_w}");
+            let r_logits = &h_gate[row * 6..row * 6 + 6];
+            let mlog = r_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sel_exp: Vec<f32> = got_i[row * 3..row * 3 + 3]
+                .iter()
+                .map(|&idx| (r_logits[idx as usize] - mlog).exp())
+                .collect();
+            let sel_sum: f32 = sel_exp.iter().sum();
+            for k_idx in 0..3 {
+                let want = sel_exp[k_idx] / sel_sum;
+                assert!((got_w[row * 3 + k_idx] - want).abs() < 1e-4);
+            }
+        }
+        let _ = cudaFree(d_gate);
+        let _ = cudaFree(d_tk_w);
+        let _ = cudaFree(d_tk_i);
+
+        // 3. `amda_wheel_moe_align_block_size` (num_experts=4, block_size=4, 6 assignments)
+        // Expert 0 -> [1, 4] (2 tokens -> 1 block of 4)
+        // Expert 1 -> []     (0 tokens -> 0 blocks!)
+        // Expert 2 -> [0, 2, 3, 5, 6] (5 tokens -> 2 blocks = 8 slots)
+        // Expert 3 -> [7]    (1 token  -> 1 block of 4)
+        // Total post-pad = 4 + 0 + 8 + 4 = 16 slots (4 blocks: expert_ids = [0, 2, 2, 3])
+        let h_topk_ids: [i32; 8] = [2, 0, 2, 2, 0, 2, 2, 3];
+        let numel = h_topk_ids.len();
+        let max_padded = numel + 4 * 3; // 20
+        let d_tids = upload(unsafe {
+            core::slice::from_raw_parts(h_topk_ids.as_ptr().cast::<u8>(), numel * 4)
+        });
+        let d_sorted = upload(&vec![0u8; max_padded * 4]);
+        let d_exp_ids = upload(&vec![0xFFu8; (max_padded / 4) * 4]);
+        let d_post_pad = upload(&[0u8; 4]);
+        assert_eq!(
+            unsafe {
+                amda_wheel_moe_align_block_size(
+                    d_tids.cast(),
+                    4,
+                    4,
+                    d_sorted.cast(),
+                    d_exp_ids.cast(),
+                    d_post_pad.cast(),
+                    numel as c_int,
+                    max_padded as c_int,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_sorted = vec![0i32; max_padded];
+        let mut got_eids = vec![0i32; max_padded / 4];
+        let mut got_post = 0i32;
+        assert_eq!(
+            cudaMemcpy(
+                got_sorted.as_mut_ptr().cast(),
+                d_sorted,
+                max_padded * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                got_eids.as_mut_ptr().cast(),
+                d_exp_ids,
+                got_eids.len() * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                (&mut got_post as *mut i32).cast(),
+                d_post_pad,
+                4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(got_post, 16);
+        assert_eq!(&got_eids[0..4], &[0, 2, 2, 3]);
+        assert_eq!(&got_sorted[0..4], &[1, 4, 8, 8]);
+        assert_eq!(&got_sorted[4..12], &[0, 2, 3, 5, 6, 8, 8, 8]);
+        assert_eq!(&got_sorted[12..16], &[7, 8, 8, 8]);
+        assert_eq!(&got_sorted[16..20], &[8, 8, 8, 8]);
+        for p in [d_tids, d_sorted, d_exp_ids, d_post_pad] {
+            let _ = cudaFree(p);
+        }
+
+        // 4. `amda_wheel_per_token_group_quant_fp8` + `amda_wheel_scaled_mm_fp8` (under CUDAGraph!)
+        // Quantize A [2, 8] with group_size=4 (verify scale == absmax / 448.0 & FP8 E4M3 bytes),
+        // and per-token quantize A [2, 8] x B [3, 8]^T + bias [3] -> Out [2, 3] BF16!
+        let h_a_src: [f32; 16] = [
+            44.8, -22.4, 11.2, 0.0, -89.6, 44.8, -11.2, 22.4, // row 0 (g0 max=44.8, g1 max=89.6)
+            224.0, -112.0, 56.0, -28.0, 14.0, -7.0, 3.5, 0.0, // row 1 (g0 max=224.0, g1 max=14.0)
+        ];
+        let d_a_src = upload(unsafe {
+            core::slice::from_raw_parts(h_a_src.as_ptr().cast::<u8>(), h_a_src.len() * 4)
+        });
+        let d_gq_fp8 = upload(&[0u8; 16]);
+        let d_gq_sc_col = upload(&[0u8; 4 * 4]); // column-major [2, 2]: stride_tok=1, stride_grp=2
+        assert_eq!(
+            unsafe {
+                amda_wheel_per_token_group_quant_fp8(
+                    d_gq_fp8.cast(),
+                    d_gq_sc_col.cast(),
+                    d_a_src,
+                    core::ptr::null(),
+                    2,
+                    8,
+                    4,
+                    8,
+                    1, // column-major scale_stride_tok = 1
+                    2, // column-major scale_stride_grp = num_tokens = 2
+                    1e-10,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_gq_bytes = [0u8; 16];
+        let mut got_gq_sc = [0.0f32; 4];
+        assert_eq!(
+            cudaMemcpy(got_gq_bytes.as_mut_ptr().cast(), d_gq_fp8, 16, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(got_gq_sc.as_mut_ptr().cast(), d_gq_sc_col, 16, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        // Column-major scales layout: [ (t0,g0), (t1,g0), (t0,g1), (t1,g1) ]
+        let expected_sc = [44.8f32 / 448.0, 224.0 / 448.0, 89.6 / 448.0, 14.0 / 448.0];
+        for idx in 0..4 {
+            assert!(
+                (got_gq_sc[idx] - expected_sc[idx]).abs() < 1e-6,
+                "group scale[{idx}] got {} != {}",
+                got_gq_sc[idx],
+                expected_sc[idx]
+            );
+        }
+        // First element 44.8 / (44.8/448.0) == +448.0 == 0x7E in OCP FP8 E4M3!
+        assert_eq!(got_gq_bytes[0], 0x7Eu8);
+        assert_eq!(got_gq_bytes[4], 0xFEu8); // -448.0 == 0xFE
+        for t in 0..2 {
+            for g in 0..2 {
+                let sc = got_gq_sc[g * 2 + t];
+                for j in 0..4 {
+                    let i = t * 8 + g * 4 + j;
+                    let recon = decode_ocp_e4m3_to_f32(got_gq_bytes[i]) * sc;
+                    assert!(
+                        (recon - h_a_src[i]).abs() <= h_a_src[i].abs() * 0.08 + 1e-5,
+                        "group fp8 recon[{i}] got {recon} vs {}",
+                        h_a_src[i]
+                    );
+                }
+            }
+        }
+
+        // Now test per-token quant + `amda_wheel_scaled_mm_fp8` inside a captured CUDAGraph!
+        let h_b_src: [f32; 24] = [
+            1.0, -0.5, 0.25, -1.0, 0.5, 1.0, -0.25, 0.5, // col 0 of B^T (row 0 of weight [3, 8])
+            -1.5, 0.75, -0.5, 0.25, 1.5, -0.75, 0.5, -1.0, // row 1 of weight
+            0.5, 0.5, 0.5, 0.5, -0.5, -0.5, -0.5, -0.5, // row 2 of weight
+        ];
+        let h_bias: [f32; 3] = [1.5, -2.0, 0.75];
+        let d_b_src = upload(unsafe {
+            core::slice::from_raw_parts(h_b_src.as_ptr().cast::<u8>(), h_b_src.len() * 4)
+        });
+        let d_bias = upload(unsafe {
+            core::slice::from_raw_parts(h_bias.as_ptr().cast::<u8>(), h_bias.len() * 4)
+        });
+        let d_a_fp8 = upload(&[0u8; 16]);
+        let d_a_sc = upload(&[0u8; 2 * 4]);
+        let d_b_fp8 = upload(&[0u8; 24]);
+        let d_b_sc = upload(&[0u8; 3 * 4]);
+        let d_mm_out = upload(&[0u8; 2 * 3 * 4]);
+
+        // Warmup module cache once before stream capture, then capture both quant + scaled_mm_fp8!
+        assert_eq!(
+            unsafe {
+                amda_wheel_per_token_quant_fp8(
+                    d_b_fp8.cast(),
+                    d_b_sc.cast(),
+                    d_b_src,
+                    core::ptr::null(),
+                    3,
+                    8,
+                    8,
+                    1e-10,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+
+        assert_eq!(
+            amda_cuda::cudaStreamBeginCapture(
+                stream,
+                amda_cuda::CudaStreamCaptureMode::cudaStreamCaptureModeGlobal,
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            unsafe {
+                amda_wheel_per_token_quant_fp8(
+                    d_a_fp8.cast(),
+                    d_a_sc.cast(),
+                    d_a_src,
+                    core::ptr::null(),
+                    2,
+                    8,
+                    8,
+                    1e-10,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        // Note B is stored as [N=3, K=8] row-major, so B^T [K=8, N=3] has b_stride_k = 1, b_stride_n = 8!
+        assert_eq!(
+            unsafe {
+                amda_wheel_scaled_mm_fp8(
+                    d_mm_out,
+                    d_a_fp8.cast(),
+                    d_b_fp8.cast(),
+                    d_a_sc.cast(),
+                    d_b_sc.cast(),
+                    d_bias,
+                    1,
+                    2,
+                    3,
+                    8,
+                    16,
+                    8,
+                    1,
+                    24,
+                    1,
+                    8,
+                    6,
+                    3,
+                    AMDA_FP8_SCALE_ROW_OR_COL,
+                    AMDA_FP8_SCALE_ROW_OR_COL,
+                    AMDA_WHEEL_DTYPE_F32,
+                    AMDA_WHEEL_DTYPE_F32,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let mut graph: amda_cuda::CudaGraphT = core::ptr::null_mut();
+        assert_eq!(
+            amda_cuda::cudaStreamEndCapture(stream, &mut graph),
+            CudaErrorT::CudaSuccess
+        );
+        let mut gexec: amda_cuda::CudaGraphExecT = core::ptr::null_mut();
+        assert_eq!(
+            amda_cuda::cudaGraphInstantiate(&mut gexec, graph, 0),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            amda_cuda::cudaGraphLaunch(gexec, stream),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+
+        let mut got_mm = [0.0f32; 6];
+        assert_eq!(
+            cudaMemcpy(got_mm.as_mut_ptr().cast(), d_mm_out, 24, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        for r in 0..2 {
+            for c in 0..3 {
+                let mut want = h_bias[c];
+                for p in 0..8 {
+                    want += h_a_src[r * 8 + p] * h_b_src[c * 8 + p];
+                }
+                let tol = want.abs() * 0.12 + 0.5;
+                assert!(
+                    (got_mm[r * 3 + c] - want).abs() <= tol,
+                    "scaled_mm_fp8[{r},{c}] got {} vs {want}",
+                    got_mm[r * 3 + c]
+                );
+            }
+        }
+
+        let _ = amda_cuda::cudaGraphExecDestroy(gexec);
+        let _ = amda_cuda::cudaGraphDestroy(graph);
+        for p in [
+            d_a_src, d_gq_fp8, d_gq_sc_col, d_b_src, d_bias, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc,
+            d_mm_out,
+        ] {
+            let _ = cudaFree(p);
+        }
+        let _ = amda_cuda::cudaStreamDestroy(stream);
     }
 }
 

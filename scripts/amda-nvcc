@@ -5,6 +5,13 @@
 #   amda-nvcc kernel.cu -o kernel_app
 set -euo pipefail
 
+for arg in "$@"; do
+    if [[ "${arg}" == "--version" || "${arg}" == "-V" ]]; then
+        printf 'nvcc: AMDA clean-room Clang CUDA driver\nCuda compilation tools, release 12.8, V12.8.93\nBuild cuda_12.8.r12.8/amda\n'
+        exit 0
+    fi
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 

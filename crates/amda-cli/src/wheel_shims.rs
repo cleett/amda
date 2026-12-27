@@ -1,27 +1,38 @@
-//! Clean-room Python `.pth` op-shim generator and SASS-only PyPI wheel scanner for `amda python-setup`
-//! (`docs/M11_PLAN.md` §5, Issue #163).
+//! Clean-room Python `.pth` op-shim generator, `<venv>/amda_cuda_home/` provisioner, and SASS-only
+//! PyPI wheel scanner for `amda python-setup` (`docs/M11_PLAN.md` §5, `docs/ZERO_DAY_PLAN.md` §2,
+//! Issues #163 & #212).
 //!
-//! Scans `site-packages` for the 3 open-source PyPI inference wheels whose maintainers strip `+PTX`
-//! strictly to stay under PyPI's 100 MB upload limit (`flash-attn`, `vllm._C`, `bitsandbytes`),
-//! and installs an opt-outable (`AMDA_DISABLE_PYTHON_OP_SHIMS=1`) `amda_wheel_shims.py` +
-//! `amda_wheel_shims.pth` hook that routes their ~10 public ops straight to `libamda_cublas`.
+//! 1. Materializes a self-contained `<venv>/amda_cuda_home/` toolkit directory (`bin/nvcc`,
+//!    `bin/ptxas`, clean-room Apache-2.0 `include/{cuda*.h,mma.h,cooperative_groups.h,...}`, and
+//!    `lib64/` + `lib/` symlinks to AMDA's drop-in libraries) so `FlashInfer`, `SGLang`, and
+//!    `torch.utils.cpp_extension` `.cu` C++17/20 JIT extensions compile out-of-the-box on Day 0.
+//! 2. Scans `site-packages` for PyPI inference wheels whose maintainers strip `+PTX` to fit PyPI's
+//!    upload cap (`flash-attn` 2 & 3, `vllm._C` / `_moe_C`, `sgl_kernel`, `xformers`, `bitsandbytes`),
+//!    and installs an opt-outable (`AMDA_DISABLE_PYTHON_OP_SHIMS=1`) `amda_wheel_shims.py` +
+//!    `amda_wheel_shims.pth` hook routing their public ops straight to `libamda_cublas` on `CUstream`.
 
-use amda_compiler::{scan_fatbin_stream, FatbinScanSummary};
+use amda_compiler::{
+    materialize_clean_room_cuda_headers, scan_fatbin_stream, FatbinScanSummary,
+    AMDA_NVCC_VERSION_BANNER,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const WHEEL_SHIM_MODULE_FILENAME: &str = "amda_wheel_shims.py";
 pub const WHEEL_SHIM_PTH_FILENAME: &str = "amda_wheel_shims.pth";
+pub const AMDA_CUDA_HOME_DIRNAME: &str = "amda_cuda_home";
 const WHEEL_SHIM_PTH_CONTENTS: &str = "import amda_wheel_shims as _amda_ws; _amda_ws.install()\n";
 
 static SHIM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Which of the 3 stripped-PTX PyPI wheel families a native `.so` belongs to.
+/// Stripped-PTX PyPI wheel family for a native `.so` inside `site-packages`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelShimFamily {
     FlashAttn,
     VllmC,
+    SglKernel,
+    Xformers,
     BitsAndBytes,
 }
 
@@ -30,16 +41,24 @@ impl WheelShimFamily {
         match self {
             Self::FlashAttn => "flash-attn",
             Self::VllmC => "vllm._C",
+            Self::SglKernel => "sgl_kernel",
+            Self::Xformers => "xformers",
             Self::BitsAndBytes => "bitsandbytes",
         }
     }
 
     pub const fn routed_ops_summary(self) -> &'static str {
         match self {
-            Self::FlashAttn => "fwd, varlen_fwd, fwd_kvcache",
-            Self::VllmC => {
-                "rms_norm, fused_add_rms_norm, rotary_embedding, silu_and_mul, reshape_and_cache_flash"
+            Self::FlashAttn => {
+                "fwd, varlen_fwd, fwd_kvcache, flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache"
             }
+            Self::VllmC => {
+                "rms_norm, fused_add_rms_norm, rotary_embedding, silu_and_mul, gelu_and_mul, gelu_tanh_and_mul, reshape_and_cache_flash, topk_softmax, moe_align_block_size, per_token_quant_fp8, per_token_group_quant_fp8, cutlass_scaled_mm"
+            }
+            Self::SglKernel => {
+                "rmsnorm, fused_add_rmsnorm, silu_and_mul, gelu_and_mul, gelu_tanh_and_mul, apply_rope_pos_ids_cos_sin_cache, topk_softmax, sgl_per_token_group_quant_fp8, fp8_scaled_mm, bmm_fp8"
+            }
+            Self::Xformers => "memory_efficient_attention_forward",
             Self::BitsAndBytes => "igemmlt, dequantize_blockwise (nf4/fp4/int8), get_col_row_stats",
         }
     }
@@ -70,6 +89,15 @@ pub struct WheelShimInstallSummary {
     pub disabled_by_flag_or_env: bool,
 }
 
+/// Summary returned after provisioning `<venv>/amda_cuda_home/`.
+#[derive(Debug, Clone)]
+pub struct CudaHomeInstallSummary {
+    pub cuda_home_dir: PathBuf,
+    pub headers_installed: usize,
+    pub libs_linked: usize,
+    pub installed: bool,
+}
+
 fn collect_matching_files(
     dir: &Path,
     family: WheelShimFamily,
@@ -91,15 +119,36 @@ fn collect_matching_files(
         .collect();
     matched.sort();
     for p in matched {
-        out.push((family, p));
+        if !out.iter().any(|(_, existing)| existing == &p) {
+            out.push((family, p));
+        }
     }
 }
 
-fn is_flash_attn_so(name: &str) -> bool {
-    name.starts_with("flash_attn_2_cuda") && name.contains(".so")
+fn is_flash_attn_top_so(name: &str) -> bool {
+    (name.starts_with("flash_attn_2_cuda")
+        || name.starts_with("flash_attn_3_cuda")
+        || name.starts_with("_flash_attn"))
+        && name.contains(".so")
+}
+
+fn is_flash_attn_pkg_so(name: &str) -> bool {
+    (name.starts_with("flash_attn")
+        || name.starts_with("_flash_attn")
+        || name.starts_with("_C")
+        || name.contains("cuda"))
+        && name.contains(".so")
 }
 
 fn is_vllm_c_so(name: &str) -> bool {
+    (name.starts_with("_C") || name.starts_with("_moe_C")) && name.contains(".so")
+}
+
+fn is_sgl_kernel_so(name: &str) -> bool {
+    name.contains(".so")
+}
+
+fn is_xformers_so(name: &str) -> bool {
     name.starts_with("_C") && name.contains(".so")
 }
 
@@ -107,8 +156,8 @@ fn is_bitsandbytes_cuda_so(name: &str) -> bool {
     name.starts_with("libbitsandbytes_cuda") && name.contains(".so")
 }
 
-/// Scans `site_packages_dir` for `flash-attn`, `vllm._C`, and `bitsandbytes` extension `.so` files
-/// and inspects their `0xBA55ED50` fatbin PTX vs. SASS `cubin` coverage.
+/// Scans `site_packages_dir` for `flash-attn` (2 & 3), `vllm` (`_C` & `_moe_C`), `sgl_kernel`,
+/// `xformers`, and `bitsandbytes` extension `.so` files and inspects their `0xBA55ED50` fatbins.
 pub fn detect_wheel_extensions(
     site_packages_dir: &Path,
 ) -> Result<Vec<DetectedWheelExtension>, String> {
@@ -116,19 +165,52 @@ pub fn detect_wheel_extensions(
     collect_matching_files(
         site_packages_dir,
         WheelShimFamily::FlashAttn,
-        is_flash_attn_so,
+        is_flash_attn_top_so,
         &mut candidates,
     );
-    collect_matching_files(
-        &site_packages_dir.join("flash_attn"),
-        WheelShimFamily::FlashAttn,
-        is_flash_attn_so,
-        &mut candidates,
-    );
+    for sub in ["flash_attn", "flash_attn_3", "flash_attn_interface"] {
+        collect_matching_files(
+            &site_packages_dir.join(sub),
+            WheelShimFamily::FlashAttn,
+            is_flash_attn_pkg_so,
+            &mut candidates,
+        );
+    }
     collect_matching_files(
         &site_packages_dir.join("vllm"),
         WheelShimFamily::VllmC,
         is_vllm_c_so,
+        &mut candidates,
+    );
+
+    let sgl_dir = site_packages_dir.join("sgl_kernel");
+    collect_matching_files(
+        &sgl_dir,
+        WheelShimFamily::SglKernel,
+        is_sgl_kernel_so,
+        &mut candidates,
+    );
+    if let Ok(entries) = fs::read_dir(&sgl_dir) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sd in subdirs {
+            collect_matching_files(
+                &sd,
+                WheelShimFamily::SglKernel,
+                is_sgl_kernel_so,
+                &mut candidates,
+            );
+        }
+    }
+
+    collect_matching_files(
+        &site_packages_dir.join("xformers"),
+        WheelShimFamily::Xformers,
+        is_xformers_so,
         &mut candidates,
     );
     collect_matching_files(
@@ -149,6 +231,316 @@ pub fn detect_wheel_extensions(
     Ok(out)
 }
 
+/// Infers the owning `<venv>` prefix from a `site-packages` path such as
+/// `<venv>/lib/python3.12/site-packages` or `<venv>/site-packages`.
+pub fn infer_venv_root_from_site_packages(site_packages_dir: &Path) -> Option<PathBuf> {
+    let sp_name = site_packages_dir.file_name()?.to_str()?;
+    if sp_name != "site-packages" && sp_name != "dist-packages" {
+        return None;
+    }
+    let parent1 = site_packages_dir.parent()?;
+    let p1_name = parent1.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if p1_name.starts_with("python") {
+        let parent2 = parent1.parent()?;
+        let p2_name = parent2.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if p2_name == "lib" || p2_name == "lib64" {
+            return parent2.parent().map(Path::to_path_buf);
+        }
+    }
+    Some(parent1.to_path_buf())
+}
+
+fn write_executable_script(path: &Path, body: &str) -> Result<(), String> {
+    write_text_atomic(path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(path, perms)
+            .map_err(|e| format!("chmod +x {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn replace_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
+    if link_path.exists() || fs::symlink_metadata(link_path).is_ok() {
+        if link_path.is_dir()
+            && !fs::symlink_metadata(link_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            fs::remove_dir_all(link_path)
+                .map_err(|e| format!("remove dir {}: {e}", link_path.display()))?;
+        } else {
+            let _ = fs::remove_file(link_path);
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).map_err(|e| {
+            format!(
+                "symlink {} -> {}: {e}",
+                link_path.display(),
+                target.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path);
+        Ok(())
+    }
+}
+
+fn resolve_first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    for n in names {
+        let cand = dir.join(n);
+        if cand.exists() || fs::symlink_metadata(&cand).is_ok() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Materializes `<venv>/amda_cuda_home/` containing `bin/nvcc`, `bin/ptxas`, `bin/cuobjdump`,
+/// clean-room standard CUDA/cuBLAS/NVTX/cooperative_groups headers in `include/`, and drop-in
+/// `.so`/`.dylib` symlinks in `lib64/` + `lib/`.
+pub fn install_amda_cuda_home(
+    venv_root: &Path,
+    amda_lib_dir: &Path,
+    amda_bin: Option<&Path>,
+    dry_run: bool,
+    no_cuda_home: bool,
+) -> Result<CudaHomeInstallSummary, String> {
+    let cuda_home = venv_root.join(AMDA_CUDA_HOME_DIRNAME);
+    let env_disabled = std::env::var("AMDA_DISABLE_CUDA_HOME")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    if no_cuda_home || env_disabled {
+        if no_cuda_home && !dry_run && cuda_home.exists() {
+            let _ = fs::remove_dir_all(&cuda_home);
+        }
+        return Ok(CudaHomeInstallSummary {
+            cuda_home_dir: cuda_home,
+            headers_installed: 0,
+            libs_linked: 0,
+            installed: false,
+        });
+    }
+
+    if dry_run {
+        return Ok(CudaHomeInstallSummary {
+            cuda_home_dir: cuda_home,
+            headers_installed: amda_compiler::CLEAN_ROOM_CUDA_HEADERS.len(),
+            libs_linked: 0,
+            installed: true,
+        });
+    }
+
+    let bin_dir = cuda_home.join("bin");
+    let include_dir = cuda_home.join("include");
+    let lib64_dir = cuda_home.join("lib64");
+    let stubs_dir = lib64_dir.join("stubs");
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
+    fs::create_dir_all(&stubs_dir)
+        .map_err(|e| format!("create {}: {e}", stubs_dir.display()))?;
+
+    materialize_clean_room_cuda_headers(&include_dir)
+        .map_err(|e| format!("materialize clean-room CUDA headers: {e}"))?;
+
+    let resolved_amda_lib = fs::canonicalize(amda_lib_dir).unwrap_or_else(|_| amda_lib_dir.to_path_buf());
+    let resolved_amda_bin = amda_bin
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .or_else(|| std::env::current_exe().ok());
+    let sibling_amda_nvcc = resolved_amda_bin
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("amda-nvcc"))
+        .filter(|p| p.is_file());
+
+    let amda_bin_str = resolved_amda_bin
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let amda_nvcc_str = sibling_amda_nvcc
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let nvcc_script = format!(
+        "#!/usr/bin/env bash\n\
+         # Auto-generated by `amda python-setup` (Apache-2.0 clean-room nvcc driver).\n\
+         set -euo pipefail\n\
+         for arg in \"$@\"; do\n\
+             if [[ \"${{arg}}\" == \"--version\" || \"${{arg}}\" == \"-V\" ]]; then\n\
+                 cat <<'AMDA_VER'\n\
+{AMDA_NVCC_VERSION_BANNER}\n\
+AMDA_VER\n\
+                 exit 0\n\
+             fi\n\
+         done\n\
+         export AMDA_LIB_DIR=\"${{AMDA_LIB_DIR:-{lib_dir}}}\"\n\
+         if [[ -n \"{nvcc_bin}\" && -x \"{nvcc_bin}\" ]]; then\n\
+             exec \"{nvcc_bin}\" \"$@\"\n\
+         elif [[ -n \"{amda_bin}\" && -x \"{amda_bin}\" ]]; then\n\
+             exec \"{amda_bin}\" cc \"$@\"\n\
+         elif command -v amda-nvcc >/dev/null 2>&1; then\n\
+             exec amda-nvcc \"$@\"\n\
+         else\n\
+             exec amda cc \"$@\"\n\
+         fi\n",
+        lib_dir = resolved_amda_lib.display(),
+        nvcc_bin = amda_nvcc_str,
+        amda_bin = amda_bin_str,
+    );
+    write_executable_script(&bin_dir.join("nvcc"), &nvcc_script)?;
+
+    let ptxas_script = format!(
+        "#!/usr/bin/env bash\n\
+         # Auto-generated by `amda python-setup` (Apache-2.0 clean-room ptxas driver).\n\
+         set -euo pipefail\n\
+         if [[ -n \"{amda_bin}\" && -x \"{amda_bin}\" ]]; then\n\
+             exec \"{amda_bin}\" ptxas \"$@\"\n\
+         else\n\
+             exec amda ptxas \"$@\"\n\
+         fi\n",
+        amda_bin = amda_bin_str,
+    );
+    write_executable_script(&bin_dir.join("ptxas"), &ptxas_script)?;
+
+    let cuobjdump_script = "#!/usr/bin/env bash\n\
+        # Clean-room cuobjdump stub for PyTorch / FlashInfer CUDA_HOME probes.\n\
+        if [[ \"${1:-}\" == \"--version\" || \"${1:-}\" == \"-V\" ]]; then\n\
+            echo \"cuobjdump: AMDA clean-room toolkit stub, release 12.8, V12.8.93\"\n\
+        fi\n\
+        exit 0\n";
+    write_executable_script(&bin_dir.join("cuobjdump"), cuobjdump_script)?;
+
+    let mut libs_linked = 0usize;
+    if let Ok(entries) = fs::read_dir(&resolved_amda_lib) {
+        let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        paths.sort();
+        for src in paths {
+            let Some(fname) = src.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if (fname.contains(".so") || fname.ends_with(".dylib")) && !src.is_dir() {
+                replace_symlink(&src, &lib64_dir.join(fname))?;
+                libs_linked += 1;
+            }
+        }
+    }
+
+    // Ensure canonical unversioned linker SONAMEs (`-lcudart`, `-lcuda`, `-lcublas`, `-lcublasLt`, etc.)
+    // resolve inside `lib64/` even when `amda_lib_dir` only contains versioned `.so.12`/`.so.13` or `libamda_*`.
+    let canonical_links: &[(&str, &[&str])] = &[
+        (
+            "libcuda.so",
+            &["libcuda.so.1", "libamda_cuda.so", "libamda_cuda.dylib"],
+        ),
+        (
+            "libcudart.so",
+            &[
+                "libcudart.so.12",
+                "libcudart.so.13",
+                "libamda_cuda.so",
+                "libamda_cuda.dylib",
+            ],
+        ),
+        (
+            "libcublas.so",
+            &[
+                "libcublas.so.12",
+                "libcublas.so.13",
+                "libamda_cublas.so",
+                "libamda_cublas.dylib",
+            ],
+        ),
+        (
+            "libcublasLt.so",
+            &[
+                "libcublasLt.so.12",
+                "libcublasLt.so.13",
+                "libamda_cublas.so",
+                "libamda_cublas.dylib",
+            ],
+        ),
+        (
+            "libnvrtc.so",
+            &[
+                "libnvrtc.so.12",
+                "libnvrtc.so.13",
+                "libamda_nvrtc.so",
+                "libamda_nvrtc.dylib",
+            ],
+        ),
+        (
+            "libnccl.so",
+            &["libnccl.so.2", "libamda_nccl.so", "libamda_nccl.dylib"],
+        ),
+        (
+            "libcurand.so",
+            &["libcurand.so.10", "libamda_compat.so", "libamda_compat.dylib"],
+        ),
+        (
+            "libcudnn.so",
+            &["libcudnn.so.9", "libamda_compat.so", "libamda_compat.dylib"],
+        ),
+        (
+            "libcufft.so",
+            &[
+                "libcufft.so.11",
+                "libcufft.so.12",
+                "libamda_compat.so",
+                "libamda_compat.dylib",
+            ],
+        ),
+        (
+            "libcusparse.so",
+            &["libcusparse.so.12", "libamda_compat.so", "libamda_compat.dylib"],
+        ),
+        (
+            "libcusolver.so",
+            &[
+                "libcusolver.so.11",
+                "libcusolver.so.12",
+                "libamda_compat.so",
+                "libamda_compat.dylib",
+            ],
+        ),
+        (
+            "libnvToolsExt.so",
+            &["libnvToolsExt.so.1", "libamda_compat.so", "libamda_compat.dylib"],
+        ),
+    ];
+    for &(link_name, fallbacks) in canonical_links {
+        let dst = lib64_dir.join(link_name);
+        if fs::symlink_metadata(&dst).is_err() {
+            if let Some(target) = resolve_first_existing(&resolved_amda_lib, fallbacks) {
+                replace_symlink(&target, &dst)?;
+                libs_linked += 1;
+            }
+        }
+    }
+    if fs::symlink_metadata(lib64_dir.join("libcuda.so")).is_ok() {
+        replace_symlink(Path::new("../libcuda.so"), &stubs_dir.join("libcuda.so"))?;
+    }
+    replace_symlink(Path::new("lib64"), &cuda_home.join("lib"))?;
+
+    write_text_atomic(
+        &cuda_home.join("version.json"),
+        "{\n  \"cuda\": {\n    \"name\": \"CUDA SDK\",\n    \"version\": \"12.8.93\"\n  }\n}\n",
+    )?;
+
+    Ok(CudaHomeInstallSummary {
+        cuda_home_dir: cuda_home,
+        headers_installed: amda_compiler::CLEAN_ROOM_CUDA_HEADERS.len(),
+        libs_linked,
+        installed: true,
+    })
+}
+
 fn escape_python_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
@@ -164,15 +556,28 @@ fn escape_python_str(s: &str) -> String {
 }
 
 /// Renders the self-contained Apache-2.0 `amda_wheel_shims.py` runtime hook configured with
-/// `amda_lib_dir` as its default `libamda_cublas` lookup directory.
-pub fn render_wheel_shims_py(amda_lib_dir: &Path) -> String {
+/// `amda_lib_dir` and optional `amda_cuda_home` (`<venv>/amda_cuda_home`).
+pub fn render_wheel_shims_py_with_cuda_home(
+    amda_lib_dir: &Path,
+    amda_cuda_home: Option<&Path>,
+) -> String {
     let escaped_lib = escape_python_str(&amda_lib_dir.to_string_lossy());
+    let escaped_cuda_home = amda_cuda_home
+        .map(|p| escape_python_str(&p.to_string_lossy()))
+        .unwrap_or_default();
     format!(
         "# Auto-generated by `amda python-setup` (Apache-2.0 clean-room PyPI wheel op shims).\n\
-         # Set AMDA_DISABLE_PYTHON_OP_SHIMS=1 to bypass all hooks at runtime.\n\
+         # Set AMDA_DISABLE_PYTHON_OP_SHIMS=1 to bypass op hooks, or AMDA_DISABLE_CUDA_HOME=1 to skip CUDA_HOME.\n\
          DEFAULT_AMDA_LIB_DIR = \"{escaped_lib}\"\n\
+         DEFAULT_AMDA_CUDA_HOME = \"{escaped_cuda_home}\"\n\
          {WHEEL_SHIMS_PY_BODY}"
     )
+}
+
+/// Renders `amda_wheel_shims.py` with `amda_lib_dir` and auto-relative `amda_cuda_home` discovery.
+#[allow(dead_code)]
+pub fn render_wheel_shims_py(amda_lib_dir: &Path) -> String {
+    render_wheel_shims_py_with_cuda_home(amda_lib_dir, None)
 }
 
 fn write_text_atomic(dest: &Path, contents: &str) -> Result<(), String> {
@@ -199,10 +604,11 @@ fn write_text_atomic(dest: &Path, contents: &str) -> Result<(), String> {
 }
 
 /// Scans `site_packages_dir` for SASS-only wheel extensions and installs `amda_wheel_shims.py` +
-/// `amda_wheel_shims.pth` unless `no_op_shims`, `AMDA_DISABLE_PYTHON_OP_SHIMS=1`, or `dry_run` is active.
-pub fn install_python_wheel_op_shims(
+/// `amda_wheel_shims.pth` configured with `amda_cuda_home`.
+pub fn install_python_wheel_op_shims_with_cuda_home(
     site_packages_dir: &Path,
     amda_lib_dir: &Path,
+    amda_cuda_home: Option<&Path>,
     dry_run: bool,
     no_op_shims: bool,
 ) -> Result<WheelShimInstallSummary, String> {
@@ -229,7 +635,10 @@ pub fn install_python_wheel_op_shims(
     }
 
     if !dry_run {
-        let py_src = render_wheel_shims_py(amda_lib_dir);
+        let inferred_home = infer_venv_root_from_site_packages(site_packages_dir)
+            .map(|root| root.join(AMDA_CUDA_HOME_DIRNAME));
+        let effective_home = amda_cuda_home.or(inferred_home.as_deref());
+        let py_src = render_wheel_shims_py_with_cuda_home(amda_lib_dir, effective_home);
         write_text_atomic(&site_packages_dir.join(WHEEL_SHIM_MODULE_FILENAME), &py_src)?;
         write_text_atomic(
             &site_packages_dir.join(WHEEL_SHIM_PTH_FILENAME),
@@ -243,6 +652,24 @@ pub fn install_python_wheel_op_shims(
         hook_installed: true,
         disabled_by_flag_or_env: false,
     })
+}
+
+/// Scans `site_packages_dir` for SASS-only wheel extensions and installs `amda_wheel_shims.py` +
+/// `amda_wheel_shims.pth` unless `no_op_shims`, `AMDA_DISABLE_PYTHON_OP_SHIMS=1`, or `dry_run` is active.
+#[allow(dead_code)]
+pub fn install_python_wheel_op_shims(
+    site_packages_dir: &Path,
+    amda_lib_dir: &Path,
+    dry_run: bool,
+    no_op_shims: bool,
+) -> Result<WheelShimInstallSummary, String> {
+    install_python_wheel_op_shims_with_cuda_home(
+        site_packages_dir,
+        amda_lib_dir,
+        None,
+        dry_run,
+        no_op_shims,
+    )
 }
 
 const WHEEL_SHIMS_PY_BODY: &str = r#"
@@ -264,6 +691,10 @@ _DTYPE_BF16 = 1
 _DTYPE_F32 = 2
 _DTYPE_FP8_E4M3 = 3
 
+_FP8_SCALE_TENSOR = 0
+_FP8_SCALE_ROW_OR_COL = 1
+_FP8_SCALE_BATCH = 2
+
 _BNB_8BIT = 0
 _BNB_NF4 = 1
 _BNB_FP4 = 2
@@ -272,6 +703,33 @@ _BNB_FP4 = 2
 def _trace(msg):
     if os.environ.get("AMDA_TRACE_WHEEL_SHIMS") == "1":
         sys.stderr.write(f"[amda_wheel_shims] {msg}\n")
+
+
+def _configure_cuda_home():
+    if os.environ.get("AMDA_DISABLE_CUDA_HOME") == "1":
+        return None
+    existing = os.environ.get("CUDA_HOME", "").strip()
+    if existing and os.path.isdir(existing):
+        return existing
+
+    candidates = []
+    if DEFAULT_AMDA_CUDA_HOME:
+        candidates.append(DEFAULT_AMDA_CUDA_HOME)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "..", "..", "amda_cuda_home")))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "amda_cuda_home")))
+    candidates.append(os.path.join(here, "amda_cuda_home"))
+
+    for cand in candidates:
+        if cand and os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "bin", "nvcc")):
+            if not existing:
+                os.environ.setdefault("CUDA_HOME", cand)
+            else:
+                os.environ["CUDA_HOME"] = cand
+            os.environ.setdefault("CUDA_PATH", cand)
+            _trace(f"configured CUDA_HOME={cand}")
+            return cand
+    return None
 
 
 def _configure_signatures(lib):
@@ -293,6 +751,34 @@ def _configure_signatures(lib):
 
     lib.amdaVllmSiluAndMul.argtypes = [vp, vp, ci, ci, cl, cl, ci, vp]
     lib.amdaVllmSiluAndMul.restype = ci
+
+    lib.amda_wheel_gelu_and_mul.argtypes = [vp, vp, ci, ci, cl, cl, ci, vp]
+    lib.amda_wheel_gelu_and_mul.restype = ci
+
+    lib.amda_wheel_gelu_tanh_and_mul.argtypes = [vp, vp, ci, ci, cl, cl, ci, vp]
+    lib.amda_wheel_gelu_tanh_and_mul.restype = ci
+
+    lib.amda_wheel_topk_softmax.argtypes = [vp, vp, vp, ci, ci, ci, ci, ci, vp]
+    lib.amda_wheel_topk_softmax.restype = ci
+
+    lib.amda_wheel_moe_align_block_size.argtypes = [vp, ci, ci, vp, vp, vp, ci, ci, vp]
+    lib.amda_wheel_moe_align_block_size.restype = ci
+
+    lib.amda_wheel_per_token_quant_fp8.argtypes = [vp, vp, vp, vp, ci, ci, cl, cf, ci, vp]
+    lib.amda_wheel_per_token_quant_fp8.restype = ci
+
+    lib.amda_wheel_per_token_group_quant_fp8.argtypes = [
+        vp, vp, vp, vp, ci, ci, ci, cl, cl, cl, cf, ci, vp
+    ]
+    lib.amda_wheel_per_token_group_quant_fp8.restype = ci
+
+    lib.amda_wheel_scaled_mm_fp8.argtypes = [
+        vp, vp, vp, vp, vp, vp,
+        ci, ci, ci, ci,
+        cl, cl, cl, cl, cl, cl, cl, cl,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.amda_wheel_scaled_mm_fp8.restype = ci
 
     lib.amdaVllmReshapeAndCacheFlash.argtypes = [
         vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, cl, cl, cl, cl, cl, cl, cl, ci, ci, ci, vp
@@ -409,6 +895,19 @@ def _torch_dtype_code(torch_mod, dtype):
     raise TypeError(f"AMDA op shim unsupported tensor dtype: {dtype}")
 
 
+def _fp8_e4m3_torch_dtype(torch_mod):
+    return getattr(torch_mod, "float8_e4m3fn", torch_mod.uint8)
+
+
+def _is_fp8_tensor(torch_mod, t):
+    if t is None:
+        return False
+    if t.dtype == torch_mod.uint8:
+        return True
+    s = str(t.dtype).lower()
+    return ("float8" in s) or ("fp8" in s)
+
+
 def _ptr(tensor):
     if tensor is None or tensor.numel() == 0:
         return ctypes.c_void_p(0)
@@ -493,8 +992,6 @@ def _patch_torch_nn_functional(mod):
         b, nhq, sq, d = query.shape
         bk, nhkv, skv, dk = key.shape
         bv, nhv, sv, dv = value.shape
-        # PyTorch SDPA causal uses top-left alignment; amdaFlashAttention* uses bottom-right (q_off = skv - sq).
-        # They coincide iff sq == skv.
         if (
             b != bk
             or b != bv
@@ -570,7 +1067,7 @@ def _patch_torch_nn_functional(mod):
 
 
 # ============================================================================
-# 1. vllm._C (`torch.ops._C`) clean-room operators
+# 1. vllm._C (`torch.ops._C`, `torch.ops._moe_C`) & `sgl_kernel` operators
 # ============================================================================
 
 def vllm_rms_norm(out, inp, weight, epsilon):
@@ -647,19 +1144,209 @@ def vllm_rotary_embedding(positions, query, key, head_size, cos_sin_cache, is_ne
     _check_status(rc, "vllm.rotary_embedding")
 
 
-def vllm_silu_and_mul(out, inp):
+def _gated_act_and_mul(c_fn, op_label, out, inp):
     import torch
     inp = _ensure_last_dim_contiguous(inp)
+    if out.stride(-1) != 1:
+        raise ValueError(f"{op_label} output tensor must have unit last-dimension stride")
     d = out.shape[-1]
     num_tokens = out.numel() // d
     in_rs = inp.stride(-2) if inp.ndim >= 2 and num_tokens > 1 else 2 * d
     out_rs = out.stride(-2) if out.ndim >= 2 and num_tokens > 1 else d
     dt = _torch_dtype_code(torch, inp.dtype)
-    rc = get_amda_cublas_lib().amdaVllmSiluAndMul(
+    rc = c_fn(
         _ptr(out), _ptr(inp), int(num_tokens), int(d), int(in_rs), int(out_rs),
         int(dt), _stream_ptr(torch, inp),
     )
-    _check_status(rc, "vllm.silu_and_mul")
+    _check_status(rc, op_label)
+
+
+def vllm_silu_and_mul(out, inp):
+    _gated_act_and_mul(get_amda_cublas_lib().amdaVllmSiluAndMul, "vllm.silu_and_mul", out, inp)
+
+
+def vllm_gelu_and_mul(out, inp):
+    _gated_act_and_mul(get_amda_cublas_lib().amda_wheel_gelu_and_mul, "vllm.gelu_and_mul", out, inp)
+
+
+def vllm_gelu_tanh_and_mul(out, inp):
+    _gated_act_and_mul(
+        get_amda_cublas_lib().amda_wheel_gelu_tanh_and_mul, "vllm.gelu_tanh_and_mul", out, inp
+    )
+
+
+def vllm_topk_softmax(*args, **kwargs):
+    import torch
+    # Supports both vLLM 4/5-arg `(topk_weights, topk_indices, token_expert_indices, gating_output, renormalize=False)`
+    # and 3/4-arg `(topk_weights, topk_indices, gating_output, renormalize=False)`.
+    renormalize = kwargs.get("renormalize", False)
+    if len(args) >= 4 and hasattr(args[3], "data_ptr"):
+        topk_weights, topk_indices, _tok_exp_idx, gating_output = args[0], args[1], args[2], args[3]
+        if len(args) >= 5:
+            renormalize = bool(args[4])
+    elif len(args) >= 3:
+        topk_weights, topk_indices, gating_output = args[0], args[1], args[2]
+        if len(args) >= 4:
+            renormalize = bool(args[3])
+    else:
+        topk_weights = kwargs["topk_weights"]
+        topk_indices = kwargs["topk_indices"]
+        gating_output = kwargs["gating_output"]
+
+    gate_c = gating_output.contiguous()
+    num_experts = gate_c.shape[-1]
+    num_tokens = gate_c.numel() // num_experts
+    topk = topk_weights.shape[-1]
+    dt = _torch_dtype_code(torch, gate_c.dtype)
+
+    w_target = topk_weights if (topk_weights.is_contiguous() and topk_weights.dtype == torch.float32) else torch.empty(
+        (num_tokens, topk), dtype=torch.float32, device=gate_c.device
+    )
+    i_target = topk_indices if (topk_indices.is_contiguous() and topk_indices.dtype == torch.int32) else torch.empty(
+        (num_tokens, topk), dtype=torch.int32, device=gate_c.device
+    )
+    rc = get_amda_cublas_lib().amda_wheel_topk_softmax(
+        _ptr(w_target), _ptr(i_target), _ptr(gate_c),
+        int(num_tokens), int(num_experts), int(topk),
+        1 if renormalize else 0, int(dt), _stream_ptr(torch, gate_c),
+    )
+    _check_status(rc, "topk_softmax")
+    if w_target is not topk_weights:
+        topk_weights.copy_(w_target)
+    if i_target is not topk_indices:
+        topk_indices.copy_(i_target)
+
+
+def vllm_moe_align_block_size(
+    topk_ids, num_experts, block_size, sorted_token_ids, experts_ids, num_tokens_post_pad, expert_map=None
+):
+    import torch
+    tids = topk_ids
+    if expert_map is not None:
+        emap = expert_map.to(torch.int32).contiguous()
+        valid = (tids >= 0) & (tids < emap.numel())
+        clamped = tids.clamp(0, max(emap.numel() - 1, 0)).to(torch.int64)
+        tids = torch.where(valid, emap[clamped], torch.full_like(tids, -1, dtype=torch.int32))
+    tids_c = tids.to(torch.int32).contiguous()
+    rc = get_amda_cublas_lib().amda_wheel_moe_align_block_size(
+        _ptr(tids_c),
+        int(num_experts),
+        int(block_size),
+        _ptr(sorted_token_ids),
+        _ptr(experts_ids),
+        _ptr(num_tokens_post_pad),
+        int(tids_c.numel()),
+        int(sorted_token_ids.numel()),
+        _stream_ptr(torch, tids_c),
+    )
+    _check_status(rc, "vllm.moe_align_block_size")
+
+
+def vllm_dynamic_scaled_fp8_quant(out, inp, scale):
+    import torch
+    inp_c = inp.contiguous()
+    n = inp_c.numel()
+    dt = _torch_dtype_code(torch, inp_c.dtype)
+    rc = get_amda_cublas_lib().amda_wheel_per_token_quant_fp8(
+        _ptr(out), _ptr(scale), _ptr(inp_c), ctypes.c_void_p(0),
+        1, int(n), int(n), 1e-10, int(dt), _stream_ptr(torch, inp_c),
+    )
+    _check_status(rc, "vllm.dynamic_scaled_fp8_quant")
+
+
+def vllm_dynamic_per_token_scaled_fp8_quant(out, inp, scales, scale_ub=None):
+    import torch
+    inp = _ensure_last_dim_contiguous(inp)
+    hidden = inp.shape[-1]
+    num_tokens = inp.numel() // hidden
+    in_rs = inp.stride(-2) if inp.ndim >= 2 and num_tokens > 1 else hidden
+    ub_c = scale_ub.to(torch.float32).contiguous() if scale_ub is not None and hasattr(scale_ub, "data_ptr") else None
+    dt = _torch_dtype_code(torch, inp.dtype)
+    rc = get_amda_cublas_lib().amda_wheel_per_token_quant_fp8(
+        _ptr(out), _ptr(scales), _ptr(inp), _ptr(ub_c),
+        int(num_tokens), int(hidden), int(in_rs), 1e-10, int(dt), _stream_ptr(torch, inp),
+    )
+    _check_status(rc, "vllm.dynamic_per_token_scaled_fp8_quant")
+
+
+def vllm_per_token_group_quant_fp8(
+    x, group_size=128, eps=1e-10, dtype=None, column_major_scales=False, out_q=None, out_s=None
+):
+    import torch
+    # Support in-place `(input, output_q, output_s, group_size=128, eps=1e-10)` as well as
+    # functional `(x, group_size=128, eps=1e-10, dtype=..., column_major_scales=False)`.
+    if hasattr(group_size, "data_ptr") and hasattr(eps, "data_ptr"):
+        sgl_per_token_group_quant_fp8(x, group_size, eps, int(dtype or 128), 1e-10)
+        return group_size, eps
+
+    x_c = _ensure_last_dim_contiguous(x)
+    hidden = x_c.shape[-1]
+    num_tokens = x_c.numel() // hidden
+    gs = int(group_size)
+    num_groups = hidden // gs
+    fp8_dt = dtype if dtype is not None else _fp8_e4m3_torch_dtype(torch)
+    if out_q is None:
+        out_q = torch.empty(x_c.shape, dtype=fp8_dt, device=x_c.device)
+    if out_s is None:
+        if column_major_scales:
+            out_s_storage = torch.empty((num_groups, num_tokens), dtype=torch.float32, device=x_c.device)
+            out_s = out_s_storage.t()
+        else:
+            out_s = torch.empty((*x_c.shape[:-1], num_groups), dtype=torch.float32, device=x_c.device)
+    sgl_per_token_group_quant_fp8(x_c, out_q, out_s, gs, float(eps))
+    return out_q, out_s
+
+
+def _scale_mode_for(scale_tensor, batch_count, dim_len):
+    if scale_tensor is None or scale_tensor.numel() <= 1:
+        return _FP8_SCALE_TENSOR
+    n = scale_tensor.numel()
+    if batch_count > 1 and n == batch_count and dim_len != batch_count:
+        return _FP8_SCALE_BATCH
+    return _FP8_SCALE_ROW_OR_COL
+
+
+def _launch_scaled_mm_fp8_2d(out, a, b, scale_a, scale_b, bias=None):
+    import torch
+    m, k = a.shape
+    kb, n = b.shape
+    if k != kb:
+        raise ValueError(f"scaled_mm_fp8 K mismatch: {a.shape} vs {b.shape}")
+    if out.stride(-1) != 1:
+        raise ValueError("scaled_mm_fp8 output must have unit last-dimension stride")
+    sa_c = scale_a.to(torch.float32).contiguous() if scale_a is not None else None
+    sb_c = scale_b.to(torch.float32).contiguous() if scale_b is not None else None
+    bias_c = bias.contiguous() if bias is not None else None
+    sa_mode = _scale_mode_for(sa_c, 1, m)
+    sb_mode = _scale_mode_for(sb_c, 1, n)
+    out_dt = _torch_dtype_code(torch, out.dtype)
+    bias_dt = _torch_dtype_code(torch, bias_c.dtype) if bias_c is not None else out_dt
+    rc = get_amda_cublas_lib().amda_wheel_scaled_mm_fp8(
+        _ptr(out), _ptr(a), _ptr(b), _ptr(sa_c), _ptr(sb_c), _ptr(bias_c),
+        1, int(m), int(n), int(k),
+        int(m * k), int(a.stride(0)), int(a.stride(1)),
+        int(k * n), int(b.stride(0)), int(b.stride(1)),
+        int(m * n), int(out.stride(0)),
+        int(sa_mode), int(sb_mode), int(bias_dt), int(out_dt),
+        _stream_ptr(torch, a),
+    )
+    _check_status(rc, "cutlass_scaled_mm")
+    return out
+
+
+def vllm_cutlass_scaled_mm(*args, **kwargs):
+    import torch
+    # Supports both `torch.ops._C.cutlass_scaled_mm(out, a, b, a_scales, b_scales, bias=None)`
+    # and `vllm._custom_ops.cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias=None)`.
+    if len(args) >= 5 and hasattr(args[4], "data_ptr") and not _is_fp8_tensor(torch, args[0]):
+        out, a, b, scale_a, scale_b = args[0], args[1], args[2], args[3], args[4]
+        bias = args[5] if len(args) >= 6 else kwargs.get("bias")
+        _launch_scaled_mm_fp8_2d(out, a, b, scale_a, scale_b, bias=bias)
+        return None
+    a, b, scale_a, scale_b, out_dtype = args[0], args[1], args[2], args[3], args[4]
+    bias = args[5] if len(args) >= 6 else kwargs.get("bias")
+    out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
+    return _launch_scaled_mm_fp8_2d(out, a, b, scale_a, scale_b, bias=bias)
 
 
 def vllm_reshape_and_cache_flash(
@@ -694,7 +1381,147 @@ def vllm_reshape_and_cache_flash(
 
 
 # ============================================================================
-# 2. flash-attn (`flash_attn_2_cuda`) clean-room operators
+# 1b. `sgl_kernel` (`SGLang`) clean-room operators
+# ============================================================================
+
+def sgl_rmsnorm(inp, weight, eps=1e-6, out=None, enable_pdl=False):
+    import torch
+    if out is None:
+        out = torch.empty_like(inp)
+    vllm_rms_norm(out, inp, weight, eps)
+    return out
+
+
+def sgl_fused_add_rmsnorm(inp, residual, weight, eps=1e-6, enable_pdl=False):
+    vllm_fused_add_rms_norm(inp, residual, weight, eps)
+
+
+def _sgl_gated_act(vllm_fn, x, out=None):
+    import torch
+    if out is not None and x.shape[-1] * 2 == out.shape[-1]:
+        # Tolerate `(out, inp)` order if invoked via low-level C-op style.
+        vllm_fn(x, out)
+        return x
+    d = x.shape[-1] // 2
+    if out is None:
+        out = torch.empty((*x.shape[:-1], d), dtype=x.dtype, device=x.device)
+    vllm_fn(out, x)
+    return out
+
+
+def sgl_silu_and_mul(x, out=None):
+    return _sgl_gated_act(vllm_silu_and_mul, x, out=out)
+
+
+def sgl_gelu_and_mul(x, out=None):
+    return _sgl_gated_act(vllm_gelu_and_mul, x, out=out)
+
+
+def sgl_gelu_tanh_and_mul(x, out=None):
+    return _sgl_gated_act(vllm_gelu_tanh_and_mul, x, out=out)
+
+
+def sgl_apply_rope_pos_ids_cos_sin_cache(*args, **kwargs):
+    # Supports both `(q, k, cos_sin_cache, pos_ids, interleave=False, ...)` and
+    # `(q, k, q_rope, k_rope, cos_sin_cache, pos_ids, interleave=False, ...)`.
+    interleave = kwargs.get("interleave", False)
+    if len(args) >= 6 and hasattr(args[2], "shape") and args[2].shape == args[0].shape:
+        q, k, q_rope, k_rope, cos_sin_cache, pos_ids = args[:6]
+        if len(args) >= 7:
+            interleave = bool(args[6])
+        if q_rope.data_ptr() != q.data_ptr():
+            q_rope.copy_(q)
+        if k is not None and k_rope is not None and k_rope.data_ptr() != k.data_ptr():
+            k_rope.copy_(k)
+    else:
+        q = args[0] if len(args) > 0 else kwargs["q"]
+        k = args[1] if len(args) > 1 else kwargs.get("k")
+        cos_sin_cache = args[2] if len(args) > 2 else kwargs["cos_sin_cache"]
+        pos_ids = args[3] if len(args) > 3 else kwargs["pos_ids"]
+        if len(args) >= 5:
+            interleave = bool(args[4])
+        q_rope = kwargs.get("q_rope")
+        k_rope = kwargs.get("k_rope")
+        if q_rope is None:
+            q_rope = q
+        elif q_rope.data_ptr() != q.data_ptr():
+            q_rope.copy_(q)
+        if k_rope is None:
+            k_rope = k
+        elif k is not None and k_rope.data_ptr() != k.data_ptr():
+            k_rope.copy_(k)
+
+    head_size = q_rope.shape[-1] if q_rope.ndim >= 3 else cos_sin_cache.shape[-1]
+    vllm_rotary_embedding(pos_ids, q_rope, k_rope, int(head_size), cos_sin_cache, not interleave)
+    return q_rope, k_rope
+
+
+def sgl_per_token_group_quant_fp8(
+    inp, output_q, output_s, group_size=128, eps=1e-10, fp8_min=-448.0, fp8_max=448.0, scale_ue8m0=False
+):
+    import torch
+    inp_c = _ensure_last_dim_contiguous(inp)
+    hidden = inp_c.shape[-1]
+    num_tokens = inp_c.numel() // hidden
+    in_rs = inp_c.stride(-2) if inp_c.ndim >= 2 and num_tokens > 1 else hidden
+    gs = int(group_size)
+    num_groups = hidden // gs
+    s_view = output_s.view(num_tokens, num_groups) if output_s.ndim != 2 else output_s
+    sst = s_view.stride(0) if num_tokens > 1 else num_groups
+    ssg = s_view.stride(1) if num_groups > 1 else 1
+    dt = _torch_dtype_code(torch, inp_c.dtype)
+    rc = get_amda_cublas_lib().amda_wheel_per_token_group_quant_fp8(
+        _ptr(output_q), _ptr(s_view), _ptr(inp_c), ctypes.c_void_p(0),
+        int(num_tokens), int(hidden), int(gs),
+        int(in_rs), int(sst), int(ssg),
+        float(eps), int(dt), _stream_ptr(torch, inp_c),
+    )
+    _check_status(rc, "sgl_kernel.sgl_per_token_group_quant_fp8")
+    return output_q, output_s
+
+
+def sgl_fp8_scaled_mm(mat_a, mat_b, scales_a, scales_b, out_dtype, bias=None):
+    import torch
+    out = torch.empty((mat_a.shape[0], mat_b.shape[1]), dtype=out_dtype, device=mat_a.device)
+    return _launch_scaled_mm_fp8_2d(out, mat_a, mat_b, scales_a, scales_b, bias=bias)
+
+
+def sgl_bmm_fp8(A, B, A_scale, B_scale, dtype, out=None):
+    import torch
+    if A.ndim == 2 and B.ndim == 2:
+        if out is None:
+            out = torch.empty((A.shape[0], B.shape[1]), dtype=dtype, device=A.device)
+        return _launch_scaled_mm_fp8_2d(out, A, B, A_scale, B_scale)
+
+    batch, m, k = A.shape
+    bb, kb, n = B.shape
+    if batch != bb or k != kb:
+        raise ValueError(f"sgl_kernel.bmm_fp8 shape mismatch: {A.shape} vs {B.shape}")
+    if out is None:
+        out = torch.empty((batch, m, n), dtype=dtype, device=A.device)
+    elif out.stride(-1) != 1:
+        raise ValueError("sgl_kernel.bmm_fp8 output must have unit last-dimension stride")
+
+    sa_c = A_scale.to(torch.float32).contiguous() if A_scale is not None else None
+    sb_c = B_scale.to(torch.float32).contiguous() if B_scale is not None else None
+    sa_mode = _scale_mode_for(sa_c, batch, m)
+    sb_mode = _scale_mode_for(sb_c, batch, n)
+    out_dt = _torch_dtype_code(torch, out.dtype)
+    rc = get_amda_cublas_lib().amda_wheel_scaled_mm_fp8(
+        _ptr(out), _ptr(A), _ptr(B), _ptr(sa_c), _ptr(sb_c), ctypes.c_void_p(0),
+        int(batch), int(m), int(n), int(k),
+        int(A.stride(0)), int(A.stride(1)), int(A.stride(2)),
+        int(B.stride(0)), int(B.stride(1)), int(B.stride(2)),
+        int(out.stride(0)), int(out.stride(1)),
+        int(sa_mode), int(sb_mode), int(out_dt), int(out_dt),
+        _stream_ptr(torch, A),
+    )
+    _check_status(rc, "sgl_kernel.bmm_fp8")
+    return out
+
+
+# ============================================================================
+# 2. flash-attn 2/3 (`flash_attn_2_cuda`, `flash_attn_interface`) & `xformers`
 # ============================================================================
 
 def _alibi_ptr_and_stride(alibi_slopes):
@@ -745,7 +1572,6 @@ def flash_attn_fwd(
 
 def flash_attn_varlen_fwd(*args, **kwargs):
     import torch
-    # Support both flash-attn 2.5 (19 args) and 2.6+ (21 args with leftpad_k & block_table).
     if len(args) == 19 and not kwargs:
         (
             q, k, v, out, cu_seqlens_q, cu_seqlens_k, seqused_k, alibi_slopes,
@@ -858,7 +1684,6 @@ def flash_attn_fwd_kvcache(
 
     if rotary_cos is not None and rotary_sin is not None:
         cos_Sin = torch.cat([rotary_cos, rotary_sin], dim=-1).to(q.dtype).contiguous()
-        rot_dim = cos_Sin.shape[-1]
         pos_base = sk_tensor.to(torch.int64) if sk_tensor is not None else torch.full(
             (b,), sk_const, dtype=torch.int64, device=q.device
         )
@@ -913,6 +1738,136 @@ def flash_attn_fwd_kvcache(
     )
     _check_status(rc, "flash_attn_2_cuda.fwd_kvcache")
     return [out, lse]
+
+
+def fa3_flash_attn_func(
+    q, k, v, softmax_scale=None, causal=False, qv=None, q_descale=None, k_descale=None, v_descale=None,
+    window_size=(-1, -1), softcap=0.0, num_splits=1, pack_gqa=None, deterministic=False, sm_margin=0,
+    return_attn_probs=False, alibi_slopes=None, dropout_p=0.0
+):
+    wl, wr = window_size if window_size is not None else (-1, -1)
+    out, lse, _, _ = flash_attn_fwd(
+        q, k, v, alibi_slopes=alibi_slopes, p_dropout=dropout_p, softmax_scale=softmax_scale,
+        is_causal=causal, window_size_left=wl, window_size_right=wr, softcap=softcap,
+    )
+    return (out, lse) if return_attn_probs else out
+
+
+def fa3_flash_attn_varlen_func(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+    dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1), softcap=0.0,
+    alibi_slopes=None, deterministic=False, return_attn_probs=False, block_table=None,
+    leftpad_k=None, seqused_q=None, seqused_k=None, **kwargs
+):
+    wl, wr = window_size if window_size is not None else (-1, -1)
+    out, lse, _, _ = flash_attn_varlen_fwd(
+        q=q, k=k, v=v, out=kwargs.get("out"),
+        cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+        seqused_k=seqused_k, leftpad_k=leftpad_k, block_table=block_table,
+        alibi_slopes=alibi_slopes, max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+        p_dropout=dropout_p, softmax_scale=softmax_scale, is_causal=causal,
+        window_size_left=wl, window_size_right=wr, softcap=softcap,
+    )
+    return (out, lse) if return_attn_probs else out
+
+
+def fa3_flash_attn_with_kvcache(
+    q, k_cache, v_cache, k=None, v=None, rotary_cos=None, rotary_sin=None,
+    cache_seqlens=None, cache_batch_idx=None, cache_leftpad=None, block_table=None,
+    alibi_slopes=None, out=None, softmax_scale=None, causal=False, window_size=(-1, -1),
+    softcap=0.0, rotary_interleaved=True, num_splits=0, return_softmax_lse=False, **kwargs
+):
+    wl, wr = window_size if window_size is not None else (-1, -1)
+    out_t, lse = flash_attn_fwd_kvcache(
+        q, k_cache, v_cache, k=k, v=v, seqlens_k=cache_seqlens,
+        rotary_cos=rotary_cos, rotary_sin=rotary_sin,
+        cache_batch_idx=cache_batch_idx, cache_leftpad=cache_leftpad,
+        block_table=block_table, alibi_slopes=alibi_slopes, out=out,
+        softmax_scale=softmax_scale, is_causal=causal,
+        window_size_left=wl, window_size_right=wr, softcap=softcap,
+        is_rotary_interleaved=rotary_interleaved, num_splits=num_splits,
+    )
+    return (out_t, lse) if return_softmax_lse else out_t
+
+
+def _make_xformers_fmha_forward(orig_fn=None):
+    def _amda_memory_efficient_attention_forward(
+        query, key, value, attn_bias=None, p=0.0, scale=None, *, op=None
+    ):
+        import torch
+        if (
+            p != 0.0
+            or not (getattr(query, "is_cuda", False) and getattr(key, "is_cuda", False) and getattr(value, "is_cuda", False))
+            or query.dtype not in (torch.float16, torch.bfloat16)
+            or key.dtype != query.dtype
+            or value.dtype != query.dtype
+            or query.shape[-1] != value.shape[-1]
+            or query.shape[-1] > 256
+        ):
+            if orig_fn is not None:
+                return orig_fn(query, key, value, attn_bias=attn_bias, p=p, scale=scale, op=op)
+            raise NotImplementedError("xformers.ops.fmha fallback unavailable for requested inputs")
+
+        orig_shape = query.shape
+        if query.ndim == 3:
+            q4 = query.unsqueeze(2)
+            k4 = key.unsqueeze(2)
+            v4 = value.unsqueeze(2)
+        elif query.ndim == 5:
+            b0, sq0, g0, h0, d0 = query.shape
+            q4 = query.reshape(b0, sq0, g0 * h0, d0)
+            k4 = key.reshape(key.shape[0], key.shape[1], key.shape[2] * key.shape[3], key.shape[4])
+            v4 = value.reshape(value.shape[0], value.shape[1], value.shape[2] * value.shape[3], value.shape[4])
+        else:
+            q4, k4, v4 = query, key, value
+
+        is_causal = False
+        wl, wr = -1, -1
+        if attn_bias is not None:
+            bname = type(attn_bias).__name__
+            if bname == "LowerTriangularFromBottomRightMask":
+                is_causal = True
+            elif bname == "LowerTriangularMask" and q4.shape[1] == k4.shape[1]:
+                is_causal = True
+            elif bname == "LocalAttentionFromBottomRightMask":
+                wl = int(getattr(attn_bias, "_window_left", getattr(attn_bias, "window_left", -1)))
+                wr = int(getattr(attn_bias, "_window_right", getattr(attn_bias, "window_right", -1)))
+            elif hasattr(attn_bias, "q_seqinfo") and hasattr(attn_bias, "k_seqinfo") and q4.shape[0] == 1:
+                if "Causal" in bname:
+                    is_causal = True
+                if hasattr(attn_bias, "_window_size"):
+                    ws = getattr(attn_bias, "_window_size", -1)
+                    if ws and ws > 0:
+                        wl, wr = int(ws - 1), 0
+                q_info = attn_bias.q_seqinfo
+                k_info = attn_bias.k_seqinfo
+                out_v, _, _, _ = flash_attn_varlen_fwd(
+                    q=q4.squeeze(0),
+                    k=k4.squeeze(0),
+                    v=v4.squeeze(0),
+                    cu_seqlens_q=q_info.seqstart,
+                    cu_seqlens_k=k_info.seqstart,
+                    seqused_k=getattr(k_info, "seqlen", None),
+                    max_seqlen_q=int(q_info.max_seqlen),
+                    max_seqlen_k=int(k_info.max_seqlen),
+                    softmax_scale=scale,
+                    is_causal=is_causal,
+                    window_size_left=wl,
+                    window_size_right=wr,
+                )
+                return out_v.reshape(orig_shape)
+            else:
+                if orig_fn is not None:
+                    return orig_fn(query, key, value, attn_bias=attn_bias, p=p, scale=scale, op=op)
+                raise NotImplementedError(f"unsupported xformers attn_bias: {bname}")
+
+        out4, _, _, _ = flash_attn_fwd(
+            q4, k4, v4, softmax_scale=scale, is_causal=is_causal,
+            window_size_left=wl, window_size_right=wr,
+        )
+        return out4.reshape(orig_shape)
+
+    return _amda_memory_efficient_attention_forward
 
 
 # ============================================================================
@@ -1029,7 +1984,28 @@ def _patch_flash_attn_2_cuda(mod):
     mod.varlen_fwd = flash_attn_varlen_fwd
     mod.fwd_kvcache = flash_attn_fwd_kvcache
     mod.__amda_shimmed__ = True
-    _trace("patched flash_attn_2_cuda.{fwd, varlen_fwd, fwd_kvcache}")
+    _trace(f"patched {mod.__name__}.{{fwd, varlen_fwd, fwd_kvcache}}")
+    return mod
+
+
+def _patch_flash_attn_interface(mod):
+    mod.flash_attn_func = fa3_flash_attn_func
+    mod.flash_attn_varlen_func = fa3_flash_attn_varlen_func
+    mod.flash_attn_with_kvcache = fa3_flash_attn_with_kvcache
+    mod.__amda_shimmed__ = True
+    _trace("patched flash_attn_interface.{flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache}")
+    return mod
+
+
+def _patch_xformers_fmha(mod):
+    orig = getattr(mod, "memory_efficient_attention_forward", None)
+    shimmed_fwd = _make_xformers_fmha_forward(orig)
+    mod.memory_efficient_attention_forward = shimmed_fwd
+    mod.__amda_shimmed__ = True
+    xops = sys.modules.get("xformers.ops")
+    if xops is not None and hasattr(xops, "memory_efficient_attention_forward"):
+        xops.memory_efficient_attention_forward = shimmed_fwd
+    _trace("patched xformers.ops.fmha.memory_efficient_attention_forward")
     return mod
 
 
@@ -1043,42 +2019,89 @@ class _OpPacketWrapper:
         return self._fn(*args, **kwargs)
 
 
-def _install_vllm_torch_ops():
+_VLLM_C_OP_TABLE = {
+    "rms_norm": vllm_rms_norm,
+    "fused_add_rms_norm": vllm_fused_add_rms_norm,
+    "rotary_embedding": vllm_rotary_embedding,
+    "silu_and_mul": vllm_silu_and_mul,
+    "gelu_and_mul": vllm_gelu_and_mul,
+    "gelu_tanh_and_mul": vllm_gelu_tanh_and_mul,
+    "reshape_and_cache_flash": vllm_reshape_and_cache_flash,
+    "topk_softmax": vllm_topk_softmax,
+    "moe_align_block_size": vllm_moe_align_block_size,
+    "dynamic_scaled_fp8_quant": vllm_dynamic_scaled_fp8_quant,
+    "dynamic_per_token_scaled_fp8_quant": vllm_dynamic_per_token_scaled_fp8_quant,
+    "per_token_quant_fp8": vllm_dynamic_per_token_scaled_fp8_quant,
+    "per_token_group_quant_fp8": vllm_per_token_group_quant_fp8,
+    "cutlass_scaled_mm": vllm_cutlass_scaled_mm,
+}
+
+_SGL_KERNEL_OP_TABLE = {
+    "rmsnorm": sgl_rmsnorm,
+    "fused_add_rmsnorm": sgl_fused_add_rmsnorm,
+    "silu_and_mul": sgl_silu_and_mul,
+    "gelu_and_mul": sgl_gelu_and_mul,
+    "gelu_tanh_and_mul": sgl_gelu_tanh_and_mul,
+    "apply_rope_pos_ids_cos_sin_cache": sgl_apply_rope_pos_ids_cos_sin_cache,
+    "apply_rope_with_cos_sin_cache_inplace": vllm_rotary_embedding,
+    "rotary_embedding": vllm_rotary_embedding,
+    "topk_softmax": vllm_topk_softmax,
+    "sgl_per_token_group_quant_fp8": sgl_per_token_group_quant_fp8,
+    "fp8_scaled_mm": sgl_fp8_scaled_mm,
+    "bmm_fp8": sgl_bmm_fp8,
+}
+
+
+def _install_vllm_torch_ops(mod=None):
+    if mod is not None:
+        for op_name, fn in _VLLM_C_OP_TABLE.items():
+            try:
+                setattr(mod, op_name, fn)
+            except Exception:
+                pass
+        mod.__amda_shimmed__ = True
     try:
         import torch
     except ImportError:
-        return
-    ops_ns = getattr(torch.ops, "_C", None)
-    if ops_ns is None:
-        return
-    table = {
-        "rms_norm": vllm_rms_norm,
-        "fused_add_rms_norm": vllm_fused_add_rms_norm,
-        "rotary_embedding": vllm_rotary_embedding,
-        "silu_and_mul": vllm_silu_and_mul,
-        "reshape_and_cache_flash": vllm_reshape_and_cache_flash,
-    }
-    for op_name, fn in table.items():
-        try:
-            setattr(ops_ns, op_name, _OpPacketWrapper(fn, op_name))
-        except Exception:
-            pass
-    _trace("installed torch.ops._C clean-room op shims")
+        return mod
+    for ns_name in ("_C", "_moe_C"):
+        ops_ns = getattr(torch.ops, ns_name, None)
+        if ops_ns is None:
+            continue
+        for op_name, fn in _VLLM_C_OP_TABLE.items():
+            try:
+                setattr(ops_ns, op_name, _OpPacketWrapper(fn, op_name))
+            except Exception:
+                pass
+    _trace("installed torch.ops.{_C, _moe_C} clean-room op shims")
+    return mod
 
 
 def _patch_vllm_custom_ops(mod):
     _install_vllm_torch_ops()
-    for attr, fn in (
-        ("rms_norm", vllm_rms_norm),
-        ("fused_add_rms_norm", vllm_fused_add_rms_norm),
-        ("rotary_embedding", vllm_rotary_embedding),
-        ("silu_and_mul", vllm_silu_and_mul),
-        ("reshape_and_cache_flash", vllm_reshape_and_cache_flash),
-    ):
-        if hasattr(mod, attr):
-            setattr(mod, attr, fn)
+    for attr, fn in _VLLM_C_OP_TABLE.items():
+        setattr(mod, attr, fn)
     mod.__amda_shimmed__ = True
     _trace("patched vllm._custom_ops")
+    return mod
+
+
+def _patch_sgl_kernel(mod):
+    for attr, fn in _SGL_KERNEL_OP_TABLE.items():
+        setattr(mod, attr, fn)
+    try:
+        import torch
+        ops_ns = getattr(torch.ops, "sgl_kernel", None)
+        if ops_ns is not None:
+            for op_name, fn in _SGL_KERNEL_OP_TABLE.items():
+                try:
+                    setattr(ops_ns, op_name, _OpPacketWrapper(fn, op_name))
+                except Exception:
+                    pass
+    except ImportError:
+        pass
+    mod.__amda_shimmed__ = True
+    _trace(f"patched {mod.__name__} clean-room ops")
     return mod
 
 
@@ -1169,14 +2192,24 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
 
         hook = None
         fallback = False
-        if fullname == "flash_attn_2_cuda" and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        recover_installed_import_err = False
+        if fullname in ("flash_attn_2_cuda", "flash_attn_3_cuda") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_2_cuda
             fallback = True
-        elif fullname == "vllm._C" and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-            hook = lambda mod: _install_vllm_torch_ops()
+        elif fullname == "flash_attn_interface" and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+            hook = _patch_flash_attn_interface
+            fallback = True
+        elif fullname in ("vllm._C", "vllm._moe_C") and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
+            hook = _install_vllm_torch_ops
             fallback = True
         elif fullname == "vllm._custom_ops" and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
             hook = _patch_vllm_custom_ops
+        elif fullname in ("sgl_kernel", "sgl_kernel.common_ops") and os.environ.get("AMDA_DISABLE_SGL_KERNEL_SHIM") != "1":
+            hook = _patch_sgl_kernel
+            fallback = True
+        elif fullname == "xformers.ops.fmha" and os.environ.get("AMDA_DISABLE_XFORMERS_SHIM") != "1":
+            hook = _patch_xformers_fmha
+            recover_installed_import_err = True
         elif fullname == "bitsandbytes.cextension" and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
             hook = _patch_bitsandbytes_cext
         elif fullname == "bitsandbytes.functional" and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
@@ -1196,13 +2229,17 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             self._active.discard(fullname)
 
         if orig_spec is not None and orig_spec.loader is not None:
-            fb = (lambda name: types.ModuleType(name)) if fallback else None
+            fb = (lambda name: types.ModuleType(name)) if (fallback or recover_installed_import_err) else None
             orig_spec.loader = _WrappingLoader(orig_spec.loader, hook, fb)
             return orig_spec
 
         if fallback:
+            is_pkg = fullname == "sgl_kernel"
             loader = _WrappingLoader(None, hook, lambda name: types.ModuleType(name))
-            return importlib.machinery.ModuleSpec(fullname, loader)
+            spec = importlib.machinery.ModuleSpec(fullname, loader, is_package=is_pkg)
+            if is_pkg:
+                spec.submodule_search_locations = []
+            return spec
         return None
 
 
@@ -1214,15 +2251,25 @@ def install():
         return False
     _INSTALLED = True
 
+    _configure_cuda_home()
     sys.meta_path.insert(0, _AmdaWheelMetaFinder())
 
     # Also patch any target modules that were already imported prior to `install()`.
-    if "flash_attn_2_cuda" in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
-        _patch_flash_attn_2_cuda(sys.modules["flash_attn_2_cuda"])
-    if "vllm._C" in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-        _install_vllm_torch_ops()
+    for fa_mod in ("flash_attn_2_cuda", "flash_attn_3_cuda"):
+        if fa_mod in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+            _patch_flash_attn_2_cuda(sys.modules[fa_mod])
+    if "flash_attn_interface" in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        _patch_flash_attn_interface(sys.modules["flash_attn_interface"])
+    for vc_mod in ("vllm._C", "vllm._moe_C"):
+        if vc_mod in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
+            _install_vllm_torch_ops(sys.modules[vc_mod])
     if "vllm._custom_ops" in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
         _patch_vllm_custom_ops(sys.modules["vllm._custom_ops"])
+    for sgl_mod in ("sgl_kernel", "sgl_kernel.common_ops"):
+        if sgl_mod in sys.modules and os.environ.get("AMDA_DISABLE_SGL_KERNEL_SHIM") != "1":
+            _patch_sgl_kernel(sys.modules[sgl_mod])
+    if "xformers.ops.fmha" in sys.modules and os.environ.get("AMDA_DISABLE_XFORMERS_SHIM") != "1":
+        _patch_xformers_fmha(sys.modules["xformers.ops.fmha"])
     if "bitsandbytes.cextension" in sys.modules and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
         _patch_bitsandbytes_cext(sys.modules["bitsandbytes.cextension"])
     if "bitsandbytes.functional" in sys.modules and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
@@ -1231,3 +2278,350 @@ def install():
         _patch_torch_nn_functional(sys.modules["torch.nn.functional"])
     return True
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn build_synthetic_sass_only_so(archs: &[u32]) -> Vec<u8> {
+        let mut out = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        out.resize(64, 0);
+        let mut entries = Vec::new();
+        for &arch in archs {
+            let payload = [0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            entries.extend_from_slice(&2u16.to_le_bytes());
+            entries.extend_from_slice(&0x0101u16.to_le_bytes());
+            entries.extend_from_slice(&64u32.to_le_bytes());
+            entries.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            entries.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            entries.extend_from_slice(&0u32.to_le_bytes());
+            entries.extend_from_slice(&0u32.to_le_bytes());
+            entries.extend_from_slice(&arch.to_le_bytes());
+            entries.extend_from_slice(&[0u8; 32]);
+            entries.extend_from_slice(&payload);
+        }
+        out.extend_from_slice(&0xBA55_ED50u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&entries);
+        out
+    }
+
+    #[test]
+    fn m12_cuda_home_and_sgl_vllm_fa3_xformers_wheel_shims_validate_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("amda_m12_ws_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        let amda_bin_dir = tmp.join("amda/bin");
+        fs::create_dir_all(sp.join("vllm")).unwrap();
+        fs::create_dir_all(sp.join("sgl_kernel/sm90")).unwrap();
+        fs::create_dir_all(sp.join("flash_attn_3")).unwrap();
+        fs::create_dir_all(sp.join("xformers/ops/fmha")).unwrap();
+        fs::create_dir_all(sp.join("bitsandbytes")).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+        fs::create_dir_all(&amda_bin_dir).unwrap();
+
+        fs::write(amda_lib.join("libamda_cuda.so"), b"amda_cuda").unwrap();
+        fs::write(amda_lib.join("libamda_cublas.so"), b"amda_cublas").unwrap();
+        fs::write(amda_lib.join("libamda_compat.so"), b"amda_compat").unwrap();
+        let fake_amda_bin = amda_bin_dir.join("amda");
+        fs::write(&fake_amda_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        // Plant SASS-only extensions across all 5 shimmed PyPI wheel families
+        fs::write(
+            sp.join("flash_attn_3/flash_attn_3_cuda.abi3.so"),
+            build_synthetic_sass_only_so(&[90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("vllm/_C.abi3.so"),
+            build_synthetic_sass_only_so(&[80, 89, 90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("vllm/_moe_C.abi3.so"),
+            build_synthetic_sass_only_so(&[80, 89, 90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("sgl_kernel/sm90/common_ops.abi3.so"),
+            build_synthetic_sass_only_so(&[90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("xformers/_C_flashattention.so"),
+            build_synthetic_sass_only_so(&[80, 90]),
+        )
+        .unwrap();
+        fs::write(
+            sp.join("bitsandbytes/libbitsandbytes_cuda128.so"),
+            build_synthetic_sass_only_so(&[80, 89]),
+        )
+        .unwrap();
+
+        // Plant stub Python packages for xformers so `import xformers.ops.fmha` tests post-import patching
+        fs::write(sp.join("xformers/__init__.py"), "").unwrap();
+        fs::write(sp.join("xformers/ops/__init__.py"), "").unwrap();
+        fs::write(
+            sp.join("xformers/ops/fmha/__init__.py"),
+            "def memory_efficient_attention_forward(*a, **kw):\n    return 'orig_xformers'\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            infer_venv_root_from_site_packages(&sp),
+            Some(venv.clone())
+        );
+
+        let detected = detect_wheel_extensions(&sp).expect("detect 5 wheel families");
+        assert_eq!(detected.len(), 6);
+        assert!(detected.iter().all(|d| d.has_stripped_ptx()));
+        for fam in [
+            WheelShimFamily::FlashAttn,
+            WheelShimFamily::VllmC,
+            WheelShimFamily::SglKernel,
+            WheelShimFamily::Xformers,
+            WheelShimFamily::BitsAndBytes,
+        ] {
+            assert!(
+                detected.iter().any(|d| d.family == fam),
+                "missing family {fam:?} in {detected:?}"
+            );
+        }
+
+        // Materialize `<venv>/amda_cuda_home/`
+        let ch_summary =
+            install_amda_cuda_home(&venv, &amda_lib, Some(&fake_amda_bin), false, false)
+                .expect("install amda_cuda_home");
+        assert!(ch_summary.installed);
+        let ch = &ch_summary.cuda_home_dir;
+        assert!(ch.join("bin/nvcc").is_file());
+        assert!(ch.join("bin/ptxas").is_file());
+        assert!(ch.join("include/cuda_runtime.h").is_file());
+        assert!(ch.join("include/cuda_fp16.h").is_file());
+        assert!(ch.join("include/cuda_bf16.h").is_file());
+        assert!(ch.join("include/cuda_fp8.h").is_file());
+        assert!(ch.join("include/mma.h").is_file());
+        assert!(ch.join("include/cooperative_groups.h").is_file());
+        assert!(ch.join("include/cooperative_groups/memcpy_async.h").is_file());
+        assert!(ch.join("include/nvToolsExt.h").is_file());
+        assert!(ch.join("include/nvtx3/nvToolsExt.h").is_file());
+        assert!(ch.join("include/curand_kernel.h").is_file());
+        assert!(ch.join("lib64").is_dir());
+        assert!(fs::symlink_metadata(ch.join("lib")).is_ok());
+        assert!(fs::symlink_metadata(ch.join("lib64/libcudart.so")).is_ok());
+        assert!(fs::symlink_metadata(ch.join("lib64/libcublas.so")).is_ok());
+        assert!(fs::symlink_metadata(ch.join("lib64/stubs/libcuda.so")).is_ok());
+
+        // Verify `bin/nvcc --version` outputs CUDA 12.8 banner and exits 0
+        let nvcc_ver = Command::new(ch.join("bin/nvcc"))
+            .arg("--version")
+            .output()
+            .expect("invoke amda_cuda_home/bin/nvcc --version");
+        assert!(nvcc_ver.status.success());
+        let ver_stdout = String::from_utf8_lossy(&nvcc_ver.stdout);
+        assert!(
+            ver_stdout.contains("release 12.8, V12.8.93"),
+            "unexpected nvcc --version banner: {ver_stdout}"
+        );
+
+        let shim_sum =
+            install_python_wheel_op_shims_with_cuda_home(&sp, &amda_lib, Some(ch), false, false)
+                .expect("install wheel shims");
+        assert!(shim_sum.hook_installed);
+        let py_file = sp.join(WHEEL_SHIM_MODULE_FILENAME);
+        assert!(py_file.is_file());
+
+        // Validate generated Python syntax with `python3 -m py_compile` and test hooks + CUDA_HOME
+        if Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let pyc = Command::new("python3")
+                .args(["-m", "py_compile"])
+                .arg(&py_file)
+                .output()
+                .expect("python3 -m py_compile");
+            assert!(
+                pyc.status.success(),
+                "py_compile failed:\n{}",
+                String::from_utf8_lossy(&pyc.stderr)
+            );
+
+            let hook_chk = Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env_remove("CUDA_HOME")
+                .env_remove("AMDA_DISABLE_CUDA_HOME")
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .args([
+                    "-c",
+                    "import os, amda_wheel_shims as ws; \
+                     assert ws.install() is True; \
+                     assert os.environ.get('CUDA_HOME', '').endswith('amda_cuda_home'), os.environ.get('CUDA_HOME'); \
+                     import sgl_kernel, flash_attn_interface, vllm._C, vllm._moe_C, xformers.ops.fmha as fmha; \
+                     assert callable(sgl_kernel.rmsnorm) and callable(sgl_kernel.topk_softmax) and callable(sgl_kernel.bmm_fp8) and callable(sgl_kernel.sgl_per_token_group_quant_fp8); \
+                     assert callable(vllm._C.gelu_and_mul) and callable(vllm._C.moe_align_block_size) and callable(vllm._C.cutlass_scaled_mm); \
+                     assert callable(vllm._moe_C.topk_softmax); \
+                     assert callable(flash_attn_interface.flash_attn_func) and callable(flash_attn_interface.flash_attn_varlen_func) and callable(flash_attn_interface.flash_attn_with_kvcache); \
+                     assert getattr(fmha, '__amda_shimmed__', False) is True and callable(fmha.memory_efficient_attention_forward)",
+                ])
+                .output()
+                .expect("python3 hook & CUDA_HOME check");
+            assert!(
+                hook_chk.status.success(),
+                "python3 hook check failed:\n{}",
+                String::from_utf8_lossy(&hook_chk.stderr)
+            );
+
+            // Verify AMDA_DISABLE_CUDA_HOME=1 opt-out and runtime invocation of all M12 Python wrappers
+            let dispatch_chk = Command::new("python3")
+                .env("PYTHONPATH", &sp)
+                .env_remove("CUDA_HOME")
+                .env("AMDA_DISABLE_CUDA_HOME", "1")
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .args([
+                    "-c",
+                    r#"
+import os, sys, types, amda_wheel_shims as ws
+assert ws.install() is True
+assert "CUDA_HOME" not in os.environ
+
+class FakeTensor:
+    def __init__(self, shape, dtype="f16", strides=None):
+        self.shape = tuple(shape)
+        self.ndim = len(self.shape)
+        self.dtype = dtype
+        self.device = types.SimpleNamespace(index=0)
+        self.is_cuda = True
+        self.requires_grad = False
+        if strides is None:
+            st = [1] * max(self.ndim, 1)
+            for i in range(self.ndim - 2, -1, -1):
+                st[i] = st[i + 1] * max(self.shape[i + 1], 1)
+            self._strides = tuple(st) if self.ndim > 0 else ()
+        else:
+            self._strides = tuple(strides)
+    def numel(self):
+        n = 1
+        for s in self.shape:
+            n *= s
+        return n
+    def stride(self, dim=None):
+        return self._strides if dim is None else self._strides[dim]
+    def is_contiguous(self):
+        return True
+    def contiguous(self):
+        return self
+    def to(self, dt):
+        return FakeTensor(self.shape, dt, self._strides)
+    def clone(self):
+        return FakeTensor(self.shape, self.dtype, self._strides)
+    def copy_(self, other):
+        return self
+    def zero_(self):
+        return self
+    def data_ptr(self):
+        return 0x1000
+    def view(self, *sh):
+        return FakeTensor(sh, self.dtype)
+    def reshape(self, *sh):
+        if len(sh) == 1 and isinstance(sh[0], (tuple, list)):
+            sh = sh[0]
+        return FakeTensor(sh, self.dtype)
+    def squeeze(self, d):
+        sh = list(self.shape)
+        sh.pop(d)
+        return FakeTensor(sh, self.dtype)
+    def unsqueeze(self, d):
+        sh = list(self.shape)
+        sh.insert(d, 1)
+        return FakeTensor(sh, self.dtype)
+    def t(self):
+        return FakeTensor((self.shape[1], self.shape[0]), self.dtype, (1, self.shape[1]))
+
+tmod = types.ModuleType("torch")
+tmod.float16 = "f16"
+tmod.bfloat16 = "bf16"
+tmod.float32 = "f32"
+tmod.uint8 = "u8"
+tmod.float8_e4m3fn = "fp8_e4m3"
+tmod.int32 = "i32"
+tmod.int64 = "i64"
+tmod.empty = lambda sh, dtype="f16", device=None: FakeTensor(sh if isinstance(sh, (tuple, list)) else (sh,), dtype)
+tmod.empty_like = lambda t: FakeTensor(t.shape, t.dtype)
+tmod.zeros = lambda sh, dtype="i64", device=None: FakeTensor(sh, dtype)
+tmod.zeros_like = lambda t: FakeTensor(t.shape, t.dtype)
+tmod.cuda = types.SimpleNamespace(current_stream=lambda dev=None: types.SimpleNamespace(cuda_stream=0x2000))
+tmod.ops = types.SimpleNamespace(_C=types.SimpleNamespace(), _moe_C=types.SimpleNamespace(), sgl_kernel=types.SimpleNamespace())
+sys.modules["torch"] = tmod
+
+recorded = []
+def mk_c(name, expected_nargs):
+    def _fn(*args):
+        assert len(args) == expected_nargs, f"{name} expected {expected_nargs} args, got {len(args)}"
+        recorded.append(name)
+        return 0
+    return _fn
+
+ws._AMDA_LIB = types.SimpleNamespace(
+    amdaVllmRmsNorm=mk_c("rms", 10),
+    amdaVllmFusedAddRmsNorm=mk_c("add_rms", 10),
+    amdaVllmRotaryEmbedding=mk_c("rope", 19),
+    amdaVllmSiluAndMul=mk_c("silu", 8),
+    amda_wheel_gelu_and_mul=mk_c("gelu", 8),
+    amda_wheel_gelu_tanh_and_mul=mk_c("gelu_tanh", 8),
+    amda_wheel_topk_softmax=mk_c("topk", 9),
+    amda_wheel_moe_align_block_size=mk_c("moe_align", 9),
+    amda_wheel_per_token_quant_fp8=mk_c("pt_fp8", 10),
+    amda_wheel_per_token_group_quant_fp8=mk_c("ptg_fp8", 13),
+    amda_wheel_scaled_mm_fp8=mk_c("mm_fp8", 23),
+    amdaWheelFlashAttnFwd=mk_c("fa_fwd", 32),
+    amdaWheelFlashAttnVarlenFwd=mk_c("fa_varlen", 37),
+    amdaWheelFlashAttnKvcacheFwd=mk_c("fa_kv", 48),
+)
+
+import sgl_kernel, flash_attn_interface, vllm._C as vc, xformers.ops.fmha as fmha
+
+assert sgl_kernel.rmsnorm(FakeTensor((4, 16)), FakeTensor((16,))).shape == (4, 16)
+sgl_kernel.fused_add_rmsnorm(FakeTensor((4, 16)), FakeTensor((4, 16)), FakeTensor((16,)))
+assert sgl_kernel.silu_and_mul(FakeTensor((4, 32))).shape == (4, 16)
+assert sgl_kernel.gelu_and_mul(FakeTensor((4, 32))).shape == (4, 16)
+assert sgl_kernel.gelu_tanh_and_mul(FakeTensor((4, 32))).shape == (4, 16)
+sgl_kernel.apply_rope_pos_ids_cos_sin_cache(FakeTensor((4, 2, 8)), FakeTensor((4, 1, 8)), FakeTensor((16, 8)), FakeTensor((4,), "i32"))
+sgl_kernel.topk_softmax(FakeTensor((4, 2), "f32"), FakeTensor((4, 2), "i32"), FakeTensor((4, 8), "f32"), True)
+q_out, s_out = vc.per_token_group_quant_fp8(FakeTensor((4, 256), "bf16"), 128, column_major_scales=True)
+assert q_out.shape == (4, 256) and s_out.shape == (4, 2) and s_out.stride() == (1, 4)
+vc.moe_align_block_size(FakeTensor((4, 2), "i32"), 8, 16, FakeTensor((128,), "i32"), FakeTensor((8,), "i32"), FakeTensor((1,), "i32"))
+vc.dynamic_scaled_fp8_quant(FakeTensor((4, 16), "fp8_e4m3"), FakeTensor((4, 16)), FakeTensor((1,), "f32"))
+vc.dynamic_per_token_scaled_fp8_quant(FakeTensor((4, 16), "fp8_e4m3"), FakeTensor((4, 16)), FakeTensor((4, 1), "f32"))
+assert vc.cutlass_scaled_mm(FakeTensor((4, 16), "fp8_e4m3"), FakeTensor((16, 8), "fp8_e4m3", (1, 16)), FakeTensor((4, 1), "f32"), FakeTensor((1, 8), "f32"), "bf16").shape == (4, 8)
+assert sgl_kernel.bmm_fp8(FakeTensor((2, 4, 16), "fp8_e4m3"), FakeTensor((2, 16, 8), "fp8_e4m3"), FakeTensor((1,), "f32"), FakeTensor((1,), "f32"), "f16").shape == (2, 4, 8)
+assert flash_attn_interface.flash_attn_func(FakeTensor((2, 8, 4, 16)), FakeTensor((2, 8, 2, 16)), FakeTensor((2, 8, 2, 16)), causal=True).shape == (2, 8, 4, 16)
+assert flash_attn_interface.flash_attn_varlen_func(FakeTensor((12, 4, 16)), FakeTensor((12, 2, 16)), FakeTensor((12, 2, 16)), FakeTensor((3,), "i32"), FakeTensor((3,), "i32"), 8, 8).shape == (12, 4, 16)
+assert flash_attn_interface.flash_attn_with_kvcache(FakeTensor((2, 1, 4, 16)), FakeTensor((2, 16, 2, 16)), FakeTensor((2, 16, 2, 16))).shape == (2, 1, 4, 16)
+assert fmha.memory_efficient_attention_forward(FakeTensor((2, 8, 2, 2, 16)), FakeTensor((2, 8, 2, 1, 16)), FakeTensor((2, 8, 2, 1, 16))).shape == (2, 8, 2, 2, 16)
+class BlockDiagonalCausalMask:
+    def __init__(self):
+        self.q_seqinfo = types.SimpleNamespace(seqstart=FakeTensor((3,), "i32"), max_seqlen=8)
+        self.k_seqinfo = types.SimpleNamespace(seqstart=FakeTensor((3,), "i32"), max_seqlen=8)
+assert fmha.memory_efficient_attention_forward(FakeTensor((1, 12, 4, 16)), FakeTensor((1, 12, 2, 16)), FakeTensor((1, 12, 2, 16)), attn_bias=BlockDiagonalCausalMask()).shape == (1, 12, 4, 16)
+assert len(recorded) == 18, recorded
+"#,
+                ])
+                .output()
+                .expect("python3 wrapper dispatch check");
+            assert!(
+                dispatch_chk.status.success(),
+                "python3 wrapper dispatch check failed:\n{}",
+                String::from_utf8_lossy(&dispatch_chk.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

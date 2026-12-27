@@ -40,6 +40,13 @@ pub const AMDA_BNB_QUANT_8BIT: c_int = 0;
 pub const AMDA_BNB_QUANT_NF4: c_int = 1;
 pub const AMDA_BNB_QUANT_FP4: c_int = 2;
 
+/// Scale tensor broadcast mode for [`amda_wheel_scaled_mm_fp8`].
+pub const AMDA_FP8_SCALE_TENSOR: c_int = 0;
+pub const AMDA_FP8_SCALE_ROW_OR_COL: c_int = 1;
+pub const AMDA_FP8_SCALE_BATCH: c_int = 2;
+
+const MAX_MOE_ALIGN_EXPERTS: c_int = 512;
+
 const MAX_GRID_Z_U32: u32 = 65_535;
 
 #[inline]
@@ -2167,6 +2174,1116 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
     $L_BDM_EXIT:
         ret;
     }
+
+    // =========================================================================
+    // 9. vllm._C / sgl_kernel: gelu_and_mul & gelu_tanh_and_mul
+    // =========================================================================
+    .visible .entry amda_wk_gelu_and_mul(
+        .param .u64 out_ptr,
+        .param .u64 in_ptr,
+        .param .u32 num_tokens,
+        .param .u32 d,
+        .param .u64 in_row_stride,
+        .param .u64 out_row_stride,
+        .param .u32 use_tanh,
+        .param .u32 dtype
+    )
+    {
+        .reg .pred %p<6>;
+        .reg .b16 %h<4>;
+        .reg .f32 %f<12>;
+        .reg .b32 %r<12>;
+        .reg .b64 %rd<16>;
+
+        ld.param.u64 %rd1, [out_ptr];
+        ld.param.u64 %rd2, [in_ptr];
+        ld.param.u32 %r1, [num_tokens];
+        ld.param.u32 %r2, [d];
+        ld.param.u64 %rd3, [in_row_stride];
+        ld.param.u64 %rd4, [out_row_stride];
+        ld.param.u32 %r3, [use_tanh];
+        ld.param.u32 %r4, [dtype];
+
+        mov.u32 %r5, %ctaid.x;
+        mov.u32 %r6, %tid.x;
+        mad.lo.u32 %r7, %r5, 256, %r6;
+        mul.lo.u32 %r8, %r1, %r2;
+        setp.ge.u32 %p1, %r7, %r8;
+        @%p1 bra $L_GELU_EXIT;
+
+        cvta.to.global.u64 %rd1, %rd1;
+        cvta.to.global.u64 %rd2, %rd2;
+
+        div.u32 %r9, %r7, %r2;
+        rem.u32 %r10, %r7, %r2;
+        cvt.u64.u32 %rd5, %r9;
+        cvt.u64.u32 %rd6, %r10;
+        cvt.u64.u32 %rd7, %r2;
+
+        mul.lo.u64 %rd8, %rd5, %rd3;
+        add.u64 %rd9, %rd8, %rd6;
+        add.u64 %rd10, %rd9, %rd7;
+        mul.lo.u64 %rd11, %rd5, %rd4;
+        add.u64 %rd11, %rd11, %rd6;
+
+        setp.eq.u32 %p2, %r4, 0;
+        setp.eq.u32 %p3, %r4, 1;
+        @%p2 bra $L_GELU_LD_F16;
+        @%p3 bra $L_GELU_LD_BF16;
+
+        shl.b64 %rd12, %rd9, 2;
+        add.u64 %rd12, %rd2, %rd12;
+        ld.global.f32 %f1, [%rd12];
+        shl.b64 %rd13, %rd10, 2;
+        add.u64 %rd13, %rd2, %rd13;
+        ld.global.f32 %f2, [%rd13];
+        bra $L_GELU_COMP;
+
+    $L_GELU_LD_F16:
+        shl.b64 %rd12, %rd9, 1;
+        add.u64 %rd12, %rd2, %rd12;
+        ld.global.f16 %h0, [%rd12];
+        cvt.f32.f16 %f1, %h0;
+        shl.b64 %rd13, %rd10, 1;
+        add.u64 %rd13, %rd2, %rd13;
+        ld.global.f16 %h1, [%rd13];
+        cvt.f32.f16 %f2, %h1;
+        bra $L_GELU_COMP;
+
+    $L_GELU_LD_BF16:
+        shl.b64 %rd12, %rd9, 1;
+        add.u64 %rd12, %rd2, %rd12;
+        ld.global.bf16 %h0, [%rd12];
+        cvt.f32.bf16 %f1, %h0;
+        shl.b64 %rd13, %rd10, 1;
+        add.u64 %rd13, %rd2, %rd13;
+        ld.global.bf16 %h1, [%rd13];
+        cvt.f32.bf16 %f2, %h1;
+
+    $L_GELU_COMP:
+        setp.ne.u32 %p4, %r3, 0;
+        @%p4 bra $L_GELU_TANH;
+
+        // Exact erf GeLU: 0.5 * x * (1 + erf(x * 0.70710678))
+        mul.f32 %f3, %f1, 0f3F3504F3;
+        abs.f32 %f4, %f3;
+        min.f32 %f4, %f4, 0f41100000;
+        fma.rn.f32 %f5, %f4, 0f3EA7BA05, 0f3F800000;
+        div.rn.f32 %f5, 0f3F800000, %f5;
+        mov.f32 %f6, 0f3F87DC22;
+        fma.rn.f32 %f6, %f6, %f5, 0fBFBA00E3;
+        fma.rn.f32 %f6, %f6, %f5, 0f3FB5F0E3;
+        fma.rn.f32 %f6, %f6, %f5, 0fBE91A98E;
+        fma.rn.f32 %f6, %f6, %f5, 0f3E827906;
+        mul.f32 %f6, %f6, %f5;
+        mul.f32 %f7, %f4, %f4;
+        mul.f32 %f7, %f7, 0fBFB8AA3B;
+        ex2.approx.f32 %f7, %f7;
+        mul.f32 %f8, %f6, %f7;
+        sub.f32 %f8, 0f3F800000, %f8;
+        setp.lt.f32 %p5, %f3, 0f00000000;
+        @%p5 neg.f32 %f8, %f8;
+        add.f32 %f8, %f8, 0f3F800000;
+        mul.f32 %f9, %f1, 0f3F000000;
+        mul.f32 %f9, %f9, %f8;
+        bra $L_GELU_ST;
+
+    $L_GELU_TANH:
+        // Tanh GeLU: x / (1 + exp(-2 * sqrt(2/pi) * (x + 0.044715 * x^3)))
+        mul.f32 %f3, %f1, %f1;
+        mul.f32 %f3, %f3, %f1;
+        fma.rn.f32 %f4, %f3, 0f3D372713, %f1;
+        mul.f32 %f4, %f4, 0fC013574A;
+        min.f32 %f4, %f4, 0f42B00000;
+        ex2.approx.f32 %f5, %f4;
+        add.f32 %f5, %f5, 0f3F800000;
+        div.rn.f32 %f9, %f1, %f5;
+
+    $L_GELU_ST:
+        mul.f32 %f10, %f9, %f2;
+        @%p2 bra $L_GELU_ST_F16;
+        @%p3 bra $L_GELU_ST_BF16;
+        shl.b64 %rd14, %rd11, 2;
+        add.u64 %rd14, %rd1, %rd14;
+        st.global.f32 [%rd14], %f10;
+        bra $L_GELU_EXIT;
+    $L_GELU_ST_F16:
+        cvt.rn.f16.f32 %h2, %f10;
+        shl.b64 %rd14, %rd11, 1;
+        add.u64 %rd14, %rd1, %rd14;
+        st.global.f16 [%rd14], %h2;
+        bra $L_GELU_EXIT;
+    $L_GELU_ST_BF16:
+        cvt.rn.bf16.f32 %h2, %f10;
+        shl.b64 %rd14, %rd11, 1;
+        add.u64 %rd14, %rd1, %rd14;
+        st.global.bf16 [%rd14], %h2;
+
+    $L_GELU_EXIT:
+        ret;
+    }
+
+    // =========================================================================
+    // 10. vllm._C / sgl_kernel: MoE topk_softmax (1 block of 64 threads per token)
+    // =========================================================================
+    .visible .entry amda_wk_topk_softmax(
+        .param .u64 weights_ptr,
+        .param .u64 indices_ptr,
+        .param .u64 gating_ptr,
+        .param .u32 num_experts,
+        .param .u32 topk,
+        .param .u32 renormalize,
+        .param .u32 dtype
+    )
+    {
+        .shared .align 4 .b8 s_tk[640];
+        .reg .pred %p<12>;
+        .reg .b16 %h<2>;
+        .reg .f32 %f<12>;
+        .reg .b32 %r<26>;
+        .reg .b64 %rd<14>;
+
+        ld.param.u64 %rd1, [weights_ptr];
+        ld.param.u64 %rd2, [indices_ptr];
+        ld.param.u64 %rd3, [gating_ptr];
+        ld.param.u32 %r1, [num_experts];
+        ld.param.u32 %r2, [topk];
+        ld.param.u32 %r3, [renormalize];
+        ld.param.u32 %r4, [dtype];
+
+        cvta.to.global.u64 %rd1, %rd1;
+        cvta.to.global.u64 %rd2, %rd2;
+        cvta.to.global.u64 %rd3, %rd3;
+
+        mov.u32 %r5, %ctaid.x;
+        mov.u32 %r6, %tid.x;
+        mul.wide.u32 %rd4, %r5, %r1;
+        mul.wide.u32 %rd5, %r5, %r2;
+
+        setp.eq.u32 %p1, %r4, 0;
+        setp.eq.u32 %p2, %r4, 1;
+
+        mov.u32 %r7, s_tk;
+        shl.b32 %r8, %r6, 2;
+        add.u32 %r9, %r7, %r8;       // &s_val[tid]
+        add.u32 %r10, %r9, 256;      // &s_idx[tid]
+
+        setp.lt.u32 %p3, %r6, 32;
+        @!%p3 bra $L_TK_CLR_DONE;
+        add.u32 %r11, %r9, 512;
+        st.shared.u32 [%r11], 0;
+    $L_TK_CLR_DONE:
+
+        // Pass 1: find row max logit
+        mov.f32 %f1, 0fFF800000;
+        mov.u32 %r11, %r6;
+    $L_TK_MAX_LP:
+        setp.ge.u32 %p3, %r11, %r1;
+        @%p3 bra $L_TK_MAX_RED;
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TK_M_F16;
+        @%p2 bra $L_TK_M_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f2, [%rd7];
+        bra $L_TK_M_GOT;
+    $L_TK_M_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f2, %h0;
+        bra $L_TK_M_GOT;
+    $L_TK_M_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f2, %h0;
+    $L_TK_M_GOT:
+        max.f32 %f1, %f1, %f2;
+        add.u32 %r11, %r11, 64;
+        bra $L_TK_MAX_LP;
+
+    $L_TK_MAX_RED:
+        st.shared.f32 [%r9], %f1;
+        bar.sync 0;
+        mov.u32 %r12, 32;
+    $L_TK_MAX_TREE:
+        setp.eq.u32 %p3, %r12, 0;
+        @%p3 bra $L_TK_SUM_INIT;
+        setp.lt.u32 %p4, %r6, %r12;
+        @!%p4 bra $L_TK_MAX_SYNC;
+        shl.b32 %r13, %r12, 2;
+        add.u32 %r13, %r9, %r13;
+        ld.shared.f32 %f2, [%r9];
+        ld.shared.f32 %f3, [%r13];
+        max.f32 %f2, %f2, %f3;
+        st.shared.f32 [%r9], %f2;
+    $L_TK_MAX_SYNC:
+        bar.sync 0;
+        shr.u32 %r12, %r12, 1;
+        bra $L_TK_MAX_TREE;
+
+    $L_TK_SUM_INIT:
+        ld.shared.f32 %f4, [%r7]; // row_max
+        mov.f32 %f1, 0f00000000;
+        mov.u32 %r11, %r6;
+    $L_TK_SUM_LP:
+        setp.ge.u32 %p3, %r11, %r1;
+        @%p3 bra $L_TK_SUM_RED;
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TK_S_F16;
+        @%p2 bra $L_TK_S_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f2, [%rd7];
+        bra $L_TK_S_GOT;
+    $L_TK_S_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f2, %h0;
+        bra $L_TK_S_GOT;
+    $L_TK_S_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f2, %h0;
+    $L_TK_S_GOT:
+        sub.f32 %f2, %f2, %f4;
+        mul.f32 %f2, %f2, 0f3FB8AA3B;
+        ex2.approx.f32 %f2, %f2;
+        add.f32 %f1, %f1, %f2;
+        add.u32 %r11, %r11, 64;
+        bra $L_TK_SUM_LP;
+
+    $L_TK_SUM_RED:
+        st.shared.f32 [%r9], %f1;
+        bar.sync 0;
+        mov.u32 %r12, 32;
+    $L_TK_SUM_TREE:
+        setp.eq.u32 %p3, %r12, 0;
+        @%p3 bra $L_TK_SEL_START;
+        setp.lt.u32 %p4, %r6, %r12;
+        @!%p4 bra $L_TK_SUM_SYNC;
+        shl.b32 %r13, %r12, 2;
+        add.u32 %r13, %r9, %r13;
+        ld.shared.f32 %f2, [%r9];
+        ld.shared.f32 %f3, [%r13];
+        add.f32 %f2, %f2, %f3;
+        st.shared.f32 [%r9], %f2;
+    $L_TK_SUM_SYNC:
+        bar.sync 0;
+        shr.u32 %r12, %r12, 1;
+        bra $L_TK_SUM_TREE;
+
+    $L_TK_SEL_START:
+        ld.shared.f32 %f5, [%r7];
+        div.rn.f32 %f5, 0f3F800000, %f5; // inv_sum_exp
+        mov.f32 %f6, 0f00000000;         // topk_sum (thread 0)
+        mov.u32 %r14, 0;                 // k = 0..topk
+
+    $L_TK_K_LOOP:
+        setp.ge.u32 %p3, %r14, %r2;
+        @%p3 bra $L_TK_RENORM;
+
+        mov.f32 %f1, 0fFF800000;
+        mov.u32 %r15, 4294967295;
+        mov.u32 %r11, %r6;
+
+    $L_TK_SCAN:
+        setp.ge.u32 %p4, %r11, %r1;
+        @%p4 bra $L_TK_ARGMAX_RED;
+
+        setp.lt.u32 %p5, %r11, 1024;
+        @!%p5 bra $L_TK_CHK_GLOBAL;
+        shr.u32 %r16, %r11, 5;
+        shl.b32 %r16, %r16, 2;
+        add.u32 %r16, %r7, %r16;
+        add.u32 %r16, %r16, 512;
+        ld.shared.u32 %r17, [%r16];
+        and.b32 %r18, %r11, 31;
+        shl.b32 %r19, 1, %r18;
+        and.b32 %r17, %r17, %r19;
+        setp.ne.u32 %p6, %r17, 0;
+        @%p6 bra $L_TK_SCAN_NEXT;
+        bra $L_TK_LOAD_CAND;
+
+    $L_TK_CHK_GLOBAL:
+        mov.u32 %r16, 0;
+    $L_TK_CHK_GL_LP:
+        setp.ge.u32 %p6, %r16, %r14;
+        @%p6 bra $L_TK_LOAD_CAND;
+        cvt.u64.u32 %rd8, %r16;
+        add.u64 %rd8, %rd5, %rd8;
+        shl.b64 %rd8, %rd8, 2;
+        add.u64 %rd8, %rd2, %rd8;
+        ld.global.u32 %r17, [%rd8];
+        setp.eq.u32 %p7, %r17, %r11;
+        @%p7 bra $L_TK_SCAN_NEXT;
+        add.u32 %r16, %r16, 1;
+        bra $L_TK_CHK_GL_LP;
+
+    $L_TK_LOAD_CAND:
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TK_C_F16;
+        @%p2 bra $L_TK_C_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f2, [%rd7];
+        bra $L_TK_CMP_CAND;
+    $L_TK_C_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f2, %h0;
+        bra $L_TK_CMP_CAND;
+    $L_TK_C_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f2, %h0;
+
+    $L_TK_CMP_CAND:
+        setp.eq.u32 %p8, %r15, 4294967295;
+        @%p8 bra $L_TK_TAKE_CAND;
+        setp.gt.f32 %p8, %f2, %f1;
+        @%p8 bra $L_TK_TAKE_CAND;
+        setp.eq.f32 %p8, %f2, %f1;
+        setp.lt.u32 %p9, %r11, %r15;
+        and.pred %p8, %p8, %p9;
+        @!%p8 bra $L_TK_SCAN_NEXT;
+    $L_TK_TAKE_CAND:
+        mov.f32 %f1, %f2;
+        mov.u32 %r15, %r11;
+
+    $L_TK_SCAN_NEXT:
+        add.u32 %r11, %r11, 64;
+        bra $L_TK_SCAN;
+
+    $L_TK_ARGMAX_RED:
+        st.shared.f32 [%r9], %f1;
+        st.shared.u32 [%r10], %r15;
+        bar.sync 0;
+
+        mov.u32 %r12, 32;
+    $L_TK_ARG_TREE:
+        setp.eq.u32 %p4, %r12, 0;
+        @%p4 bra $L_TK_WRITE_K;
+        setp.lt.u32 %p5, %r6, %r12;
+        @!%p5 bra $L_TK_ARG_SYNC;
+        shl.b32 %r13, %r12, 2;
+        add.u32 %r16, %r9, %r13;
+        add.u32 %r17, %r10, %r13;
+        ld.shared.u32 %r18, [%r17]; // ir
+        setp.eq.u32 %p6, %r18, 4294967295;
+        @%p6 bra $L_TK_ARG_SYNC;
+        ld.shared.u32 %r19, [%r10]; // il
+        ld.shared.f32 %f2, [%r9];   // vl
+        ld.shared.f32 %f3, [%r16];  // vr
+        setp.eq.u32 %p7, %r19, 4294967295;
+        @%p7 bra $L_TK_ARG_TAKE_R;
+        setp.gt.f32 %p7, %f3, %f2;
+        @%p7 bra $L_TK_ARG_TAKE_R;
+        setp.eq.f32 %p7, %f3, %f2;
+        setp.lt.u32 %p8, %r18, %r19;
+        and.pred %p7, %p7, %p8;
+        @!%p7 bra $L_TK_ARG_SYNC;
+    $L_TK_ARG_TAKE_R:
+        st.shared.f32 [%r9], %f3;
+        st.shared.u32 [%r10], %r18;
+    $L_TK_ARG_SYNC:
+        bar.sync 0;
+        shr.u32 %r12, %r12, 1;
+        bra $L_TK_ARG_TREE;
+
+    $L_TK_WRITE_K:
+        setp.eq.u32 %p4, %r6, 0;
+        @!%p4 bra $L_TK_K_SYNC;
+        add.u32 %r20, %r7, 256;
+        ld.shared.u32 %r21, [%r20]; // winner expert
+        ld.shared.f32 %f7, [%r7];   // winner logit
+        setp.ge.u32 %p5, %r21, 1024;
+        @%p5 bra $L_TK_SKIP_BIT;
+        shr.u32 %r22, %r21, 5;
+        shl.b32 %r22, %r22, 2;
+        add.u32 %r22, %r7, %r22;
+        add.u32 %r22, %r22, 512;
+        ld.shared.u32 %r23, [%r22];
+        and.b32 %r24, %r21, 31;
+        shl.b32 %r25, 1, %r24;
+        or.b32 %r23, %r23, %r25;
+        st.shared.u32 [%r22], %r23;
+    $L_TK_SKIP_BIT:
+        sub.f32 %f7, %f7, %f4;
+        mul.f32 %f7, %f7, 0f3FB8AA3B;
+        ex2.approx.f32 %f7, %f7;
+        mul.f32 %f7, %f7, %f5;
+        add.f32 %f6, %f6, %f7;
+
+        cvt.u64.u32 %rd8, %r14;
+        add.u64 %rd8, %rd5, %rd8;
+        shl.b64 %rd8, %rd8, 2;
+        add.u64 %rd9, %rd2, %rd8;
+        st.global.u32 [%rd9], %r21;
+        add.u64 %rd10, %rd1, %rd8;
+        st.global.f32 [%rd10], %f7;
+
+    $L_TK_K_SYNC:
+        bar.sync 0;
+        add.u32 %r14, %r14, 1;
+        bra $L_TK_K_LOOP;
+
+    $L_TK_RENORM:
+        setp.ne.u32 %p4, %r3, 0;
+        setp.eq.u32 %p5, %r6, 0;
+        and.pred %p4, %p4, %p5;
+        setp.gt.f32 %p6, %f6, 0f00000000;
+        and.pred %p4, %p4, %p6;
+        @!%p4 bra $L_TK_EXIT;
+
+        div.rn.f32 %f8, 0f3F800000, %f6;
+        mov.u32 %r14, 0;
+    $L_TK_RN_LP:
+        setp.ge.u32 %p7, %r14, %r2;
+        @%p7 bra $L_TK_EXIT;
+        cvt.u64.u32 %rd8, %r14;
+        add.u64 %rd8, %rd5, %rd8;
+        shl.b64 %rd8, %rd8, 2;
+        add.u64 %rd10, %rd1, %rd8;
+        ld.global.f32 %f9, [%rd10];
+        mul.f32 %f9, %f9, %f8;
+        st.global.f32 [%rd10], %f9;
+        add.u32 %r14, %r14, 1;
+        bra $L_TK_RN_LP;
+
+    $L_TK_EXIT:
+        ret;
+    }
+
+    // =========================================================================
+    // 11. vllm._C: moe_align_block_size (single 256-thread cooperative CTA)
+    // =========================================================================
+    .visible .entry amda_wk_moe_align_block_size(
+        .param .u64 topk_ids_ptr,
+        .param .u64 sorted_ids_ptr,
+        .param .u64 expert_ids_ptr,
+        .param .u64 post_pad_ptr,
+        .param .u32 num_experts,
+        .param .u32 block_size,
+        .param .u32 numel,
+        .param .u32 max_padded
+    )
+    {
+        .shared .align 4 .b8 s_moe[4104];
+        .reg .pred %p<6>;
+        .reg .s32 %s<4>;
+        .reg .b32 %r<20>;
+        .reg .b64 %rd<12>;
+
+        ld.param.u64 %rd1, [topk_ids_ptr];
+        ld.param.u64 %rd2, [sorted_ids_ptr];
+        ld.param.u64 %rd3, [expert_ids_ptr];
+        ld.param.u64 %rd4, [post_pad_ptr];
+        ld.param.u32 %r1, [num_experts];
+        ld.param.u32 %r2, [block_size];
+        ld.param.u32 %r3, [numel];
+        ld.param.u32 %r4, [max_padded];
+
+        cvta.to.global.u64 %rd1, %rd1;
+        cvta.to.global.u64 %rd2, %rd2;
+        cvta.to.global.u64 %rd3, %rd3;
+        cvta.to.global.u64 %rd4, %rd4;
+
+        mov.u32 %r5, %tid.x;
+        mov.u32 %r6, s_moe;
+
+        // 1. Pre-fill sorted_token_ids[0..max_padded] with `numel` sentinel
+        mov.u32 %r7, %r5;
+    $L_MOE_PAD_LP:
+        setp.ge.u32 %p1, %r7, %r4;
+        @%p1 bra $L_MOE_CNT_START;
+        mul.wide.u32 %rd5, %r7, 4;
+        add.u64 %rd5, %rd2, %rd5;
+        st.global.u32 [%rd5], %r3;
+        add.u32 %r7, %r7, 256;
+        bra $L_MOE_PAD_LP;
+
+        // 2. Parallel per-expert token count (zero atomics)
+    $L_MOE_CNT_START:
+        mov.u32 %r8, %r5;
+    $L_MOE_EXP_CNT:
+        setp.ge.u32 %p1, %r8, %r1;
+        @%p1 bra $L_MOE_CNT_SYNC;
+        mov.b32 %s1, %r8;
+        mov.u32 %r9, 0;
+        mov.u32 %r10, 0;
+    $L_MOE_SCAN_CNT:
+        setp.ge.u32 %p2, %r10, %r3;
+        @%p2 bra $L_MOE_STORE_CNT;
+        mul.wide.u32 %rd5, %r10, 4;
+        add.u64 %rd5, %rd1, %rd5;
+        ld.global.s32 %s2, [%rd5];
+        setp.eq.s32 %p3, %s2, %s1;
+        @%p3 add.u32 %r9, %r9, 1;
+        add.u32 %r10, %r10, 1;
+        bra $L_MOE_SCAN_CNT;
+    $L_MOE_STORE_CNT:
+        shl.b32 %r11, %r8, 2;
+        add.u32 %r11, %r6, %r11;
+        st.shared.u32 [%r11], %r9;
+        add.u32 %r8, %r8, 256;
+        bra $L_MOE_EXP_CNT;
+
+    $L_MOE_CNT_SYNC:
+        bar.sync 0;
+
+        // 3. Thread 0 computes block-aligned cumulative expert offsets + total post-pad count
+        setp.eq.u32 %p1, %r5, 0;
+        @!%p1 bra $L_MOE_PFX_SYNC;
+        mov.u32 %r8, 0;
+        mov.u32 %r9, 0; // acc
+        sub.u32 %r12, %r2, 1;
+    $L_MOE_PFX_LP:
+        setp.ge.u32 %p2, %r8, %r1;
+        @%p2 bra $L_MOE_PFX_END;
+        shl.b32 %r11, %r8, 2;
+        add.u32 %r13, %r6, %r11;
+        ld.shared.u32 %r14, [%r13];
+        add.u32 %r15, %r13, 2048;
+        st.shared.u32 [%r15], %r9;
+        add.u32 %r14, %r14, %r12;
+        div.u32 %r14, %r14, %r2;
+        mul.lo.u32 %r14, %r14, %r2;
+        add.u32 %r9, %r9, %r14;
+        add.u32 %r8, %r8, 1;
+        bra $L_MOE_PFX_LP;
+    $L_MOE_PFX_END:
+        shl.b32 %r11, %r1, 2;
+        add.u32 %r15, %r6, %r11;
+        add.u32 %r15, %r15, 2048;
+        st.shared.u32 [%r15], %r9;
+        st.global.u32 [%rd4], %r9;
+
+    $L_MOE_PFX_SYNC:
+        bar.sync 0;
+
+        // 4. Parallel per-expert block-ID assignment and deterministic token-index scatter
+        mov.u32 %r8, %r5;
+    $L_MOE_SCAT_EXP:
+        setp.ge.u32 %p1, %r8, %r1;
+        @%p1 bra $L_MOE_EXIT;
+        shl.b32 %r11, %r8, 2;
+        add.u32 %r15, %r6, %r11;
+        add.u32 %r15, %r15, 2048;
+        ld.shared.u32 %r16, [%r15];     // start
+        ld.shared.u32 %r17, [%r15+4];   // end
+        setp.ge.u32 %p2, %r16, %r17;
+        @%p2 bra $L_MOE_SCAT_NEXT_EXP;
+
+        div.u32 %r18, %r16, %r2;
+        div.u32 %r19, %r17, %r2;
+    $L_MOE_BLK_LP:
+        setp.ge.u32 %p3, %r18, %r19;
+        @%p3 bra $L_MOE_TOK_SCAT;
+        mul.wide.u32 %rd5, %r18, 4;
+        add.u64 %rd5, %rd3, %rd5;
+        st.global.u32 [%rd5], %r8;
+        add.u32 %r18, %r18, 1;
+        bra $L_MOE_BLK_LP;
+
+    $L_MOE_TOK_SCAT:
+        mov.b32 %s1, %r8;
+        mov.u32 %r18, %r16; // write_pos
+        mov.u32 %r10, 0;
+    $L_MOE_TOK_LP:
+        setp.ge.u32 %p3, %r10, %r3;
+        @%p3 bra $L_MOE_SCAT_NEXT_EXP;
+        mul.wide.u32 %rd5, %r10, 4;
+        add.u64 %rd5, %rd1, %rd5;
+        ld.global.s32 %s2, [%rd5];
+        setp.eq.s32 %p4, %s2, %s1;
+        setp.lt.u32 %p5, %r18, %r4;
+        and.pred %p4, %p4, %p5;
+        @!%p4 bra $L_MOE_TOK_NEXT;
+        mul.wide.u32 %rd6, %r18, 4;
+        add.u64 %rd6, %rd2, %rd6;
+        st.global.u32 [%rd6], %r10;
+        add.u32 %r18, %r18, 1;
+    $L_MOE_TOK_NEXT:
+        add.u32 %r10, %r10, 1;
+        bra $L_MOE_TOK_LP;
+
+    $L_MOE_SCAT_NEXT_EXP:
+        add.u32 %r8, %r8, 256;
+        bra $L_MOE_SCAT_EXP;
+
+    $L_MOE_EXIT:
+        ret;
+    }
+
+    // =========================================================================
+    // 12. vllm._C / sgl_kernel: per-token & per-token-group dynamic OCP FP8 E4M3 quantize
+    // =========================================================================
+    .visible .entry amda_wk_group_quant_fp8(
+        .param .u64 out_fp8_ptr,
+        .param .u64 scales_ptr,
+        .param .u64 in_ptr,
+        .param .u64 scale_ub_ptr,
+        .param .u32 groups_per_tok,
+        .param .u32 group_size,
+        .param .u64 in_row_stride,
+        .param .u64 out_row_stride,
+        .param .u64 scale_stride_tok,
+        .param .u64 scale_stride_grp,
+        .param .f32 eps,
+        .param .u32 dtype
+    )
+    {
+        .shared .align 4 .b8 s_gq[512];
+        .reg .pred %p<10>;
+        .reg .b16 %h<2>;
+        .reg .f32 %f<10>;
+        .reg .b32 %r<22>;
+        .reg .b64 %rd<18>;
+
+        ld.param.u64 %rd1, [out_fp8_ptr];
+        ld.param.u64 %rd2, [scales_ptr];
+        ld.param.u64 %rd3, [in_ptr];
+        ld.param.u64 %rd4, [scale_ub_ptr];
+        ld.param.u32 %r1, [groups_per_tok];
+        ld.param.u32 %r2, [group_size];
+        ld.param.u64 %rd5, [in_row_stride];
+        ld.param.u64 %rd6, [out_row_stride];
+        ld.param.u64 %rd7, [scale_stride_tok];
+        ld.param.u64 %rd8, [scale_stride_grp];
+        ld.param.f32 %f1, [eps];
+        ld.param.u32 %r3, [dtype];
+
+        cvta.to.global.u64 %rd1, %rd1;
+        cvta.to.global.u64 %rd2, %rd2;
+        cvta.to.global.u64 %rd3, %rd3;
+
+        mov.u32 %r4, %ctaid.x;
+        mov.u32 %r5, %tid.x;
+        div.u32 %r6, %r4, %r1; // tok
+        rem.u32 %r7, %r4, %r1; // grp
+
+        cvt.u64.u32 %rd9, %r6;
+        cvt.u64.u32 %rd10, %r7;
+        mul.wide.u32 %rd11, %r7, %r2;
+        mul.lo.u64 %rd12, %rd9, %rd5;
+        add.u64 %rd12, %rd12, %rd11; // in_base
+        mul.lo.u64 %rd13, %rd9, %rd6;
+        add.u64 %rd13, %rd13, %rd11; // out_base
+
+        setp.eq.u32 %p1, %r3, 0;
+        setp.eq.u32 %p2, %r3, 1;
+
+        mov.f32 %f2, 0f00000000;
+        mov.u32 %r8, %r5;
+    $L_GQ_MAX_LP:
+        setp.ge.u32 %p3, %r8, %r2;
+        @%p3 bra $L_GQ_RED;
+        cvt.u64.u32 %rd14, %r8;
+        add.u64 %rd14, %rd12, %rd14;
+        @%p1 bra $L_GQ_M_F16;
+        @%p2 bra $L_GQ_M_BF16;
+        shl.b64 %rd15, %rd14, 2;
+        add.u64 %rd15, %rd3, %rd15;
+        ld.global.f32 %f3, [%rd15];
+        bra $L_GQ_M_GOT;
+    $L_GQ_M_F16:
+        shl.b64 %rd15, %rd14, 1;
+        add.u64 %rd15, %rd3, %rd15;
+        ld.global.f16 %h0, [%rd15];
+        cvt.f32.f16 %f3, %h0;
+        bra $L_GQ_M_GOT;
+    $L_GQ_M_BF16:
+        shl.b64 %rd15, %rd14, 1;
+        add.u64 %rd15, %rd3, %rd15;
+        ld.global.bf16 %h0, [%rd15];
+        cvt.f32.bf16 %f3, %h0;
+    $L_GQ_M_GOT:
+        abs.f32 %f3, %f3;
+        max.f32 %f2, %f2, %f3;
+        add.u32 %r8, %r8, 128;
+        bra $L_GQ_MAX_LP;
+
+    $L_GQ_RED:
+        mov.u32 %r9, s_gq;
+        shl.b32 %r10, %r5, 2;
+        add.u32 %r11, %r9, %r10;
+        st.shared.f32 [%r11], %f2;
+        bar.sync 0;
+
+        mov.u32 %r12, 64;
+    $L_GQ_TREE:
+        setp.eq.u32 %p3, %r12, 0;
+        @%p3 bra $L_GQ_SCALE;
+        setp.lt.u32 %p4, %r5, %r12;
+        @!%p4 bra $L_GQ_SYNC;
+        shl.b32 %r13, %r12, 2;
+        add.u32 %r13, %r11, %r13;
+        ld.shared.f32 %f3, [%r11];
+        ld.shared.f32 %f4, [%r13];
+        max.f32 %f3, %f3, %f4;
+        st.shared.f32 [%r11], %f3;
+    $L_GQ_SYNC:
+        bar.sync 0;
+        shr.u32 %r12, %r12, 1;
+        bra $L_GQ_TREE;
+
+    $L_GQ_SCALE:
+        setp.eq.u32 %p4, %r5, 0;
+        @!%p4 bra $L_GQ_BCAST;
+        ld.shared.f32 %f3, [%r9];
+        setp.eq.u64 %p5, %rd4, 0;
+        @%p5 bra $L_GQ_NO_UB;
+        cvta.to.global.u64 %rd16, %rd4;
+        ld.global.f32 %f4, [%rd16];
+        setp.gt.f32 %p6, %f4, 0f00000000;
+        @%p6 min.f32 %f3, %f3, %f4;
+    $L_GQ_NO_UB:
+        max.f32 %f3, %f3, %f1;
+        // scale = amax / 448.0
+        div.rn.f32 %f4, %f3, 0f43E00000;
+        mul.lo.u64 %rd16, %rd9, %rd7;
+        mul.lo.u64 %rd17, %rd10, %rd8;
+        add.u64 %rd16, %rd16, %rd17;
+        shl.b64 %rd16, %rd16, 2;
+        add.u64 %rd16, %rd2, %rd16;
+        st.global.f32 [%rd16], %f4;
+
+        mov.f32 %f5, 0f00000000;
+        setp.gt.f32 %p6, %f4, 0f00000000;
+        @%p6 div.rn.f32 %f5, 0f3F800000, %f4;
+        st.shared.f32 [%r9], %f5;
+
+    $L_GQ_BCAST:
+        bar.sync 0;
+        ld.shared.f32 %f5, [%r9]; // inv_scale
+
+        mov.u32 %r8, %r5;
+    $L_GQ_QUANT_LP:
+        setp.ge.u32 %p3, %r8, %r2;
+        @%p3 bra $L_GQ_EXIT;
+        cvt.u64.u32 %rd14, %r8;
+        add.u64 %rd15, %rd12, %rd14;
+        @%p1 bra $L_GQ_Q_F16;
+        @%p2 bra $L_GQ_Q_BF16;
+        shl.b64 %rd16, %rd15, 2;
+        add.u64 %rd16, %rd3, %rd16;
+        ld.global.f32 %f6, [%rd16];
+        bra $L_GQ_ENC;
+    $L_GQ_Q_F16:
+        shl.b64 %rd16, %rd15, 1;
+        add.u64 %rd16, %rd3, %rd16;
+        ld.global.f16 %h0, [%rd16];
+        cvt.f32.f16 %f6, %h0;
+        bra $L_GQ_ENC;
+    $L_GQ_Q_BF16:
+        shl.b64 %rd16, %rd15, 1;
+        add.u64 %rd16, %rd3, %rd16;
+        ld.global.bf16 %h0, [%rd16];
+        cvt.f32.bf16 %f6, %h0;
+
+    $L_GQ_ENC:
+        mul.f32 %f6, %f6, %f5;
+        mov.b32 %r14, %f6;
+        shr.u32 %r15, %r14, 24;
+        and.b32 %r15, %r15, 128;
+        abs.f32 %f7, %f6;
+        setp.ge.f32 %p7, %f7, 0f43E00000;
+        @%p7 mov.u32 %r16, 126;
+        @%p7 bra $L_GQ_ENC_DONE;
+        setp.lt.f32 %p8, %f7, 0f3C800000;
+        @!%p8 bra $L_GQ_ENC_NORM;
+        mul.f32 %f8, %f7, 0f44000000;
+        cvt.rni.u32.f32 %r16, %f8;
+        min.u32 %r16, %r16, 8;
+        bra $L_GQ_ENC_DONE;
+    $L_GQ_ENC_NORM:
+        mov.b32 %r17, %f7;
+        shr.u32 %r18, %r17, 20;
+        and.b32 %r18, %r18, 1;
+        add.u32 %r17, %r17, 524287;
+        add.u32 %r17, %r17, %r18;
+        shr.u32 %r19, %r17, 23;
+        and.b32 %r19, %r19, 255;
+        sub.u32 %r19, %r19, 120;
+        shr.u32 %r20, %r17, 20;
+        and.b32 %r20, %r20, 7;
+        shl.b32 %r19, %r19, 3;
+        or.b32 %r16, %r19, %r20;
+        min.u32 %r16, %r16, 126;
+    $L_GQ_ENC_DONE:
+        or.b32 %r16, %r15, %r16;
+        add.u64 %rd17, %rd13, %rd14;
+        add.u64 %rd17, %rd1, %rd17;
+        st.global.u8 [%rd17], %r16;
+
+        add.u32 %r8, %r8, 128;
+        bra $L_GQ_QUANT_LP;
+
+    $L_GQ_EXIT:
+        ret;
+    }
+
+    // =========================================================================
+    // 13. vllm._C.cutlass_scaled_mm / sgl_kernel.bmm_fp8: strided/batched OCP FP8 E4M3 GEMM
+    // =========================================================================
+    .visible .entry amda_wk_scaled_mm_fp8(
+        .param .u64 out_ptr,
+        .param .u64 a_ptr,
+        .param .u64 b_ptr,
+        .param .u64 scale_a_ptr,
+        .param .u64 scale_b_ptr,
+        .param .u64 bias_ptr,
+        .param .u32 batch_offset,
+        .param .u32 m,
+        .param .u32 n,
+        .param .u32 k,
+        .param .u64 a_sb,
+        .param .u64 a_sm,
+        .param .u64 a_sk,
+        .param .u64 b_sb,
+        .param .u64 b_sk,
+        .param .u64 b_sn,
+        .param .u64 o_sb,
+        .param .u64 o_sm,
+        .param .u32 sa_mode,
+        .param .u32 sb_mode,
+        .param .u32 bias_dtype,
+        .param .u32 out_dtype
+    )
+    {
+        .reg .pred %p<8>;
+        .reg .b16 %h<2>;
+        .reg .f32 %f<10>;
+        .reg .b32 %r<24>;
+        .reg .b64 %rd<22>;
+
+        ld.param.u32 %r1, [m];
+        ld.param.u32 %r2, [n];
+        mov.u32 %r3, %ctaid.x;
+        mov.u32 %r4, %tid.x;
+        mad.lo.u32 %r5, %r3, 16, %r4; // col
+        mov.u32 %r3, %ctaid.y;
+        mov.u32 %r4, %tid.y;
+        mad.lo.u32 %r6, %r3, 16, %r4; // row
+
+        setp.ge.u32 %p1, %r6, %r1;
+        @%p1 bra $L_FP8MM_EXIT;
+        setp.ge.u32 %p1, %r5, %r2;
+        @%p1 bra $L_FP8MM_EXIT;
+
+        ld.param.u32 %r7, [batch_offset];
+        mov.u32 %r8, %ctaid.z;
+        add.u32 %r8, %r8, %r7; // batch idx
+
+        ld.param.u64 %rd1, [out_ptr];
+        ld.param.u64 %rd2, [a_ptr];
+        ld.param.u64 %rd3, [b_ptr];
+        ld.param.u64 %rd4, [scale_a_ptr];
+        ld.param.u64 %rd5, [scale_b_ptr];
+        ld.param.u64 %rd6, [bias_ptr];
+        ld.param.u32 %r9, [k];
+        ld.param.u64 %rd7, [a_sb];
+        ld.param.u64 %rd8, [a_sm];
+        ld.param.u64 %rd9, [a_sk];
+        ld.param.u64 %rd10, [b_sb];
+        ld.param.u64 %rd11, [b_sk];
+        ld.param.u64 %rd12, [b_sn];
+        ld.param.u64 %rd13, [o_sb];
+        ld.param.u64 %rd14, [o_sm];
+
+        cvta.to.global.u64 %rd1, %rd1;
+        cvt.u64.u32 %rd15, %r8; // batch
+        cvt.u64.u32 %rd16, %r6; // row
+        cvt.u64.u32 %rd17, %r5; // col
+
+        mov.f32 %f1, 0f00000000;
+        setp.eq.u32 %p1, %r9, 0;
+        @%p1 bra $L_FP8MM_POST;
+
+        cvta.to.global.u64 %rd2, %rd2;
+        cvta.to.global.u64 %rd3, %rd3;
+
+        mul.lo.u64 %rd18, %rd15, %rd7;
+        mul.lo.u64 %rd19, %rd16, %rd8;
+        add.u64 %rd18, %rd18, %rd19;
+        add.u64 %rd18, %rd2, %rd18; // &A[b, row, 0]
+
+        mul.lo.u64 %rd19, %rd15, %rd10;
+        mul.lo.u64 %rd20, %rd17, %rd12;
+        add.u64 %rd19, %rd19, %rd20;
+        add.u64 %rd19, %rd3, %rd19; // &B[b, 0, col]
+
+        mov.u32 %r10, 0;
+    $L_FP8MM_K_LP:
+        setp.ge.u32 %p1, %r10, %r9;
+        @%p1 bra $L_FP8MM_POST;
+
+        ld.global.u8 %r11, [%rd18];
+        ld.global.u8 %r12, [%rd19];
+
+        // Decode A byte (%r11) -> %f2
+        and.b32 %r13, %r11, 128;
+        shl.b32 %r14, %r13, 24;
+        shr.u32 %r15, %r11, 3;
+        and.b32 %r15, %r15, 15;
+        and.b32 %r16, %r11, 7;
+        setp.eq.u32 %p2, %r15, 0;
+        @!%p2 bra $L_FP8MM_A_NORM;
+        cvt.rn.f32.u32 %f2, %r16;
+        mul.f32 %f2, %f2, 0f3B000000;
+        setp.ne.u32 %p3, %r13, 0;
+        @%p3 neg.f32 %f2, %f2;
+        bra $L_FP8MM_DEC_B;
+    $L_FP8MM_A_NORM:
+        setp.eq.u32 %p2, %r15, 15;
+        setp.eq.u32 %p3, %r16, 7;
+        and.pred %p2, %p2, %p3;
+        @%p2 mov.f32 %f2, 0f7FC00000;
+        @%p2 bra $L_FP8MM_DEC_B;
+        add.u32 %r15, %r15, 120;
+        shl.b32 %r15, %r15, 23;
+        shl.b32 %r16, %r16, 20;
+        or.b32 %r14, %r14, %r15;
+        or.b32 %r14, %r14, %r16;
+        mov.b32 %f2, %r14;
+
+    $L_FP8MM_DEC_B:
+        // Decode B byte (%r12) -> %f3
+        and.b32 %r13, %r12, 128;
+        shl.b32 %r14, %r13, 24;
+        shr.u32 %r15, %r12, 3;
+        and.b32 %r15, %r15, 15;
+        and.b32 %r16, %r12, 7;
+        setp.eq.u32 %p2, %r15, 0;
+        @!%p2 bra $L_FP8MM_B_NORM;
+        cvt.rn.f32.u32 %f3, %r16;
+        mul.f32 %f3, %f3, 0f3B000000;
+        setp.ne.u32 %p3, %r13, 0;
+        @%p3 neg.f32 %f3, %f3;
+        bra $L_FP8MM_FMA;
+    $L_FP8MM_B_NORM:
+        setp.eq.u32 %p2, %r15, 15;
+        setp.eq.u32 %p3, %r16, 7;
+        and.pred %p2, %p2, %p3;
+        @%p2 mov.f32 %f3, 0f7FC00000;
+        @%p2 bra $L_FP8MM_FMA;
+        add.u32 %r15, %r15, 120;
+        shl.b32 %r15, %r15, 23;
+        shl.b32 %r16, %r16, 20;
+        or.b32 %r14, %r14, %r15;
+        or.b32 %r14, %r14, %r16;
+        mov.b32 %f3, %r14;
+
+    $L_FP8MM_FMA:
+        fma.rn.f32 %f1, %f2, %f3, %f1;
+        add.u64 %rd18, %rd18, %rd9;
+        add.u64 %rd19, %rd19, %rd11;
+        add.u32 %r10, %r10, 1;
+        bra $L_FP8MM_K_LP;
+
+    $L_FP8MM_POST:
+        ld.param.u32 %r17, [sa_mode];
+        ld.param.u32 %r18, [sb_mode];
+        ld.param.u32 %r19, [bias_dtype];
+        ld.param.u32 %r20, [out_dtype];
+
+        mov.f32 %f4, 0f3F800000;
+        setp.eq.u64 %p1, %rd4, 0;
+        @%p1 bra $L_FP8MM_SB;
+        cvta.to.global.u64 %rd4, %rd4;
+        mov.u32 %r21, 0;
+        setp.eq.u32 %p2, %r17, 1;
+        mad.lo.u32 %r22, %r8, %r1, %r6;
+        @%p2 mov.u32 %r21, %r22;
+        setp.eq.u32 %p2, %r17, 2;
+        @%p2 mov.u32 %r21, %r8;
+        mul.wide.u32 %rd20, %r21, 4;
+        add.u64 %rd20, %rd4, %rd20;
+        ld.global.f32 %f4, [%rd20];
+
+    $L_FP8MM_SB:
+        mov.f32 %f5, 0f3F800000;
+        setp.eq.u64 %p1, %rd5, 0;
+        @%p1 bra $L_FP8MM_APPLY_SC;
+        cvta.to.global.u64 %rd5, %rd5;
+        mov.u32 %r21, 0;
+        setp.eq.u32 %p2, %r18, 1;
+        mad.lo.u32 %r22, %r8, %r2, %r5;
+        @%p2 mov.u32 %r21, %r22;
+        setp.eq.u32 %p2, %r18, 2;
+        @%p2 mov.u32 %r21, %r8;
+        mul.wide.u32 %rd20, %r21, 4;
+        add.u64 %rd20, %rd5, %rd20;
+        ld.global.f32 %f5, [%rd20];
+
+    $L_FP8MM_APPLY_SC:
+        mul.f32 %f1, %f1, %f4;
+        mul.f32 %f1, %f1, %f5;
+
+        setp.eq.u64 %p1, %rd6, 0;
+        @%p1 bra $L_FP8MM_STORE;
+        cvta.to.global.u64 %rd6, %rd6;
+        setp.eq.u32 %p2, %r19, 0;
+        setp.eq.u32 %p3, %r19, 1;
+        @%p2 bra $L_FP8MM_BIAS_F16;
+        @%p3 bra $L_FP8MM_BIAS_BF16;
+        shl.b64 %rd20, %rd17, 2;
+        add.u64 %rd20, %rd6, %rd20;
+        ld.global.f32 %f6, [%rd20];
+        add.f32 %f1, %f1, %f6;
+        bra $L_FP8MM_STORE;
+    $L_FP8MM_BIAS_F16:
+        shl.b64 %rd20, %rd17, 1;
+        add.u64 %rd20, %rd6, %rd20;
+        ld.global.f16 %h0, [%rd20];
+        cvt.f32.f16 %f6, %h0;
+        add.f32 %f1, %f1, %f6;
+        bra $L_FP8MM_STORE;
+    $L_FP8MM_BIAS_BF16:
+        shl.b64 %rd20, %rd17, 1;
+        add.u64 %rd20, %rd6, %rd20;
+        ld.global.bf16 %h0, [%rd20];
+        cvt.f32.bf16 %f6, %h0;
+        add.f32 %f1, %f1, %f6;
+
+    $L_FP8MM_STORE:
+        mul.lo.u64 %rd20, %rd15, %rd13;
+        mul.lo.u64 %rd21, %rd16, %rd14;
+        add.u64 %rd20, %rd20, %rd21;
+        add.u64 %rd20, %rd20, %rd17;
+
+        setp.eq.u32 %p4, %r20, 0;
+        setp.eq.u32 %p5, %r20, 1;
+        @%p4 bra $L_FP8MM_ST_F16;
+        @%p5 bra $L_FP8MM_ST_BF16;
+        shl.b64 %rd20, %rd20, 2;
+        add.u64 %rd20, %rd1, %rd20;
+        st.global.f32 [%rd20], %f1;
+        bra $L_FP8MM_EXIT;
+    $L_FP8MM_ST_F16:
+        cvt.rn.f16.f32 %h0, %f1;
+        shl.b64 %rd20, %rd20, 1;
+        add.u64 %rd20, %rd1, %rd20;
+        st.global.f16 [%rd20], %h0;
+        bra $L_FP8MM_EXIT;
+    $L_FP8MM_ST_BF16:
+        cvt.rn.bf16.f32 %h0, %f1;
+        shl.b64 %rd20, %rd20, 1;
+        add.u64 %rd20, %rd1, %rd20;
+        st.global.bf16 [%rd20], %h0;
+
+    $L_FP8MM_EXIT:
+        ret;
+    }
 "#,
     "\0"
 );
@@ -2190,6 +3307,11 @@ struct WheelOpsModule {
     fn_bnb_row_stats: usize,
     fn_bnb_col_stats: usize,
     fn_bnb_dequant_mm: usize,
+    fn_gelu_and_mul: usize,
+    fn_topk_softmax: usize,
+    fn_moe_align_block_size: usize,
+    fn_group_quant_fp8: usize,
+    fn_scaled_mm_fp8: usize,
 }
 
 static WHEEL_OPS_MOD: OnceLock<Mutex<HashMap<usize, WheelOpsModule>>> = OnceLock::new();
@@ -2233,6 +3355,11 @@ fn load_wheel_ops_module(api: &CudaDispatchTable) -> Result<WheelOpsModule, Cubl
             fn_bnb_row_stats: get(c"amda_wheel_bnb_row_stats")?,
             fn_bnb_col_stats: get(c"amda_wheel_bnb_col_stats")?,
             fn_bnb_dequant_mm: get(c"amda_wheel_bnb_dequant_mm")?,
+            fn_gelu_and_mul: get(c"amda_wk_gelu_and_mul")?,
+            fn_topk_softmax: get(c"amda_wk_topk_softmax")?,
+            fn_moe_align_block_size: get(c"amda_wk_moe_align_block_size")?,
+            fn_group_quant_fp8: get(c"amda_wk_group_quant_fp8")?,
+            fn_scaled_mm_fp8: get(c"amda_wk_scaled_mm_fp8")?,
         })
     };
     match build() {
@@ -3829,4 +4956,604 @@ pub extern "C" fn cdequant_mm_int32_fp16(
         AMDA_WHEEL_DTYPE_F16,
         stream,
     );
+}
+
+// ============================================================================
+// 4. M12 Day-0 `sgl_kernel` & `vllm._C` MoE / FP8 / Gated-GeLU Entry Points
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn launch_gelu_and_mul_impl(
+    out: *mut c_void,
+    input: *const c_void,
+    num_tokens: c_int,
+    d: c_int,
+    in_row_stride: c_longlong,
+    out_row_stride: c_longlong,
+    use_tanh: u32,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    blas_try(|| {
+        if num_tokens < 0
+            || d <= 0
+            || in_row_stride < i64::from(d).saturating_mul(2)
+            || out_row_stride < i64::from(d)
+            || !valid_float_dtype(dtype)
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        if out.is_null() || input.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let total = (num_tokens as u64)
+            .checked_mul(d as u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
+        let api = resolve_cuda_api()?;
+        let m = load_wheel_ops_module(api)?;
+        let mut d_out = out as CUdeviceptr;
+        let mut d_in = input as CUdeviceptr;
+        let mut nt = num_tokens as u32;
+        let mut dim = d as u32;
+        let mut irs = in_row_stride as u64;
+        let mut ors = out_row_stride as u64;
+        let mut tanh_flag = use_tanh;
+        let mut dt = dtype as u32;
+        let mut params: [*mut c_void; 8] = [
+            (&mut d_out as *mut CUdeviceptr).cast(),
+            (&mut d_in as *mut CUdeviceptr).cast(),
+            (&mut nt as *mut u32).cast(),
+            (&mut dim as *mut u32).cast(),
+            (&mut irs as *mut u64).cast(),
+            (&mut ors as *mut u64).cast(),
+            (&mut tanh_flag as *mut u32).cast(),
+            (&mut dt as *mut u32).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            m.fn_gelu_and_mul as CUfunction,
+            total.div_ceil(256),
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
+/// Exact-`erf` GeGLU activation (`out[t, j] = gelu(input[t, j]) * input[t, d + j]`).
+///
+/// # Safety
+/// `out` and `input` must be valid device pointers for `[num_tokens, d]` and `[num_tokens, 2*d]`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_gelu_and_mul(
+    out: *mut c_void,
+    input: *const c_void,
+    num_tokens: c_int,
+    d: c_int,
+    in_row_stride: c_longlong,
+    out_row_stride: c_longlong,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    launch_gelu_and_mul_impl(
+        out,
+        input,
+        num_tokens,
+        d,
+        in_row_stride,
+        out_row_stride,
+        0,
+        dtype,
+        stream,
+    )
+}
+
+/// Tanh-approximation GeGLU activation (`out[t, j] = gelu_tanh(input[t, j]) * input[t, d + j]`).
+///
+/// # Safety
+/// `out` and `input` must be valid device pointers for `[num_tokens, d]` and `[num_tokens, 2*d]`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_gelu_tanh_and_mul(
+    out: *mut c_void,
+    input: *const c_void,
+    num_tokens: c_int,
+    d: c_int,
+    in_row_stride: c_longlong,
+    out_row_stride: c_longlong,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    launch_gelu_and_mul_impl(
+        out,
+        input,
+        num_tokens,
+        d,
+        in_row_stride,
+        out_row_stride,
+        1,
+        dtype,
+        stream,
+    )
+}
+
+/// MoE router top-`k` softmax (`vllm._C.topk_softmax` & `sgl_kernel.topk_softmax`).
+///
+/// Computes full softmax over `num_experts` per token (`f32`/`f16`/`bf16`), selects the `topk`
+/// highest-probability experts (`topk_weights: [num_tokens, topk] f32`, `topk_indices: [num_tokens, topk] i32`),
+/// and optionally renormalizes the selected weights to sum to `1.0` when `renormalize != 0`.
+///
+/// # Safety
+/// `topk_weights`, `topk_indices`, and `gating_output` must be valid device pointers on `stream`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_topk_softmax(
+    topk_weights: *mut c_float,
+    topk_indices: *mut i32,
+    gating_output: *const c_void,
+    num_tokens: c_int,
+    num_experts: c_int,
+    topk: c_int,
+    renormalize: c_int,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    blas_try(|| {
+        if num_tokens < 0
+            || num_experts <= 0
+            || topk <= 0
+            || topk > num_experts
+            || !valid_float_dtype(dtype)
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        if topk_weights.is_null() || topk_indices.is_null() || gating_output.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let api = resolve_cuda_api()?;
+        let m = load_wheel_ops_module(api)?;
+        let mut d_w = topk_weights as CUdeviceptr;
+        let mut d_idx = topk_indices as CUdeviceptr;
+        let mut d_gate = gating_output as CUdeviceptr;
+        let mut ne = num_experts as u32;
+        let mut tk = topk as u32;
+        let mut renorm = u32::from(renormalize != 0);
+        let mut dt = dtype as u32;
+        let mut params: [*mut c_void; 7] = [
+            (&mut d_w as *mut CUdeviceptr).cast(),
+            (&mut d_idx as *mut CUdeviceptr).cast(),
+            (&mut d_gate as *mut CUdeviceptr).cast(),
+            (&mut ne as *mut u32).cast(),
+            (&mut tk as *mut u32).cast(),
+            (&mut renorm as *mut u32).cast(),
+            (&mut dt as *mut u32).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            m.fn_topk_softmax as CUfunction,
+            num_tokens as u32,
+            1,
+            1,
+            64,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
+/// MoE token-to-expert block aligner (`vllm._C.moe_align_block_size`).
+///
+/// Groups flattened `topk_ids[0..numel]` by expert (`0..num_experts`), pads each non-empty expert
+/// bucket up to a multiple of `block_size` using `numel` as the padding sentinel in
+/// `sorted_token_ids_out[0..max_num_tokens_padded]`, writes per-block expert IDs to `expert_ids_out`,
+/// and writes total padded token count to `*num_tokens_post_pad_out`.
+///
+/// # Safety
+/// All non-empty pointers must reference valid device buffers accessible on `stream`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_moe_align_block_size(
+    topk_ids: *const i32,
+    num_experts: c_int,
+    block_size: c_int,
+    sorted_token_ids_out: *mut i32,
+    expert_ids_out: *mut i32,
+    num_tokens_post_pad_out: *mut i32,
+    numel: c_int,
+    max_num_tokens_padded: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    blas_try(|| {
+        if num_experts <= 0
+            || num_experts > MAX_MOE_ALIGN_EXPERTS
+            || block_size <= 0
+            || numel < 0
+            || max_num_tokens_padded < numel
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if sorted_token_ids_out.is_null()
+            || expert_ids_out.is_null()
+            || num_tokens_post_pad_out.is_null()
+            || (numel > 0 && topk_ids.is_null())
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let api = resolve_cuda_api()?;
+        let m = load_wheel_ops_module(api)?;
+        let mut d_topk = if topk_ids.is_null() {
+            0
+        } else {
+            topk_ids as CUdeviceptr
+        };
+        let mut d_sorted = sorted_token_ids_out as CUdeviceptr;
+        let mut d_exp = expert_ids_out as CUdeviceptr;
+        let mut d_post = num_tokens_post_pad_out as CUdeviceptr;
+        let mut ne = num_experts as u32;
+        let mut bs = block_size as u32;
+        let mut nel = numel as u32;
+        let mut maxp = max_num_tokens_padded as u32;
+        let mut params: [*mut c_void; 8] = [
+            (&mut d_topk as *mut CUdeviceptr).cast(),
+            (&mut d_sorted as *mut CUdeviceptr).cast(),
+            (&mut d_exp as *mut CUdeviceptr).cast(),
+            (&mut d_post as *mut CUdeviceptr).cast(),
+            (&mut ne as *mut u32).cast(),
+            (&mut bs as *mut u32).cast(),
+            (&mut nel as *mut u32).cast(),
+            (&mut maxp as *mut u32).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            m.fn_moe_align_block_size as CUfunction,
+            1,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
+/// Dynamic per-token-group (`group_size`, e.g. `128`) OCP FP8 E4M3 quantizer (`max_val = 448.0`)
+/// supporting both row-major and DeepGEMM column-major `scales_out` strides on `stream`.
+///
+/// # Safety
+/// `out_fp8`, `scales_out`, `input`, and optional `scale_ub` must be valid device pointers.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_per_token_group_quant_fp8(
+    out_fp8: *mut u8,
+    scales_out: *mut c_float,
+    input: *const c_void,
+    scale_ub: *const c_float,
+    num_tokens: c_int,
+    hidden_size: c_int,
+    group_size: c_int,
+    in_row_stride: c_longlong,
+    scale_stride_tok: c_longlong,
+    scale_stride_grp: c_longlong,
+    eps: c_float,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    blas_try(|| {
+        if num_tokens < 0
+            || hidden_size <= 0
+            || group_size <= 0
+            || (hidden_size % group_size) != 0
+            || in_row_stride < i64::from(hidden_size)
+            || scale_stride_tok < 0
+            || scale_stride_grp < 0
+            || !eps.is_finite()
+            || eps < 0.0
+            || !valid_float_dtype(dtype)
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        if out_fp8.is_null() || scales_out.is_null() || input.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let groups_per_tok = (hidden_size / group_size) as u32;
+        let total_groups = (num_tokens as u64)
+            .checked_mul(u64::from(groups_per_tok))
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
+        let api = resolve_cuda_api()?;
+        let m = load_wheel_ops_module(api)?;
+        let mut d_out = out_fp8 as CUdeviceptr;
+        let mut d_sc = scales_out as CUdeviceptr;
+        let mut d_in = input as CUdeviceptr;
+        let mut d_ub = if scale_ub.is_null() {
+            0
+        } else {
+            scale_ub as CUdeviceptr
+        };
+        let mut gpt = groups_per_tok;
+        let mut gs = group_size as u32;
+        let mut irs = in_row_stride as u64;
+        let mut ors = hidden_size as u64;
+        let mut sst = scale_stride_tok as u64;
+        let mut ssg = scale_stride_grp as u64;
+        let mut eps_v = eps;
+        let mut dt = dtype as u32;
+        let mut params: [*mut c_void; 12] = [
+            (&mut d_out as *mut CUdeviceptr).cast(),
+            (&mut d_sc as *mut CUdeviceptr).cast(),
+            (&mut d_in as *mut CUdeviceptr).cast(),
+            (&mut d_ub as *mut CUdeviceptr).cast(),
+            (&mut gpt as *mut u32).cast(),
+            (&mut gs as *mut u32).cast(),
+            (&mut irs as *mut u64).cast(),
+            (&mut ors as *mut u64).cast(),
+            (&mut sst as *mut u64).cast(),
+            (&mut ssg as *mut u64).cast(),
+            (&mut eps_v as *mut f32).cast(),
+            (&mut dt as *mut u32).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            m.fn_group_quant_fp8 as CUfunction,
+            total_groups,
+            1,
+            1,
+            128,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
+/// Dynamic per-token (or tensor-wise when `num_tokens == 1`) OCP FP8 E4M3 quantizer (`max_val = 448.0`).
+///
+/// # Safety
+/// `out_fp8`, `scales_out`, `input`, and optional `scale_ub` must be valid device pointers.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_per_token_quant_fp8(
+    out_fp8: *mut u8,
+    scales_out: *mut c_float,
+    input: *const c_void,
+    scale_ub: *const c_float,
+    num_tokens: c_int,
+    hidden_size: c_int,
+    in_row_stride: c_longlong,
+    eps: c_float,
+    dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    unsafe {
+        amda_wheel_per_token_group_quant_fp8(
+            out_fp8,
+            scales_out,
+            input,
+            scale_ub,
+            num_tokens,
+            hidden_size,
+            hidden_size,
+            in_row_stride,
+            1,
+            1,
+            eps,
+            dtype,
+            stream,
+        )
+    }
+}
+
+/// Scaled OCP FP8 E4M3 matrix multiplication (`vllm._C.cutlass_scaled_mm` / `sgl_kernel.bmm_fp8`).
+///
+/// Computes `out[b, m, n] = (sum_k decode_e4m3(A[b, m, k]) * decode_e4m3(B[b, k, n])) * scale_a * scale_b + bias[n]`
+/// in exact `f32` accumulation across scalar (`AMDA_FP8_SCALE_TENSOR`), per-token / per-channel
+/// (`AMDA_FP8_SCALE_ROW_OR_COL`), or per-batch (`AMDA_FP8_SCALE_BATCH`) scales into `f16`/`bf16`/`f32`
+/// directly on `stream` with zero workspace allocations (`torch.cuda.CUDAGraph` safe).
+///
+/// # Safety
+/// All non-null device pointers must reference valid GPU allocations accessible on `stream`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn amda_wheel_scaled_mm_fp8(
+    out: *mut c_void,
+    a_fp8: *const u8,
+    b_fp8: *const u8,
+    scale_a: *const c_float,
+    scale_b: *const c_float,
+    bias: *const c_void,
+    batch_count: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    a_stride_b: c_longlong,
+    a_stride_m: c_longlong,
+    a_stride_k: c_longlong,
+    b_stride_b: c_longlong,
+    b_stride_k: c_longlong,
+    b_stride_n: c_longlong,
+    out_stride_b: c_longlong,
+    out_stride_m: c_longlong,
+    scale_a_mode: c_int,
+    scale_b_mode: c_int,
+    bias_dtype: c_int,
+    out_dtype: c_int,
+    stream: CudaStreamT,
+) -> CublasStatusT {
+    blas_try(|| {
+        let valid_scale_mode = |sm: c_int| {
+            matches!(
+                sm,
+                AMDA_FP8_SCALE_TENSOR | AMDA_FP8_SCALE_ROW_OR_COL | AMDA_FP8_SCALE_BATCH
+            )
+        };
+        if batch_count < 0
+            || m < 0
+            || n < 0
+            || k < 0
+            || a_stride_b < 0
+            || a_stride_m < 0
+            || a_stride_k < 0
+            || b_stride_b < 0
+            || b_stride_k < 0
+            || b_stride_n < 0
+            || out_stride_b < 0
+            || out_stride_m < 0
+            || !valid_scale_mode(scale_a_mode)
+            || !valid_scale_mode(scale_b_mode)
+            || !valid_float_dtype(out_dtype)
+            || (!bias.is_null() && !valid_float_dtype(bias_dtype))
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if batch_count == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        if out.is_null() || (k > 0 && (a_fp8.is_null() || b_fp8.is_null())) {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+
+        let api = resolve_cuda_api()?;
+        let mod_handles = load_wheel_ops_module(api)?;
+
+        let mut d_out = out as CUdeviceptr;
+        let mut d_a = if a_fp8.is_null() {
+            0
+        } else {
+            a_fp8 as CUdeviceptr
+        };
+        let mut d_b = if b_fp8.is_null() {
+            0
+        } else {
+            b_fp8 as CUdeviceptr
+        };
+        let mut d_sa = if scale_a.is_null() {
+            0
+        } else {
+            scale_a as CUdeviceptr
+        };
+        let mut d_sb = if scale_b.is_null() {
+            0
+        } else {
+            scale_b as CUdeviceptr
+        };
+        let mut d_bias = if bias.is_null() {
+            0
+        } else {
+            bias as CUdeviceptr
+        };
+        let mut m_u32 = m as u32;
+        let mut n_u32 = n as u32;
+        let mut k_u32 = k as u32;
+        let mut asb = a_stride_b as u64;
+        let mut asm_v = a_stride_m as u64;
+        let mut ask = a_stride_k as u64;
+        let mut bsb = b_stride_b as u64;
+        let mut bsk = b_stride_k as u64;
+        let mut bsn = b_stride_n as u64;
+        let mut osb = out_stride_b as u64;
+        let mut osm = out_stride_m as u64;
+        let mut sam = scale_a_mode as u32;
+        let mut sbm = scale_b_mode as u32;
+        let mut bdt = if bias.is_null() {
+            out_dtype as u32
+        } else {
+            bias_dtype as u32
+        };
+        let mut odt = out_dtype as u32;
+
+        let gx = n_u32.div_ceil(16);
+        let gy = m_u32.div_ceil(16);
+        let total_b = batch_count as u32;
+        let mut done = 0u32;
+        while done < total_b {
+            let chunk = (total_b - done).min(MAX_GRID_Z_U32);
+            let mut boff = done;
+            let mut params: [*mut c_void; 22] = [
+                (&mut d_out as *mut CUdeviceptr).cast(),
+                (&mut d_a as *mut CUdeviceptr).cast(),
+                (&mut d_b as *mut CUdeviceptr).cast(),
+                (&mut d_sa as *mut CUdeviceptr).cast(),
+                (&mut d_sb as *mut CUdeviceptr).cast(),
+                (&mut d_bias as *mut CUdeviceptr).cast(),
+                (&mut boff as *mut u32).cast(),
+                (&mut m_u32 as *mut u32).cast(),
+                (&mut n_u32 as *mut u32).cast(),
+                (&mut k_u32 as *mut u32).cast(),
+                (&mut asb as *mut u64).cast(),
+                (&mut asm_v as *mut u64).cast(),
+                (&mut ask as *mut u64).cast(),
+                (&mut bsb as *mut u64).cast(),
+                (&mut bsk as *mut u64).cast(),
+                (&mut bsn as *mut u64).cast(),
+                (&mut osb as *mut u64).cast(),
+                (&mut osm as *mut u64).cast(),
+                (&mut sam as *mut u32).cast(),
+                (&mut sbm as *mut u32).cast(),
+                (&mut bdt as *mut u32).cast(),
+                (&mut odt as *mut u32).cast(),
+            ];
+            let rc = (api.cu_launch_kernel)(
+                mod_handles.fn_scaled_mm_fp8 as CUfunction,
+                gx,
+                gy,
+                chunk,
+                16,
+                16,
+                1,
+                0,
+                stream as CUstream,
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+            }
+            done += chunk;
+        }
+        Ok(())
+    })
 }

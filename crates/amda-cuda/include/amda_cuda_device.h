@@ -114,88 +114,195 @@ cudaError_t hipLaunchKernel(
 #endif
 
 /* Standard vector types */
-struct __attribute__((aligned(8)))  float2  { float x, y; };
-struct                              float3  { float x, y, z; };
-struct __attribute__((aligned(16))) float4  { float x, y, z, w; };
-struct __attribute__((aligned(16))) double2 { double x, y; };
-struct                              double3 { double x, y, z; };
-struct __attribute__((aligned(16))) double4 { double x, y, z, w; };
+struct                              char1   { signed char x; };
+struct __attribute__((aligned(2)))  char2   { signed char x, y; };
+struct                              char3   { signed char x, y, z; };
+struct __attribute__((aligned(4)))  char4   { signed char x, y, z, w; };
+struct                              uchar1  { unsigned char x; };
+struct __attribute__((aligned(2)))  uchar2  { unsigned char x, y; };
+struct                              uchar3  { unsigned char x, y, z; };
+struct __attribute__((aligned(4)))  uchar4  { unsigned char x, y, z, w; };
+struct                              short1  { short x; };
+struct __attribute__((aligned(4)))  short2  { short x, y; };
+struct                              short3  { short x, y, z; };
+struct __attribute__((aligned(8)))  short4  { short x, y, z, w; };
+struct                              ushort1 { unsigned short x; };
+struct __attribute__((aligned(4)))  ushort2 { unsigned short x, y; };
+struct                              ushort3 { unsigned short x, y, z; };
+struct __attribute__((aligned(8)))  ushort4 { unsigned short x, y, z, w; };
+struct                              int1    { int x; };
 struct __attribute__((aligned(8)))  int2    { int x, y; };
 struct                              int3    { int x, y, z; };
 struct __attribute__((aligned(16))) int4    { int x, y, z, w; };
+struct                              uint1   { unsigned int x; };
 struct __attribute__((aligned(8)))  uint2   { unsigned int x, y; };
 struct                              uint3   { unsigned int x, y, z; };
 struct __attribute__((aligned(16))) uint4   { unsigned int x, y, z, w; };
+struct                              long1   { long x; };
+struct __attribute__((aligned(2 * sizeof(long)))) long2  { long x, y; };
+struct                              long3   { long x, y, z; };
+struct __attribute__((aligned(4 * sizeof(long)))) long4  { long x, y, z, w; };
+struct                              ulong1  { unsigned long x; };
+struct __attribute__((aligned(2 * sizeof(unsigned long)))) ulong2 { unsigned long x, y; };
+struct                              ulong3  { unsigned long x, y, z; };
 struct __attribute__((aligned(16))) ulong4  { unsigned long x, y, z, w; };
+struct                              longlong1  { long long x; };
 struct __attribute__((aligned(16))) longlong2  { long long x, y; };
+struct                              longlong3  { long long x, y, z; };
+struct __attribute__((aligned(16))) longlong4  { long long x, y, z, w; };
+struct                              ulonglong1 { unsigned long long x; };
 struct __attribute__((aligned(16))) ulonglong2 { unsigned long long x, y; };
-struct __attribute__((aligned(4)))  char4   { signed char x, y, z, w; };
-struct __attribute__((aligned(4)))  uchar4  { unsigned char x, y, z, w; };
+struct                              ulonglong3 { unsigned long long x, y, z; };
+struct __attribute__((aligned(16))) ulonglong4 { unsigned long long x, y, z, w; };
+struct                              float1  { float x; };
+struct __attribute__((aligned(8)))  float2  { float x, y; };
+struct                              float3  { float x, y, z; };
+struct __attribute__((aligned(16))) float4  { float x, y, z, w; };
+struct                              double1 { double x; };
+struct __attribute__((aligned(16))) double2 { double x, y; };
+struct                              double3 { double x, y, z; };
+struct __attribute__((aligned(16))) double4 { double x, y, z, w; };
 
+__host__ __device__ __forceinline__ char2 make_char2(signed char x, signed char y) { char2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ char4 make_char4(signed char x, signed char y, signed char z, signed char w) { char4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ uchar2 make_uchar2(unsigned char x, unsigned char y) { uchar2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ uchar4 make_uchar4(unsigned char x, unsigned char y, unsigned char z, unsigned char w) { uchar4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ short2 make_short2(short x, short y) { short2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ short4 make_short4(short x, short y, short z, short w) { short4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ ushort2 make_ushort2(unsigned short x, unsigned short y) { ushort2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ ushort4 make_ushort4(unsigned short x, unsigned short y, unsigned short z, unsigned short w) { ushort4 r = {x, y, z, w}; return r; }
 __host__ __device__ __forceinline__ float2 make_float2(float x, float y) { float2 r = {x, y}; return r; }
 __host__ __device__ __forceinline__ float3 make_float3(float x, float y, float z) { float3 r = {x, y, z}; return r; }
 __host__ __device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { float4 r = {x, y, z, w}; return r; }
 __host__ __device__ __forceinline__ double2 make_double2(double x, double y) { double2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ double4 make_double4(double x, double y, double z, double w) { double4 r = {x, y, z, w}; return r; }
 __host__ __device__ __forceinline__ int2 make_int2(int x, int y) { int2 r = {x, y}; return r; }
 __host__ __device__ __forceinline__ int3 make_int3(int x, int y, int z) { int3 r = {x, y, z}; return r; }
 __host__ __device__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { int4 r = {x, y, z, w}; return r; }
 __host__ __device__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { uint2 r = {x, y}; return r; }
 __host__ __device__ __forceinline__ uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) { uint3 r = {x, y, z}; return r; }
 __host__ __device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { uint4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ ulong2 make_ulong2(unsigned long x, unsigned long y) { ulong2 r = {x, y}; return r; }
 __host__ __device__ __forceinline__ ulong4 make_ulong4(unsigned long x, unsigned long y, unsigned long z, unsigned long w) { ulong4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ longlong2 make_longlong2(long long x, long long y) { longlong2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ ulonglong2 make_ulonglong2(unsigned long long x, unsigned long long y) { ulonglong2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ ulonglong4 make_ulonglong4(unsigned long long x, unsigned long long y, unsigned long long z, unsigned long long w) { ulonglong4 r = {x, y, z, w}; return r; }
 
 /* Clean-room IEEE 754 binary16 (`__half` / `half`) */
-struct __attribute__((aligned(2))) __half {
-    unsigned short __x;
-    __host__ __device__ constexpr __half() : __x(0) {}
-    __host__ __device__ explicit constexpr __half(unsigned short raw) : __x(raw) {}
-#if defined(__AMDGCN__)
-    __device__ __forceinline__ __half(float f) {
-        _Float16 h = (_Float16)f;
-        __builtin_memcpy(&__x, &h, 2);
-    }
-    __device__ __forceinline__ operator float() const {
-        _Float16 h;
-        __builtin_memcpy(&h, &__x, 2);
-        return (float)h;
-    }
-#endif
+struct __attribute__((aligned(2))) __half_raw {
+    unsigned short x;
 };
-typedef __half half;
+struct __attribute__((aligned(4))) __half2_raw {
+    unsigned short x;
+    unsigned short y;
+};
 
-__host__ __device__ __forceinline__ __half __float2half(float v) {
+__host__ __device__ __forceinline__ unsigned short __amda_f32_to_f16_bits(float v) {
 #if defined(__AMDGCN__)
-    return __half(v);
+    _Float16 h = (_Float16)v;
+    unsigned short out = 0;
+    __builtin_memcpy(&out, &h, 2);
+    return out;
 #else
     uint32_t b = 0;
     __builtin_memcpy(&b, &v, 4);
     uint32_t s = (b >> 16) & 0x8000u;
-    int32_t e = (int32_t)((b >> 23) & 0xFFu) - 127 + 15;
+    uint32_t exp8 = (b >> 23) & 0xFFu;
     uint32_t m = b & 0x7FFFFFu;
-    if (e <= 0) return __half((unsigned short)s);
-    if (e >= 31) return __half((unsigned short)(s | 0x7C00u));
-    return __half((unsigned short)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13)));
+    if (exp8 == 0xFFu) {
+        return (unsigned short)(s | 0x7C00u | (m ? 0x0200u : 0u));
+    }
+    int32_t e = (int32_t)exp8 - 127 + 15;
+    if (e <= 0) {
+        if (e < -10) return (unsigned short)s;
+        uint32_t m_full = m | 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t half_bit = 1u << (shift - 1u);
+        uint32_t rem_mask = half_bit - 1u;
+        uint32_t odd = (m_full >> shift) & 1u;
+        uint32_t rounded = (m_full + half_bit - 1u + (((m_full & rem_mask) != 0u || odd != 0u) ? 1u : 0u)) >> shift;
+        return (unsigned short)(s | rounded);
+    }
+    if (e >= 31) return (unsigned short)(s | 0x7C00u);
+    uint32_t odd = (m >> 13) & 1u;
+    uint32_t rounded = m + 0x0FFFu + odd;
+    if (rounded >= 0x800000u) {
+        rounded = 0u;
+        e += 1;
+        if (e >= 31) return (unsigned short)(s | 0x7C00u);
+    }
+    return (unsigned short)(s | ((uint32_t)e << 10) | (rounded >> 13));
 #endif
 }
 
-__host__ __device__ __forceinline__ float __half2float(__half h) {
+__host__ __device__ __forceinline__ float __amda_f16_bits_to_f32(unsigned short raw) {
 #if defined(__AMDGCN__)
+    _Float16 h;
+    __builtin_memcpy(&h, &raw, 2);
     return (float)h;
 #else
-    uint32_t s = (uint32_t)(h.__x & 0x8000u) << 16;
-    uint32_t e = (h.__x >> 10) & 0x1Fu;
-    uint32_t m = h.__x & 0x3FFu;
-    uint32_t b = (e == 0) ? (s) : ((e == 31) ? (s | 0x7F800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13)));
+    uint32_t s = (uint32_t)(raw & 0x8000u) << 16;
+    uint32_t e = (raw >> 10) & 0x1Fu;
+    uint32_t m = raw & 0x3FFu;
+    uint32_t b = 0;
+    if (e == 0) {
+        if (m == 0) {
+            b = s;
+        } else {
+            uint32_t exp_adj = 113u;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                exp_adj -= 1u;
+            }
+            m &= 0x3FFu;
+            b = s | (exp_adj << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        b = s | 0x7F800000u | (m << 13);
+    } else {
+        b = s | ((e + 112u) << 23) | (m << 13);
+    }
     float out = 0.0f;
     __builtin_memcpy(&out, &b, 4);
     return out;
 #endif
 }
 
+struct __attribute__((aligned(2))) __half {
+    unsigned short __x;
+    __host__ __device__ __half() = default;
+    __host__ __device__ constexpr __half(const __half_raw &hr) : __x(hr.x) {}
+    __host__ __device__ __forceinline__ __half(float f) : __x(__amda_f32_to_f16_bits(f)) {}
+    __host__ __device__ __forceinline__ __half(double d) : __x(__amda_f32_to_f16_bits((float)d)) {}
+    __host__ __device__ __forceinline__ operator float() const {
+        return __amda_f16_bits_to_f32(__x);
+    }
+    __host__ __device__ constexpr operator __half_raw() const {
+        return __half_raw{__x};
+    }
+};
+typedef __half half;
+
+__host__ __device__ __forceinline__ __half __float2half(float v) {
+    return __half(v);
+}
+__host__ __device__ __forceinline__ __half __float2half_rn(float v) {
+    return __half(v);
+}
+
+__host__ __device__ __forceinline__ float __half2float(__half h) {
+    return __amda_f16_bits_to_f32(h.__x);
+}
+
 struct __attribute__((aligned(4))) __half2 {
     __half x, y;
-    __host__ __device__ constexpr __half2() : x(), y() {}
+    __host__ __device__ __half2() = default;
     __host__ __device__ constexpr __half2(__half a, __half b) : x(a), y(b) {}
+    __host__ __device__ constexpr __half2(const __half2_raw &h2r)
+        : x(__half_raw{h2r.x}), y(__half_raw{h2r.y}) {}
+    __host__ __device__ constexpr operator __half2_raw() const {
+        return __half2_raw{x.__x, y.__x};
+    }
 };
 typedef __half2 half2;
 

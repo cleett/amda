@@ -140,18 +140,35 @@ done
 )
 
 # Public & drop-in C/C++ headers
-cp "${REPO_ROOT}/crates/amda-cuda/include/amda_cuda.h" "${CORE_STAGE}/include/amda_cuda.h"
-cp "${REPO_ROOT}/crates/amda-cuda/include/amda_cuda_device.h" "${CORE_STAGE}/include/amda_cuda_device.h"
+mkdir -p "${CORE_STAGE}/include/cooperative_groups" "${CORE_STAGE}/include/nvtx3"
+for hdr in \
+    amda_cuda.h \
+    amda_cuda_device.h \
+    cuda.h \
+    cuda_runtime.h \
+    cuda_runtime_api.h \
+    driver_types.h \
+    device_launch_parameters.h \
+    vector_types.h \
+    vector_functions.h \
+    cuda_fp16.h \
+    cuda_bf16.h \
+    cuda_fp8.h \
+    mma.h \
+    cooperative_groups.h \
+    cooperative_groups/memcpy_async.h \
+    nvToolsExt.h \
+    nvtx3/nvToolsExt.h \
+    cublas_v2.h \
+    cublasLt.h \
+    curand_kernel.h; do
+    cp "${REPO_ROOT}/crates/amda-cuda/include/${hdr}" "${CORE_STAGE}/include/${hdr}"
+done
 cp "${REPO_ROOT}/crates/amda-cublas/include/amda_cublas.h" "${CORE_STAGE}/include/amda_cublas.h"
 cp "${REPO_ROOT}/crates/amda-nccl/include/amda_nccl.h" "${CORE_STAGE}/include/amda_nccl.h"
 cp "${REPO_ROOT}/crates/amda-nvml/include/amda_nvml.h" "${CORE_STAGE}/include/amda_nvml.h"
 (
     cd "${CORE_STAGE}/include"
-    ln -sf amda_cuda.h cuda.h
-    ln -sf amda_cuda_device.h cuda_runtime.h
-    ln -sf amda_cuda_device.h cuda_fp16.h
-    ln -sf amda_cublas.h cublas_v2.h
-    ln -sf amda_cublas.h cublasLt.h
     ln -sf amda_nccl.h nccl.h
     ln -sf amda_nvml.h nvml.h
 )

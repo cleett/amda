@@ -4,6 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 12080
+#endif
+
+#ifndef CUDART_VERSION
+#define CUDART_VERSION 12080
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -401,6 +409,15 @@ CUresult cuMemcpyPeerAsync(CUdeviceptr dstDevice, CUcontext dstContext, CUdevice
 #define cudaEventBlockingSync   0x01
 #define cudaEventDisableTiming  0x02
 #define cudaEventInterprocess   0x04
+
+#define cudaStreamDefault       0x00
+#define cudaStreamNonBlocking   0x01
+#define CU_STREAM_DEFAULT       ((CUstream)0x0)
+#define CU_STREAM_NON_BLOCKING  0x1
+#define cudaCpuDeviceId         ((int)-1)
+#define cudaInvalidDeviceId     ((int)-2)
+
+typedef void *cudaMemPool_t;
 
 typedef enum cudaError_enum {
     cudaSuccess = 0,

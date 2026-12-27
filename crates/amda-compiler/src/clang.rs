@@ -362,11 +362,116 @@ fn compile_embedded_relfatbin_stub(
 
 static CLANG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const CLEAN_ROOM_AMDA_CUDA_H: &str = include_str!("../../amda-cuda/include/amda_cuda.h");
-const CLEAN_ROOM_AMDA_CUDA_DEVICE_H: &str =
-    include_str!("../../amda-cuda/include/amda_cuda_device.h");
-const CLEAN_ROOM_AMDA_CUBLAS_H: &str = include_str!("../../amda-cublas/include/amda_cublas.h");
-const CLEAN_ROOM_AMDA_NCCL_H: &str = include_str!("../../amda-nccl/include/amda_nccl.h");
+/// Standard `nvcc --version` / `-V` banner satisfying `torch.utils.cpp_extension._check_cuda_version`,
+/// `FlashInfer`, `SGLang`, and `CMake` `FindCUDAToolkit` version probes.
+pub const AMDA_NVCC_VERSION_BANNER: &str = concat!(
+    "nvcc: AMDA clean-room Clang CUDA driver\n",
+    "Cuda compilation tools, release 12.8, V12.8.93\n",
+    "Build cuda_12.8.r12.8/amda",
+);
+
+/// Clean-room Apache-2.0 CUDA/cuBLAS/NCCL/NVML header files embedded directly in `amda-compiler`
+/// so both `amda cc` workspaces and `amda python-setup` (`<venv>/amda_cuda_home/include/`) can
+/// materialize a complete standard CUDA include tree from a standalone binary anywhere on disk.
+pub const CLEAN_ROOM_CUDA_HEADERS: &[(&str, &str)] = &[
+    ("amda_cuda.h", include_str!("../../amda-cuda/include/amda_cuda.h")),
+    (
+        "amda_cuda_device.h",
+        include_str!("../../amda-cuda/include/amda_cuda_device.h"),
+    ),
+    (
+        "amda_cublas.h",
+        include_str!("../../amda-cublas/include/amda_cublas.h"),
+    ),
+    ("amda_nccl.h", include_str!("../../amda-nccl/include/amda_nccl.h")),
+    ("amda_nvml.h", include_str!("../../amda-nvml/include/amda_nvml.h")),
+    ("cuda.h", include_str!("../../amda-cuda/include/cuda.h")),
+    (
+        "cuda_runtime.h",
+        include_str!("../../amda-cuda/include/cuda_runtime.h"),
+    ),
+    (
+        "cuda_runtime_api.h",
+        include_str!("../../amda-cuda/include/cuda_runtime_api.h"),
+    ),
+    (
+        "driver_types.h",
+        include_str!("../../amda-cuda/include/driver_types.h"),
+    ),
+    (
+        "device_launch_parameters.h",
+        include_str!("../../amda-cuda/include/device_launch_parameters.h"),
+    ),
+    (
+        "vector_types.h",
+        include_str!("../../amda-cuda/include/vector_types.h"),
+    ),
+    (
+        "vector_functions.h",
+        include_str!("../../amda-cuda/include/vector_functions.h"),
+    ),
+    (
+        "cuda_fp16.h",
+        include_str!("../../amda-cuda/include/cuda_fp16.h"),
+    ),
+    (
+        "cuda_bf16.h",
+        include_str!("../../amda-cuda/include/cuda_bf16.h"),
+    ),
+    (
+        "cuda_fp8.h",
+        include_str!("../../amda-cuda/include/cuda_fp8.h"),
+    ),
+    ("mma.h", include_str!("../../amda-cuda/include/mma.h")),
+    (
+        "cooperative_groups.h",
+        include_str!("../../amda-cuda/include/cooperative_groups.h"),
+    ),
+    (
+        "cooperative_groups/memcpy_async.h",
+        include_str!("../../amda-cuda/include/cooperative_groups/memcpy_async.h"),
+    ),
+    (
+        "nvToolsExt.h",
+        include_str!("../../amda-cuda/include/nvToolsExt.h"),
+    ),
+    (
+        "nvtx3/nvToolsExt.h",
+        include_str!("../../amda-cuda/include/nvtx3/nvToolsExt.h"),
+    ),
+    (
+        "cublas_v2.h",
+        include_str!("../../amda-cuda/include/cublas_v2.h"),
+    ),
+    (
+        "cublasLt.h",
+        include_str!("../../amda-cuda/include/cublasLt.h"),
+    ),
+    (
+        "curand_kernel.h",
+        include_str!("../../amda-cuda/include/curand_kernel.h"),
+    ),
+    ("nccl.h", "#pragma once\n#include \"amda_nccl.h\"\n"),
+    ("nvml.h", "#pragma once\n#include \"amda_nvml.h\"\n"),
+];
+
+/// Materializes all clean-room standard CUDA/cuBLAS/NCCL/NVML wrapper headers under `include_dir`.
+pub fn materialize_clean_room_cuda_headers(include_dir: &Path) -> Result<(), CompileError> {
+    fs::create_dir_all(include_dir)
+        .map_err(|e| CompileError::CacheIo(format!("create include dir {}: {e}", include_dir.display())))?;
+    for &(rel_path, body) in CLEAN_ROOM_CUDA_HEADERS {
+        let dest = include_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CompileError::CacheIo(format!("create header subdir {}: {e}", parent.display()))
+            })?;
+        }
+        fs::write(&dest, body).map_err(|e| {
+            CompileError::CacheIo(format!("write clean-room header {rel_path}: {e}"))
+        })?;
+    }
+    Ok(())
+}
 
 /// Device codegen strategy for `.cu` sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +538,10 @@ pub struct ClangBuildOptions {
     pub link_cublas: bool,
     pub link_nccl: bool,
     pub verbose: bool,
+    /// Forces source inputs to compile as CUDA `.cu` (set by `-x cu` / `--language cu`).
+    pub force_cuda_language: bool,
+    /// Indicates an `nvcc -dlink` separate device-link step producing a relocatable `.o`.
+    pub device_link_only: bool,
 }
 
 impl Default for ClangBuildOptions {
@@ -450,8 +559,536 @@ impl Default for ClangBuildOptions {
             link_cublas: false,
             link_nccl: false,
             verbose: false,
+            force_cuda_language: false,
+            device_link_only: false,
         }
     }
+}
+
+/// Parsed CLI action for `amda cc` / `amda-nvcc`.
+#[derive(Debug, Clone)]
+pub enum NvccCliAction {
+    Help,
+    Version,
+    Build {
+        opts: ClangBuildOptions,
+        explicit_targets: bool,
+    },
+}
+
+/// Splits an `nvcc` `-Xcompiler` / `-Xlinker` argument on top-level commas outside single/double quotes.
+pub fn split_nvcc_comma_options(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            if let Some(nxt) = chars.next() {
+                cur.push(nxt);
+                continue;
+            }
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch == ',' && !in_single && !in_double {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
+fn parse_cc_targets_csv(csv: &str) -> Result<Vec<IsaTarget>, String> {
+    let mut out = Vec::new();
+    for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let isa = IsaTarget::from_str(item).map_err(|e| e.to_string())?;
+        if !out.contains(&isa) {
+            out.push(isa);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --targets list".to_owned());
+    }
+    Ok(out)
+}
+
+fn push_xcompiler_options(raw: &str, opts: &mut ClangBuildOptions) {
+    for part in split_nvcc_comma_options(raw) {
+        if part == "-fno-gnu-unique" {
+            // GCC-only flag emitted by `torch.utils.cpp_extension`; rejected by upstream Clang.
+            continue;
+        }
+        if part.starts_with("-Wl,") {
+            opts.extra_ldflags.push(part);
+        } else {
+            if matches!(
+                part.as_str(),
+                "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Ofast"
+            ) {
+                opts.opt_level = part[1..].to_owned();
+            }
+            opts.extra_cflags.push(part);
+        }
+    }
+}
+
+fn expand_response_files(args: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let rsp_path = if let Some(rest) = a.strip_prefix('@') {
+            (!rest.is_empty()).then_some(rest)
+        } else if a == "--options-file" || a == "-optf" {
+            i += 1;
+            Some(
+                args.get(i)
+                    .map(String::as_str)
+                    .ok_or("missing file after --options-file/-optf")?,
+            )
+        } else {
+            a.strip_prefix("--options-file=")
+                .or_else(|| a.strip_prefix("-optf="))
+        };
+
+        if let Some(p) = rsp_path {
+            let content =
+                fs::read_to_string(p).map_err(|e| format!("read options file '{p}': {e}"))?;
+            out.extend(tokenize_response_file(&content));
+        } else {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn tokenize_response_file(content: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = content.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            if let Some(nxt) = chars.next() {
+                cur.push(nxt);
+                continue;
+            }
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parses `nvcc` / `amda cc` CLI flags emitted by `torch.utils.cpp_extension`, `FlashInfer`,
+/// `SGLang`, `Ninja`, and `CMake` into an [`NvccCliAction`].
+pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String> {
+    let args = expand_response_files(raw_args)?;
+    if args.is_empty() {
+        return Err("missing input files for amda cc".to_owned());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(NvccCliAction::Help);
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        return Ok(NvccCliAction::Version);
+    }
+
+    let mut opts = ClangBuildOptions::default();
+    let mut explicit_output = false;
+    let mut explicit_targets = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-o" | "--output-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after -o")?;
+                opts.output = PathBuf::from(p);
+                explicit_output = true;
+            }
+            _ if a.starts_with("--output-file=") => {
+                opts.output = PathBuf::from(&a["--output-file=".len()..]);
+                explicit_output = true;
+            }
+            "-c" | "--compile" => opts.output_kind = ClangOutputKind::ObjectFile,
+            "-dc" | "--device-c" => {
+                opts.output_kind = ClangOutputKind::ObjectFile;
+                if !opts.extra_cflags.iter().any(|f| f == "-fgpu-rdc") {
+                    opts.extra_cflags.push("-fgpu-rdc".to_owned());
+                }
+            }
+            "-dlink" | "--device-link" => {
+                opts.output_kind = ClangOutputKind::ObjectFile;
+                opts.device_link_only = true;
+            }
+            "-shared" | "--shared" => opts.output_kind = ClangOutputKind::SharedLib,
+            "--emit-fatbin" | "-fatbin" | "--fatbin" => opts.output_kind = ClangOutputKind::Fatbin,
+            "--emit-hsaco" | "--hsaco" => opts.output_kind = ClangOutputKind::Hsaco,
+            "--emit-ptx" | "-ptx" | "--ptx" => opts.output_kind = ClangOutputKind::Ptx,
+            "--mode" => {
+                i += 1;
+                let m = args.get(i).ok_or("missing value after --mode")?;
+                opts.mode = ClangDeviceMode::parse(m).map_err(|e| e.to_string())?;
+            }
+            _ if a.starts_with("--mode=") => {
+                opts.mode =
+                    ClangDeviceMode::parse(&a["--mode=".len()..]).map_err(|e| e.to_string())?;
+            }
+            "--targets" | "--target" | "--offload-arch" => {
+                i += 1;
+                let t = args.get(i).ok_or("missing value after --targets")?;
+                opts.targets = parse_cc_targets_csv(t)?;
+                explicit_targets = true;
+            }
+            _ if a.starts_with("--targets=")
+                || a.starts_with("--target=")
+                || a.starts_with("--offload-arch=") =>
+            {
+                let (_, val) = a.split_once('=').unwrap_or(("", ""));
+                opts.targets = parse_cc_targets_csv(val)?;
+                explicit_targets = true;
+            }
+            "-arch"
+            | "--arch"
+            | "--gpu-architecture"
+            | "-gencode"
+            | "--generate-code"
+            | "-code"
+            | "--gpu-code" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                if val.starts_with("gfx") {
+                    opts.targets = parse_cc_targets_csv(val)?;
+                    explicit_targets = true;
+                }
+            }
+            _ if a.starts_with("-arch=")
+                || a.starts_with("--arch=")
+                || a.starts_with("--gpu-architecture=")
+                || a.starts_with("-gencode=")
+                || a.starts_with("--generate-code=")
+                || a.starts_with("-code=")
+                || a.starts_with("--gpu-code=") =>
+            {
+                let (_, val) = a.split_once('=').unwrap_or(("", ""));
+                if val.starts_with("gfx") {
+                    opts.targets = parse_cc_targets_csv(val)?;
+                    explicit_targets = true;
+                }
+            }
+            "-std" | "--std" => {
+                i += 1;
+                opts.cxx_std = args.get(i).ok_or("missing value after -std")?.clone();
+            }
+            _ if a.starts_with("-std=") || a.starts_with("--std=") => {
+                let (_, val) = a.split_once('=').unwrap_or(("", "c++17"));
+                opts.cxx_std = val.to_owned();
+            }
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Ofast" => {
+                opts.opt_level = a[1..].to_owned();
+            }
+            "-Xcompiler" | "--compiler-options" => {
+                i += 1;
+                let sub = args.get(i).ok_or("missing value after -Xcompiler")?;
+                push_xcompiler_options(sub, &mut opts);
+            }
+            _ if a.starts_with("-Xcompiler=") || a.starts_with("--compiler-options=") => {
+                let (_, sub) = a.split_once('=').unwrap_or(("", ""));
+                push_xcompiler_options(sub, &mut opts);
+            }
+            "-Xlinker" | "--linker-options" => {
+                i += 1;
+                let sub = args.get(i).ok_or("missing value after -Xlinker")?;
+                for part in split_nvcc_comma_options(sub) {
+                    if part.starts_with("-Wl,") || part.starts_with("-L") || part.starts_with("-l")
+                    {
+                        opts.extra_ldflags.push(part);
+                    } else {
+                        opts.extra_ldflags.push(format!("-Wl,{part}"));
+                    }
+                }
+            }
+            _ if a.starts_with("-Xlinker=") || a.starts_with("--linker-options=") => {
+                let (_, sub) = a.split_once('=').unwrap_or(("", ""));
+                for part in split_nvcc_comma_options(sub) {
+                    if part.starts_with("-Wl,") || part.starts_with("-L") || part.starts_with("-l")
+                    {
+                        opts.extra_ldflags.push(part);
+                    } else {
+                        opts.extra_ldflags.push(format!("-Wl,{part}"));
+                    }
+                }
+            }
+            "--threads"
+            | "-t"
+            | "-Xcudafe"
+            | "--cudafe-options"
+            | "-Xptxas"
+            | "--ptxas-options"
+            | "-Xfatbin"
+            | "--fatbin-options"
+            | "-Xnvlink"
+            | "--nvlink-options"
+            | "--diag-suppress"
+            | "-diag-suppress"
+            | "-ccbin"
+            | "--compiler-bindir"
+            | "--cudart"
+            | "-cudart"
+            | "--default-stream"
+            | "-default-stream"
+            | "-odir"
+            | "--output-directory"
+            | "--machine"
+            | "-m" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err(format!("missing value after {a}"));
+                }
+            }
+            _ if a.starts_with("--threads=")
+                || a.starts_with("-t=")
+                || (a.len() > 2
+                    && a.starts_with("-t")
+                    && a[2..].chars().all(|c| c.is_ascii_digit()))
+                || a.starts_with("-Xcudafe=")
+                || a.starts_with("--cudafe-options=")
+                || a.starts_with("-Xptxas=")
+                || a.starts_with("--ptxas-options=")
+                || a.starts_with("-Xfatbin=")
+                || a.starts_with("--fatbin-options=")
+                || a.starts_with("-Xnvlink=")
+                || a.starts_with("--nvlink-options=")
+                || a.starts_with("--diag-suppress=")
+                || a.starts_with("-diag-suppress=")
+                || a.starts_with("-ccbin=")
+                || a.starts_with("--compiler-bindir=")
+                || a.starts_with("--cudart=")
+                || a.starts_with("-cudart=")
+                || a.starts_with("--default-stream=")
+                || a.starts_with("-default-stream=")
+                || a.starts_with("-odir=")
+                || a.starts_with("--output-directory=")
+                || a.starts_with("--machine=") => {}
+            "-x" | "--language" => {
+                i += 1;
+                let lang = args.get(i).ok_or_else(|| format!("missing language after {a}"))?;
+                if matches!(lang.as_str(), "cu" | "cuda") {
+                    opts.force_cuda_language = true;
+                }
+            }
+            _ if a.starts_with("--language=") => {
+                let (_, lang) = a.split_once('=').unwrap_or(("", ""));
+                if matches!(lang, "cu" | "cuda") {
+                    opts.force_cuda_language = true;
+                }
+            }
+            "-rdc" | "--relocatable-device-code" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing bool after {a}"))?;
+                if v == "true" && !opts.extra_cflags.iter().any(|f| f == "-fgpu-rdc") {
+                    opts.extra_cflags.push("-fgpu-rdc".to_owned());
+                }
+            }
+            "-rdc=true" | "--relocatable-device-code=true" => {
+                if !opts.extra_cflags.iter().any(|f| f == "-fgpu-rdc") {
+                    opts.extra_cflags.push("-fgpu-rdc".to_owned());
+                }
+            }
+            "-rdc=false" | "--relocatable-device-code=false" => {}
+            "--use_fast_math" | "-use_fast_math" => {
+                if !opts.extra_cflags.iter().any(|f| f == "-ffast-math") {
+                    opts.extra_cflags.push("-ffast-math".to_owned());
+                }
+            }
+            "--generate-line-info" | "-lineinfo" => {
+                if !opts.extra_cflags.iter().any(|f| f == "-gline-tables-only") {
+                    opts.extra_cflags.push("-gline-tables-only".to_owned());
+                }
+            }
+            "-G" | "--device-debug" => {
+                if !opts.extra_cflags.iter().any(|f| f == "-g") {
+                    opts.extra_cflags.push("-g".to_owned());
+                }
+            }
+            "--expt-relaxed-constexpr"
+            | "-expt-relaxed-constexpr"
+            | "--expt-extended-lambda"
+            | "-expt-extended-lambda"
+            | "--extended-lambda"
+            | "-extended-lambda"
+            | "-Wno-deprecated-gpu-targets"
+            | "--Wno-deprecated-gpu-targets"
+            | "-m64"
+            | "--allow-unsupported-compiler"
+            | "-allow-unsupported-compiler"
+            | "--forward-unknown-to-host-compiler"
+            | "-forward-unknown-to-host-compiler"
+            | "--forward-unknown-opts"
+            | "-forward-unknown-opts" => {}
+            "-lcublas" | "-lcublasLt" | "-lamda_cublas" => opts.link_cublas = true,
+            "-lnccl" | "-lamda_nccl" => opts.link_nccl = true,
+            "-lcudart" | "-lcudart_static" | "-lcuda" | "-lamda_cuda" | "-lnvToolsExt" => {}
+            "-v" | "--verbose" => opts.verbose = true,
+            "-I" | "--include-path" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push("-I".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("--include-path=") => {
+                opts.extra_cflags.push("-I".to_owned());
+                opts.extra_cflags
+                    .push(a["--include-path=".len()..].to_owned());
+            }
+            "-isystem" | "--system-include" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push("-isystem".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("-isystem=") || a.starts_with("--system-include=") => {
+                let (_, v) = a.split_once('=').unwrap_or(("", ""));
+                opts.extra_cflags.push("-isystem".to_owned());
+                opts.extra_cflags.push(v.to_owned());
+            }
+            "-iquote" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after -iquote")?;
+                opts.extra_cflags.push("-iquote".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("-iquote=") => {
+                opts.extra_cflags.push("-iquote".to_owned());
+                opts.extra_cflags.push(a["-iquote=".len()..].to_owned());
+            }
+            "-include" | "--pre-include" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push("-include".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("--pre-include=") => {
+                opts.extra_cflags.push("-include".to_owned());
+                opts.extra_cflags
+                    .push(a["--pre-include=".len()..].to_owned());
+            }
+            "-D" | "--define-macro" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push("-D".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("--define-macro=") => {
+                opts.extra_cflags.push("-D".to_owned());
+                opts.extra_cflags
+                    .push(a["--define-macro=".len()..].to_owned());
+            }
+            "-U" | "--undefine-macro" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push("-U".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("--undefine-macro=") => {
+                opts.extra_cflags.push("-U".to_owned());
+                opts.extra_cflags
+                    .push(a["--undefine-macro=".len()..].to_owned());
+            }
+            "-MD" | "-MMD" | "-MP" => {
+                opts.extra_cflags.push(a.to_owned());
+            }
+            "-MF" | "-MT" | "-MQ" => {
+                opts.extra_cflags.push(a.to_owned());
+                i += 1;
+                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if (a.starts_with("-MF") || a.starts_with("-MT") || a.starts_with("-MQ"))
+                && a.len() > 3 =>
+            {
+                opts.extra_cflags.push(a[..3].to_owned());
+                opts.extra_cflags.push(a[3..].to_owned());
+            }
+            _ if a.len() > 2 && a.starts_with("-o") && !a.starts_with("-O") => {
+                opts.output = PathBuf::from(&a[2..]);
+                explicit_output = true;
+            }
+            "-L" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after -L")?;
+                opts.extra_ldflags.push(format!("-L{v}"));
+            }
+            _ if a.starts_with("-L") || a.starts_with("-l") || a.starts_with("-Wl,") => {
+                opts.extra_ldflags.push(a.to_owned());
+            }
+            _ if a.starts_with('-') => {
+                if a != "-fno-gnu-unique" {
+                    opts.extra_cflags.push(a.to_owned());
+                }
+            }
+            input => {
+                opts.inputs.push(PathBuf::from(input));
+            }
+        }
+        i += 1;
+    }
+
+    if !explicit_output && !opts.inputs.is_empty() {
+        let stem = opts.inputs[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out");
+        opts.output = match opts.output_kind {
+            ClangOutputKind::Executable => PathBuf::from("a.out"),
+            ClangOutputKind::SharedLib => PathBuf::from(format!("lib{stem}.so")),
+            ClangOutputKind::ObjectFile => PathBuf::from(format!("{stem}.o")),
+            ClangOutputKind::Fatbin => PathBuf::from(format!("{stem}.fatbin")),
+            ClangOutputKind::Hsaco => PathBuf::from(format!("{stem}.hsaco")),
+            ClangOutputKind::Ptx => PathBuf::from(format!("{stem}.ptx")),
+        };
+    }
+
+    Ok(NvccCliAction::Build {
+        opts,
+        explicit_targets,
+    })
 }
 
 /// Summary returned after [`build_cu_target`] finishes.
@@ -475,49 +1112,7 @@ impl ClangWorkspace {
         let id = CLANG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!("amda_clang_{}_{}", std::process::id(), id));
         let include_dir = root.join("include");
-        fs::create_dir_all(&include_dir)
-            .map_err(|e| CompileError::CacheIo(format!("create clang include dir: {e}")))?;
-
-        let write_hdr = |name: &str, body: &str| -> Result<(), CompileError> {
-            fs::write(include_dir.join(name), body)
-                .map_err(|e| CompileError::CacheIo(format!("write clean-room header {name}: {e}")))
-        };
-
-        write_hdr("amda_cuda.h", CLEAN_ROOM_AMDA_CUDA_H)?;
-        write_hdr("amda_cuda_device.h", CLEAN_ROOM_AMDA_CUDA_DEVICE_H)?;
-        write_hdr("amda_cublas.h", CLEAN_ROOM_AMDA_CUBLAS_H)?;
-        write_hdr("amda_nccl.h", CLEAN_ROOM_AMDA_NCCL_H)?;
-        write_hdr("nccl.h", "#pragma once\n#include \"amda_nccl.h\"\n")?;
-        write_hdr("cuda.h", "#pragma once\n#include \"amda_cuda.h\"\n")?;
-        write_hdr(
-            "cuda_runtime.h",
-            "#pragma once\n#include \"amda_cuda_device.h\"\n",
-        )?;
-        write_hdr(
-            "cuda_runtime_api.h",
-            "#pragma once\n#include \"amda_cuda.h\"\n",
-        )?;
-        write_hdr(
-            "cuda_fp16.h",
-            "#pragma once\n#include \"amda_cuda_device.h\"\n",
-        )?;
-        write_hdr(
-            "cuda_bf16.h",
-            "#pragma once\n#include \"amda_cuda_device.h\"\n",
-        )?;
-        write_hdr(
-            "cuda_fp8.h",
-            "#pragma once\n#include \"amda_cuda_device.h\"\n",
-        )?;
-        write_hdr(
-            "cublas_v2.h",
-            "#pragma once\n#include \"amda_cublas.h\"\n",
-        )?;
-        write_hdr(
-            "cublasLt.h",
-            "#pragma once\n#include \"amda_cublas.h\"\n",
-        )?;
-
+        materialize_clean_room_cuda_headers(&include_dir)?;
         Ok(Self { root, include_dir })
     }
 }
@@ -542,7 +1137,19 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
     let mut i = 0usize;
     while i < extra_cflags.len() {
         let f = &extra_cflags[i];
-        if f == "-I" || f == "-isystem" || f == "-D" || f == "-U" || f == "-include" {
+        if matches!(f.as_str(), "-MF" | "-MT" | "-MQ") {
+            // Ninja/Make dependency file flags belong exclusively to the host Clang invocation.
+            i += 2;
+            continue;
+        }
+        if matches!(f.as_str(), "-MD" | "-MMD" | "-MP") {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            f.as_str(),
+            "-I" | "-isystem" | "-iquote" | "-D" | "-U" | "-include"
+        ) {
             out.push(f.clone());
             if let Some(val) = extra_cflags.get(i + 1) {
                 out.push(val.clone());
@@ -550,11 +1157,17 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
                 continue;
             }
         } else if (f.starts_with("-I")
+            || f.starts_with("-isystem=")
+            || f.starts_with("-iquote=")
             || f.starts_with("-D")
             || f.starts_with("-U")
-            || f.starts_with("-W")
-            || (f.starts_with("-f") && !f.starts_with("-fsanitize"))
-            || f == "-g")
+            || (f.starts_with("-W") && !f.starts_with("-Wl,"))
+            || f == "-w"
+            || (f.starts_with("-f")
+                && !f.starts_with("-fsanitize")
+                && !f.starts_with("-fvisibility"))
+            || f == "-g"
+            || f == "-gline-tables-only")
             && f != "-fPIC"
             && f != "-fPIE"
         {
@@ -563,6 +1176,70 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+fn sanitize_ephemeral_workspace_from_depfile(
+    extra_cflags: &[String],
+    obj_out: &Path,
+    ws_root: &Path,
+) {
+    let mut dep_path: Option<PathBuf> = None;
+    let mut has_md = false;
+    let mut i = 0usize;
+    while i < extra_cflags.len() {
+        match extra_cflags[i].as_str() {
+            "-MD" | "-MMD" => has_md = true,
+            "-MF" => {
+                if let Some(p) = extra_cflags.get(i + 1) {
+                    dep_path = Some(PathBuf::from(p));
+                    i += 1;
+                }
+            }
+            s if s.starts_with("-MF") && s.len() > 3 => {
+                dep_path = Some(PathBuf::from(&s[3..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let resolved = match (dep_path, has_md) {
+        (Some(p), _) => p,
+        (None, true) => obj_out.with_extension("d"),
+        (None, false) => return,
+    };
+    let Ok(raw) = fs::read_to_string(&resolved) else {
+        return;
+    };
+    let ws_prefix = ws_root.to_string_lossy();
+    if !raw.contains(ws_prefix.as_ref()) {
+        return;
+    }
+    // Join line continuations, filter out paths inside the ephemeral temp workspace, and rewrite.
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut cleaned_lines = Vec::new();
+    for line in joined.lines() {
+        if let Some((lhs, rhs)) = line.split_once(':') {
+            let kept: Vec<&str> = rhs
+                .split_whitespace()
+                .filter(|tok| !tok.starts_with(ws_prefix.as_ref()))
+                .collect();
+            cleaned_lines.push(format!("{lhs}: {}", kept.join(" ")));
+        } else if !line.trim().starts_with(ws_prefix.as_ref()) {
+            cleaned_lines.push(line.to_owned());
+        }
+    }
+    let _ = fs::write(&resolved, format!("{}\n", cleaned_lines.join("\n")));
+}
+
+fn is_cuda_source_input(path: &Path, force_cuda_language: bool) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if ext == "cu" {
+        return true;
+    }
+    force_cuda_language && !matches!(ext, "o" | "obj" | "a" | "so" | "dylib")
 }
 
 struct AmdgpuObjOpts<'a> {
@@ -1110,7 +1787,7 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
     let cu_inputs: Vec<&Path> = opts
         .inputs
         .iter()
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cu"))
+        .filter(|p| is_cuda_source_input(p, opts.force_cuda_language))
         .map(PathBuf::as_path)
         .collect();
     let multi_cu_fb_path: Option<PathBuf> = if cu_inputs.len() > 1
@@ -1138,7 +1815,7 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if ext == "cu" {
+        if is_cuda_source_input(input, opts.force_cuda_language) {
             // Every host TU registers its own `__global__` `hostFun` stubs against the linked
             // RDC fatbin when multiple `.cu` inputs are compiled together.
             let fb_path = if let Some(ref linked_fb) = multi_cu_fb_path {
@@ -1234,6 +1911,7 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
                     String::from_utf8_lossy(&out.stderr)
                 )));
             }
+            sanitize_ephemeral_workspace_from_depfile(&opts.extra_cflags, &obj_out, &ws.root);
             compiled_objs.push(obj_out);
         } else if matches!(ext, "c" | "cc" | "cpp" | "cxx") {
             let obj_out = if opts.output_kind == ClangOutputKind::ObjectFile && opts.inputs.len() == 1
@@ -1268,6 +1946,7 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
                     String::from_utf8_lossy(&out.stderr)
                 )));
             }
+            sanitize_ephemeral_workspace_from_depfile(&opts.extra_cflags, &obj_out, &ws.root);
             compiled_objs.push(obj_out);
         } else {
             passthrough_objs.push(input.clone());
@@ -1275,6 +1954,75 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
     }
 
     if opts.output_kind == ClangOutputKind::ObjectFile {
+        if opts.device_link_only && compiled_objs.is_empty() {
+            // `nvcc -dlink a.o b.o -o dlink.o`: relink any embedded RDC device payloads and emit
+            // a valid host object at `opts.output` so CMake/Ninja separable builds succeed.
+            let mut obj_payloads = Vec::new();
+            for obj_path in &passthrough_objs {
+                if let Ok(bytes) = fs::read(obj_path) {
+                    let p = collect_device_payloads_from_object(&bytes);
+                    if !p.is_empty() {
+                        obj_payloads.push(p);
+                    }
+                }
+            }
+            if let Some((relinked_fb, relinked_kernels)) =
+                relink_object_device_payloads(&obj_payloads, &[])?
+            {
+                total_fatbin_bytes = relinked_fb.len();
+                all_kernels = relinked_kernels;
+                #[cfg(target_os = "linux")]
+                {
+                    let stub_o = compile_embedded_relfatbin_stub(&clang, &ws, &relinked_fb, true)?;
+                    fs::copy(&stub_o, &opts.output).map_err(|e| {
+                        CompileError::CacheIo(format!(
+                            "copy dlink object to {}: {e}",
+                            opts.output.display()
+                        ))
+                    })?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let stub_c = ws.root.join("amda_dlink_stub.c");
+                    fs::write(&stub_c, "int __amda_dlink_stub(void) { return 0; }\n")
+                        .map_err(|e| CompileError::CacheIo(format!("write dlink stub: {e}")))?;
+                    let out = Command::new(&clang)
+                        .args(["-x", "c", "-c"])
+                        .arg(&stub_c)
+                        .arg("-o")
+                        .arg(&opts.output)
+                        .output()
+                        .map_err(|e| {
+                            CompileError::LoweringError(format!("compile dlink stub: {e}"))
+                        })?;
+                    if !out.status.success() {
+                        return Err(CompileError::LoweringError(format!(
+                            "clang dlink stub failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        )));
+                    }
+                }
+            } else {
+                let stub_c = ws.root.join("amda_dlink_empty.c");
+                fs::write(&stub_c, "int __amda_dlink_stub(void) { return 0; }\n")
+                    .map_err(|e| CompileError::CacheIo(format!("write dlink stub: {e}")))?;
+                let out = Command::new(&clang)
+                    .args(["-x", "c", "-c"])
+                    .arg(&stub_c)
+                    .arg("-o")
+                    .arg(&opts.output)
+                    .output()
+                    .map_err(|e| {
+                        CompileError::LoweringError(format!("compile empty dlink stub: {e}"))
+                    })?;
+                if !out.status.success() {
+                    return Err(CompileError::LoweringError(format!(
+                        "clang empty dlink stub failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+            }
+        }
         return Ok(ClangBuildSummary {
             clang_path: clang,
             output_path: opts.output.clone(),
@@ -1762,5 +2510,279 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
         assert_eq!(parsed_rdc.amdgpu_rel_objs.len(), 1);
         assert!(parsed_rdc.amdgpu_hsacos.is_empty());
         assert_eq!(parsed_rdc.ptx_modules.len(), 1);
+    }
+
+    #[test]
+    fn nvcc_cli_flag_parity_parses_torch_cpp_extension_flashinfer_and_ninja_flags() {
+        for vflag in ["--version", "-V"] {
+            let act = parse_nvcc_cli_args(&[vflag.to_owned()]).expect("parse version");
+            assert!(matches!(act, NvccCliAction::Version));
+        }
+        assert!(AMDA_NVCC_VERSION_BANNER.contains("release 12.8, V12.8.93"));
+
+        let split = split_nvcc_comma_options("-fPIC,-O3,\"-DFOO=a,b\",'-DBAR=c,d',-fno-gnu-unique");
+        assert_eq!(
+            split,
+            vec!["-fPIC", "-O3", "-DFOO=a,b", "-DBAR=c,d", "-fno-gnu-unique"]
+        );
+
+        let raw: Vec<String> = [
+            "-gencode",
+            "arch=compute_80,code=sm_80",
+            "-gencode=arch=compute_90a,code=[sm_90a,compute_90a]",
+            "-arch=sm_89",
+            "--gpu-code=sm_89",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            "--extended-lambda",
+            "--use_fast_math",
+            "--threads",
+            "4",
+            "-t=2",
+            "-Xcompiler",
+            "-fPIC,-O2,-fno-gnu-unique",
+            "-Xcompiler=-Wall,\"-DSTR=x,y\"",
+            "-Xcudafe",
+            "--diag_suppress=177",
+            "-Xptxas=-v,-O3",
+            "-Xfatbin",
+            "-compress-all",
+            "--diag-suppress=20012,186",
+            "-Wno-deprecated-gpu-targets",
+            "--generate-line-info",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U",
+            "__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-isystem",
+            "/tmp/fake_sys",
+            "-iquote",
+            "/tmp/fake_quote",
+            "-include",
+            "stdint.h",
+            "-MMD",
+            "-MT",
+            "build/op.cu.o",
+            "-MF",
+            "build/op.cu.o.d",
+            "-MP",
+            "-x",
+            "cu",
+            "-c",
+            "csrc/op.cu",
+            "-o",
+            "build/op.cu.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let act = parse_nvcc_cli_args(&raw).expect("parse simulated cpp_extension nvcc CLI");
+        let NvccCliAction::Build {
+            opts,
+            explicit_targets,
+        } = act
+        else {
+            panic!("expected Build action");
+        };
+        assert!(!explicit_targets);
+        assert!(opts.force_cuda_language);
+        assert_eq!(opts.output_kind, ClangOutputKind::ObjectFile);
+        assert_eq!(opts.output, PathBuf::from("build/op.cu.o"));
+        assert_eq!(opts.inputs, vec![PathBuf::from("csrc/op.cu")]);
+        assert_eq!(opts.opt_level, "O2");
+        for expected in [
+            "-ffast-math",
+            "-gline-tables-only",
+            "-fPIC",
+            "-Wall",
+            "-DSTR=x,y",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-isystem",
+            "-iquote",
+            "-include",
+            "-MMD",
+            "-MT",
+            "-MF",
+            "-MP",
+        ] {
+            assert!(
+                opts.extra_cflags.iter().any(|f| f == expected),
+                "missing expected translated flag '{expected}' in {:?}",
+                opts.extra_cflags
+            );
+        }
+        assert!(
+            !opts.extra_cflags.iter().any(|f| f == "-fno-gnu-unique"),
+            "-fno-gnu-unique must be filtered out for Clang compatibility"
+        );
+
+        let dev_flags = filter_device_compatible_flags(&opts.extra_cflags);
+        assert!(dev_flags.iter().any(|f| f == "-ffast-math"));
+        assert!(dev_flags.iter().any(|f| f == "-gline-tables-only"));
+        assert!(dev_flags.iter().any(|f| f == "-iquote"));
+        assert!(!dev_flags.iter().any(|f| f == "-MMD" || f == "-MF" || f == "-MT"));
+    }
+
+    #[test]
+    fn clean_room_standard_cuda_headers_compile_with_clang_and_emit_ninja_depfile() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_clang_cu_frontend() {
+            return;
+        }
+        let tmp = env::temp_dir().join(format!("amda_m12_hdr_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp test dir");
+
+        let user_hdr = tmp.join("user_tile.cuh");
+        fs::write(&user_hdr, "#pragma once\n#define USER_TILE_SCALE 2.0f\n").unwrap();
+
+        let cu_path = tmp.join("day0_jit_kernel.cu");
+        let obj_path = tmp.join("day0_jit_kernel.cu.o");
+        let dep_path = tmp.join("day0_jit_kernel.cu.o.d");
+        fs::write(
+            &cu_path,
+            r#"
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_runtime_api.h>
+#include <driver_types.h>
+#include <device_launch_parameters.h>
+#include <vector_types.h>
+#include <vector_functions.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <mma.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/memcpy_async.h>
+#include <curand_kernel.h>
+#include <cublas_v2.h>
+#include <cublasLt.h>
+#include <nvToolsExt.h>
+#include <nvtx3/nvToolsExt.h>
+#include "user_tile.cuh"
+
+namespace cg = cooperative_groups;
+using namespace nvcuda;
+
+__global__ void m12_day0_all_headers_kernel(
+    const float *src,
+    __half *out_h,
+    __nv_bfloat16 *out_bf,
+    __nv_fp8_storage_t *out_fp8,
+    float *out_wmma,
+    unsigned int n
+) {
+    __shared__ float smem_stage[32];
+    cg::thread_block blk = cg::this_thread_block();
+    cg::memcpy_async(blk, smem_stage, 32, src, 32);
+    cg::wait(blk);
+
+    unsigned int tid = blk.thread_rank();
+    if (tid < n) {
+        curandStatePhilox4_32_10_t rng;
+        curand_init(1234ULL, (unsigned long long)tid, 0ULL, &rng);
+        float noise = curand_uniform(&rng) * 0.01f;
+
+        float v = smem_stage[tid & 31u] * USER_TILE_SCALE + noise;
+        __half h = __float2half(v);
+        __half2 h2 = __floats2half2_rn(v, v + 1.0f);
+        h2 = __hfma2(h2, h2, __hadd2(h2, __hmul2(h2, h2)));
+        out_h[tid] = __hfma(h, h, __float2half(__low2float(h2) + __high2float(h2)));
+
+        __nv_bfloat16 bf = __float2bfloat16(v);
+        __nv_bfloat162 bf2 = __floats2bfloat162_rn(v, 0.5f);
+        bf2 = __hfma2(bf2, bf2, bf2);
+        out_bf[tid] = __hadd(bf, __hmul(bf, __float2bfloat16(__bfloat162float(bf2.x))));
+
+        __nv_fp8_storage_t fp8 = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+        __half_raw hr = __nv_cvt_fp8_to_halfraw(fp8, __NV_E4M3);
+        __nv_fp8_e4m3 e4(v + __half2float(__half(hr)));
+        out_fp8[tid] = e4.__x;
+    }
+
+    if (blk.size() >= 32) {
+        __shared__ __half wmma_a[256];
+        __shared__ __half wmma_b[256];
+        for (unsigned int i = tid; i < 256; i += blk.size()) {
+            wmma_a[i] = __float2half(1.0f);
+            wmma_b[i] = __float2half(0.5f);
+        }
+        blk.sync();
+        if (tid < 32) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+            wmma::fill_fragment(fc, 0.0f);
+            wmma::load_matrix_sync(fa, wmma_a, 16);
+            wmma::load_matrix_sync(fb, wmma_b, 16);
+            wmma::mma_sync(fc, fa, fb, fc);
+            wmma::store_matrix_sync(out_wmma, fc, 16, wmma::mem_row_major);
+        }
+    }
+}
+
+extern "C" void m12_host_nvtx_entry(const float *src, __half *oh, __nv_bfloat16 *obf, uint8_t *ofp8, float *ow) {
+    nvtxRangePushA("m12_day0_launch");
+    nvtxMarkA("m12_mark");
+    m12_day0_all_headers_kernel<<<1, 64>>>(src, oh, obf, ofp8, ow, 32);
+    nvtxRangePop();
+}
+"#,
+        )
+        .unwrap();
+
+        let cli_args: Vec<String> = vec![
+            "-gencode".into(),
+            "arch=compute_80,code=sm_80".into(),
+            "--expt-relaxed-constexpr".into(),
+            "--expt-extended-lambda".into(),
+            "--use_fast_math".into(),
+            "--threads=4".into(),
+            "-Xcompiler".into(),
+            "-fPIC,-O2".into(),
+            "--generate-line-info".into(),
+            "--targets=gfx942".into(),
+            "-iquote".into(),
+            tmp.to_string_lossy().into_owned(),
+            "-MMD".into(),
+            "-MT".into(),
+            obj_path.to_string_lossy().into_owned(),
+            "-MF".into(),
+            dep_path.to_string_lossy().into_owned(),
+            "-c".into(),
+            cu_path.to_string_lossy().into_owned(),
+            "-o".into(),
+            obj_path.to_string_lossy().into_owned(),
+        ];
+
+        let NvccCliAction::Build { opts, .. } =
+            parse_nvcc_cli_args(&cli_args).expect("parse simulated Ninja nvcc CLI")
+        else {
+            panic!("expected Build action");
+        };
+        let summary = build_cu_target(&opts).expect("build .cu with all clean-room headers");
+        assert!(obj_path.is_file(), "expected compiled .cu.o");
+        assert!(dep_path.is_file(), "expected Ninja .cu.o.d dependency file");
+        assert!(
+            summary
+                .kernel_names
+                .iter()
+                .any(|k| k.contains("m12_day0_all_headers_kernel")),
+            "expected kernel symbol in {:?}",
+            summary.kernel_names
+        );
+        let dep_contents = fs::read_to_string(&dep_path).expect("read depfile");
+        assert!(
+            dep_contents.contains("day0_jit_kernel.cu") && dep_contents.contains("user_tile.cuh"),
+            "depfile must track .cu source and user header:\n{dep_contents}"
+        );
+        assert!(
+            !dep_contents.contains("amda_clang_"),
+            "depfile must not leak deleted ephemeral workspace headers:\n{dep_contents}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

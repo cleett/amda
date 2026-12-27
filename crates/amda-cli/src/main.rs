@@ -6,12 +6,12 @@ mod wheel_shims;
 use amda_compiler::{
     aot_bundle_summary, build_cu_target, canonical_m_bucket, default_tuning_table_path,
     enumerate_candidate_tile_configs_with_stats, estimate_tile_config_latency_ns,
-    mmq_matrix_supported, parse_ptx, scan_embedded_fatbin_ptx, scan_fatbin_stream, sha256,
-    tile_bf16_supported, tile_matrix_core_supported, tuning_table_filename, verify_hsaco_zero_spill,
-    write_tuning_table_atomic, AotBundleBuilder, AotIndex, ArtifactCache, ClangBuildOptions,
-    ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, FatbinScanSummary, LlvmToolchain,
-    TierPolicy, TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey, TuningRecord,
-    MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
+    mmq_matrix_supported, parse_nvcc_cli_args, parse_ptx, scan_embedded_fatbin_ptx,
+    scan_fatbin_stream, sha256, tile_bf16_supported, tile_matrix_core_supported,
+    tuning_table_filename, verify_hsaco_zero_spill, write_tuning_table_atomic, AotBundleBuilder,
+    AotIndex, ArtifactCache, CompileTier, Compiler, FatbinScanSummary, LlvmToolchain,
+    NvccCliAction, TierPolicy, TileConfig, TileGridPolicy, TileStrategyKind, TuneDtype, TuningKey,
+    TuningRecord, AMDA_NVCC_VERSION_BANNER, MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -135,6 +135,8 @@ fn main() {
         .unwrap_or("");
     let res = if prog_name.starts_with("ptxas") {
         cmd_ptxas(&args)
+    } else if prog_name == "nvcc" || prog_name.starts_with("amda-nvcc") {
+        cmd_cc(&args)
     } else {
         run(&args)
     };
@@ -183,7 +185,7 @@ fn print_usage() {
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
     println!("  amda tune [--quick] [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,1024x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]");
-    println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--no-op-shims] [--dry-run]");
+    println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--install-cuda-home | --no-cuda-home] [--no-op-shims] [--dry-run]");
 }
 
 fn cmd_info() -> Result<(), String> {
@@ -289,156 +291,24 @@ fn describe_links(links: &[(usize, usize, &str, u32)]) -> String {
     )
 }
 
-fn parse_cc_targets(csv: &str) -> Result<Vec<IsaTarget>, String> {
-    let mut out = Vec::new();
-    for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let isa = IsaTarget::from_str(item).map_err(|e| e.to_string())?;
-        if !out.contains(&isa) {
-            out.push(isa);
-        }
-    }
-    if out.is_empty() {
-        return Err("empty --targets list".to_owned());
-    }
-    Ok(out)
-}
-
 fn cmd_cc(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("USAGE: amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100] [-std=c++17] [-O3]");
-        return if args.is_empty() {
-            Err("missing input files for amda cc".to_owned())
-        } else {
-            Ok(())
-        };
-    }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("amda-nvcc (clean-room upstream Clang CUDA/AMDGPU frontend) 0.5.0\nCuda compilation tools, release 12.4, V12.4.131");
-        return Ok(());
-    }
-
-    let mut opts = ClangBuildOptions::default();
-    let mut explicit_output = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "-o" | "--output-file" => {
-                i += 1;
-                let p = args.get(i).ok_or("missing path after -o")?;
-                opts.output = std::path::PathBuf::from(p);
-                explicit_output = true;
-            }
-            "-c" | "--compile" => opts.output_kind = ClangOutputKind::ObjectFile,
-            "-shared" | "--shared" => opts.output_kind = ClangOutputKind::SharedLib,
-            "--emit-fatbin" | "-fatbin" | "--fatbin" => opts.output_kind = ClangOutputKind::Fatbin,
-            "--emit-hsaco" | "--hsaco" => opts.output_kind = ClangOutputKind::Hsaco,
-            "--emit-ptx" | "-ptx" | "--ptx" => opts.output_kind = ClangOutputKind::Ptx,
-            "--mode" => {
-                i += 1;
-                let m = args.get(i).ok_or("missing value after --mode")?;
-                opts.mode = ClangDeviceMode::parse(m).map_err(|e| e.to_string())?;
-            }
-            _ if a.starts_with("--mode=") => {
-                opts.mode = ClangDeviceMode::parse(&a["--mode=".len()..]).map_err(|e| e.to_string())?;
-            }
-            "--targets" | "--target" | "--offload-arch" => {
-                i += 1;
-                let t = args.get(i).ok_or("missing value after --targets")?;
-                opts.targets = parse_cc_targets(t)?;
-            }
-            _ if a.starts_with("--targets=") => {
-                opts.targets = parse_cc_targets(&a["--targets=".len()..])?;
-            }
-            _ if a.starts_with("--offload-arch=") => {
-                opts.targets = parse_cc_targets(&a["--offload-arch=".len()..])?;
-            }
-            "-arch" | "--arch" | "--gpu-architecture" | "-gencode" | "--generate-code" => {
-                // Consume nvcc -arch=sm_80 / -gencode arch=compute_80,code=sm_80 cleanly.
-                i += 1;
-                let val = args.get(i).ok_or("missing value after -arch/-gencode")?;
-                if val.starts_with("gfx") {
-                    opts.targets = parse_cc_targets(val)?;
-                }
-            }
-            _ if a.starts_with("-arch=")
-                || a.starts_with("--arch=")
-                || a.starts_with("--gpu-architecture=") =>
-            {
-                let (_, val) = a.split_once('=').unwrap_or(("", ""));
-                if val.starts_with("gfx") {
-                    opts.targets = parse_cc_targets(val)?;
-                }
-            }
-            "-std" | "--std" => {
-                i += 1;
-                opts.cxx_std = args.get(i).ok_or("missing value after -std")?.clone();
-            }
-            _ if a.starts_with("-std=") || a.starts_with("--std=") => {
-                let (_, val) = a.split_once('=').unwrap_or(("", "c++17"));
-                opts.cxx_std = val.to_owned();
-            }
-            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => {
-                opts.opt_level = a[1..].to_owned();
-            }
-            "-Xcompiler" | "--compiler-options" => {
-                i += 1;
-                let sub = args.get(i).ok_or("missing value after -Xcompiler")?;
-                for part in sub.split(',').filter(|s| !s.is_empty()) {
-                    opts.extra_cflags.push(part.to_owned());
-                }
-            }
-            _ if a.starts_with("-Xcompiler=") => {
-                for part in a["-Xcompiler=".len()..].split(',').filter(|s| !s.is_empty()) {
-                    opts.extra_cflags.push(part.to_owned());
-                }
-            }
-            "-lcublas" | "-lamda_cublas" => opts.link_cublas = true,
-            "-lnccl" | "-lamda_nccl" => opts.link_nccl = true,
-            "-lcudart" | "-lcuda" | "-lamda_cuda" => {}
-            "-v" | "--verbose" => opts.verbose = true,
-            "--expt-relaxed-constexpr" | "--extended-lambda" | "-use_fast_math" | "-lineinfo" => {}
-            "-I" | "-isystem" | "-D" | "-U" | "-include" => {
-                opts.extra_cflags.push(a.to_owned());
-                i += 1;
-                let v = args.get(i).ok_or_else(|| format!("missing value after {a}"))?;
-                opts.extra_cflags.push(v.clone());
-            }
-            "-L" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value after -L")?;
-                opts.extra_ldflags.push(format!("-L{v}"));
-            }
-            _ if a.starts_with("-L") || a.starts_with("-l") || a.starts_with("-Wl,") => {
-                opts.extra_ldflags.push(a.to_owned());
-            }
-            _ if a.starts_with('-') => {
-                opts.extra_cflags.push(a.to_owned());
-            }
-            input => {
-                opts.inputs.push(std::path::PathBuf::from(input));
-            }
+    let (mut opts, explicit_targets) = match parse_nvcc_cli_args(args)? {
+        NvccCliAction::Help => {
+            println!("USAGE: amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100] [-std=c++17] [-O3]");
+            return Ok(());
         }
-        i += 1;
-    }
-
-    if !explicit_output && !opts.inputs.is_empty() {
-        let stem = opts.inputs[0]
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("out");
-        opts.output = match opts.output_kind {
-            ClangOutputKind::Executable => std::path::PathBuf::from("a.out"),
-            ClangOutputKind::SharedLib => std::path::PathBuf::from(format!("lib{stem}.so")),
-            ClangOutputKind::ObjectFile => std::path::PathBuf::from(format!("{stem}.o")),
-            ClangOutputKind::Fatbin => std::path::PathBuf::from(format!("{stem}.fatbin")),
-            ClangOutputKind::Hsaco => std::path::PathBuf::from(format!("{stem}.hsaco")),
-            ClangOutputKind::Ptx => std::path::PathBuf::from(format!("{stem}.ptx")),
-        };
-    }
+        NvccCliAction::Version => {
+            println!("{AMDA_NVCC_VERSION_BANNER}");
+            return Ok(());
+        }
+        NvccCliAction::Build {
+            opts,
+            explicit_targets,
+        } => (opts, explicit_targets),
+    };
 
     // Auto-select single active hardware ISA target if running on `/dev/kfd` and user didn't pass `--targets`.
-    if !args.iter().any(|a| a.starts_with("--target") || a.starts_with("--offload-arch")) {
+    if !explicit_targets {
         if let Ok(rt) = Runtime::new() {
             let mut hw_isas = Vec::new();
             for dev in rt.devices() {
@@ -2846,6 +2716,7 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     let mut lib_dir: Option<std::path::PathBuf> = None;
     let mut dry_run = false;
     let mut no_op_shims = false;
+    let mut no_cuda_home = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2863,6 +2734,8 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
             }
             "--dry-run" => dry_run = true,
             "--no-op-shims" => no_op_shims = true,
+            "--install-cuda-home" => no_cuda_home = false,
+            "--no-cuda-home" => no_cuda_home = true,
             other => return Err(format!("unknown python-setup option '{other}'")),
         }
         i += 1;
@@ -2877,20 +2750,61 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
         return Err("no site-packages directories found".to_owned());
     }
 
+    let mut provisioned_roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut last_cuda_home: Option<std::path::PathBuf> = None;
+
     let mut total_replaced = 0usize;
     let mut total_ptxas = 0usize;
     let mut total_skipped = 0usize;
     let mut total_op_shim_hooks = 0usize;
     let mut total_stripped_wheels = 0usize;
     for sp in &site_dirs {
+        let venv_root = venv
+            .clone()
+            .or_else(|| wheel_shims::infer_venv_root_from_site_packages(sp));
+        let sp_cuda_home = if let Some(ref root) = venv_root {
+            if !provisioned_roots.contains(root) {
+                let ch_sum = wheel_shims::install_amda_cuda_home(
+                    root,
+                    &resolved_lib,
+                    resolved_bin.as_deref(),
+                    dry_run,
+                    no_cuda_home,
+                )?;
+                provisioned_roots.push(root.clone());
+                if ch_sum.installed {
+                    println!(
+                        "  {} self-contained CUDA_HOME: {} ({} clean-room headers, {} lib64 symlinks)",
+                        if dry_run { "Would materialize" } else { "Materialized" },
+                        ch_sum.cuda_home_dir.display(),
+                        ch_sum.headers_installed,
+                        ch_sum.libs_linked
+                    );
+                    last_cuda_home = Some(ch_sum.cuda_home_dir.clone());
+                    Some(ch_sum.cuda_home_dir)
+                } else {
+                    None
+                }
+            } else {
+                Some(root.join(wheel_shims::AMDA_CUDA_HOME_DIRNAME))
+            }
+        } else {
+            None
+        };
+
         let (rep, skip) = overlay_nvidia_wheels_in_dir(sp, &resolved_lib, dry_run)?;
         let ptxas_rep = if let Some(bin_path) = &resolved_bin {
             overlay_triton_ptxas_in_dir(sp, bin_path, dry_run)?
         } else {
             0
         };
-        let shim_summary =
-            wheel_shims::install_python_wheel_op_shims(sp, &resolved_lib, dry_run, no_op_shims)?;
+        let shim_summary = wheel_shims::install_python_wheel_op_shims_with_cuda_home(
+            sp,
+            &resolved_lib,
+            sp_cuda_home.as_deref(),
+            dry_run,
+            no_op_shims,
+        )?;
         total_replaced += rep;
         total_ptxas += ptxas_rep;
         total_skipped += skip;
@@ -2959,12 +2873,15 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
         }
     }
     println!(
-        "Done (total overlaid={}, triton_ptxas={}, op_shim_hooks={}, stripped_wheels={}, unrelated={}, amda_lib_dir={})",
+        "Done (total overlaid={}, triton_ptxas={}, op_shim_hooks={}, stripped_wheels={}, unrelated={}, cuda_home={}, amda_lib_dir={})",
         total_replaced,
         total_ptxas,
         total_op_shim_hooks,
         total_stripped_wheels,
         total_skipped,
+        last_cuda_home
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
         resolved_lib.display()
     );
     Ok(())
