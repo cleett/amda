@@ -207,6 +207,18 @@ pub trait DeviceBackend: Send + Sync {
         Ok(())
     }
 
+    /// Submits an in-order completion packet and optionally returns a backend queue sequence.
+    fn submit_aql_fence(&self, queue: QueueId, packet: &[u8; 64]) -> Result<Option<u64>, HalError> {
+        self.submit_aql_packet(queue, packet)?;
+        Ok(None)
+    }
+
+    /// May unschedule the queue only if the caller confirmed fence completion
+    /// and no later packets were submitted since that fence.
+    fn park_after_aql_fence(&self, _queue: QueueId, _tail: u64) -> Result<(), HalError> {
+        Ok(())
+    }
+
     /// Queries whether `device` can directly access peer VRAM on `peer_device` over xGMI / PCIe P2P.
     fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
         let n = self.devices().len();

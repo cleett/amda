@@ -1939,7 +1939,7 @@ impl Context {
         Ok(())
     }
 
-    /// Creates a new stream backed by a pooled or freshly created AQL queue.
+    /// Creates a logical stream; KFD backs it on the first AQL submission.
     pub fn create_stream(&self, flags: u32) -> Result<Stream, RuntimeError> {
         if self.device_info.backend_name == "kfd" {
             self.flush_dirty_queues()?;
@@ -1952,13 +1952,19 @@ impl Context {
         Ok(Stream { queue_id, flags })
     }
 
-    /// Destroys a stream after synchronizing any dirty queues, recycling up to `MAX_POOLED_QUEUES`
-    /// hardware queues to avoid KFD queue create/destroy thrashing on transient streams.
+    /// Destroys a stream after draining dirty queues. Do not retain native KFD queues
+    /// after stream destruction: idle registered queues still occupy scheduling slots.
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         if stream.queue_id != self.default_queue {
+<<<<<<< HEAD
             // A recycled hardware queue must not inherit a split launch.
             self.direct_fixups.lock().expect("direct fixups lock").remove(&stream.queue_id);
+=======
+            if self.device_info.backend_name == "kfd" {
+                return self.backend.destroy_queue(stream.queue_id).map_err(Into::into);
+            }
+>>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
             let mut fq = self.free_queues.lock().expect("free_queues lock");
             if fq.len() < MAX_POOLED_QUEUES {
                 fq.push(stream.queue_id);
@@ -3091,16 +3097,16 @@ impl Context {
 
         let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
         let t0 = trace_enabled().then(Instant::now);
-        if let Err(submit_err) = self
-            .backend
-            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())
-        {
-            release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
-            if kernarg_ptr != 0 {
-                let _ = self.memory.free(&*self.backend, self.device_index, kernarg_ptr);
+        let fence = match self.backend.submit_aql_fence(target_stream.queue_id, &pkt.to_bytes()) {
+            Ok(fence) => fence,
+            Err(submit_err) => {
+                release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                if kernarg_ptr != 0 {
+                    let _ = self.memory.free(&*self.backend, self.device_index, kernarg_ptr);
+                }
+                return Err(submit_err.into());
             }
-            return Err(submit_err.into());
-        }
+        };
 
         if let Err(wait_err) = self.backend.signal_wait(sig, 0) {
             // Quarantine/leak `sig` and `kernarg_ptr` while a hung GPU might still access them!
@@ -3156,6 +3162,10 @@ impl Context {
         release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
         if kernarg_ptr != 0 {
             let _ = self.memory.free(&*self.backend, self.device_index, kernarg_ptr);
+        }
+
+        if let Some(tail) = fence {
+            self.backend.park_after_aql_fence(target_stream.queue_id, tail)?;
         }
 
         if let Some(start) = t0 {

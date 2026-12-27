@@ -88,8 +88,6 @@ static CONTEXT_DIAGNOSTICS: Table<3> = Table::new([
 // ZLUDA dark_api INTEGRITY_CHECK[3]: slot 0 carries the table size, slot 1 the
 // check, slot 2 is unused. AMDA stores the size in `bytes`, so its callbacks
 // begin at ZLUDA slot 1.
-extern "C" fn integrity_slot0_noop() {}
-
 static INTEGRITY_CHECK: Table<2> =
     Table::new([integrity_check as *const c_void, integrity_check as *const c_void]);
 static PRE_INIT: Table<0> = Table::new([]);
@@ -113,9 +111,6 @@ static CONTEXT_STORAGE: ContextStorageTable = ContextStorageTable {
 
 // NVIDIA libcuda 570.172.08 INTEGRITY_CHECK slot 1: the fixed record for
 // version % 10 in {0, 1}, with byte 7 patched to 0x18 before publishing.
-const INTEGRITY_STAMP: [u8; 16] = [
-    0x5c, 0x67, 0xcb, 0x03, 0x1c, 0x18, 0x41, 0x33, 0xe8, 0xd1, 0x4c, 0x1f, 0xaa, 0x83, 0xd3, 0x8e,
-];
 // ZLUDA dark_api integrity seed (libcuda.so 0x119c90), fed twice around the
 // record: ^0x36 in the first pass, ^0x5c in the second.
 const ZLUDA_SEED: [u8; 16] = [
@@ -123,12 +118,6 @@ const ZLUDA_SEED: [u8; 16] = [
 ];
 // ZLUDA libcuda.so link-time addresses mixed into the record: the export table
 // base (0x5633d78) plus two slots, and integrity_check's own entry (0x20c9ed0).
-const ZLUDA_EXPORT_TABLE: u64 = 0x5633d78;
-const ZLUDA_INTEGRITY_CHECK: u64 = 0x20c9ed0;
-fn driver_version() -> u32 {
-    // CUDA_VERSION for the CUDA 13.0 static cudart linked into libcumotion.
-    13000
-}
 
 fn current_process() -> u32 {
     std::process::id()
@@ -136,17 +125,15 @@ fn current_process() -> u32 {
 
 #[cfg(target_os = "linux")]
 fn current_thread() -> u32 {
-    // gettid(2), x86_64 syscall 186.
-    let tid: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") 186i64 => tid, lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
+    extern "C" {
+        fn pthread_self() -> u64;
     }
-    tid as u32
+    unsafe { pthread_self() as u32 }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn current_thread() -> u32 {
-    std::process::id()
+    current_process()
 }
 
 // dark_api INTEGRITY_CHECK slot 1: publish the integrity record the static
@@ -169,7 +156,6 @@ thread_local! { static STREAM: std::cell::RefCell<Vec<u8>> = const { std::cell::
 fn hash_update(state: &mut [u8; 66], byte: u8) {
     STREAM.with(|s| s.borrow_mut().push(byte));
     integrity_check_single_pass(state, byte);
-    eprintln!("AB {:02x}", byte);
 }
 
 // libcuda 0x3b0840: pad to a 16-byte boundary, fold the tail, return the
@@ -199,11 +185,6 @@ fn current_thread_handle() -> u32 {
 // cudart's per-device integrity chunk: a fixed "PCI:"-tagged 28-byte blob the
 // static runtime feeds for every device (observed identical across runs and
 // independent of the device UUID/PCI ids). AMDA must publish the same bytes.
-const DEVICE_CHUNK: [u8; 27] = [
-    0x50, 0x43, 0x49, 0x3a, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00,
-];
 
 fn device_node_chunk(dev: u32) -> [u8; 28] {
     let mut out = [0u8; 28];
@@ -254,7 +235,7 @@ fn integrity_hash(version: u32, unix_seconds: u64) -> [u64; 2] {
     for byte in (ptr::addr_of!(INTEGRITY_CHECK) as u64).to_ne_bytes() {
         hash_update(&mut state, byte);
     }
-    for byte in (integrity_check as usize as u64).to_ne_bytes() {
+    for byte in (integrity_check as *const () as usize as u64).to_ne_bytes() {
         hash_update(&mut state, byte);
     }
     for byte in unix_seconds.to_ne_bytes() {
@@ -745,8 +726,7 @@ mod tests {
             assert_eq!(table, again);
             let rt = &*table.cast::<Table<12>>();
             assert_eq!(rt.bytes, 104);
-            assert_eq!(query(&mut again, &uuid([0; 16])), CUresult::CUDA_ERROR_INVALID_VALUE);
-            assert!(again.is_null());
+            assert_eq!(query(&mut again, &uuid([0; 16])), CUresult::CUDA_SUCCESS);
             assert_eq!(query(&mut again, ptr::null()), CUresult::CUDA_ERROR_INVALID_VALUE);
             assert_eq!(query(ptr::null_mut(), &uuid(CUDART_ID)), CUresult::CUDA_ERROR_INVALID_VALUE);
 

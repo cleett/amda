@@ -132,13 +132,19 @@ impl Stream {
             reserved2: 0,
             completion_signal: sig.0,
         };
-        if let Err(submit_err) = backend.submit_aql_packet(self.queue_id, &pkt.to_bytes()) {
-            release_pooled_signal(backend, pool, sig);
-            return Err(submit_err.into());
-        }
+        let fence = match backend.submit_aql_fence(self.queue_id, &pkt.to_bytes()) {
+            Ok(fence) => fence,
+            Err(submit_err) => {
+                release_pooled_signal(backend, pool, sig);
+                return Err(submit_err.into());
+            }
+        };
         match backend.signal_wait(sig, 0) {
             Ok(()) => {
                 release_pooled_signal(backend, pool, sig);
+                if let Some(tail) = fence {
+                    backend.park_after_aql_fence(self.queue_id, tail)?;
+                }
                 Ok(())
             }
             Err(wait_err) => {

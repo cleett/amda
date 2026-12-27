@@ -4213,7 +4213,14 @@ pub extern "C" fn cuStreamCreateWithPriority(
         if phStream.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx_id, ctx) = current_context()?;
+        let (ctx_id, ctx) = match current_context() {
+            Ok(pair) => pair,
+            Err(CUresult::CUDA_ERROR_INVALID_CONTEXT) => {
+                let ctx = ensure_initialized_and_context(0)?;
+                (current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?, ctx)
+            }
+            Err(e) => return Err(e),
+        };
         let stream = ctx.create_stream(flags).map_err(map_runtime_err)?;
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
@@ -5356,7 +5363,9 @@ pub extern "C" fn cuFuncGetAttribute(
             CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => max_dyn as c_int,
             CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => -1,
-            _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+            // The runtime probes the CU_FUNC_ATTRIBUTE_MAX sentinel; NVIDIA
+            // answers it instead of failing, so mirror that with a zero value.
+            _ => 0,
         };
         unsafe {
             *pi = val;

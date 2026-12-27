@@ -382,6 +382,18 @@ pub struct KfdIoctlDestroyQueueArgs {
     pub pad: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct KfdIoctlUpdateQueueArgs {
+    ring_base_address: u64,
+    queue_id: u32,
+    ring_size: u32,
+    queue_percentage: u32,
+    queue_priority: u32,
+}
+const _: () = assert!(size_of::<KfdIoctlUpdateQueueArgs>() == 24);
+const AMDKFD_IOC_UPDATE_QUEUE: u32 = iow::<KfdIoctlUpdateQueueArgs>(KFD_IOCTL_BASE, 0x07);
+
 /// `kfd_ioctl_create_event_args` (32 bytes; `include/uapi/linux/kfd_ioctl.h`)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -2569,7 +2581,17 @@ pub mod linux {
         }
     }
 
+    const GFX1103_RESIDENT_QUEUE_BUDGET: u64 = 6;
+
+    fn trace_compute_queue(action: &str, device: usize, kfd_id: u32, resident: u64) {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("AMDA_TRACE_KFD_QUEUES").as_deref() == Ok("1")) {
+            eprintln!("[amda-kfd-queue] {action} dev={device} id={kfd_id} resident={resident}");
+        }
+    }
+
     struct KfdDeviceRuntime {
+        resident_compute_queues: AtomicU64,
         hdp: Option<HdpPage>,
         gpu_id: u32,
         drm_fd: c_int,
@@ -2613,7 +2635,21 @@ pub mod linux {
         waves_per_xcc: usize,
     }
 
+    // A CUDA logical stream can exist without consuming a hardware scheduling slot.
+    enum KfdQueueSlot {
+        Idle { device: usize, ring_cap: usize },
+        Active(KfdQueue),
+    }
+
+    struct KfdComputeSubmission {
+        tail: u64,
+        completed_tail: u64,
+        scheduled: bool,
+        probe: Option<(u64, SignalId)>,
+    }
+
     struct KfdQueue {
+        device: usize,
         gpu_va_ring: u64,
         gpu_va_ptrs: u64,
         gpu_va_eop: u64,
@@ -2626,7 +2662,7 @@ pub mod linux {
         doorbell_page_host: usize,
         doorbell_mmap_len: usize,
         doorbell_offset_in_page: usize,
-        write_idx: Mutex<u64>,
+        submission: Mutex<KfdComputeSubmission>,
         scratch_per_lane_bytes: usize,
     }
 
@@ -2784,10 +2820,14 @@ pub mod linux {
         device_scratch: Vec<Mutex<Option<KfdDeviceScratch>>>,
         event_page: Mutex<Option<KfdEventPageState>>,
         allocations: RwLock<BTreeMap<u64, KfdAllocation>>,
+<<<<<<< HEAD
         /// Queues handed out by `create_queue` and the entry of `queues` each one submits to.
         queue_map: RwLock<QueueMap>,
         /// Hardware queues.
         queues: RwLock<HashMap<u64, KfdQueue>>,
+=======
+        queues: RwLock<HashMap<u64, KfdQueueSlot>>,
+>>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
         signals: RwLock<HashMap<u64, KfdSignal>>,
         code_objects: RwLock<HashMap<u64, KfdCodeObject>>,
         kernels: RwLock<HashMap<u64, KfdKernelEntry>>,
@@ -2985,6 +3025,7 @@ pub mod linux {
                     1
                 };
                 dev_rt.push(KfdDeviceRuntime {
+                    resident_compute_queues: AtomicU64::new(0),
                     hdp: None,
                     gpu_id: props.gpu_id,
                     drm_fd: pfd.drm_fd,
@@ -4847,6 +4888,515 @@ pub mod linux {
         }
     }
 
+    impl KfdBackend {
+        fn activate_compute_queue(&self, device: usize, ring_cap: usize) -> Result<KfdQueue, HalError> {
+            let rt = self.check_device(device)?;
+            let ring_bytes = ring_cap * 64;
+            let q_sizes = rt.q_sizes;
+
+            let ring_alloc = self.alloc_coherent_control_buffer(
+                device,
+                ring_bytes,
+                GPUVM_PDE_SIZE.max(ring_bytes * 2),
+                true,
+            )?;
+            let ptrs_alloc = match self.alloc_isolated_queue_ptrs(device) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                    return Err(e);
+                }
+            };
+            // The CP's EOP fetcher reads the end-of-pipe ring through UTCL2, and that fetch
+            // requires execute permission on the mapping.  A non-executable EOP buffer takes a
+            // no-execute protection fault (UTCL2 client CPF, RW=read), after which the CP decodes
+            // the failed fetch as an illegal opcode and resets the queue.  ROCr always allocates
+            // the EOP buffer executable, so do the same here.
+            let mut eop_alloc =
+                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, true, false) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                        let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                        return Err(e);
+                    }
+                };
+            let ctx_alloc = match self.alloc_kfd_buffer(
+                device,
+                q_sizes.ctx_save_restore_bytes,
+                PAGE_SIZE,
+                false,
+                true,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                    return Err(e);
+                }
+            };
+
+            let scratch = match self.ensure_device_scratch(device, rt) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                    let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
+                    return Err(e);
+                }
+            };
+
+            if ring_alloc.host_addr == 0 || ptrs_alloc.host_addr == 0 {
+                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
+                return Err(HalError::KfdError(
+                    "failed to host-map KFD AQL queue ring or pointers".to_owned(),
+                ));
+            }
+
+            let per_wave64_bytes = scratch.per_lane_bytes * 64;
+            let tmpring_size = compute_amd_queue_tmpring_size_for_se(
+                rt.isa,
+                scratch.waves_per_xcc as u32,
+                per_wave64_bytes,
+                rt.num_shader_engines as u32,
+            );
+            let scratch_rsrc = scratch_descriptor_for_isa(rt.isa, scratch.gpu_va, scratch.bytes);
+
+            unsafe {
+                core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
+                for slot in 0..ring_cap {
+                    let hdr_ptr = (ring_alloc.host_addr + slot * 64) as *mut u16;
+                    // HSA_PACKET_TYPE_INVALID = 1 (`0x0000` is VENDOR_SPECIFIC!)
+                    core::ptr::write_volatile(hdr_ptr, 1u16.to_le());
+                }
+                core::ptr::write_bytes(ptrs_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
+                // Populate HSA `amd_queue_t` header (`features = KERNEL_DISPATCH`, `base_address`, `size`).
+                core::ptr::write_volatile((ptrs_alloc.host_addr + 4) as *mut u32, 1u32);
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + 8) as *mut u64,
+                    ring_alloc.gpu_va,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + 24) as *mut u32,
+                    ring_cap as u32,
+                );
+                // Populate aperture hi words, CU/wave bounds, and hardware private/scratch ring fields.
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_GROUP_APERTURE_BASE_HI_OFFSET) as *mut u32,
+                    (rt.lds_base >> 32) as u32,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_PRIVATE_APERTURE_BASE_HI_OFFSET) as *mut u32,
+                    (rt.scratch_base >> 32) as u32,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_MAX_CU_ID_OFFSET) as *mut u32,
+                    rt.compute_units.saturating_sub(1),
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_MAX_WAVE_ID_OFFSET) as *mut u32,
+                    31u32,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_READ_DISPATCH_ID_FIELD_BASE_OFFSET)
+                        as *mut u32,
+                    AMD_QUEUE_READ_DISPATCH_ID_OFFSET as u32,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_COMPUTE_TMPRING_SIZE_OFFSET) as *mut u32,
+                    tmpring_size,
+                );
+                let rsrc_ptr = (ptrs_alloc.host_addr
+                    + AMD_QUEUE_SCRATCH_RESOURCE_DESCRIPTOR_OFFSET)
+                    as *mut [u32; 4];
+                core::ptr::write_volatile(rsrc_ptr, scratch_rsrc);
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_LOCATION_OFFSET)
+                        as *mut u64,
+                    scratch.gpu_va,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_BYTE_SIZE_OFFSET)
+                        as *mut u64,
+                    scratch.bytes as u64,
+                );
+                core::ptr::write_volatile(
+                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_WAVE64_LANE_BYTE_SIZE_OFFSET)
+                        as *mut u32,
+                    scratch.per_lane_bytes as u32,
+                );
+                let q_props_ptr =
+                    (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
+                let profiling_enabled = std::env::var("AMDA_PROFILE").as_deref() == Ok("1")
+                    || std::env::var_os("AMDA_PROFILE_JSON").is_some();
+                let q_props = if profiling_enabled {
+                    AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
+                } else {
+                    AMD_QUEUE_PROPERTIES_IS_PTR64
+                };
+                core::ptr::write_volatile(q_props_ptr, q_props);
+                fence(Ordering::SeqCst);
+            }
+
+            let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
+            let rptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_READ_DISPATCH_ID_OFFSET as u64;
+            let mut create_args = KfdIoctlCreateQueueArgs {
+                ring_base_address: ring_alloc.gpu_va,
+                write_pointer_address: wptr_va,
+                read_pointer_address: rptr_va,
+                doorbell_offset: 0,
+                ring_size: ring_bytes as u32,
+                gpu_id: rt.gpu_id,
+                queue_type: KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
+                queue_percentage: 100,
+                queue_priority: 7,
+                queue_id: 0,
+                eop_buffer_address: eop_alloc.gpu_va,
+                eop_buffer_size: eop_alloc.map_len as u64,
+                ctx_save_restore_address: ctx_alloc.gpu_va,
+                ctx_save_restore_size: rt.per_xcc_cwsr_size,
+                ctl_stack_size: q_sizes.ctl_stack_bytes as u32,
+                sdma_engine_id: 0,
+                metadata_ring_size: 0,
+            };
+
+            let mut rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
+                    &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
+                )
+            };
+            if rc < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(EINVAL)
+                && rt.num_xcc > 1
+            {
+                let alt_eop_bytes = if q_sizes.eop_bytes == PAGE_SIZE {
+                    PAGE_SIZE * rt.num_xcc
+                } else {
+                    PAGE_SIZE
+                };
+                if let Ok(alt_eop) =
+                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
+                {
+                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                    eop_alloc = alt_eop;
+                    create_args.eop_buffer_address = eop_alloc.gpu_va;
+                    create_args.eop_buffer_size = eop_alloc.map_len as u64;
+                    rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
+                            &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
+                        )
+                    };
+                }
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_CREATE_QUEUE failed ({err})"
+                )));
+            }
+
+            let slice_mask = (KFD_DOORBELL_PROCESS_SLICE as u64) - 1;
+            let slice_off = (create_args.doorbell_offset & !slice_mask) as c_long;
+            let slice_in_off = (create_args.doorbell_offset & slice_mask) as usize;
+            let mut doorbell_mmap_len = KFD_DOORBELL_PROCESS_SLICE;
+            let mut in_page_off = slice_in_off;
+            let mut db_ptr = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    KFD_DOORBELL_PROCESS_SLICE,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    self.kfd_fd,
+                    slice_off,
+                )
+            };
+            if db_ptr as usize == MAP_FAILED {
+                let page_off = (create_args.doorbell_offset & !((PAGE_SIZE as u64) - 1)) as c_long;
+                in_page_off = (create_args.doorbell_offset & ((PAGE_SIZE as u64) - 1)) as usize;
+                doorbell_mmap_len = PAGE_SIZE;
+                db_ptr = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        PAGE_SIZE,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.kfd_fd,
+                        page_off,
+                    )
+                };
+            }
+            if db_ptr as usize == MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                let d_args = KfdIoctlDestroyQueueArgs {
+                    queue_id: create_args.queue_id,
+                    pad: 0,
+                };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
+                        &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
+                    );
+                }
+                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
+                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
+                return Err(HalError::KfdError(format!(
+                    "mmap for KFD doorbell failed ({err})"
+                )));
+            }
+
+            mark_dontfork(db_ptr, doorbell_mmap_len);
+
+            let resident = rt.resident_compute_queues.fetch_add(1, Ordering::Relaxed) + 1;
+            trace_compute_queue("activate", device, create_args.queue_id, resident);
+            Ok(KfdQueue {
+                device,
+                gpu_va_ring: ring_alloc.gpu_va,
+                gpu_va_ptrs: ptrs_alloc.gpu_va,
+                gpu_va_eop: eop_alloc.gpu_va,
+                gpu_va_ctx: ctx_alloc.gpu_va,
+                kfd_queue_id: create_args.queue_id,
+                ring_cap,
+                ring_host: ring_alloc.host_addr,
+                wptr_host: ptrs_alloc.host_addr + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
+                rptr_host: ptrs_alloc.host_addr + AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
+                doorbell_page_host: db_ptr as usize,
+                doorbell_mmap_len,
+                doorbell_offset_in_page: in_page_off,
+                submission: Mutex::new(KfdComputeSubmission { tail: 0, completed_tail: 0, scheduled: true, probe: None }),
+                scratch_per_lane_bytes: scratch.per_lane_bytes,
+            })
+        }
+
+        fn set_compute_queue_scheduled(
+            &self, q: &KfdQueue, state: &mut KfdComputeSubmission, scheduled: bool,
+        ) -> Result<(), HalError> {
+            let args = KfdIoctlUpdateQueueArgs {
+                ring_base_address: q.gpu_va_ring,
+                queue_id: q.kfd_queue_id,
+                ring_size: (q.ring_cap * 64) as u32,
+                queue_percentage: if scheduled { 100 } else { 0 },
+                queue_priority: 7,
+            };
+            let rc = unsafe {
+                ioctl(self.kfd_fd, c_ulong::from(AMDKFD_IOC_UPDATE_QUEUE),
+                    &args as *const KfdIoctlUpdateQueueArgs as *mut c_void)
+            };
+            if rc < 0 {
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_UPDATE_QUEUE id={} scheduled={scheduled}: {}",
+                    q.kfd_queue_id, std::io::Error::last_os_error(),
+                )));
+            }
+            state.scheduled = scheduled;
+            let count = &self.dev_rt[q.device].resident_compute_queues;
+            let (action, resident) = if scheduled {
+                ("resume", count.fetch_add(1, Ordering::Relaxed) + 1)
+            } else {
+                ("park", count.fetch_sub(1, Ordering::Relaxed) - 1)
+            };
+            trace_compute_queue(action, q.device, q.kfd_queue_id, resident);
+            Ok(())
+        }
+
+        fn ensure_compute_queue_active(&self, queue: QueueId) -> Result<(), HalError> {
+            // Recheck under the write lock: another submitter may have activated or
+            // destroyed the stream while we dropped the read guard.
+            let mut queues = self.queues.write().expect("queues write lock");
+            let slot = queues.get_mut(&queue.0).ok_or(HalError::InvalidHandle("KFD queue"))?;
+            if let KfdQueueSlot::Idle { device, ring_cap } = *slot {
+                *slot = KfdQueueSlot::Active(self.activate_compute_queue(device, ring_cap)?);
+            }
+            Ok(())
+        }
+    }
+
+    impl KfdBackend {
+        fn submit_compute_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<u64, HalError> {
+            let mut guard = self.queues.read().expect("queues read lock");
+            if matches!(guard.get(&queue.0), Some(KfdQueueSlot::Idle { .. })) {
+                drop(guard);
+                self.ensure_compute_queue_active(queue)?;
+                guard = self.queues.read().expect("queues read lock");
+            }
+            let Some(KfdQueueSlot::Active(q)) = guard.get(&queue.0) else {
+                return Err(HalError::InvalidHandle("KFD queue"));
+            };
+            if q.ring_host == 0
+                || q.wptr_host == 0
+                || q.rptr_host == 0
+                || q.doorbell_page_host == 0
+            {
+                return Err(HalError::KfdError(
+                    "KFD queue pointers not mapped".to_owned(),
+                ));
+            }
+            for pkt in packets {
+                if let Err(err) = validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes) {
+                    static WARNED_SCRATCH_BOUNDS: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_SCRATCH_BOUNDS.swap(true, Ordering::Relaxed) {
+                        eprintln!("[amda] {err}");
+                    }
+                    return Err(err);
+                }
+            }
+
+            let mut state = q.submission.lock().expect("queue submission lock");
+            if !state.scheduled {
+                self.set_compute_queue_scheduled(q, &mut state, true)?;
+            }
+            self.write_compute_packets(q, &mut state, packets)
+        }
+
+        // All callers hold both the slot read guard and this queue's submission
+        // lock. A single packet cannot be partially written on a submit error.
+        fn write_compute_packets(
+            &self, q: &KfdQueue, state: &mut KfdComputeSubmission, packets: &[[u8; 64]],
+        ) -> Result<u64, HalError> {
+            let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
+            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
+            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
+
+            let mut offset = 0usize;
+            while offset < packets.len() {
+                let idx = state.tail;
+                let mut rptr = rptr_atom.load(Ordering::Acquire);
+                if !aql_ring_has_space(idx, rptr, q.ring_cap) {
+                    let start = Instant::now();
+                    let timeout = Duration::from_millis(self.watchdog_ms);
+                    let mut spins = 0u32;
+                    loop {
+                        rptr = rptr_atom.load(Ordering::Acquire);
+                        if aql_ring_has_space(idx, rptr, q.ring_cap) {
+                            break;
+                        }
+                        if start.elapsed() >= timeout {
+                            return Err(HalError::ExecutionError(format!(
+                                "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={rptr}, cap={})",
+                                q.kfd_queue_id, self.watchdog_ms, q.ring_cap
+                            )));
+                        }
+                        spins += 1;
+                        if spins < 256 {
+                            core::hint::spin_loop();
+                        } else if spins < 1024 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
+                    }
+                }
+
+                let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
+                let avail = q.ring_cap.saturating_sub(used).max(1);
+                let batch_len = (packets.len() - offset).min(avail);
+                unsafe {
+                    for i in 0..batch_len {
+                        let pkt = &packets[offset + i];
+                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
+                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
+                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
+                        hdr_atom.store(1u16.to_le(), Ordering::Release);
+                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
+                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
+                        hdr_atom.store(header, Ordering::Release);
+                    }
+                    let new_idx = idx + batch_len as u64;
+                    wptr_atom.store(new_idx, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
+                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
+                    state.tail = new_idx;
+                }
+                offset += batch_len;
+            }
+            Ok(state.tail)
+        }
+
+
+        fn rebalance_compute_queues(&self, queue: QueueId, completed: Option<u64>) -> Result<(), HalError> {
+            let guard = self.queues.read().expect("queues read lock");
+            let Some(slot) = guard.get(&queue.0) else { return Ok(()) };
+            let device = match slot {
+                KfdQueueSlot::Idle { device, .. } => *device,
+                KfdQueueSlot::Active(q) => q.device,
+            };
+            let rt = &self.dev_rt[device];
+            if rt.isa != IsaTarget::Gfx1103 { return Ok(()); }
+            if let (Some(tail), KfdQueueSlot::Active(q)) = (completed, slot) {
+                let mut state = q.submission.lock().expect("queue submission lock");
+                state.completed_tail = state.completed_tail.max(tail);
+            }
+            let over_budget = || rt.resident_compute_queues.load(Ordering::Relaxed) > GFX1103_RESIDENT_QUEUE_BUDGET;
+            if !over_budget() { return Ok(()); }
+
+            // Prefer a different drained stream, keeping the caller's queue hot.
+            // Hold at most one submission lock and never wait for another stream.
+            let others = guard.iter().filter_map(|(&id, slot)| {
+                match slot {
+                    KfdQueueSlot::Active(q) if id != queue.0 && q.device == device => Some(q),
+                    _ => None,
+                }
+            });
+            let current = match slot {
+                KfdQueueSlot::Active(q) if completed.is_some() => Some(q),
+                _ => None,
+            };
+            for q in others.chain(current) {
+                if !over_budget() { break; }
+                let Ok(mut state) = q.submission.try_lock() else { continue };
+                if !state.scheduled { continue; }
+                if let Some((tail, sig)) = state.probe {
+                    if self.signal_load(sig)? == 0 {
+                        state.completed_tail = state.completed_tail.max(tail);
+                        state.probe = None;
+                        self.destroy_signal(sig)?;
+                    }
+                }
+                if state.completed_tail == state.tail {
+                    self.set_compute_queue_scheduled(q, &mut state, false)?;
+                } else if completed.is_none() && state.probe.is_none() {
+                    // The consumed pointer only selects *candidates*. This fence
+                    // waits for dispatch completion before this queue can park.
+                    let read = unsafe { &*(q.rptr_host as *const AtomicU64) };
+                    if read.load(Ordering::Acquire) != state.tail { continue; }
+                    use crate::aql::{encode_aql_header, AqlPacketType, BarrierAndPacket, FenceScope};
+                    let signal = self.create_signal(1)?;
+                    let fence = BarrierAndPacket {
+                        header: encode_aql_header(AqlPacketType::BarrierAnd, true, FenceScope::None, FenceScope::System),
+                        reserved0: 0, reserved1: 0, reserved2: 0,
+                        dep_signal: [0; 5], completion_signal: signal.0,
+                    };
+                    let tail = match self.write_compute_packets(q, &mut state, &[fence.to_bytes()]) {
+                        Ok(tail) => tail,
+                        Err(err) => {
+                            self.destroy_signal(signal)?;
+                            return Err(err);
+                        }
+                    };
+                    state.probe = Some((tail, signal));
+                }
+            }
+            Ok(())
+        }
+    }
+
     impl Drop for KfdBackend {
         fn drop(&mut self) {
             for slot in &self.sdma_queues {
@@ -5669,6 +6219,7 @@ pub mod linux {
 
         fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
             self.check_device(device)?;
+<<<<<<< HEAD
             let id = self.next_handle();
             let first = {
                 let mut map = self.queue_map.write().expect("queue map lock");
@@ -5682,10 +6233,20 @@ pub mod linux {
                     return Err(e);
                 }
             }
+=======
+            let ring_cap = ring_size.max(PAGE_SIZE / 64)
+                .checked_next_power_of_two()
+                .filter(|&n| n <= u32::MAX as usize / 64)
+                .ok_or(HalError::InvalidHandle("KFD queue ring size"))?;
+            let id = self.next_handle();
+            self.queues.write().expect("queues write lock")
+                .insert(id, KfdQueueSlot::Idle { device, ring_cap });
+>>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
             Ok(QueueId(id))
         }
 
         fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError> {
+<<<<<<< HEAD
             let unused_hw = self
                 .queue_map
                 .write()
@@ -5693,6 +6254,48 @@ pub mod linux {
                 .remove(queue.0)
                 .ok_or(HalError::InvalidHandle("KFD queue"))?;
             unused_hw.map_or(Ok(()), |hw| self.destroy_hw_queue(hw))
+=======
+            let mut queues = self.queues.write().expect("queues write lock");
+            let slot = queues.get(&queue.0).ok_or(HalError::InvalidHandle("KFD queue"))?;
+            let KfdQueueSlot::Active(q) = slot else {
+                queues.remove(&queue.0);
+                return Ok(());
+            };
+            let d_args = KfdIoctlDestroyQueueArgs { queue_id: q.kfd_queue_id, pad: 0 };
+            let rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
+                    &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
+                )
+            };
+            if rc < 0 {
+                // The GPU may still own the queue and its ring buffers.
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_DESTROY_QUEUE id={}: {}", q.kfd_queue_id, std::io::Error::last_os_error(),
+                )));
+            }
+            let Some(KfdQueueSlot::Active(mut q)) = queues.remove(&queue.0) else { unreachable!() };
+            drop(queues);
+            let state = q.submission.get_mut().expect("queue submission lock");
+            if state.scheduled {
+                let resident = self.dev_rt[q.device].resident_compute_queues.fetch_sub(1, Ordering::Relaxed) - 1;
+                trace_compute_queue("destroy", q.device, q.kfd_queue_id, resident);
+            }
+            if let Some((_, sig)) = state.probe {
+                self.destroy_signal(sig)?;
+            }
+            unsafe {
+                if q.doorbell_page_host != 0 {
+                    munmap(q.doorbell_page_host as *mut c_void, q.doorbell_mmap_len);
+                }
+            }
+            let _ = self.free_kfd_buffer(q.gpu_va_ring);
+            let _ = self.free_kfd_buffer(q.gpu_va_ptrs);
+            let _ = self.free_kfd_buffer(q.gpu_va_eop);
+            let _ = self.free_kfd_buffer(q.gpu_va_ctx);
+            Ok(())
+>>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
         }
 
         fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
@@ -5927,7 +6530,7 @@ pub mod linux {
                         let mut qids: Vec<u64> = qs.keys().copied().collect();
                         qids.sort_unstable();
                         for qid in qids {
-                            let q = &qs[&qid];
+                            let KfdQueueSlot::Active(q) = &qs[&qid] else { continue };
                             let wptr = if q.wptr_host != 0 {
                                 unsafe { (*(q.wptr_host as *const AtomicU64)).load(Ordering::Acquire) }
                             } else {
@@ -5939,9 +6542,9 @@ pub mod linux {
                                 0
                             };
                             let host_widx = q
-                                .write_idx
+                                .submission
                                 .try_lock()
-                                .map(|g| format!("{}", *g))
+                                .map(|g| format!("{} scheduled={}", g.tail, g.scheduled))
                                 .unwrap_or_else(|_| "locked".to_owned());
                             let _ = writeln!(
                                 diag,
@@ -6472,6 +7075,7 @@ pub mod linux {
         }
 
         fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
+<<<<<<< HEAD
             if packets.is_empty() {
                 return Ok(());
             }
@@ -6499,66 +7103,22 @@ pub mod linux {
                     return Err(err);
                 }
             }
+=======
+            if packets.is_empty() { return Ok(()); }
+            self.submit_compute_packets(queue, packets).map(|_| ())
+        }
+>>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
 
-            let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
-            let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
-            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
-            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
+        fn submit_aql_fence(&self, queue: QueueId, packet: &[u8; 64]) -> Result<Option<u64>, HalError> {
+            // Queue completion markers before the fence the caller requested.
+            // Their completion can be polled after that fence, with no wait
+            // on work in any other stream.
+            self.rebalance_compute_queues(queue, None)?;
+            self.submit_compute_packets(queue, core::slice::from_ref(packet)).map(Some)
+        }
 
-            let mut offset = 0usize;
-            while offset < packets.len() {
-                let idx = *w_guard;
-                let mut rptr = rptr_atom.load(Ordering::Acquire);
-                if !aql_ring_has_space(idx, rptr, q.ring_cap) {
-                    let start = Instant::now();
-                    let timeout = Duration::from_millis(self.watchdog_ms);
-                    let mut spins = 0u32;
-                    loop {
-                        rptr = rptr_atom.load(Ordering::Acquire);
-                        if aql_ring_has_space(idx, rptr, q.ring_cap) {
-                            break;
-                        }
-                        if start.elapsed() >= timeout {
-                            return Err(HalError::ExecutionError(format!(
-                                "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={rptr}, cap={})",
-                                q.kfd_queue_id, self.watchdog_ms, q.ring_cap
-                            )));
-                        }
-                        spins += 1;
-                        if spins < 256 {
-                            core::hint::spin_loop();
-                        } else if spins < 1024 {
-                            std::thread::yield_now();
-                        } else {
-                            std::thread::sleep(Duration::from_micros(50));
-                        }
-                    }
-                }
-
-                let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
-                let avail = q.ring_cap.saturating_sub(used).max(1);
-                let batch_len = (packets.len() - offset).min(avail);
-                unsafe {
-                    for i in 0..batch_len {
-                        let pkt = &packets[offset + i];
-                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
-                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
-                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
-                        hdr_atom.store(1u16.to_le(), Ordering::Release);
-                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
-                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
-                        hdr_atom.store(header, Ordering::Release);
-                    }
-                    let new_idx = idx + batch_len as u64;
-                    wptr_atom.store(new_idx, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
-                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
-                    *w_guard = new_idx;
-                }
-                offset += batch_len;
-            }
-            Ok(())
+        fn park_after_aql_fence(&self, queue: QueueId, tail: u64) -> Result<(), HalError> {
+            self.rebalance_compute_queues(queue, Some(tail))
         }
 
         fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
@@ -7067,6 +7627,14 @@ pub mod linux {
 
         fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
             self.0.submit_aql_packets(queue, packets)
+        }
+
+        fn submit_aql_fence(&self, queue: QueueId, packet: &[u8; 64]) -> Result<Option<u64>, HalError> {
+            self.0.submit_aql_fence(queue, packet)
+        }
+
+        fn park_after_aql_fence(&self, queue: QueueId, tail: u64) -> Result<(), HalError> {
+            self.0.park_after_aql_fence(queue, tail)
         }
 
         fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {

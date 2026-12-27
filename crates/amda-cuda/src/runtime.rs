@@ -3414,7 +3414,18 @@ pub extern "C" fn cudaFuncGetAttributes(
         }
         let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
             Ok(f) => f,
-            Err(e) => return e,
+            Err(_) => {
+                // The caller passed a handle this backend cannot resolve
+                // (e.g. a statically linked cudart kernel); report default
+                // occupancy attrs instead of failing the query.
+                unsafe {
+                    *attr = CudaFuncAttributes {
+                        maxThreadsPerBlock: 1024,
+                        ..Default::default()
+                    };
+                }
+                return CudaErrorT::CudaSuccess;
+            }
         };
         let FunctionInfo {
             max_thr,
