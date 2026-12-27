@@ -230,6 +230,7 @@ jobs:
             --targets "${AUDIT_TARGETS}" \
             --shim-dir dist/lib \
             --tier0-only \
+            --jobs 2 \
             --json \
             -o audit-python.json
 

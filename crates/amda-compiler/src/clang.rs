@@ -1107,12 +1107,32 @@ struct ClangWorkspace {
     include_dir: PathBuf,
 }
 
+const GLIBCXX_FLOAT128_GUARD_HEADER: &str = r#"#pragma once
+#if defined(__has_include_next)
+#if __has_include_next(<bits/c++config.h>)
+#include_next <bits/c++config.h>
+#endif
+#endif
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#undef _GLIBCXX_USE_FLOAT128
+#endif
+"#;
+
 impl ClangWorkspace {
     fn create() -> Result<Self, CompileError> {
         let id = CLANG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!("amda_clang_{}_{}", std::process::id(), id));
         let include_dir = root.join("include");
         materialize_clean_room_cuda_headers(&include_dir)?;
+        // Intercept GCC 14 libstdc++ <bits/c++config.h> inside AMDA's internal workspace only
+        // so Clang 18 NVPTX device compiles do not fail on __float128 in <limits>/<specfun.h>.
+        let bits_dir = include_dir.join("bits");
+        fs::create_dir_all(&bits_dir).map_err(|e| {
+            CompileError::CacheIo(format!("create bits header dir {}: {e}", bits_dir.display()))
+        })?;
+        fs::write(bits_dir.join("c++config.h"), GLIBCXX_FLOAT128_GUARD_HEADER).map_err(|e| {
+            CompileError::CacheIo(format!("write bits/c++config.h guard: {e}"))
+        })?;
         Ok(Self { root, include_dir })
     }
 }
@@ -2510,6 +2530,16 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
         assert_eq!(parsed_rdc.amdgpu_rel_objs.len(), 1);
         assert!(parsed_rdc.amdgpu_hsacos.is_empty());
         assert_eq!(parsed_rdc.ptx_modules.len(), 1);
+    }
+
+    #[test]
+    fn clang_workspace_materializes_glibcxx_float128_guard() {
+        let ws = ClangWorkspace::create().expect("create workspace");
+        let guard = ws.include_dir.join("bits").join("c++config.h");
+        let text = fs::read_to_string(&guard).expect("read bits/c++config.h");
+        assert!(text.contains("#include_next <bits/c++config.h>"));
+        assert!(text.contains("defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)"));
+        assert!(text.contains("#undef _GLIBCXX_USE_FLOAT128"));
     }
 
     #[test]

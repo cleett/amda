@@ -46,6 +46,7 @@ pub struct AuditOptions {
     pub targets: Vec<IsaTarget>,
     pub shim_dir: Option<PathBuf>,
     pub tier0_only: bool,
+    pub jobs: Option<usize>,
     pub json: bool,
     pub output_file: Option<PathBuf>,
 }
@@ -57,6 +58,7 @@ impl Default for AuditOptions {
             targets: DEFAULT_AUDIT_TARGETS.to_vec(),
             shim_dir: None,
             tier0_only: false,
+            jobs: None,
             json: false,
             output_file: None,
         }
@@ -633,7 +635,7 @@ fn parse_targets_csv(csv: &str) -> Result<Vec<IsaTarget>, String> {
 pub fn parse_audit_args(args: &[String]) -> Result<Option<AuditOptions>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "USAGE: amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--json] [-o <report.json>]"
+            "USAGE: amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--jobs <N>] [--json] [-o <report.json>]"
         );
         return Ok(None);
     }
@@ -663,6 +665,27 @@ pub fn parse_audit_args(args: &[String]) -> Result<Option<AuditOptions>, String>
                 opts.shim_dir = Some(PathBuf::from(&arg["--shim-dir=".len()..]));
             }
             "--tier0-only" => opts.tier0_only = true,
+            "--jobs" | "-j" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing integer after --jobs")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --jobs value '{v}' (expected integer >= 1)"))?;
+                if n == 0 {
+                    return Err("--jobs must be >= 1".to_owned());
+                }
+                opts.jobs = Some(n);
+            }
+            _ if arg.starts_with("--jobs=") => {
+                let v = &arg["--jobs=".len()..];
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --jobs value '{v}' (expected integer >= 1)"))?;
+                if n == 0 {
+                    return Err("--jobs must be >= 1".to_owned());
+                }
+                opts.jobs = Some(n);
+            }
             "--json" => opts.json = true,
             "-o" | "--output" => {
                 i += 1;
@@ -682,7 +705,7 @@ pub fn parse_audit_args(args: &[String]) -> Result<Option<AuditOptions>, String>
 
     if opts.paths.is_empty() {
         return Err(
-            "usage: amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--json] [-o <report.json>]"
+            "usage: amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--jobs <N>] [--json] [-o <report.json>]"
                 .to_owned(),
         );
     }
@@ -1203,203 +1226,308 @@ struct ModuleTargetCompileOutcome {
     error: Option<PtxCompileErrorEntry>,
 }
 
-fn dry_compile_ptx_for_target(
-    compiler: &Compiler,
-    module: &DeduplicatedPtxModule,
-    target: IsaTarget,
+fn dry_compile_ptx_all_targets(
+    module: DeduplicatedPtxModule,
+    targets: &[IsaTarget],
     tier0_only: bool,
     tier1_available: bool,
-    collect_fingerprints: bool,
-) -> ModuleTargetCompileOutcome {
-    let lds_limit = isa_lds_bytes_per_cu(target);
+) -> Vec<(usize, ModuleTargetCompileOutcome)> {
     let source_label = format!("{} (ptx#{:016x})", module.first_source, module.fnv_hash);
 
+    // Parse PTX text once per deduplicated module instead of once per target.
     let ptx_mod = match parse_ptx(&module.ptx_src) {
         Ok(m) => m,
         Err(e) => {
-            return ModuleTargetCompileOutcome {
-                error: Some(PtxCompileErrorEntry {
-                    target: target.as_str().to_owned(),
-                    source: source_label,
-                    error: format!("PTX parse error: {e}"),
-                }),
-                ..ModuleTargetCompileOutcome::default()
-            };
+            let err_msg = format!("PTX parse error: {e}");
+            return targets
+                .iter()
+                .enumerate()
+                .map(|(t_idx, &target)| {
+                    (
+                        t_idx,
+                        ModuleTargetCompileOutcome {
+                            error: Some(PtxCompileErrorEntry {
+                                target: target.as_str().to_owned(),
+                                source: source_label.clone(),
+                                error: err_msg.clone(),
+                            }),
+                            ..ModuleTargetCompileOutcome::default()
+                        },
+                    )
+                })
+                .collect();
         }
     };
 
-    let ir = match lower_ptx_to_ir(&ptx_mod, target) {
-        Ok(ir) => ir,
-        Err(e) => {
-            return ModuleTargetCompileOutcome {
-                error: Some(PtxCompileErrorEntry {
-                    target: target.as_str().to_owned(),
-                    source: source_label,
-                    error: format!("SSA IR lowering error: {e}"),
-                }),
-                ..ModuleTargetCompileOutcome::default()
-            };
-        }
-    };
+    // Ephemeral cache dropped when this module finishes so compiled HSACOs never accumulate in RAM.
+    let compiler = Compiler::with_cache_dir(None);
+    let mut results = Vec::with_capacity(targets.len());
 
-    let mut fingerprints = Vec::new();
-    if collect_fingerprints {
-        for k in &ir.kernels {
-            if let Some(family) = match_ir_kernel_fingerprint(k) {
-                fingerprints.push(FingerprintedKernelEntry {
-                    kernel: k.name.clone(),
-                    family: family.to_owned(),
-                });
-            }
-        }
-    }
-
-    let natural_tier = select_tier(&ir, TierPolicy::Auto, 0, false, 16);
-
-    // Run Tier 0 native ISA codegen (and Tier 1 when external LLVM is available and `--tier0-only` is not passed).
-    let hsaco_res = if tier0_only || !tier1_available {
-        match compiler.compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0) {
-            Ok(art) => Ok(Some(art.hsaco)),
-            Err(e) if natural_tier == CompileTier::Tier1Optimizing => {
-                // Module uses Tier-1-only constructs (e.g., backward divergent loop / .local / mma.sync);
-                // in `--tier0-only` / zero-LLVM mode, validate emitted AMDGPU LLVM IR structurally.
-                let llvm = emit_llvm_ir(&ir, target);
-                match validate_llvm_ir(&llvm) {
-                    Ok(()) => Ok(None),
-                    Err(ve) => Err(format!("Tier 1 LLVM IR validation failed: {ve} (after {e})")),
-                }
-            }
-            Err(e) => Err(format!("Tier 0 codegen error: {e}")),
-        }
-    } else {
-        // When Tier 0 is naturally selected, verify Tier 0 native ISA emission first, and use Auto/Tier 1 HSACO.
-        if natural_tier == CompileTier::Tier0Fast {
-            if let Err(e) =
-                compiler.compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0)
-            {
-                return ModuleTargetCompileOutcome {
-                    fingerprints,
-                    error: Some(PtxCompileErrorEntry {
-                        target: target.as_str().to_owned(),
-                        source: source_label,
-                        error: format!("Tier 0 native ISA codegen error: {e}"),
-                    }),
-                    ..ModuleTargetCompileOutcome::default()
-                };
-            }
-        }
-        let policy = if tier1_available {
-            TierPolicy::ForceTier1
-        } else {
-            TierPolicy::Auto
-        };
-        compiler
-            .compile_ptx_with_policy(&module.ptx_src, target, policy)
-            .map(|art| Some(art.hsaco))
-            .map_err(|e| format!("codegen error: {e}"))
-    };
-
-    let maybe_hsaco = match hsaco_res {
-        Ok(h) => h,
-        Err(msg) => {
-            return ModuleTargetCompileOutcome {
-                fingerprints,
-                error: Some(PtxCompileErrorEntry {
-                    target: target.as_str().to_owned(),
-                    source: source_label,
-                    error: msg,
-                }),
-                ..ModuleTargetCompileOutcome::default()
-            };
-        }
-    };
-
-    let mut out = ModuleTargetCompileOutcome {
-        passed: true,
-        fingerprints,
-        ..ModuleTargetCompileOutcome::default()
-    };
-
-    if let Some(hsaco_bytes) = maybe_hsaco {
-        let parsed = match parse_hsaco(&hsaco_bytes) {
-            Ok(img) => img,
+    for (t_idx, &target) in targets.iter().enumerate() {
+        let lds_limit = isa_lds_bytes_per_cu(target);
+        let ir = match lower_ptx_to_ir(&ptx_mod, target) {
+            Ok(ir) => ir,
             Err(e) => {
-                return ModuleTargetCompileOutcome {
-                    passed: false,
-                    error: Some(PtxCompileErrorEntry {
-                        target: target.as_str().to_owned(),
-                        source: source_label,
-                        error: format!("invalid emitted HSACO ELF64: {e}"),
-                    }),
-                    ..ModuleTargetCompileOutcome::default()
-                };
+                results.push((
+                    t_idx,
+                    ModuleTargetCompileOutcome {
+                        error: Some(PtxCompileErrorEntry {
+                            target: target.as_str().to_owned(),
+                            source: source_label.clone(),
+                            error: format!("SSA IR lowering error: {e}"),
+                        }),
+                        ..ModuleTargetCompileOutcome::default()
+                    },
+                ));
+                continue;
             }
         };
-        if !parsed.has_machine_code() {
-            return ModuleTargetCompileOutcome {
-                passed: false,
-                error: Some(PtxCompileErrorEntry {
-                    target: target.as_str().to_owned(),
-                    source: source_label,
-                    error: "emitted HSACO has empty .text machine code section".to_owned(),
-                }),
-                ..ModuleTargetCompileOutcome::default()
-            };
-        }
 
-        for (idx, meta) in parsed.kernels.iter().enumerate() {
-            let kd_opt = parsed.kernel_descriptors.get(idx);
-            let lds_bytes = kd_opt.map_or(meta.group_segment_fixed_size, |kd| {
-                meta.group_segment_fixed_size
-                    .max(kd.group_segment_fixed_size)
-            });
-            let spill_bytes = kd_opt.map_or(meta.private_segment_fixed_size, |kd| {
-                meta.private_segment_fixed_size
-                    .max(kd.private_segment_fixed_size)
-            });
-
-            out.kernels_compiled += 1;
-            out.max_lds_bytes = out.max_lds_bytes.max(lds_bytes);
-            if spill_bytes == 0 && lds_bytes <= lds_limit {
-                out.zero_spill_kernels += 1;
-            } else {
-                if spill_bytes > 0 {
-                    out.spilled_kernels += 1;
+        let mut fingerprints = Vec::new();
+        if t_idx == 0 {
+            for k in &ir.kernels {
+                if let Some(family) = match_ir_kernel_fingerprint(k) {
+                    fingerprints.push(FingerprintedKernelEntry {
+                        kernel: k.name.clone(),
+                        family: family.to_owned(),
+                    });
                 }
-                out.lds_spills.push(LdsSpillEntry {
-                    target: target.as_str().to_owned(),
-                    kernel: meta.name.clone(),
-                    lds_bytes,
-                    lds_limit_bytes: lds_limit,
-                    private_segment_fixed_size: spill_bytes,
-                });
             }
         }
-    } else {
-        // Structurally validated Tier-1-only IR in `--tier0-only` / no-LLVM mode.
-        for k in &ir.kernels {
-            let lds_bytes = k.shared_bytes;
-            let spill_bytes = k.private_bytes;
-            out.kernels_compiled += 1;
-            out.max_lds_bytes = out.max_lds_bytes.max(lds_bytes);
-            if spill_bytes == 0 && lds_bytes <= lds_limit {
-                out.zero_spill_kernels += 1;
-            } else {
-                if spill_bytes > 0 {
-                    out.spilled_kernels += 1;
+
+        let natural_tier = select_tier(&ir, TierPolicy::Auto, 0, false, 16);
+
+        let hsaco_res = if tier0_only || !tier1_available {
+            if natural_tier == CompileTier::Tier1Optimizing {
+                // Skip ForceTier0 entirely on Tier-1-only constructs in low-memory / zero-LLVM mode.
+                let llvm = emit_llvm_ir(&ir, target);
+                let res = validate_llvm_ir(&llvm);
+                drop(llvm);
+                match res {
+                    Ok(()) => Ok(None),
+                    Err(ve) => Err(format!("Tier 1 LLVM IR validation failed: {ve}")),
                 }
-                out.lds_spills.push(LdsSpillEntry {
-                    target: target.as_str().to_owned(),
-                    kernel: k.name.clone(),
-                    lds_bytes,
-                    lds_limit_bytes: lds_limit,
-                    private_segment_fixed_size: spill_bytes,
+            } else {
+                compiler
+                    .compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0)
+                    .map(|art| Some(art.hsaco))
+                    .map_err(|e| format!("Tier 0 codegen error: {e}"))
+            }
+        } else {
+            if natural_tier == CompileTier::Tier0Fast {
+                if let Err(e) =
+                    compiler.compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0)
+                {
+                    results.push((
+                        t_idx,
+                        ModuleTargetCompileOutcome {
+                            fingerprints,
+                            error: Some(PtxCompileErrorEntry {
+                                target: target.as_str().to_owned(),
+                                source: source_label.clone(),
+                                error: format!("Tier 0 native ISA codegen error: {e}"),
+                            }),
+                            ..ModuleTargetCompileOutcome::default()
+                        },
+                    ));
+                    continue;
+                }
+            }
+            compiler
+                .compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier1)
+                .map(|art| Some(art.hsaco))
+                .map_err(|e| format!("codegen error: {e}"))
+        };
+
+        let maybe_hsaco = match hsaco_res {
+            Ok(h) => h,
+            Err(msg) => {
+                results.push((
+                    t_idx,
+                    ModuleTargetCompileOutcome {
+                        fingerprints,
+                        error: Some(PtxCompileErrorEntry {
+                            target: target.as_str().to_owned(),
+                            source: source_label.clone(),
+                            error: msg,
+                        }),
+                        ..ModuleTargetCompileOutcome::default()
+                    },
+                ));
+                continue;
+            }
+        };
+
+        let mut out = ModuleTargetCompileOutcome {
+            passed: true,
+            fingerprints,
+            ..ModuleTargetCompileOutcome::default()
+        };
+
+        if let Some(hsaco_bytes) = maybe_hsaco {
+            let parsed = match parse_hsaco(&hsaco_bytes) {
+                Ok(img) => img,
+                Err(e) => {
+                    results.push((
+                        t_idx,
+                        ModuleTargetCompileOutcome {
+                            passed: false,
+                            error: Some(PtxCompileErrorEntry {
+                                target: target.as_str().to_owned(),
+                                source: source_label.clone(),
+                                error: format!("invalid emitted HSACO ELF64: {e}"),
+                            }),
+                            ..ModuleTargetCompileOutcome::default()
+                        },
+                    ));
+                    continue;
+                }
+            };
+            if !parsed.has_machine_code() {
+                results.push((
+                    t_idx,
+                    ModuleTargetCompileOutcome {
+                        passed: false,
+                        error: Some(PtxCompileErrorEntry {
+                            target: target.as_str().to_owned(),
+                            source: source_label.clone(),
+                            error: "emitted HSACO has empty .text machine code section".to_owned(),
+                        }),
+                        ..ModuleTargetCompileOutcome::default()
+                    },
+                ));
+                continue;
+            }
+
+            for (idx, meta) in parsed.kernels.iter().enumerate() {
+                let kd_opt = parsed.kernel_descriptors.get(idx);
+                let lds_bytes = kd_opt.map_or(meta.group_segment_fixed_size, |kd| {
+                    meta.group_segment_fixed_size
+                        .max(kd.group_segment_fixed_size)
                 });
+                let spill_bytes = kd_opt.map_or(meta.private_segment_fixed_size, |kd| {
+                    meta.private_segment_fixed_size
+                        .max(kd.private_segment_fixed_size)
+                });
+
+                out.kernels_compiled += 1;
+                out.max_lds_bytes = out.max_lds_bytes.max(lds_bytes);
+                if spill_bytes == 0 && lds_bytes <= lds_limit {
+                    out.zero_spill_kernels += 1;
+                } else {
+                    if spill_bytes > 0 {
+                        out.spilled_kernels += 1;
+                    }
+                    out.lds_spills.push(LdsSpillEntry {
+                        target: target.as_str().to_owned(),
+                        kernel: meta.name.clone(),
+                        lds_bytes,
+                        lds_limit_bytes: lds_limit,
+                        private_segment_fixed_size: spill_bytes,
+                    });
+                }
+            }
+        } else {
+            for k in &ir.kernels {
+                let lds_bytes = k.shared_bytes;
+                let spill_bytes = k.private_bytes;
+                out.kernels_compiled += 1;
+                out.max_lds_bytes = out.max_lds_bytes.max(lds_bytes);
+                if spill_bytes == 0 && lds_bytes <= lds_limit {
+                    out.zero_spill_kernels += 1;
+                } else {
+                    if spill_bytes > 0 {
+                        out.spilled_kernels += 1;
+                    }
+                    out.lds_spills.push(LdsSpillEntry {
+                        target: target.as_str().to_owned(),
+                        kernel: k.name.clone(),
+                        lds_bytes,
+                        lds_limit_bytes: lds_limit,
+                        private_segment_fixed_size: spill_bytes,
+                    });
+                }
+            }
+        }
+
+        results.push((t_idx, out));
+    }
+
+    drop(ptx_mod);
+    drop(compiler);
+    drop(module);
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_and_compile_ptx_batch(
+    file_modules: &mut Vec<DeduplicatedPtxModule>,
+    targets: &[IsaTarget],
+    jobs: Option<usize>,
+    tier0_only: bool,
+    tier1_available: bool,
+    per_isa_ptx: &mut [PerIsaPtxSummary],
+    fingerprint_set: &mut BTreeSet<FingerprintedKernelEntry>,
+    lds_spill_kernels: &mut Vec<LdsSpillEntry>,
+    ptx_compile_errors: &mut Vec<PtxCompileErrorEntry>,
+) {
+    if file_modules.is_empty() {
+        return;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let par = jobs
+        .unwrap_or_else(|| avail.clamp(1, 2))
+        .clamp(1, 16)
+        .min(file_modules.len());
+
+    while !file_modules.is_empty() {
+        let wave_len = par.min(file_modules.len());
+        let wave: Vec<DeduplicatedPtxModule> = file_modules.drain(..wave_len).collect();
+
+        let wave_outcomes: Vec<Vec<(usize, ModuleTargetCompileOutcome)>> = if wave.len() == 1 {
+            wave.into_iter()
+                .map(|m| dry_compile_ptx_all_targets(m, targets, tier0_only, tier1_available))
+                .collect()
+        } else {
+            let mut collected = Vec::with_capacity(wave.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(wave.len());
+                for m in wave {
+                    handles.push(s.spawn(move || {
+                        dry_compile_ptx_all_targets(m, targets, tier0_only, tier1_available)
+                    }));
+                }
+                for h in handles {
+                    if let Ok(res) = h.join() {
+                        collected.push(res);
+                    }
+                }
+            });
+            collected
+        };
+
+        for per_target in wave_outcomes {
+            for (t_idx, outcome) in per_target {
+                let slot = &mut per_isa_ptx[t_idx];
+                if outcome.passed {
+                    slot.modules_passed += 1;
+                }
+                slot.kernels_compiled += outcome.kernels_compiled;
+                slot.zero_spill_kernels += outcome.zero_spill_kernels;
+                slot.spilled_kernels += outcome.spilled_kernels;
+                slot.max_lds_bytes = slot.max_lds_bytes.max(outcome.max_lds_bytes);
+                for fp in outcome.fingerprints {
+                    fingerprint_set.insert(fp);
+                }
+                lds_spill_kernels.extend(outcome.lds_spills);
+                if let Some(err) = outcome.error {
+                    ptx_compile_errors.push(err);
+                }
             }
         }
     }
-
-    out
 }
 
 /// Runs the offline 3-stage compatibility audit across `opts.paths` without accessing GPU hardware.
@@ -1426,10 +1554,30 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
     let mut all_ptx_archs: BTreeSet<u32> = BTreeSet::new();
     let mut all_sass_archs: BTreeSet<u32> = BTreeSet::new();
 
-    let mut unique_ptx_modules: Vec<DeduplicatedPtxModule> = Vec::new();
     let mut seen_ptx_hashes: HashSet<(u64, usize)> = HashSet::new();
-
+    let mut ptx_modules_unique = 0usize;
     let mut files_scanned = 0usize;
+
+    let _llvm_env_guard = read_external_llvm_env_lock();
+    let tier1_available = !opts.tier0_only && tier1_has_external_llvm();
+
+    let mut per_isa_ptx: Vec<PerIsaPtxSummary> = targets
+        .iter()
+        .map(|&isa| PerIsaPtxSummary {
+            target: isa.as_str().to_owned(),
+            modules_total: 0,
+            modules_passed: 0,
+            kernels_compiled: 0,
+            zero_spill_kernels: 0,
+            spilled_kernels: 0,
+            max_lds_bytes: 0,
+            lds_limit_bytes: isa_lds_bytes_per_cu(isa),
+        })
+        .collect();
+
+    let mut fingerprint_set: BTreeSet<FingerprintedKernelEntry> = BTreeSet::new();
+    let mut lds_spill_kernels = Vec::new();
+    let mut ptx_compile_errors = Vec::new();
 
     for file_path in &elf_files {
         let bytes = fs::read(file_path)
@@ -1475,6 +1623,10 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
 
         // Check 2: Fatbin & stripped-PTX wheel shim classification.
         let fb = scan_elf_fatbins(&bytes, &info);
+        // Drop raw ELF bytes and parsed symbol tables immediately before compiling PTX blobs.
+        drop(info);
+        drop(bytes);
+
         total_fatbins += fb.total_fatbins;
         ptx_fatbins += fb.ptx_fatbins;
         sass_only_fatbins += fb.sass_only_fatbins;
@@ -1503,6 +1655,9 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
             }
         }
 
+        // Check 3 (streaming per ELF): deduplicate & dry-compile this file's PTX blobs immediately
+        // so peak RSS stays bounded on huge wheels like `libtorch_cuda.so`.
+        let mut file_ptx_modules: Vec<DeduplicatedPtxModule> = Vec::new();
         for ptx_blob in fb.extracted_ptx {
             let trimmed = ptx_blob.trim();
             if trimmed.is_empty() {
@@ -1510,117 +1665,30 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
             }
             let h = fnv1a_64(trimmed.as_bytes());
             if seen_ptx_hashes.insert((h, trimmed.len())) {
-                unique_ptx_modules.push(DeduplicatedPtxModule {
+                file_ptx_modules.push(DeduplicatedPtxModule {
                     fnv_hash: h,
                     first_source: disp_path.clone(),
                     ptx_src: ptx_blob,
                 });
             }
         }
+        ptx_modules_unique += file_ptx_modules.len();
+        drain_and_compile_ptx_batch(
+            &mut file_ptx_modules,
+            &targets,
+            opts.jobs,
+            opts.tier0_only,
+            tier1_available,
+            &mut per_isa_ptx,
+            &mut fingerprint_set,
+            &mut lds_spill_kernels,
+            &mut ptx_compile_errors,
+        );
     }
-
-    // Check 3: Multi-ISA PTX Dry-Compile & Resource Audit (Zero GPU Required).
-    let _llvm_env_guard = read_external_llvm_env_lock();
-    let tier1_available = !opts.tier0_only && tier1_has_external_llvm();
-    let compiler = Compiler::with_cache_dir(None);
-
-    let mut work_items: Vec<(usize, usize)> =
-        Vec::with_capacity(unique_ptx_modules.len() * targets.len());
-    for mod_idx in 0..unique_ptx_modules.len() {
-        for tgt_idx in 0..targets.len() {
-            work_items.push((mod_idx, tgt_idx));
-        }
-    }
-
-    let outcomes: Vec<ModuleTargetCompileOutcome> = if work_items.len() <= 1 {
-        work_items
-            .iter()
-            .map(|&(m_idx, t_idx)| {
-                dry_compile_ptx_for_target(
-                    &compiler,
-                    &unique_ptx_modules[m_idx],
-                    targets[t_idx],
-                    opts.tier0_only,
-                    tier1_available,
-                    t_idx == 0,
-                )
-            })
-            .collect()
-    } else {
-        let par = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16)
-            .min(work_items.len());
-        let chunk_size = work_items.len().div_ceil(par);
-        let mut results = Vec::with_capacity(work_items.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(par);
-            for chunk in work_items.chunks(chunk_size) {
-                let compiler_ref = &compiler;
-                let modules_ref = &unique_ptx_modules;
-                let targets_ref = &targets;
-                let tier0_only = opts.tier0_only;
-                handles.push(s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|&(m_idx, t_idx)| {
-                            dry_compile_ptx_for_target(
-                                compiler_ref,
-                                &modules_ref[m_idx],
-                                targets_ref[t_idx],
-                                tier0_only,
-                                tier1_available,
-                                t_idx == 0,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    results.extend(part);
-                }
-            }
-        });
-        results
-    };
     drop(_llvm_env_guard);
 
-    let mut per_isa_ptx: Vec<PerIsaPtxSummary> = targets
-        .iter()
-        .map(|&isa| PerIsaPtxSummary {
-            target: isa.as_str().to_owned(),
-            modules_total: unique_ptx_modules.len(),
-            modules_passed: 0,
-            kernels_compiled: 0,
-            zero_spill_kernels: 0,
-            spilled_kernels: 0,
-            max_lds_bytes: 0,
-            lds_limit_bytes: isa_lds_bytes_per_cu(isa),
-        })
-        .collect();
-
-    let mut fingerprint_set: BTreeSet<FingerprintedKernelEntry> = BTreeSet::new();
-    let mut lds_spill_kernels = Vec::new();
-    let mut ptx_compile_errors = Vec::new();
-
-    for (&(_m_idx, t_idx), outcome) in work_items.iter().zip(outcomes) {
-        let slot = &mut per_isa_ptx[t_idx];
-        if outcome.passed {
-            slot.modules_passed += 1;
-        }
-        slot.kernels_compiled += outcome.kernels_compiled;
-        slot.zero_spill_kernels += outcome.zero_spill_kernels;
-        slot.spilled_kernels += outcome.spilled_kernels;
-        slot.max_lds_bytes = slot.max_lds_bytes.max(outcome.max_lds_bytes);
-        for fp in outcome.fingerprints {
-            fingerprint_set.insert(fp);
-        }
-        lds_spill_kernels.extend(outcome.lds_spills);
-        if let Some(err) = outcome.error {
-            ptx_compile_errors.push(err);
-        }
+    for slot in &mut per_isa_ptx {
+        slot.modules_total = ptx_modules_unique;
     }
 
     let missing_symbols: Vec<MissingSymbolEntry> = missing_map
@@ -1656,7 +1724,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
         },
         shimmed_sass_wheels,
         unshimmed_sass_only,
-        ptx_modules_unique: unique_ptx_modules.len(),
+        ptx_modules_unique,
         fingerprinted_kernels: fingerprint_set.into_iter().collect(),
         lds_spill_kernels,
         per_isa_ptx,
@@ -2252,6 +2320,7 @@ mod tests {
             targets: DEFAULT_AUDIT_TARGETS.to_vec(),
             shim_dir: Some(shim_dir),
             tier0_only: false,
+            jobs: None,
             json: false,
             output_file: None,
         };

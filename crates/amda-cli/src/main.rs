@@ -175,7 +175,7 @@ fn print_usage() {
     println!("USAGE:");
     println!("  amda info");
     println!("  amda doctor");
-    println!("  amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--json] [-o <report.json>]");
+    println!("  amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--jobs <N>] [--json] [-o <report.json>]");
     println!("  amda profile [--json out.json] -- <command> [args...]");
     println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100]");
     println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx950|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
@@ -2843,13 +2843,34 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
         for ext in &shim_summary.detected {
             if ext.has_stripped_ptx() {
                 let archs = ext.scan.format_cubin_archs();
+                let ext_label = {
+                    let fname = ext
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("extension.so");
+                    let parent = ext
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !parent.is_empty()
+                        && parent != "vllm"
+                        && parent != "sgl_kernel"
+                        && parent != "flash_attn"
+                        && parent != "bitsandbytes"
+                        && parent != "xformers"
+                    {
+                        format!("{parent}/{fname}")
+                    } else {
+                        fname.to_owned()
+                    }
+                };
                 println!(
                     "  Detected stripped-PTX {} wheel ({}): {} fatbins, {} PTX, {} SASS cubins [{}] -> ops ({}) routed via {}",
                     ext.family.label(),
-                    ext.path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("extension.so"),
+                    ext_label,
                     ext.scan.fatbins,
                     ext.scan.ptx_entries,
                     ext.scan.cubin_entries,
