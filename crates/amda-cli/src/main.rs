@@ -1882,6 +1882,23 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 );
                 builder.insert(q4_key, target, CompileTier::Tier1Optimizing, q4_art.hsaco);
 
+                if amda_compiler::conv_igemm_supported(target) {
+                    let igemm_art = compiler
+                        .compile_conv_igemm_module(target)
+                        .map_err(|e| format!("conv iGEMM MFMA AOT ({target}): {e}"))?;
+                    let igemm_key = ArtifactCache::compute_aot_key(
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        amda_compiler::CONV_IGEMM_AOT_TAG,
+                    );
+                    builder.insert(
+                        igemm_key,
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        igemm_art.hsaco,
+                    );
+                }
+
                 for ptx_src in [fast_ptx, base_ptx] {
                     let art = compiler
                         .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier1)

@@ -827,6 +827,24 @@ mod tests {
                     amda_elf::parse_hsaco(&xgmi_art.hsaco).expect("parse NCCL xGMI4 HSACO");
                 assert_eq!(parsed_xgmi.isa, target);
                 assert_eq!(parsed_xgmi.kernels.len(), crate::NCCL_XGMI_KERNEL_COUNT);
+
+                let igemm_art = compiler
+                    .compile_conv_igemm_module(target)
+                    .unwrap_or_else(|e| {
+                        panic!("embedded AOT conv iGEMM failed for {target}: {e}")
+                    });
+                assert!(igemm_art.cache_hit);
+                let parsed_igemm =
+                    amda_elf::parse_hsaco(&igemm_art.hsaco).expect("parse conv iGEMM HSACO");
+                assert_eq!(parsed_igemm.isa, target);
+                assert_eq!(parsed_igemm.kernels.len(), crate::CONV_IGEMM_KERNEL_COUNT);
+                for k in &parsed_igemm.kernels {
+                    assert_eq!(
+                        k.private_segment_fixed_size, 0,
+                        "embedded AOT conv iGEMM kernel '{}' on {target} spilled to scratch ({} bytes)",
+                        k.name, k.private_segment_fixed_size
+                    );
+                }
             }
         }
 

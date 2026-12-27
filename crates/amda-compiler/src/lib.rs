@@ -9,6 +9,7 @@ pub mod cache;
 pub mod cdna3_asm_gemm;
 pub mod cdna4_asm_gemm;
 pub mod clang;
+pub mod conv_igemm;
 pub mod deflate;
 pub mod error;
 pub mod f32_mfma;
@@ -85,6 +86,13 @@ pub use cdna3_asm_gemm::{
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
     CDNA4_ASM_GEMM_VARIANTS,
+};
+pub use conv_igemm::{
+    conv_igemm_kernel_args, conv_igemm_module_kernel_metadata_list, conv_igemm_supported,
+    emit_conv_igemm_module_llvm_ir, is_conv_igemm_module_request, CONV_IGEMM_AOT_TAG,
+    CONV_IGEMM_BF16_MFMA, CONV_IGEMM_BF16_MFMA_128X64, CONV_IGEMM_BLOCK_THREADS,
+    CONV_IGEMM_F16_MFMA, CONV_IGEMM_F16_MFMA_128X64, CONV_IGEMM_F32_MFMA,
+    CONV_IGEMM_KERNARG_BYTES, CONV_IGEMM_KERNEL_COUNT, CONV_IGEMM_MODULE_SENTINEL,
 };
 pub use error::CompileError;
 pub use f32_mfma::{
@@ -1120,6 +1128,9 @@ impl Compiler {
         if is_f32_mfma_module_request(data) {
             return self.compile_f32_mfma_module(target);
         }
+        if is_conv_igemm_module_request(data) {
+            return self.compile_conv_igemm_module(target);
+        }
         let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
             let parsed = parse_hsaco(&bytes)
                 .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
@@ -1839,6 +1850,102 @@ impl Compiler {
                     ir: empty_ir(),
                     cache_hit: false,
                 })
+            },
+        )
+    }
+
+    /// Compiles or loads from AOT the native CDNA3/4 MFMA implicit GEMM convolution module
+    /// (`; AMDA_CONV_IGEMM_MODULE v1`).
+    pub fn compile_conv_igemm_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if !conv_igemm_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "conv iGEMM MFMA module requires CDNA3/CDNA4 (target {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let aot_key =
+            ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, CONV_IGEMM_AOT_TAG);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == CONV_IGEMM_KERNEL_COUNT)
+            {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let key =
+            ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, CONV_IGEMM_AOT_TAG);
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == CONV_IGEMM_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "conv iGEMM MFMA module requires external LLVM (llc + ld.lld) or AOT bundle"
+                            .to_owned(),
+                    ));
+                }
+                let mut last_err = None;
+                for bf16 in [Bf16OperandAbi::I16, Bf16OperandAbi::Bfloat] {
+                    let Some(llvm) = emit_conv_igemm_module_llvm_ir(target, bf16) else {
+                        continue;
+                    };
+                    let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let mut metas = conv_igemm_module_kernel_metadata_list();
+                    let descriptors =
+                        patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                    let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                        .unwrap_or(llvm_hsaco);
+                    let text_len = parse_hsaco(&hsaco)
+                        .ok()
+                        .and_then(|img| {
+                            img.sections
+                                .iter()
+                                .find(|s| s.name == ".text")
+                                .map(|s| s.data.len())
+                        })
+                        .unwrap_or(0);
+                    let regalloc = synthesize_regalloc_from_descriptors(
+                        target,
+                        &descriptors,
+                        text_len,
+                        &empty_ir(),
+                        Some(&metas),
+                    );
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: Some(llvm),
+                        native_asm: None,
+                        regalloc,
+                        ir: empty_ir(),
+                        cache_hit: false,
+                    });
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    CompileError::LoweringError(format!("unsupported conv iGEMM target {target}"))
+                }))
             },
         )
     }

@@ -116,14 +116,43 @@ int main() {
         for(int relu:{0,1}) for(float scale:{0.f,0.75f}) {
             unsigned char out[COUNT*4];
             for(int i=0;i<COUNT;i++) store(out,i,type,load(yb,i,type));
-            for(index1=0;index1<COUNT+1;index1++)
-                conv_epilogue(out,zb,bb,COUNT,type,last,K,SP,relu,scale,BS,bt);
+            conv_epilogue(out,zb,bb,COUNT,type,last,K,SP,relu,scale,BS,bt,N);
             for(int i=0;i<COUNT;i++) {
                 int k=last?i%K:(i/SP)%K;
                 float sum=yf[i]+(scale!=0?scale*zf[i]:0.f)+bf[k*BS];
                 if(relu && sum<0) sum=0;
                 store(ref,i,type,sum);
                 assert(load(out,i,type)==load(ref,i,type));
+            }
+        }
+    }
+    // LDS-tiled im2col_tn matches col[q * R_k + (c*filter + f)] for FP32, FP16, and BF16.
+    auto make_magic = [](unsigned d, unsigned &mul, unsigned &shift) {
+        if(d <= 1u) { mul = 0u; shift = 0u; return; }
+        unsigned l = 32u - unsigned(__builtin_clz(d - 1u));
+        shift = l - 1u;
+        unsigned long long num = (1ULL << (32u + shift)) + d - 1u;
+        mul = unsigned(num / d);
+    };
+    for(unsigned d : {1u,2u,3u,4u,5u,7u,8u,9u,16u,17u,19u,64u,128u,320u,65535u}) {
+        unsigned m, s;
+        make_magic(d, m, s);
+        for(unsigned x : {0u,1u,d-1u,d,d+1u,d*3u-1u,d*3u,123456u,2147483647u})
+            assert(fast_div(x, m, s) == x / d);
+    }
+    {
+        unsigned m_sp,s_sp,m_hw,s_hw,m_ow,s_ow,m_fl,s_fl,m_rs,s_rs,m_s,s_s;
+        make_magic(6u,m_sp,s_sp); make_magic(6u,m_hw,s_hw); make_magic(3u,m_ow,s_ow);
+        make_magic(6u,m_fl,s_fl); make_magic(6u,m_rs,s_rs); make_magic(3u,m_s,s_s);
+        for(int type:{0,2,9}) {
+            unsigned char a[80*4], col[8*12*4];
+            for(int i=0;i<80;i++) store(a,i,type,float(i%17-5));
+            im2col_tn(a,col,type,4,8,2,1,4,5,1,2,3,1,2,3,40,20,0,5,1,1,2,2,1,1,1,0,0,1,
+                m_sp,s_sp,m_hw,s_hw,m_ow,s_ow,m_fl,s_fl,m_rs,s_rs,m_s,s_s);
+            for(int q=0;q<8;q++) for(int c=0;c<2;c++) for(int f=0;f<6;f++) {
+                int n=(4+q)/6,o=(4+q)%6,v=o/3*2+f/3,j=o%3*2+f%3-1;
+                float z=j<0 || j>4?0.f:load(a,n*40+c*20+v*5+j,type);
+                assert(load(col,q*12+c*6+f,type)==z);
             }
         }
     }

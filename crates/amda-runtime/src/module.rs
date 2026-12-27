@@ -654,7 +654,8 @@ impl LoadedModule {
             || amda_compiler::is_tile_gemm_module_request(data)
             || amda_compiler::is_flash_attn_module_request(data)
             || amda_compiler::is_q4_gemv_module_request(data)
-            || amda_compiler::is_f32_mfma_module_request(data);
+            || amda_compiler::is_f32_mfma_module_request(data)
+            || amda_compiler::is_conv_igemm_module_request(data);
         let prefer_native_hsaco = backend
             .devices()
             .get(device)

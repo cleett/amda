@@ -2238,7 +2238,19 @@ fn issue204_cudnn_igemm_and_direct_3x3_compile_zero_spill() {
             .compile_ptx_with_policy(ptx, target, amda_compiler::TierPolicy::Auto)
             .unwrap_or_else(|e| panic!("compile cudnn kernels.ptx failed on {target}: {e}"));
         let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse cudnn HSACO");
-        for name in ["conv_nhwc_igemm", "conv_nchw_direct_3x3"] {
+        for name in [
+            "im2col_tn",
+            "conv_epilogue",
+            "conv_nhwc_igemm_f32",
+            "conv_nhwc_igemm_f16",
+            "conv_nhwc_igemm_bf16",
+            "conv_nchw_direct_3x3_kg4_f32",
+            "conv_nchw_direct_3x3_kg4_f16",
+            "conv_nchw_direct_3x3_kg4_bf16",
+            "conv_nchw_direct_3x3_f32",
+            "conv_nchw_direct_3x3_f16",
+            "conv_nchw_direct_3x3_bf16",
+        ] {
             let k = parsed
                 .kernels
                 .iter()
@@ -2248,6 +2260,58 @@ fn issue204_cudnn_igemm_and_direct_3x3_compile_zero_spill() {
                 k.private_segment_fixed_size, 0,
                 "kernel {name} on {target} spilled {} bytes to scratch",
                 k.private_segment_fixed_size
+            );
+        }
+    }
+}
+
+#[test]
+fn conv_igemm_mfma_module_compiles_zero_spill_on_cdna34() {
+    if !LlvmToolchain::discover().has_codegen_tools()
+        || std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx950] {
+        let art = compiler
+            .compile_conv_igemm_module(target)
+            .unwrap_or_else(|e| panic!("compile conv_igemm failed on {target}: {e}"));
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse conv_igemm HSACO");
+        assert_eq!(parsed.isa, target);
+        assert_eq!(parsed.kernels.len(), amda_compiler::CONV_IGEMM_KERNEL_COUNT);
+        for name in [
+            amda_compiler::CONV_IGEMM_F16_MFMA,
+            amda_compiler::CONV_IGEMM_BF16_MFMA,
+            amda_compiler::CONV_IGEMM_F16_MFMA_128X64,
+            amda_compiler::CONV_IGEMM_BF16_MFMA_128X64,
+            amda_compiler::CONV_IGEMM_F32_MFMA,
+        ] {
+            let k = parsed
+                .kernels
+                .iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing kernel {name} on {target}"));
+            assert_eq!(
+                k.private_segment_fixed_size, 0,
+                "kernel {name} on {target} spilled {} bytes to scratch",
+                k.private_segment_fixed_size
+            );
+        }
+        if let Some(disasm) = disassemble_hsaco_with_objdump(&art.hsaco, target)
+            .unwrap_or_else(|e| panic!("llvm-objdump conv_igemm failed on {target}: {e}"))
+        {
+            assert!(
+                disasm.contains("v_mfma_f32_16x16x16_f16"),
+                "{target}: missing v_mfma_f32_16x16x16_f16"
+            );
+            assert!(
+                disasm.contains("v_mfma_f32_16x16x16_bf16"),
+                "{target}: missing v_mfma_f32_16x16x16_bf16"
+            );
+            assert!(
+                disasm.contains("v_mfma_f32_16x16x4_f32"),
+                "{target}: missing v_mfma_f32_16x16x4_f32"
             );
         }
     }

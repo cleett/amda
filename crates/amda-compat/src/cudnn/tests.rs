@@ -480,9 +480,147 @@ mod conv_gemm_tests {
         }
     }
 
-    unsafe fn run_nhwc_igemm(args: &[usize]) {
-        let [xp, wp, yp, zp, bp, ty, n_dim, c_dim, k_dim, h, w_in, r_dim, s_dim, oh, ow, sh, sw, dh, dw, ph, pw, relu, scale_bits, bs, bt] =
-            args[..25].try_into().unwrap();
+    unsafe fn run_im2col_tn(args: &[usize]) {
+        let x = args[0];
+        let col = args[1];
+        let ty = args[2];
+        let row0 = args[3];
+        let rows = args[4];
+        let c_dim = args[5];
+        let (d, h, w) = (args[6] as i32, args[7] as i32, args[8] as i32);
+        let (t_dim, r_dim, s_dim) = (args[9], args[10], args[11]);
+        let (od, oh, ow) = (args[12], args[13], args[14]);
+        let [xn, xc, xd, xh, xw] = [
+            args[15] as i32,
+            args[16] as i32,
+            args[17] as i32,
+            args[18] as i32,
+            args[19] as i32,
+        ];
+        let [sd, sh, sw] = [args[20] as i32, args[21] as i32, args[22] as i32];
+        let [dd, dh, dw] = [args[23] as i32, args[24] as i32, args[25] as i32];
+        let [pd, ph, pw] = [args[26] as i32, args[27] as i32, args[28] as i32];
+        let filter = t_dim * r_dim * s_dim;
+        let r_k = c_dim * filter;
+        let spatial = od * oh * ow;
+        for q in 0..rows {
+            let o = (row0 + q) % spatial;
+            let n = (row0 + q) / spatial;
+            let a = (o / (oh * ow)) as i32;
+            let b = ((o / ow) % oh) as i32;
+            let e = (o % ow) as i32;
+            for c in 0..c_dim {
+                let base = n as i32 * xn + c as i32 * xc;
+                let mut f = 0;
+                for t in 0..t_dim {
+                    let u = a * sd + t as i32 * dd - pd;
+                    for r in 0..r_dim {
+                        let v = b * sh + r as i32 * dh - ph;
+                        for s in 0..s_dim {
+                            let j = e * sw + s as i32 * dw - pw;
+                            let inside = u >= 0 && u < d && v >= 0 && v < h && j >= 0 && j < w;
+                            let z = if inside {
+                                load(x, (base + u * xd + v * xh + j * xw) as usize, ty)
+                            } else {
+                                0.0
+                            };
+                            store(col, q * r_k + c * filter + f, ty, z);
+                            f += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn run_mfma_igemm(ty: usize, args: &[usize]) {
+        let [xp, wp, yp, zp, bp, n_dim, cg, kg, h, w_in, r_dim, s_dim, oh, ow, sh, sw, dh, dw, ph, pw, flags, scale_bits, bs] =
+            args[..23].try_into().unwrap();
+        let last = (flags & 1) != 0;
+        let relu = (flags & 2) != 0;
+        let bt = if (flags & 4) != 0 {
+            0
+        } else if (flags & 8) != 0 {
+            9
+        } else {
+            2
+        };
+        let scale = f32::from_bits(scale_bits as u32);
+        let [sh, sw, dh, dw, ph, pw] = [
+            sh as i32, sw as i32, dh as i32, dw as i32, ph as i32, pw as i32,
+        ];
+        // Infer group count from magic-div test runner via thread-local hint.
+        let groups = MFMA_GROUPS.with(|g| g.get()).max(1);
+        let c_tot = cg * groups;
+        let k_tot = kg * groups;
+        let hw = h * w_in;
+        let sp = oh * ow;
+        let crs = cg * r_dim * s_dim;
+        for g in 0..groups {
+            for n in 0..n_dim {
+                for oy in 0..oh {
+                    for ox in 0..ow {
+                        for kl in 0..kg {
+                            let k = g * kg + kl;
+                            let mut acc = 0.0f32;
+                            for r in 0..r_dim {
+                                let ih = oy as i32 * sh - ph + r as i32 * dh;
+                                if ih < 0 || ih >= h as i32 {
+                                    continue;
+                                }
+                                for s in 0..s_dim {
+                                    let iw = ox as i32 * sw - pw + s as i32 * dw;
+                                    if iw < 0 || iw >= w_in as i32 {
+                                        continue;
+                                    }
+                                    for c in 0..cg {
+                                        let xi = if last {
+                                            ((n * h + ih as usize) * w_in + iw as usize) * c_tot
+                                                + g * cg
+                                                + c
+                                        } else {
+                                            (n * c_tot + g * cg + c) * hw
+                                                + ih as usize * w_in
+                                                + iw as usize
+                                        };
+                                        let wi = if last {
+                                            k * crs + (r * s_dim + s) * cg + c
+                                        } else {
+                                            (k * cg + c) * (r_dim * s_dim) + r * s_dim + s
+                                        };
+                                        acc += load(xp, xi, ty) * load(wp, wi, ty);
+                                    }
+                                }
+                            }
+                            let out = if last {
+                                ((n * oh + oy) * ow + ox) * k_tot + k
+                            } else {
+                                (n * k_tot + k) * sp + oy * ow + ox
+                            };
+                            if zp != 0 && scale != 0.0 {
+                                acc += scale * load(zp, out, ty);
+                            }
+                            if bp != 0 {
+                                acc += load(bp, k * bs, bt);
+                            }
+                            if relu && acc < 0.0 {
+                                acc = 0.0;
+                            }
+                            store(yp, out, ty, acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static MFMA_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    }
+
+    unsafe fn run_nhwc_igemm(ty: usize, args: &[usize]) {
+        let [xp, wp, yp, zp, bp, n_dim, c_dim, k_dim, h, w_in, r_dim, s_dim, oh, ow, sh, sw, dh, dw, ph, pw, relu, scale_bits, bs, bt] =
+            args[..24].try_into().unwrap();
         let scale = f32::from_bits(scale_bits as u32);
         let [sh, sw, dh, dw, ph, pw] = [
             sh as i32, sw as i32, dh as i32, dw as i32, ph as i32, pw as i32,
@@ -528,12 +666,12 @@ mod conv_gemm_tests {
         }
     }
 
-    unsafe fn run_nchw_direct_3x3(args: &[usize]) {
-        let [xp, wp, yp, zp, bp, ty, n_dim, c_dim, k_dim, groups, h, w_in, relu, scale_bits, bs, bt] =
-            args[..16].try_into().unwrap();
+    unsafe fn run_nchw_direct_3x3(ty: usize, args: &[usize]) {
+        let [xp, wp, yp, zp, bp, n_dim, c_dim, k_dim, groups, cg, kg, h, w_in, relu, scale_bits, bs, bt] =
+            args[..17].try_into().unwrap();
+        assert_eq!(cg, c_dim / groups);
+        assert_eq!(kg, k_dim / groups);
         let scale = f32::from_bits(scale_bits as u32);
-        let cg = c_dim / groups;
-        let kg = k_dim / groups;
         let hw = h * w_in;
         for n in 0..n_dim {
             for g in 0..groups {
@@ -582,12 +720,17 @@ mod conv_gemm_tests {
     #[derive(Default)]
     struct Trace {
         conv_launches: usize,
+        mfma_launches: usize,
+        mfma_names: Vec<&'static str>,
         igemm_launches: usize,
         direct3x3_launches: usize,
+        direct3x3_names: Vec<&'static str>,
         im2col_launches: usize,
+        im2col_tn_launches: usize,
         epilogue_launches: usize,
         epilogue_z_ptrs: Vec<usize>,
         gemm_calls: usize,
+        gemm_trans: Vec<[bool; 2]>,
         gemm_betas: Vec<f32>,
     }
 
@@ -603,17 +746,55 @@ mod conv_gemm_tests {
                         tr.conv_launches += 1;
                         unsafe { run_scalar_conv(args) };
                     }
-                    b"conv_nhwc_igemm" => {
-                        tr.igemm_launches += 1;
-                        unsafe { run_nhwc_igemm(args) };
+                    b"amda_conv_igemm_f32_mfma" => {
+                        tr.mfma_launches += 1;
+                        tr.mfma_names.push(name.to_str().unwrap());
+                        unsafe { run_mfma_igemm(0, args) };
                     }
-                    b"conv_nchw_direct_3x3" => {
+                    b"amda_conv_igemm_f16_mfma" | b"amda_conv_igemm_f16_mfma_128x64" => {
+                        tr.mfma_launches += 1;
+                        tr.mfma_names.push(name.to_str().unwrap());
+                        unsafe { run_mfma_igemm(2, args) };
+                    }
+                    b"amda_conv_igemm_bf16_mfma" | b"amda_conv_igemm_bf16_mfma_128x64" => {
+                        tr.mfma_launches += 1;
+                        tr.mfma_names.push(name.to_str().unwrap());
+                        unsafe { run_mfma_igemm(9, args) };
+                    }
+                    b"conv_nhwc_igemm_f32" => {
+                        tr.igemm_launches += 1;
+                        unsafe { run_nhwc_igemm(0, args) };
+                    }
+                    b"conv_nhwc_igemm_f16" => {
+                        tr.igemm_launches += 1;
+                        unsafe { run_nhwc_igemm(2, args) };
+                    }
+                    b"conv_nhwc_igemm_bf16" => {
+                        tr.igemm_launches += 1;
+                        unsafe { run_nhwc_igemm(9, args) };
+                    }
+                    b"conv_nchw_direct_3x3_kg4_f32" | b"conv_nchw_direct_3x3_f32" => {
                         tr.direct3x3_launches += 1;
-                        unsafe { run_nchw_direct_3x3(args) };
+                        tr.direct3x3_names.push(name.to_str().unwrap());
+                        unsafe { run_nchw_direct_3x3(0, args) };
+                    }
+                    b"conv_nchw_direct_3x3_kg4_f16" | b"conv_nchw_direct_3x3_f16" => {
+                        tr.direct3x3_launches += 1;
+                        tr.direct3x3_names.push(name.to_str().unwrap());
+                        unsafe { run_nchw_direct_3x3(2, args) };
+                    }
+                    b"conv_nchw_direct_3x3_kg4_bf16" | b"conv_nchw_direct_3x3_bf16" => {
+                        tr.direct3x3_launches += 1;
+                        tr.direct3x3_names.push(name.to_str().unwrap());
+                        unsafe { run_nchw_direct_3x3(9, args) };
                     }
                     b"im2col" => {
                         tr.im2col_launches += 1;
                         unsafe { run_im2col(args) };
+                    }
+                    b"im2col_tn" => {
+                        tr.im2col_tn_launches += 1;
+                        unsafe { run_im2col_tn(args) };
                     }
                     b"conv_epilogue" => {
                         tr.epilogue_launches += 1;
@@ -627,6 +808,7 @@ mod conv_gemm_tests {
             Box::new(move |ty, trans, mnk, ptrs, lds, beta| {
                 let mut tr = t2.borrow_mut();
                 tr.gemm_calls += 1;
+                tr.gemm_trans.push(trans);
                 tr.gemm_betas.push(beta);
                 unsafe { run_gemm(ty, trans, mnk, ptrs, lds, beta) };
                 Ok(())
@@ -976,12 +1158,17 @@ mod conv_gemm_tests {
         let out = trace.borrow();
         Trace {
             conv_launches: out.conv_launches,
+            mfma_launches: out.mfma_launches,
+            mfma_names: out.mfma_names.clone(),
             igemm_launches: out.igemm_launches,
             direct3x3_launches: out.direct3x3_launches,
+            direct3x3_names: out.direct3x3_names.clone(),
             im2col_launches: out.im2col_launches,
+            im2col_tn_launches: out.im2col_tn_launches,
             epilogue_launches: out.epilogue_launches,
             epilogue_z_ptrs: out.epilogue_z_ptrs.clone(),
             gemm_calls: out.gemm_calls,
+            gemm_trans: out.gemm_trans.clone(),
             gemm_betas: out.gemm_betas.clone(),
         }
     }
@@ -1135,22 +1322,19 @@ mod conv_gemm_tests {
                 relu: true,
             };
             let tr = execute_and_check(&spec_nhwc, false, Some(5), "batched_nhwc_multichunk");
-            if ty == 0 {
-                assert_eq!(tr.igemm_launches, 1);
-                assert_eq!(tr.gemm_calls, 0);
-            } else {
-                assert_eq!(tr.conv_launches, 0);
-                assert_eq!(tr.gemm_calls, 4); // 5 + 5 + 5 + 3 = 18 rows in one batched pass.
-                assert_eq!(tr.im2col_launches, 4);
-                assert_eq!(tr.epilogue_launches, 1);
-            }
+            // Large-C (C=64 > 32) FP32/FP16/BF16 NHWC convs never regress onto scalar conv_nhwc_igemm.
+            assert_eq!(tr.igemm_launches, 0);
+            assert_eq!(tr.conv_launches, 0);
+            assert_eq!(tr.gemm_calls, 4); // 5 + 5 + 5 + 3 = 18 rows in one batched pass.
+            assert_eq!(tr.im2col_launches, 4);
+            assert_eq!(tr.epilogue_launches, 1);
         }
     }
 
     #[test]
     fn grouped_nchw_conv_gemm_and_fallbacks() {
         for ty in [0, 2, 9] {
-            // Grouped NCHW 3x3 (groups=2, cg=64, kg=64) with fused z + bias + relu -> GEMM.
+            // Grouped NCHW 3x3 (groups=2, cg=64, kg=64) with fused z + bias + relu -> batched im2col_tn + TN GEMM.
             let spec_g3 = ConvSpec {
                 ty,
                 last: false,
@@ -1167,8 +1351,10 @@ mod conv_gemm_tests {
             };
             let tr = execute_and_check(&spec_g3, false, None, "grouped_nchw_3x3");
             assert_eq!(tr.conv_launches, 0);
-            assert_eq!(tr.gemm_calls, 4); // 2 images * 2 groups.
-            assert_eq!(tr.im2col_launches, 4);
+            assert_eq!(tr.gemm_calls, 4); // 2 images * 2 groups (mocked strided batched).
+            assert_eq!(tr.im2col_launches, 0);
+            assert_eq!(tr.im2col_tn_launches, 2); // 1 batched im2col_tn per group.
+            assert!(tr.gemm_trans.iter().all(|&t| t == [true, false]));
             assert_eq!(tr.epilogue_launches, 1);
 
             // Grouped NCHW 1x1 direct with in-place z == y.
@@ -1183,6 +1369,8 @@ mod conv_gemm_tests {
             assert_eq!(tr.conv_launches, 0);
             assert_eq!(tr.gemm_calls, 4);
             assert_eq!(tr.im2col_launches, 0);
+            assert_eq!(tr.im2col_tn_launches, 0);
+            assert!(tr.gemm_trans.iter().all(|&t| t == [false, false]));
             assert_eq!(tr.epilogue_launches, 0);
             assert!(tr.gemm_betas.iter().all(|&b| b == 0.5));
 
@@ -1273,9 +1461,8 @@ mod conv_gemm_tests {
         let mut handle = null_mut();
         assert_eq!(cudnnCreate(&mut handle), 0);
 
-        // FP32 NHWC 3x3 and large 7x7 (FP32 & FP16) now route to zero-workspace Implicit GEMM.
+        // Small-C (C <= 32) 7x7 NHWC (FP32 & FP16) routes to zero-workspace Implicit GEMM.
         for (ty, x_dims, w_dims, y_dims, pad) in [
-            (0, [8, 64, 56, 56], [64, 64, 3, 3], [8, 64, 56, 56], [1, 1]),
             (0, [8, 3, 224, 224], [64, 3, 7, 7], [8, 64, 224, 224], [3, 3]),
             (2, [8, 3, 224, 224], [64, 3, 7, 7], [8, 64, 224, 224], [3, 3]),
         ] {
@@ -1298,6 +1485,27 @@ mod conv_gemm_tests {
             for d in to_destroy.into_iter().chain([plan]) {
                 assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
             }
+        }
+
+        // Large-C (C=64 > 32) FP32 NHWC 3x3 falls through to im2col+GEMM instead of scalar iGEMM.
+        let spec_f32_c64 = ConvSpec {
+            ty: 0,
+            last: true,
+            x_dims: &[8, 64, 56, 56],
+            w_dims: &[64, 64, 3, 3],
+            y_dims: &[8, 64, 56, 56],
+            stride: [1, 1],
+            pad: [1, 1],
+            has_z: false,
+            z_scale: 1.0,
+            bias_ty: None,
+            bias_stride: 1,
+            relu: false,
+        };
+        let (plan, _, ws_f32_c64, to_destroy) = build_exec_plan(handle, &spec_f32_c64);
+        assert!(ws_f32_c64 > 0, "expected large-C FP32 NHWC to use im2col+GEMM");
+        for d in to_destroy.into_iter().chain([plan]) {
+            assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
         }
 
         // FP16 C=64 3x3 NHWC fits all 25,088 rows in one im2col+GEMM chunk (27.6 MiB <= 48 MiB).
@@ -1380,5 +1588,232 @@ mod conv_gemm_tests {
             assert_eq!(tr.gemm_calls, 0);
             assert_eq!(tr.epilogue_launches, 0);
         }
+    }
+
+    #[test]
+    fn magic_div_exact_for_common_and_edge_divisors() {
+        for d in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 64, 128, 320, 640, 1280, 65535] {
+            let (mul, shift) = conv::magic_div_u32(d);
+            for x in [0usize, 1, d - 1, d, d + 1, d * 7 - 1, d * 7, 123_456, i32::MAX as usize] {
+                let got = if mul == 0 {
+                    x
+                } else {
+                    ((x as u64 * mul as u64) >> (32 + shift)) as usize
+                };
+                assert_eq!(got, x / d, "magic_div({x}, {d})");
+            }
+        }
+    }
+
+    #[test]
+    fn cdna34_mfma_igemm_routing_and_direct_kg4_retention() {
+        let execute_mfma = |spec: &ConvSpec<'_>, groups: usize, label: &str| -> Trace {
+            let mut handle = null_mut();
+            assert_eq!(cudnnCreate(&mut handle), 0);
+            let (guard, trace) = install_cpu_mock();
+            conv::mock::set_mfma_available(true);
+            MFMA_GROUPS.with(|g| g.set(groups));
+            let (plan, out_uid, workspace, to_destroy) = build_exec_plan(handle, spec);
+            assert_eq!(workspace, 0, "{label}: expected zero workspace");
+            let elem_bytes = if spec.ty == 0 { 4 } else { 2 };
+            let x_n = count_elems(spec.x_dims);
+            let w_n = count_elems(spec.w_dims);
+            let y_n = count_elems(spec.y_dims);
+            let b_n = (spec.w_dims[0] * spec.bias_stride) as usize;
+            let mut x = vec![0u64; (x_n * elem_bytes).div_ceil(8).max(1)];
+            let mut w = vec![0u64; (w_n * elem_bytes).div_ceil(8).max(1)];
+            let mut z = vec![0u64; (y_n * elem_bytes).div_ceil(8).max(1)];
+            let mut y = vec![0u64; (y_n * elem_bytes).div_ceil(8).max(1)];
+            let b_ty = spec.bias_ty.unwrap_or(0);
+            let b_bytes = if b_ty == 0 { 4 } else { 2 };
+            let mut bias = vec![0u64; (b_n.max(1) * b_bytes).div_ceil(8).max(1)];
+            fill_buf(&mut x, x_n, spec.ty, 3);
+            fill_buf(&mut w, w_n, spec.ty, 7);
+            fill_buf(&mut z, y_n, spec.ty, 11);
+            if let Some(bt) = spec.bias_ty {
+                let ptr = bias.as_mut_ptr() as usize;
+                for k in 0..spec.w_dims[0] as usize {
+                    let v = ((k % 5) as i32 - 2) as f32 * 0.25;
+                    unsafe { store(ptr, k * spec.bias_stride as usize, bt as usize, v) };
+                }
+            }
+            let y_ref = reference_conv(spec, &x, &w, &z, &bias);
+            let mut uids = vec![1i64, 2, out_uid];
+            let mut ptrs = vec![x.as_ptr() as i64, w.as_ptr() as i64, y.as_mut_ptr() as i64];
+            if spec.has_z {
+                uids.push(4);
+                ptrs.push(z.as_ptr() as i64);
+            }
+            if spec.bias_ty.is_some() {
+                uids.push(5);
+                ptrs.push(bias.as_ptr() as i64);
+            }
+            let pack = create(16);
+            set(pack, 1000, 3, &uids);
+            set(pack, 1001, 6, &ptrs);
+            assert_eq!(cudnnBackendFinalize(pack), 0);
+            assert_eq!(cudnnBackendExecute(handle, plan, pack), 0, "{label}");
+            drop(guard);
+            MFMA_GROUPS.with(|g| g.set(1));
+            assert_close(&y, &y_ref, y_n, spec.ty, label);
+            for d in to_destroy.into_iter().chain([plan, pack]) {
+                assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+            }
+            assert_eq!(cudnnDestroy(handle), 0);
+            let out = trace.borrow();
+            Trace {
+                conv_launches: out.conv_launches,
+                mfma_launches: out.mfma_launches,
+                mfma_names: out.mfma_names.clone(),
+                igemm_launches: out.igemm_launches,
+                direct3x3_launches: out.direct3x3_launches,
+                direct3x3_names: out.direct3x3_names.clone(),
+                im2col_launches: out.im2col_launches,
+                im2col_tn_launches: out.im2col_tn_launches,
+                epilogue_launches: out.epilogue_launches,
+                epilogue_z_ptrs: out.epilogue_z_ptrs.clone(),
+                gemm_calls: out.gemm_calls,
+                gemm_trans: out.gemm_trans.clone(),
+                gemm_betas: out.gemm_betas.clone(),
+            }
+        };
+
+        // i197_3to64_7x7_nhwc_{f32,f16} -> MFMA iGEMM
+        for ty in [0, 2] {
+            let tr = execute_mfma(
+                &ConvSpec {
+                    ty,
+                    last: true,
+                    x_dims: &[1, 3, 12, 12],
+                    w_dims: &[64, 3, 7, 7],
+                    y_dims: &[1, 64, 12, 12],
+                    stride: [1, 1],
+                    pad: [3, 3],
+                    has_z: false,
+                    z_scale: 1.0,
+                    bias_ty: None,
+                    bias_stride: 1,
+                    relu: false,
+                },
+                1,
+                "i197_3to64_7x7_nhwc",
+            );
+            assert_eq!(tr.mfma_launches, 1);
+            assert_eq!(tr.igemm_launches, 0);
+        }
+
+        // i197_256g8_3x3_nchw_{f32,f16} (small downscaled H=W=4 for fast CPU mock) -> MFMA iGEMM
+        for ty in [0, 2] {
+            let tr = execute_mfma(
+                &ConvSpec {
+                    ty,
+                    last: false,
+                    x_dims: &[1, 256, 4, 4],
+                    w_dims: &[256, 32, 3, 3],
+                    y_dims: &[1, 256, 4, 4],
+                    stride: [1, 1],
+                    pad: [1, 1],
+                    has_z: false,
+                    z_scale: 1.0,
+                    bias_ty: None,
+                    bias_stride: 1,
+                    relu: false,
+                },
+                8,
+                "i197_256g8_3x3_nchw",
+            );
+            assert_eq!(tr.mfma_launches, 1);
+            assert_eq!(tr.direct3x3_launches, 0);
+        }
+
+        // conv3x3_grp4_nchw_f16 -> MFMA iGEMM
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 2,
+                last: false,
+                x_dims: &[1, 64, 5, 5],
+                w_dims: &[64, 16, 3, 3],
+                y_dims: &[1, 64, 5, 5],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            },
+            4,
+            "conv3x3_grp4_nchw_f16",
+        );
+        assert_eq!(tr.mfma_launches, 1);
+
+        // conv3x3_fused_add_relu_f16 -> MFMA iGEMM with fused z + bias + relu
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 2,
+                last: false,
+                x_dims: &[1, 32, 5, 5],
+                w_dims: &[32, 32, 3, 3],
+                y_dims: &[1, 32, 5, 5],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: true,
+                z_scale: 0.75,
+                bias_ty: Some(0),
+                bias_stride: 1,
+                relu: true,
+            },
+            1,
+            "conv3x3_fused_add_relu_f16",
+        );
+        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.epilogue_launches, 0);
+
+        // unet_{320,640,1280}_nchw_f16 shape routing (reduced C for fast CPU mock, real K)
+        for k in [320i64, 640, 1280] {
+            let tr = execute_mfma(
+                &ConvSpec {
+                    ty: 2,
+                    last: false,
+                    x_dims: &[1, 16, 3, 3],
+                    w_dims: &[k, 16, 3, 3],
+                    y_dims: &[1, k, 3, 3],
+                    stride: [1, 1],
+                    pad: [1, 1],
+                    has_z: false,
+                    z_scale: 1.0,
+                    bias_ty: None,
+                    bias_stride: 1,
+                    relu: false,
+                },
+                1,
+                "unet_nchw_f16",
+            );
+            assert_eq!(tr.mfma_launches, 1);
+            assert_eq!(tr.im2col_tn_launches, 0);
+        }
+
+        // i197_128to4_3x3_nchw_f32 (kg=4 < 16) MUST stay on fast conv_nchw_direct_3x3_kg4_f32!
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 0,
+                last: false,
+                x_dims: &[1, 128, 4, 4],
+                w_dims: &[4, 128, 3, 3],
+                y_dims: &[1, 4, 4, 4],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            },
+            1,
+            "i197_128to4_3x3_nchw_f32",
+        );
+        assert_eq!(tr.mfma_launches, 0);
+        assert_eq!(tr.direct3x3_launches, 1);
+        assert_eq!(tr.direct3x3_names[0], "conv_nchw_direct_3x3_kg4_f32");
     }
 }

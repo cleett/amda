@@ -92,15 +92,49 @@ fn high_cu() -> bool {
     false
 }
 
+/// Returns `(mul, shift)` such that for all `0 <= x <= i32::MAX` and `1 <= d <= i32::MAX`:
+/// if `mul == 0`, `x / d == x`; otherwise `((x as u64 * mul as u64) >> (32 + shift)) == x / d`.
+pub(super) fn magic_div_u32(d: usize) -> (u32, u32) {
+    let d = d as u32;
+    if d <= 1 {
+        return (0, 0);
+    }
+    let l = 32 - (d - 1).leading_zeros();
+    let shift = l - 1;
+    let num = (1u64 << (32 + shift)) + (d as u64) - 1;
+    ((num / d as u64) as u32, shift)
+}
+
+#[cfg(not(test))]
+fn mfma_igemm_fn(name: &'static std::ffi::CStr) -> Option<usize> {
+    device::conv_igemm_fn(name)
+}
+
+#[cfg(test)]
+fn mfma_igemm_fn(name: &'static std::ffi::CStr) -> Option<usize> {
+    mock::mfma_fn(name)
+}
+
+fn mfma_kernel_name(ty: usize, tile_m: usize) -> &'static std::ffi::CStr {
+    match (ty, tile_m) {
+        (0, _) => c"amda_conv_igemm_f32_mfma",
+        (9, 128) => c"amda_conv_igemm_bf16_mfma_128x64",
+        (9, _) => c"amda_conv_igemm_bf16_mfma",
+        (_, 128) => c"amda_conv_igemm_f16_mfma_128x64",
+        _ => c"amda_conv_igemm_f16_mfma",
+    }
+}
+
 /// Scratch limit in elements. Larger problems run in several blocks of rows.
 const SCRATCH: usize = 64 * 1024 * 1024;
-/// Byte budget for batched NHWC forward `im2col` scratch (`48 MiB` on `<128-CU` GPUs to stay
+/// Byte budget for batched NHWC/NCHW forward `im2col` scratch (`48 MiB` on `<128-CU` GPUs to stay
 /// inside `64–128 MiB` Infinity Cache, `96 MiB` on `>=128-CU` CDNA3/4 GPUs with `256 MiB` LLC).
 const NHWC_SCRATCH_BYTES_DEFAULT: usize = 48 * 1024 * 1024;
 const NHWC_SCRATCH_BYTES_HIGH_CU: usize = 96 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FastConv {
     None,
+    MfmaIgemm { last: bool, tile_m: usize, func: usize },
     NhwcIgemm,
     NchwDirect3x3,
 }
@@ -120,6 +154,7 @@ pub struct Plan {
     pad: [usize; 3],
     fast: FastConv,
     gemm: Option<bool>,
+    nchw_batch: bool,
     /// Output pixels per matrix product.
     rows: usize,
     scratch: usize,
@@ -201,16 +236,50 @@ impl Plan {
         let (k, m) = (w.dim[0], y.dim[2..].iter().product::<usize>());
         let r = w.count() / k;
         let is_2d = op == 0 && x.dim[2] == 1 && w.dim[2] == 1 && y.dim[2] == 1;
+        let allow_mfma = std::env::var("AMDA_CUDNN_MFMA_IGEMM").as_deref() != Ok("0");
         let allow_igemm = std::env::var("AMDA_CUDNN_IGEMM").as_deref() != Ok("0");
         let allow_d3x3 = std::env::var("AMDA_CUDNN_DIRECT_3X3").as_deref() != Ok("0");
-        let fast = if is_2d
+        let kg = w.dim[0] / groups;
+        let mfma_layout = if is_2d
+            && allow_mfma
+            && !point
+            && matches!(x.ty, 0 | 2 | 9)
+            && kg >= 16
+        {
+            if x.dense(true) && w.dense(true) && y.dense(true) {
+                Some(true)
+            } else if x.dense(false) && w.dense(false) && y.dense(false) {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mfma_choice = mfma_layout.and_then(|last| {
+            let total_m = x.dim[0] * m;
+            let want_128 = x.ty != 0
+                && total_m >= 128
+                && total_m.div_ceil(128) * kg.div_ceil(64) * groups >= 64;
+            let primary = if want_128 { 128 } else { 64 };
+            mfma_igemm_fn(mfma_kernel_name(x.ty, primary))
+                .map(|func| (last, primary, func))
+                .or_else(|| {
+                    (primary != 64)
+                        .then(|| mfma_igemm_fn(mfma_kernel_name(x.ty, 64)).map(|f| (last, 64, f)))
+                        .flatten()
+                })
+        });
+        let fast = if let Some((last, tile_m, func)) = mfma_choice {
+            FastConv::MfmaIgemm { last, tile_m, func }
+        } else if is_2d
             && allow_igemm
             && groups == 1
             && !point
             && x.dense(true)
             && w.dense(true)
             && y.dense(true)
-            && (x.ty == 0 || x.dim[1] <= 32 || w.dim[3] * w.dim[4] >= 25)
+            && x.dim[1] <= 32
         {
             FastConv::NhwcIgemm
         } else if is_2d
@@ -251,16 +320,25 @@ impl Plan {
         };
         // The images of a batch are blocks of rows. For the filter gradient and forward NHWC
         // they share one product. Filter gradient NCHW copies rows to keep low precision sums
-        // from rounding per image.
-        let copies = op == 1 && x.dim[0] > 1 && gemm == Some(false);
-        let batched = op == 1 || (op == 0 && gemm == Some(true));
-        let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
+        // from rounding per image. Forward NCHW batches across N via strided batched TN GEMM
+        // when scratch fits (keeping tiny 1D/small-product shapes single-image for minimal ws).
         let elem_bytes = if x.ty == 0 { 4 } else { 2 };
         let nhwc_elems = (if high_cu() {
             NHWC_SCRATCH_BYTES_HIGH_CU
         } else {
             NHWC_SCRATCH_BYTES_DEFAULT
         }) / elem_bytes;
+        let copies = op == 1 && x.dim[0] > 1 && gemm == Some(false);
+        let nchw_batch = op == 0
+            && gemm == Some(false)
+            && y.dim[0] > 1
+            && (point
+                || m.checked_mul(r)
+                    .and_then(|mr| (mr >= 256).then(|| mr.checked_mul(y.dim[0])))
+                    .flatten()
+                    .is_some_and(|total_elems| total_elems <= nhwc_elems.min(SCRATCH)));
+        let batched = op == 1 || (op == 0 && gemm == Some(true)) || nchw_batch;
+        let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
         if gemm.is_some() && (!point || copies) {
             let width = if copies { r + k } else { r };
             if op == 0 && gemm == Some(true) {
@@ -270,7 +348,7 @@ impl Plan {
                     let balanced = rows.div_ceil(chunks);
                     rows = balanced.next_multiple_of(64).min(cap).min(rows);
                 }
-            } else {
+            } else if !nchw_batch {
                 let cap = (SCRATCH / width).max(1);
                 rows = rows.min(cap);
             }
@@ -291,6 +369,7 @@ impl Plan {
             pad,
             fast,
             gemm,
+            nchw_batch,
             rows,
             scratch,
         })
@@ -344,18 +423,81 @@ impl Plan {
             self.bias.as_ref().map_or(0, |b| b.ty),
         ]);
         match self.fast {
+            FastConv::MfmaIgemm { last, tile_m, func } => {
+                let (n, c_tot, k_tot, g) = (x.dim[0], x.dim[1], w.dim[0], self.groups);
+                let (cg, kg) = (c_tot / g, k_tot / g);
+                let (h, w_in) = (x.dim[3], x.dim[4]);
+                let (r, s) = (w.dim[3], w.dim[4]);
+                let (oh, ow) = (y.dim[3], y.dim[4]);
+                let (m_sp, s_sp) = magic_div_u32(oh * ow);
+                let (m_ow, s_ow) = magic_div_u32(ow);
+                let (m_c, s_c) = magic_div_u32(if last { cg } else { r * s });
+                let (m_s, s_s) = magic_div_u32(s);
+                let bias_ty = self.bias.as_ref().map_or(0, |b| b.ty);
+                let flags = (last as u32)
+                    | ((self.relu as u32) << 1)
+                    | (((bias_ty == 0) as u32) << 2)
+                    | (((bias_ty == 9) as u32) << 3);
+                let bias_str = self.bias.as_ref().map_or(0, |b| b.s[1]) as u32;
+                let mut ptrs = [xp, wp, yp, zp, bp];
+                let mut scalars = [
+                    n as u32,
+                    cg as u32,
+                    kg as u32,
+                    h as u32,
+                    w_in as u32,
+                    r as u32,
+                    s as u32,
+                    oh as u32,
+                    ow as u32,
+                    self.stride[1] as u32,
+                    self.stride[2] as u32,
+                    self.dilation[1] as u32,
+                    self.dilation[2] as u32,
+                    self.pad[1] as u32,
+                    self.pad[2] as u32,
+                    flags,
+                    self.scale.to_bits(),
+                    bias_str,
+                    m_sp,
+                    s_sp,
+                    m_ow,
+                    s_ow,
+                    m_c,
+                    s_c,
+                    m_s,
+                    s_s,
+                ];
+                let grid = [
+                    (n * oh * ow).div_ceil(tile_m) as u32,
+                    kg.div_ceil(64) as u32,
+                    g as u32,
+                ];
+                launch_mfma_igemm(
+                    mfma_kernel_name(x.ty, tile_m),
+                    func,
+                    stream,
+                    grid,
+                    [256, 1, 1],
+                    &mut ptrs,
+                    &mut scalars,
+                )
+            }
             FastConv::NhwcIgemm => {
                 let (n, c, k) = (x.dim[0], x.dim[1], w.dim[0]);
                 let (h, w_in) = (x.dim[3], x.dim[4]);
                 let (r, s) = (w.dim[3], w.dim[4]);
                 let (oh, ow) = (y.dim[3], y.dim[4]);
+                let (m_sp, s_sp) = magic_div_u32(oh * ow);
+                let (m_ow, s_ow) = magic_div_u32(ow);
+                let (m_c, s_c) = magic_div_u32(c);
+                let (m_s, s_s) = magic_div_u32(s);
                 let mut fargs = [
                     xp,
                     wp,
                     yp,
                     zp,
                     bp,
-                    x.ty,
                     n,
                     c,
                     k,
@@ -375,47 +517,73 @@ impl Plan {
                     self.scale.to_bits() as usize,
                     self.bias.as_ref().map_or(0, |b| b.s[1]),
                     self.bias.as_ref().map_or(0, |b| b.ty),
+                    m_sp as usize,
+                    s_sp as usize,
+                    m_ow as usize,
+                    s_ow as usize,
+                    m_c as usize,
+                    s_c as usize,
+                    m_s as usize,
+                    s_s as usize,
                 ];
+                let name = match x.ty {
+                    0 => c"conv_nhwc_igemm_f32",
+                    9 => c"conv_nhwc_igemm_bf16",
+                    _ => c"conv_nhwc_igemm_f16",
+                };
                 let grid = [
                     (n * oh * ow).div_ceil(64) as u32,
                     k.div_ceil(64) as u32,
                     1,
                 ];
-                launch_kernel_grid(c"conv_nhwc_igemm", stream, grid, [256, 1, 1], &mut fargs)
+                launch_kernel_grid(name, stream, grid, [256, 1, 1], &mut fargs)
             }
             FastConv::NchwDirect3x3 => {
                 let (n, c, k, g) = (x.dim[0], x.dim[1], w.dim[0], self.groups);
+                let (cg, kg) = (c / g, k / g);
                 let (h, w_in) = (x.dim[3], x.dim[4]);
+                let wtiles = w_in.div_ceil(8);
+                let (m_wt, s_wt) = magic_div_u32(wtiles);
+                let (m_g, s_g) = magic_div_u32(g);
                 let mut fargs = [
                     xp,
                     wp,
                     yp,
                     zp,
                     bp,
-                    x.ty,
                     n,
                     c,
                     k,
                     g,
+                    cg,
+                    kg,
                     h,
                     w_in,
                     self.relu as usize,
                     self.scale.to_bits() as usize,
                     self.bias.as_ref().map_or(0, |b| b.s[1]),
                     self.bias.as_ref().map_or(0, |b| b.ty),
+                    m_wt as usize,
+                    s_wt as usize,
+                    m_g as usize,
+                    s_g as usize,
                 ];
+                let is_kg4 = kg <= 4;
+                let name = match (is_kg4, x.ty) {
+                    (true, 0) => c"conv_nchw_direct_3x3_kg4_f32",
+                    (true, 9) => c"conv_nchw_direct_3x3_kg4_bf16",
+                    (true, _) => c"conv_nchw_direct_3x3_kg4_f16",
+                    (false, 0) => c"conv_nchw_direct_3x3_f32",
+                    (false, 9) => c"conv_nchw_direct_3x3_bf16",
+                    (false, _) => c"conv_nchw_direct_3x3_f16",
+                };
+                let kg_tile = if is_kg4 { 4 } else { 8 };
                 let grid = [
-                    (h.div_ceil(16) * w_in.div_ceil(16)) as u32,
-                    (k / g).div_ceil(8) as u32,
+                    (h.div_ceil(8) * wtiles) as u32,
+                    kg.div_ceil(kg_tile) as u32,
                     (n * g) as u32,
                 ];
-                launch_kernel_grid(
-                    c"conv_nchw_direct_3x3",
-                    stream,
-                    grid,
-                    [256, 1, 1],
-                    &mut fargs,
-                )
+                launch_kernel_grid(name, stream, grid, [64, 1, 1], &mut fargs)
             }
             FastConv::None => {
                 if let Some(last) = self.gemm {
@@ -456,6 +624,8 @@ impl Plan {
         let fwd_beta = if inplace_z { self.scale } else { 0.0 };
         let (images, total, groups) = if self.op == 1 || (last && self.op == 0) {
             (1, m * y.dim[0], 1)
+        } else if self.nchw_batch {
+            (1, m, self.groups)
         } else {
             (y.dim[0], m, self.groups)
         };
@@ -474,6 +644,65 @@ impl Plan {
                 let chunk_cap = mock::max_rows().unwrap_or(self.rows);
                 #[cfg(not(test))]
                 let chunk_cap = self.rows;
+                let direct = self.scratch == 0;
+                if self.nchw_batch && self.op == 0 && !last {
+                    let batch_n = y.dim[0];
+                    let col = if direct { input } else { work };
+                    if !direct {
+                        let total_rows = batch_n * m;
+                        let (m_sp, s_sp) = magic_div_u32(m);
+                        let (m_hw, s_hw) = magic_div_u32(y.dim[3] * y.dim[4]);
+                        let (m_ow, s_ow) = magic_div_u32(y.dim[4]);
+                        let filter = w.dim[2] * w.dim[3] * w.dim[4];
+                        let (m_fl, s_fl) = magic_div_u32(filter);
+                        let (m_rs, s_rs) = magic_div_u32(w.dim[3] * w.dim[4]);
+                        let (m_s, s_s) = magic_div_u32(w.dim[4]);
+                        let mut args = vec![input, col, ty, 0, total_rows, c];
+                        for t in [x, w, y] {
+                            args.extend(&t.dim[2..]);
+                        }
+                        args.extend(x.s);
+                        args.extend(self.stride);
+                        args.extend(self.dilation);
+                        args.extend(self.pad);
+                        args.extend([
+                            m_sp as usize,
+                            s_sp as usize,
+                            m_hw as usize,
+                            s_hw as usize,
+                            m_ow as usize,
+                            s_ow as usize,
+                            m_fl as usize,
+                            s_fl as usize,
+                            m_rs as usize,
+                            s_rs as usize,
+                            m_s as usize,
+                            s_s as usize,
+                        ]);
+                        let grid = [
+                            total_rows.div_ceil(32) as u32,
+                            r.div_ceil(32) as u32,
+                            1,
+                        ];
+                        launch_kernel_grid(c"im2col_tn", stream, grid, [256, 1, 1], &mut args)?;
+                    }
+                    let (trans, lds, sa) = if direct {
+                        ([false, false], [m, r, m], x.s[0] as i64)
+                    } else {
+                        ([true, false], [r, r, m], (m * r) as i64)
+                    };
+                    blas.mul_strided_batched(
+                        ty,
+                        trans,
+                        [m, k, r],
+                        [col, weights, output],
+                        lds,
+                        [sa, 0, y.s[0] as i64],
+                        batch_n,
+                        fwd_beta,
+                    )?;
+                    continue;
+                }
                 while row < total {
                     let n = if self.scratch == 0 {
                         total
@@ -492,21 +721,61 @@ impl Plan {
                         args.extend(self.pad);
                         launch_kernel(name, stream, count, &mut args)
                     };
-                    let direct = self.scratch == 0;
                     let col = if direct { input } else { work };
                     if !direct && self.op != 2 {
-                        window(c"im2col", n * c)?;
+                        if self.op == 0 && !last {
+                            let (m_sp, s_sp) = magic_div_u32(m);
+                            let (m_hw, s_hw) = magic_div_u32(y.dim[3] * y.dim[4]);
+                            let (m_ow, s_ow) = magic_div_u32(y.dim[4]);
+                            let filter = w.dim[2] * w.dim[3] * w.dim[4];
+                            let (m_fl, s_fl) = magic_div_u32(filter);
+                            let (m_rs, s_rs) = magic_div_u32(w.dim[3] * w.dim[4]);
+                            let (m_s, s_s) = magic_div_u32(w.dim[4]);
+                            let mut args = vec![input, work, ty, row, n, c];
+                            for t in [x, w, y] {
+                                args.extend(&t.dim[2..]);
+                            }
+                            args.extend(x.s);
+                            args.extend(self.stride);
+                            args.extend(self.dilation);
+                            args.extend(self.pad);
+                            args.extend([
+                                m_sp as usize,
+                                s_sp as usize,
+                                m_hw as usize,
+                                s_hw as usize,
+                                m_ow as usize,
+                                s_ow as usize,
+                                m_fl as usize,
+                                s_fl as usize,
+                                m_rs as usize,
+                                s_rs as usize,
+                                m_s as usize,
+                                s_s as usize,
+                            ]);
+                            let grid = [n.div_ceil(32) as u32, r.div_ceil(32) as u32, 1];
+                            launch_kernel_grid(c"im2col_tn", stream, grid, [256, 1, 1], &mut args)?;
+                        } else {
+                            window(c"im2col", n * c)?;
+                        }
                     }
                     let (mut out, mut ld) = (at(output, if last { row * k } else { row }), total);
                     match (self.op, last) {
-                        (0, false) => blas.mul(
-                            ty,
-                            [false; 2],
-                            [n, k, r],
-                            [col, weights, out],
-                            [n, r, ld],
-                            fwd_beta,
-                        )?,
+                        (0, false) => {
+                            let (trans, lda, ldb) = if direct {
+                                ([false, false], n, r)
+                            } else {
+                                ([true, false], r, r)
+                            };
+                            blas.mul(
+                                ty,
+                                trans,
+                                [n, k, r],
+                                [col, weights, out],
+                                [lda, ldb, ld],
+                                fwd_beta,
+                            )?
+                        }
                         (0, true) => blas.mul(
                             ty,
                             [true, false],
@@ -572,6 +841,7 @@ impl Plan {
         let epilogue_z = if fuse_z && !inplace_z { zp } else { 0 };
         if self.op == 0 && (epilogue_z != 0 || self.bias.is_some() || self.relu) {
             let count = y.count();
+            let batch_n = y.dim[0];
             let mut args = [
                 yp,
                 epilogue_z,
@@ -585,11 +855,45 @@ impl Plan {
                 self.scale.to_bits() as usize,
                 self.bias.as_ref().map_or(0, |b| b.s[1]),
                 self.bias.as_ref().map_or(0, |b| b.ty),
+                batch_n,
             ];
-            launch_kernel(c"conv_epilogue", stream, count, &mut args)?;
+            let grid = if last {
+                [
+                    k_global.div_ceil(256) as u32,
+                    m.min(65535) as u32,
+                    batch_n.min(65535) as u32,
+                ]
+            } else {
+                [
+                    m.div_ceil(256) as u32,
+                    k_global.min(65535) as u32,
+                    batch_n.min(65535) as u32,
+                ]
+            };
+            launch_kernel_grid(c"conv_epilogue", stream, grid, [64, 1, 1], &mut args)?;
         }
         Ok(())
     }
+}
+
+#[cfg(not(test))]
+fn launch_mfma_igemm(
+    _name: &'static std::ffi::CStr,
+    func: usize,
+    stream: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+    ptrs: &mut [usize; 5],
+    scalars: &mut [u32; 26],
+) -> Result<()> {
+    let mut params = [std::ptr::null_mut(); 31];
+    for (i, p) in ptrs.iter_mut().enumerate() {
+        params[i] = p as *mut usize;
+    }
+    for (i, s) in scalars.iter_mut().enumerate() {
+        params[5 + i] = (s as *mut u32).cast();
+    }
+    device::launch_fn_raw(func, stream, grid, block, &mut params)
 }
 
 #[cfg(not(test))]
@@ -631,6 +935,44 @@ impl BlasRunner {
     ) -> Result<()> {
         self.0.mul(ty, trans, mnk, ptrs, lds, beta)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn mul_strided_batched(
+        &self,
+        ty: usize,
+        trans: [bool; 2],
+        mnk: [usize; 3],
+        ptrs: [usize; 3],
+        lds: [usize; 3],
+        strides: [i64; 3],
+        batch_count: usize,
+        beta: f32,
+    ) -> Result<()> {
+        self.0
+            .mul_strided_batched(ty, trans, mnk, ptrs, lds, strides, batch_count, beta)
+    }
+}
+
+#[cfg(test)]
+fn launch_mfma_igemm(
+    name: &'static std::ffi::CStr,
+    _func: usize,
+    stream: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+    ptrs: &mut [usize; 5],
+    scalars: &mut [u32; 26],
+) -> Result<()> {
+    let mut flat = [0usize; 31];
+    flat[..5].copy_from_slice(ptrs);
+    for (i, &s) in scalars.iter().enumerate() {
+        flat[5 + i] = s as usize;
+    }
+    mock::call_launch(
+        name,
+        stream,
+        (grid[0] as usize) * (block[0] as usize),
+        &mut flat,
+    )
 }
 
 #[cfg(test)]
@@ -677,6 +1019,28 @@ impl BlasRunner {
     ) -> Result<()> {
         mock::call_gemm(ty, trans, mnk, ptrs, lds, beta)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn mul_strided_batched(
+        &self,
+        ty: usize,
+        trans: [bool; 2],
+        mnk: [usize; 3],
+        ptrs: [usize; 3],
+        lds: [usize; 3],
+        strides: [i64; 3],
+        batch_count: usize,
+        beta: f32,
+    ) -> Result<()> {
+        let elem_bytes = if ty == 0 { 4isize } else { 2isize };
+        for i in 0..batch_count {
+            let ii = i as i64;
+            let a = (ptrs[0] as isize).wrapping_add((ii * strides[0]) as isize * elem_bytes) as usize;
+            let b = (ptrs[1] as isize).wrapping_add((ii * strides[1]) as isize * elem_bytes) as usize;
+            let c = (ptrs[2] as isize).wrapping_add((ii * strides[2]) as isize * elem_bytes) as usize;
+            mock::call_gemm(ty, trans, mnk, [a, b, c], lds, beta)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -692,6 +1056,7 @@ pub(super) mod mock {
         static LAUNCH: RefCell<Option<Box<LaunchFn>>> = RefCell::new(None);
         static GEMM: RefCell<Option<Box<GemmFn>>> = RefCell::new(None);
         static MAX_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static MFMA_AVAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub struct Guard;
@@ -700,6 +1065,7 @@ pub(super) mod mock {
             LAUNCH.with(|c| *c.borrow_mut() = None);
             GEMM.with(|c| *c.borrow_mut() = None);
             MAX_ROWS.with(|c| c.set(None));
+            MFMA_AVAIL.with(|c| c.set(false));
         }
     }
 
@@ -707,11 +1073,20 @@ pub(super) mod mock {
         LAUNCH.with(|c| *c.borrow_mut() = Some(launch));
         GEMM.with(|c| *c.borrow_mut() = Some(gemm));
         MAX_ROWS.with(|c| c.set(None));
+        MFMA_AVAIL.with(|c| c.set(false));
         Guard
     }
 
     pub fn set_max_rows(cap: Option<usize>) {
         MAX_ROWS.with(|c| c.set(cap));
+    }
+
+    pub fn set_mfma_available(avail: bool) {
+        MFMA_AVAIL.with(|c| c.set(avail));
+    }
+
+    pub(super) fn mfma_fn(_name: &'static std::ffi::CStr) -> Option<usize> {
+        MFMA_AVAIL.with(|c| c.get().then_some(1))
     }
 
     pub(super) fn max_rows() -> Option<usize> {
