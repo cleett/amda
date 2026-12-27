@@ -15,11 +15,21 @@ pub struct HardwareFeatures {
     pub lds_bytes_per_cu: u32,
     pub max_waves_per_cu: u32,
     pub compute_units: u32,
+    pub wavefront_size: u32,
+    pub num_xcc: u32,
+    pub is_synthesized: bool,
 }
 
 impl HardwareFeatures {
     /// Derives architectural hardware features from `isa` and topology counts.
     pub const fn from_isa(isa: IsaTarget, compute_units: u32, unified_memory: bool) -> Self {
+        let default_xcc = if matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+            && compute_units >= 64
+        {
+            8
+        } else {
+            1
+        };
         match isa {
             IsaTarget::Gfx908 => Self {
                 wave32: false,
@@ -32,6 +42,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 40,
                 compute_units,
+                wavefront_size: 64,
+                num_xcc: default_xcc,
+                is_synthesized: false,
             },
             IsaTarget::Gfx90a => Self {
                 wave32: false,
@@ -44,6 +57,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 64,
+                num_xcc: default_xcc,
+                is_synthesized: false,
             },
             IsaTarget::Gfx942 => Self {
                 wave32: false,
@@ -56,6 +72,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 64,
+                num_xcc: default_xcc,
+                is_synthesized: false,
             },
             IsaTarget::Gfx950 => Self {
                 wave32: false,
@@ -68,6 +87,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 163_840,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 64,
+                num_xcc: default_xcc,
+                is_synthesized: false,
             },
             IsaTarget::Gfx1030 => Self {
                 wave32: true,
@@ -80,6 +102,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 32,
+                num_xcc: 1,
+                is_synthesized: false,
             },
             IsaTarget::Gfx1100
             | IsaTarget::Gfx1101
@@ -97,6 +122,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 32,
+                num_xcc: 1,
+                is_synthesized: false,
             },
             IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => Self {
                 wave32: true,
@@ -109,6 +137,9 @@ impl HardwareFeatures {
                 lds_bytes_per_cu: 65_536,
                 max_waves_per_cu: 32,
                 compute_units,
+                wavefront_size: 32,
+                num_xcc: 1,
+                is_synthesized: false,
             },
         }
     }
@@ -131,6 +162,8 @@ pub struct DeviceInfo {
     pub uuid: Option<[u8; 16]>,
     pub name: String,
     pub isa: IsaTarget,
+    pub raw_gfx_name: String,
+    pub is_synthesized: bool,
     pub vram_bytes: u64,
     pub features: HardwareFeatures,
     pub backend_name: &'static str,

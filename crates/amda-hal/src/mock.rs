@@ -373,7 +373,11 @@ impl MockBackend {
     pub fn from_env() -> Self {
         let isa = std::env::var("AMDA_MOCK_ARCH")
             .ok()
-            .and_then(|s| IsaTarget::from_str(&s).ok())
+            .and_then(|s| {
+                IsaTarget::from_str(&s)
+                    .ok()
+                    .or_else(|| crate::kfd::parse_gfx_arch_override(&s))
+            })
             .unwrap_or(IsaTarget::Gfx1100);
         let count = std::env::var("AMDA_MOCK_DEVICES")
             .ok()
@@ -425,6 +429,8 @@ impl MockBackend {
                 uuid: None,
                 name: name.to_owned(),
                 isa,
+                raw_gfx_name: isa.as_str().to_owned(),
+                is_synthesized: false,
                 vram_bytes: vram_gb * 1024 * 1024 * 1024,
                 features: HardwareFeatures::from_isa(isa, cus, unified),
                 backend_name: "mock-virtual-gpu",

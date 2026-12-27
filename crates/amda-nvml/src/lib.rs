@@ -324,17 +324,23 @@ pub fn resolve_kfd_render_minors<S1: AsRef<str>, S2: AsRef<str>>(
     }
     numbered.sort_by_key(|&(n, _)| n);
 
-    let mut minors = Vec::new();
-    for (_, props_text) in numbered {
-        if let Some(props) = parse_kfd_topology_properties(props_text) {
-            if props.drm_render_minor > 0
-                && amda_hal::decode_gfx_target_version(props.gfx_target_version).ok().is_some()
-            {
-                minors.push(props.drm_render_minor);
-            }
-        }
-    }
-    minors
+    let parsed: Vec<_> = numbered
+        .into_iter()
+        .filter_map(|(_, props_text)| parse_kfd_topology_properties(props_text))
+        .filter(|props| {
+            props.drm_render_minor > 0
+                && amda_hal::decode_gfx_target_version(props.gfx_target_version).is_ok()
+        })
+        .collect();
+    let drop_aux_igpu = parsed
+        .iter()
+        .any(|p| !amda_hal::is_auxiliary_display_igpu(p))
+        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
+    parsed
+        .into_iter()
+        .filter(|p| !drop_aux_igpu || !amda_hal::is_auxiliary_display_igpu(p))
+        .map(|p| p.drm_render_minor)
+        .collect()
 }
 
 fn parse_sysfs_hex_u16(text: &str) -> Option<u16> {

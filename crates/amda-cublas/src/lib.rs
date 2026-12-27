@@ -698,6 +698,7 @@ struct CachedKernels {
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
     cu_count: u32,
+    lds_bytes_per_cu: u32,
     isa_tag: &'static str,
     r9700: bool,
     /// `true` on CDNA3 (`gfx942`, FNUZ FP8 requiring `alpha * 4.0`); `false` on CDNA4 (`gfx950`, OCP FP8).
@@ -1608,6 +1609,7 @@ static AUTOTUNE_CACHE: OnceLock<Mutex<HashMap<AutotuneKey, GemmStrategy>>> = Onc
 #[allow(clippy::too_many_arguments)]
 fn select_tuned_gemm_strategy(
     key: AutotuneKey,
+    lds_bytes_per_cu: u32,
     m: u32,
     n: u32,
     k: u32,
@@ -1639,6 +1641,31 @@ fn select_tuned_gemm_strategy(
         tune_table::lookup_curated_sku_strategy(key, m, n, k, batch, caps, include_tile64)
     {
         return curated;
+    }
+    if !tune_table::is_baseline_benchmarked_sku(key.isa_tag, key.cu_count) {
+        let isa_family = tune_table::IsaFamily::from_isa_tag(key.isa_tag);
+        let inferred_xcc = if isa_family == tune_table::IsaFamily::CdnaMfma && key.cu_count >= 128 {
+            8
+        } else if isa_family == tune_table::IsaFamily::CdnaMfma && key.cu_count >= 64 {
+            (key.cu_count / 38).clamp(2, 8)
+        } else {
+            1
+        };
+        if let Some(geom) = tune_table::select_geometry_fallback_strategy(
+            isa_family,
+            key.cu_count,
+            lds_bytes_per_cu,
+            inferred_xcc,
+            key.prec_tag,
+            m,
+            n,
+            k,
+            batch,
+            caps,
+            include_tile64,
+        ) {
+            return geom;
+        }
     }
     select_gemm_strategy(m, n, k, batch, key.cu_count, caps)
 }
@@ -2338,7 +2365,7 @@ fn device_cu_count(ext: &ExtendedCudaApi) -> u32 {
     304
 }
 
-fn device_is_fnuz_fp8(ext: &ExtendedCudaApi) -> bool {
+fn device_lds_bytes_per_cu(ext: &ExtendedCudaApi) -> u32 {
     const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
     let mut dev: c_int = 0;
     if let Some(get_dev) = ext.cu_ctx_get_device {
@@ -2353,11 +2380,10 @@ fn device_is_fnuz_fp8(ext: &ExtendedCudaApi) -> bool {
         ) == CUDA_SUCCESS
             && lds > 0
         {
-            // CDNA3 (gfx942, FNUZ FP8) has 64 KiB LDS/CU; CDNA4 (gfx950, OCP FP8) has 160 KiB.
-            return lds <= 65_536;
+            return lds as u32;
         }
     }
-    true
+    65_536
 }
 
 struct ScalarContext {
@@ -3132,7 +3158,9 @@ fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
     let api = resolve_cuda_api()?;
     let ext_api = resolve_extended_cuda_api();
     let cu_count = device_cu_count(ext_api);
-    let is_fnuz_fp8 = device_is_fnuz_fp8(ext_api);
+    let lds_bytes_per_cu = device_lds_bytes_per_cu(ext_api);
+    // CDNA3 (gfx942, FNUZ FP8) has 64 KiB LDS/CU; CDNA4 (gfx950, OCP FP8) has 160 KiB.
+    let is_fnuz_fp8 = lds_bytes_per_cu <= 65_536;
     let (isa_tag, named_r9700) = detect_device_isa_tag(ext_api, is_fnuz_fp8);
     let mut module: CUmodule = core::ptr::null_mut();
     let rc = (api.cu_module_load_data)(&mut module, GEMM_KERNELS_PTX.as_ptr() as *const c_void);
@@ -3179,6 +3207,7 @@ fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
             fn_sgemv_strided,
             fn_strsm_f32,
             cu_count,
+            lds_bytes_per_cu,
             isa_tag,
             r9700: cu_count == 64 && named_r9700,
             is_fnuz_fp8,
@@ -4329,7 +4358,16 @@ fn dispatch_gemm(
         n: n as u32,
         k: k as u32,
     };
-    let strat = select_tuned_gemm_strategy(at_key, m as u32, n as u32, k as u32, gz, caps, true);
+    let strat = select_tuned_gemm_strategy(
+        at_key,
+        kernels.lds_bytes_per_cu,
+        m as u32,
+        n as u32,
+        k as u32,
+        gz,
+        caps,
+        true,
+    );
     let chosen = if beta == 0.0 && gz == 1 && tune_table::is_online_autotune_enabled() {
         let cands = collect_gemm_candidates(m as u32, n as u32, gz, caps, true);
         measure_or_cached_gemm_strategy(
@@ -7603,6 +7641,7 @@ fn dispatch_gemm_lt(
     };
     let strat = select_tuned_gemm_strategy(
         lt_at_key,
+        kernels.lds_bytes_per_cu,
         m_imm,
         n_imm,
         k_imm,
@@ -12626,7 +12665,7 @@ mod tests {
             k: 4096,
         };
         assert_eq!(
-            select_tuned_gemm_strategy(k_942_user, 4096, 4096, 4096, 1, cdna_caps, true),
+            select_tuned_gemm_strategy(k_942_user, 65_536, 4096, 4096, 4096, 1, cdna_caps, true),
             GemmStrategy::Asm256x256
         );
 

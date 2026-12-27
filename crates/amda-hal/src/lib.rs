@@ -22,23 +22,26 @@ pub use kfd::{
     aql_ring_has_space, build_kfd_sdma_create_queue_args, compute_hsaco_load_layout,
     compute_kfd_ioc_alloc_size, compute_kfd_queue_buffer_sizes, decode_gfx_target_version,
     device_info_from_kfd, discover_kfd_gpu_io_links, discover_kfd_topology_devices,
-    discover_kfd_topology_nodes, format_kfd_dmabuf_ioctl_error, parse_kfd_io_link_properties,
-    parse_kfd_mem_bank_properties, parse_kfd_mem_bank_sizes, parse_kfd_topology_properties,
-    patch_kernel_descriptor_entry_offset, probe_kfd_system_abi, resolve_hsaco_kernel_symbols,
-    resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
-    HostKernelKfdSummary, HsacoLoadLayout, HsaSignalStruct, KfdAbiVersion, KfdEventData,
-    KfdGpuVaAllocator, KfdIoLink, KfdIoctlCreateEventArgs, KfdIoctlCreateQueueArgs,
-    KfdIoctlCreateQueueArgsLegacy, KfdIoctlExportDmabufArgs, KfdIoctlImportDmabufArgs,
-    KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol, AMDKFD_IOC_CREATE_QUEUE,
-    AMDKFD_IOC_CREATE_QUEUE_LEGACY, AMDKFD_IOC_EXPORT_DMABUF, AMDKFD_IOC_GET_VERSION,
-    AMDKFD_IOC_IMPORT_DMABUF, AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_IS_PTR64,
+    discover_kfd_topology_devices_at, discover_kfd_topology_nodes, discover_kfd_topology_nodes_at,
+    format_kfd_dmabuf_ioctl_error, is_auxiliary_display_igpu, is_nonfatal_optional_ioctl_errno,
+    parse_gfx_arch_override, parse_kfd_io_link_properties, parse_kfd_mem_bank_properties,
+    parse_kfd_mem_bank_sizes, parse_kfd_topology_properties, patch_kernel_descriptor_entry_offset,
+    probe_kfd_system_abi, resolve_gfx_target_version, resolve_gfx_target_version_with_override,
+    resolve_hsaco_kernel_symbols, resolve_kernel_text_entry_offset, select_kfd_alloc_flags,
+    try_open_kfd_backend, GfxTargetResolution, HostKernelKfdSummary, HsacoLoadLayout,
+    HsaSignalStruct, KfdAbiVersion, KfdEventData, KfdGpuVaAllocator, KfdIoLink,
+    KfdIoctlCreateEventArgs, KfdIoctlCreateQueueArgs, KfdIoctlCreateQueueArgsLegacy,
+    KfdIoctlExportDmabufArgs, KfdIoctlImportDmabufArgs, KfdNodeProps, KfdQueueBufferSizes,
+    ResolvedKernelSymbol, AMDKFD_IOC_CREATE_QUEUE, AMDKFD_IOC_CREATE_QUEUE_LEGACY,
+    AMDKFD_IOC_EXPORT_DMABUF, AMDKFD_IOC_GET_VERSION, AMDKFD_IOC_IMPORT_DMABUF,
+    AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_IS_PTR64,
     AMD_QUEUE_PROPERTIES_OFFSET, AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
     AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET, KFD_DOORBELL_PROCESS_SLICE, KFD_IOCTL_MAJOR_VERSION,
     KFD_IOCTL_MINOR_EVENT_AGE, KFD_IOCTL_MINOR_EXPORT_DMABUF,
     KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE, KFD_IOCTL_MINOR_LINUX_5_15,
     KFD_IOCTL_MINOR_UNIFIED_CWSR, KFD_IOC_EVENT_SIGNAL, KFD_IOLINK_TYPE_PCIE,
     KFD_IOLINK_TYPE_XGMI, KFD_SDMA_RING_RPTR_OFFSET, KFD_SDMA_RING_WPTR_OFFSET,
-    KFD_SIGNAL_EVENT_LIMIT,
+    KFD_SIGNAL_EVENT_LIMIT, LATEST_VERIFIED_KFD_MINOR,
 };
 pub use mock::{MockBackend, MockStats};
 pub use sdma::{
@@ -190,15 +193,17 @@ marketing_name AMD Radeon 8060S Graphics
         assert!(strix_info.features.unified_memory);
         assert_eq!(strix_info.vram_bytes, 128 * 1024 * 1024 * 1024);
 
-        // Strix Point (`gfx1150` = `110500`) and CDNA4 MI350X (`gfx950` = `90500`)
+        // Strix Point (`gfx1150` = `110500`) and CDNA4 MI350X (`gfx950` = `90500`) + Day-0 family synthesis
         assert_eq!(decode_gfx_target_version(110500).unwrap(), IsaTarget::Gfx1150);
         assert_eq!(decode_gfx_target_version(110502).unwrap(), IsaTarget::Gfx1151);
         assert_eq!(decode_gfx_target_version(90500).unwrap(), IsaTarget::Gfx950);
         assert_eq!(decode_gfx_target_version(120000).unwrap(), IsaTarget::Gfx1200);
         assert_eq!(decode_gfx_target_version(120001).unwrap(), IsaTarget::Gfx1201);
-        assert!(decode_gfx_target_version(120002).is_err());
-        assert!(decode_gfx_target_version(120100).is_err());
-        assert!(decode_gfx_target_version(100306).is_err());
+        assert_eq!(decode_gfx_target_version(120002).unwrap(), IsaTarget::Gfx1201);
+        assert_eq!(decode_gfx_target_version(120100).unwrap(), IsaTarget::Gfx1201);
+        assert_eq!(decode_gfx_target_version(100306).unwrap(), IsaTarget::Gfx1030);
+        assert!(decode_gfx_target_version(80001).is_err());
+        assert!(decode_gfx_target_version(990000).is_err());
     }
 
     #[test]

@@ -55,6 +55,11 @@ pub const KFD_IOCTL_MINOR_EXPORT_DMABUF: u32 = 12;
 pub const KFD_IOCTL_MINOR_EVENT_AGE: u32 = 14;
 /// Linux 6.12 LTS `/dev/kfd` minor UAPI version (`MINOR = 17`: 96-byte `CREATE_QUEUE` + `sdma_engine_id`).
 pub const KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE: u32 = 17;
+/// Highest `/dev/kfd` minor UAPI version verified against an in-tree `kfd_ioctl.h` header snapshot.
+/// Newer `v1.<minor>` kernels (`minor > LATEST_VERIFIED_KFD_MINOR`, e.g. Linux 6.13–7.x+) execute in
+/// forward-compatible `>= v1.17` mode with `_IOC_SIZE` queue-creation fallback and non-fatal optional
+/// capability probing.
+pub const LATEST_VERIFIED_KFD_MINOR: u32 = 17;
 
 // KFD memory allocation flags (`uapi/linux/kfd_ioctl.h`)
 pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
@@ -216,12 +221,68 @@ impl KfdAbiVersion {
         self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
     }
 
+    /// Returns `true` when `major == 1` and `minor > LATEST_VERIFIED_KFD_MINOR` (e.g. Linux 6.13–7.x+).
+    pub const fn is_forward_compatible_minor(self) -> bool {
+        self.is_supported_major() && self.minor > LATEST_VERIFIED_KFD_MINOR
+    }
+
+    /// Encodes `AMDKFD_IOC_CREATE_QUEUE` (`nr = 0x02`) for an arbitrary `struct_bytes` payload size.
+    pub const fn create_queue_cmd_for_size(struct_bytes: usize) -> u32 {
+        ioc(IOC_READ | IOC_WRITE, KFD_IOCTL_BASE, 0x02, struct_bytes)
+    }
+
+    /// Ordered `CREATE_QUEUE` `_IOC_SIZE` struct-byte candidates probed on `EINVAL`.
+    ///
+    /// * `< v1.17`: `[88, 96]` (88B mainline primary, 96B `amdgpu-dkms` backport fallback).
+    /// * `== v1.17`: `[96, 88]` (96B extended primary, 88B backport fallback).
+    /// * `> LATEST_VERIFIED_KFD_MINOR` (Linux 6.13–7.x+): `[96, 104, 112, 120, 128, 88]` so
+    ///   trailing UAPI struct extensions and legacy backports both negotiate cleanly.
+    pub const fn create_queue_size_candidates(self) -> &'static [usize] {
+        if !self.supports_extended_create_queue() {
+            &[88, 96]
+        } else if !self.is_forward_compatible_minor() {
+            &[96, 88]
+        } else {
+            &[96, 104, 112, 120, 128, 88]
+        }
+    }
+
     /// Primary `CREATE_QUEUE` ioctl command word (`96` B on `>= v1.17`, `88` B on `< v1.17`).
     pub const fn primary_create_queue_cmd(self) -> u32 {
         if self.supports_extended_create_queue() {
             AMDKFD_IOC_CREATE_QUEUE
         } else {
             AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        }
+    }
+
+    /// Formats a human-readable `/dev/kfd` UAPI status banner for `amda doctor`.
+    pub fn format_doctor_status(self) -> String {
+        if !self.is_supported_major() {
+            return format!(
+                "{self} [ERROR: unsupported major version, expected v{}.x]",
+                KFD_IOCTL_MAJOR_VERSION
+            );
+        }
+        let queue_mode = if self.supports_extended_create_queue() {
+            "96B extended, SDMA engine select=supported"
+        } else {
+            "88B legacy, SDMA engine select=n/a"
+        };
+        let dmabuf_mode = if self.supports_export_dmabuf() {
+            "supported"
+        } else {
+            "import-only (EXPORT_DMABUF requires >= v1.12 / Linux 6.2+)"
+        };
+        if self.is_forward_compatible_minor() {
+            format!(
+                "{self} (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode; \
+                 CREATE_QUEUE: {queue_mode} with _IOC_SIZE fallback; \
+                 DMA-BUF IPC: {dmabuf_mode} [optional probe]) [OK]",
+                KFD_IOCTL_MAJOR_VERSION
+            )
+        } else {
+            format!("{self} (CREATE_QUEUE: {queue_mode}; DMA-BUF IPC: {dmabuf_mode}) [OK]")
         }
     }
 }
@@ -1175,10 +1236,12 @@ pub struct KfdNodeProps {
     pub domain: Option<u16>,
     pub location_id: Option<u32>,
     pub unique_id: Option<u64>,
+    pub cpu_cores_count: u32,
     pub gpu_id: u32,
     pub simd_count: u32,
     pub simd_per_cu: u32,
     pub max_waves_per_simd: u32,
+    pub wave_front_size: u32,
     pub lds_size_in_kb: u32,
     pub gfx_target_version: u32,
     pub capability: u32,
@@ -1195,30 +1258,175 @@ pub struct KfdNodeProps {
     pub name: String,
 }
 
-/// Decodes Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + stepping`) into [`IsaTarget`]
-/// with zero-allowlist architectural family fallback across compute dGPUs and APUs so unlisted minor
-/// steppings work without `HSA_OVERRIDE_GFX_VERSION`, while keeping non-compute desktop display iGPUs
-/// (such as Ryzen Raphael/Granite Ridge `gfx1036` = `100306`) excluded so workstation `dev_idx 0`
-/// resolves to the discrete compute GPU.
-pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
-    match ver {
-        90008 => Ok(IsaTarget::Gfx908),
-        90010 => Ok(IsaTarget::Gfx90a),
-        90400..=90402 => Ok(IsaTarget::Gfx942),
-        90500..=90509 => Ok(IsaTarget::Gfx950),
-        100300..=100304 => Ok(IsaTarget::Gfx1030),
-        110000 => Ok(IsaTarget::Gfx1100),
-        110001 => Ok(IsaTarget::Gfx1101),
-        110002 => Ok(IsaTarget::Gfx1102),
-        110003 | 110004 => Ok(IsaTarget::Gfx1103),
-        110500 => Ok(IsaTarget::Gfx1150),
-        110501..=110503 => Ok(IsaTarget::Gfx1151),
-        120000 => Ok(IsaTarget::Gfx1200),
-        120001 => Ok(IsaTarget::Gfx1201),
-        other => Err(HalError::KfdError(format!(
-            "unrecognized KFD gfx_target_version {other}"
-        ))),
+/// Resolved AMDGPU ISA family and canonical `gfx...` identifier for a KFD `gfx_target_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GfxTargetResolution {
+    /// Closest canonical AMDGPU [`IsaTarget`] used for codegen and feature defaults.
+    pub isa: IsaTarget,
+    /// Canonical hardware target name (e.g. `"gfx942"`, `"gfx1152"`, `"gfx960"`, `"gfx1250"`).
+    pub raw_gfx_name: String,
+    /// `false` for the 13 explicitly enumerated SKUs; `true` when Day-0 family synthesis or an
+    /// `AMDA_FORCE_GFX_ARCH` family override is active.
+    pub is_synthesized: bool,
+}
+
+/// Parses an operator `AMDA_FORCE_GFX_ARCH=gfx...` bringup override by exact [`IsaTarget`] name or
+/// `gfx<major><minor>` architectural family prefix (ignoring any `:xnack` / `:sramecc` feature suffix).
+pub fn parse_gfx_arch_override(raw: &str) -> Option<IsaTarget> {
+    let base = raw
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base.starts_with("gfx") || base.len() < 4 {
+        return None;
     }
+    if let Ok(exact) = base.parse::<IsaTarget>() {
+        return Some(exact);
+    }
+    if base == "gfx908" || base == "gfx909" {
+        Some(IsaTarget::Gfx908)
+    } else if base.starts_with("gfx90") {
+        Some(IsaTarget::Gfx90a)
+    } else if base.starts_with("gfx91")
+        || base.starts_with("gfx92")
+        || base.starts_with("gfx93")
+        || base.starts_with("gfx94")
+    {
+        Some(IsaTarget::Gfx942)
+    } else if base.starts_with("gfx9") {
+        Some(IsaTarget::Gfx950)
+    } else if base.starts_with("gfx10") {
+        Some(IsaTarget::Gfx1030)
+    } else if base.starts_with("gfx115") {
+        Some(IsaTarget::Gfx1151)
+    } else if base.starts_with("gfx11") {
+        Some(IsaTarget::Gfx1100)
+    } else if base.starts_with("gfx12")
+        || base.starts_with("gfx13")
+        || base.starts_with("gfx14")
+        || base.starts_with("gfx15")
+    {
+        Some(IsaTarget::Gfx1201)
+    } else {
+        None
+    }
+}
+
+/// Resolves Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + step`) into an
+/// allowlist-free [`GfxTargetResolution`], honoring an optional `force_arch` override
+/// (`AMDA_FORCE_GFX_ARCH`).
+///
+/// * All 13 explicitly enumerated SKUs resolve with `is_synthesized = false`.
+/// * Any unenumerated stepping with `9 <= major <= 15` synthesizes the closest architectural
+///   family [`IsaTarget`] with `is_synthesized = true` and canonical `raw_gfx_name`.
+/// * Only genuinely invalid major versions (`major < 9 || major > 15`) return `Err`.
+pub fn resolve_gfx_target_version_with_override(
+    ver: u32,
+    force_arch: Option<&str>,
+) -> Result<GfxTargetResolution, HalError> {
+    let major = ver / 10_000;
+    let minor = (ver / 100) % 100;
+    let step = ver % 100;
+
+    if !(9..=15).contains(&major) {
+        return Err(HalError::KfdError(format!(
+            "unrecognized KFD gfx_target_version {ver} (unsupported major version {major})"
+        )));
+    }
+
+    let exact = match ver {
+        90_008 => Some(IsaTarget::Gfx908),
+        90_010 => Some(IsaTarget::Gfx90a),
+        90_402 => Some(IsaTarget::Gfx942),
+        90_500 => Some(IsaTarget::Gfx950),
+        100_300 => Some(IsaTarget::Gfx1030),
+        110_000 => Some(IsaTarget::Gfx1100),
+        110_001 => Some(IsaTarget::Gfx1101),
+        110_002 => Some(IsaTarget::Gfx1102),
+        110_003 => Some(IsaTarget::Gfx1103),
+        110_500 => Some(IsaTarget::Gfx1150),
+        110_501 => Some(IsaTarget::Gfx1151),
+        120_000 => Some(IsaTarget::Gfx1200),
+        120_001 => Some(IsaTarget::Gfx1201),
+        _ => None,
+    };
+
+    let mut res = if let Some(isa) = exact {
+        GfxTargetResolution {
+            isa,
+            raw_gfx_name: isa.as_str().to_owned(),
+            is_synthesized: false,
+        }
+    } else {
+        let isa = match (major, minor, step) {
+            (9, 0, 8) => IsaTarget::Gfx908,
+            (9, 0, 10..=19) => IsaTarget::Gfx90a,
+            (9, 0, 0..=9) => IsaTarget::Gfx908,
+            (9, 0, _) => IsaTarget::Gfx90a,
+            (9, 4, _) | (9, 1..=3, _) => IsaTarget::Gfx942,
+            (9, 5..=9, _) | (9, _, _) => IsaTarget::Gfx950,
+            (10, 1..=9, _) | (10, _, _) => IsaTarget::Gfx1030,
+            (11, 5, _) => IsaTarget::Gfx1151,
+            (11, _, _) => IsaTarget::Gfx1100,
+            (12..=15, _, _) => IsaTarget::Gfx1201,
+            _ => unreachable!("major range 9..=15 validated above"),
+        };
+        let raw_gfx_name = if (10..=19).contains(&step) && major == 9 && minor == 0 {
+            if step <= 15 {
+                format!("gfx90{step:x}")
+            } else {
+                format!("gfx90{step}")
+            }
+        } else if (10..=15).contains(&step) {
+            format!("gfx{major}{minor}{step:x}")
+        } else {
+            format!("gfx{major}{minor}{step}")
+        };
+        GfxTargetResolution {
+            isa,
+            raw_gfx_name,
+            is_synthesized: true,
+        }
+    };
+
+    if let Some(forced_isa) = force_arch.and_then(parse_gfx_arch_override) {
+        if forced_isa != res.isa {
+            res.isa = forced_isa;
+            res.is_synthesized = true;
+        }
+    }
+
+    Ok(res)
+}
+
+/// Resolves Linux KFD `gfx_target_version` into [`GfxTargetResolution`], consulting
+/// `AMDA_FORCE_GFX_ARCH` if set in the process environment.
+pub fn resolve_gfx_target_version(ver: u32) -> Result<GfxTargetResolution, HalError> {
+    let env_override = std::env::var("AMDA_FORCE_GFX_ARCH").ok();
+    resolve_gfx_target_version_with_override(ver, env_override.as_deref())
+}
+
+/// Decodes Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + stepping`) into [`IsaTarget`]
+/// via allowlist-free [`resolve_gfx_target_version`].
+pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
+    resolve_gfx_target_version(ver).map(|r| r.isa)
+}
+
+/// Returns `true` when `props` describes a minimal `<= 2`-CU zero-VRAM CPU IO-die display engine
+/// (such as the 2-CU desktop Ryzen IO-die display controller) that should yield `dev_idx 0` when
+/// paired alongside a primary compute GPU (`> 2` CUs or dedicated VRAM) in a multi-node system,
+/// while still remaining usable as `dev_idx 0` when no other GPU is present.
+pub const fn is_auxiliary_display_igpu(props: &KfdNodeProps) -> bool {
+    let simd_per_cu = if props.simd_per_cu > 0 {
+        props.simd_per_cu
+    } else {
+        1
+    };
+    let cus = props.simd_count / simd_per_cu;
+    cus <= 2 && props.vram_bytes == 0
 }
 
 /// Parses a KFD sysfs `properties` text block. Returns `None` for CPU-only topology nodes.
@@ -1226,10 +1434,12 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
     let mut domain = None;
     let mut location_id = None;
     let mut unique_id = None;
+    let mut cpu_cores_count = 0u32;
     let mut gpu_id = 0u32;
     let mut simd_count = 0u32;
     let mut simd_per_cu = 2u32;
     let mut max_waves_per_simd = 16u32;
+    let mut wave_front_size = 0u32;
     let mut lds_size_in_kb = 64u32;
     let mut gfx_target_version = 0u32;
     let mut capability = 0u32;
@@ -1256,10 +1466,14 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
             "domain" => domain = val_str.parse().ok(),
             "location_id" => location_id = val_str.parse().ok(),
             "unique_id" => unique_id = val_str.parse::<u64>().ok().filter(|&v| v != 0),
+            "cpu_cores_count" => cpu_cores_count = val_str.parse().unwrap_or(0),
             "gpu_id" => gpu_id = val_str.parse().unwrap_or(0),
             "simd_count" => simd_count = val_str.parse().unwrap_or(0),
             "simd_per_cu" => simd_per_cu = val_str.parse().unwrap_or(2).max(1),
             "max_waves_per_simd" => max_waves_per_simd = val_str.parse().unwrap_or(16),
+            "wave_front_size" | "wavefront_size" => {
+                wave_front_size = val_str.parse().unwrap_or(0);
+            }
             "lds_size_in_kb" => lds_size_in_kb = val_str.parse().unwrap_or(64),
             "gfx_target_version" => gfx_target_version = val_str.parse().unwrap_or(0),
             "capability" => capability = val_str.parse().unwrap_or(0),
@@ -1284,18 +1498,20 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         return None;
     }
 
-    let isa_name = decode_gfx_target_version(gfx_target_version)
-        .map(|i| i.as_str().to_owned())
+    let isa_name = resolve_gfx_target_version(gfx_target_version)
+        .map(|r| r.raw_gfx_name)
         .unwrap_or_else(|_| format!("gfx{gfx_target_version}"));
 
     Some(KfdNodeProps {
         domain,
         location_id,
         unique_id,
+        cpu_cores_count,
         gpu_id,
         simd_count,
         simd_per_cu,
         max_waves_per_simd,
+        wave_front_size,
         lds_size_in_kb,
         gfx_target_version,
         capability,
@@ -1453,8 +1669,7 @@ fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdI
         ka.cmp(&kb).then_with(|| a.cmp(b))
     });
 
-    let mut node_to_gpu_idx = std::collections::HashMap::new();
-    let mut gpu_ord = 0usize;
+    let mut candidate_nodes: Vec<(u32, KfdNodeProps)> = Vec::new();
     for path in &sorted_paths {
         let Some(node_id) = path
             .file_name()
@@ -1470,13 +1685,38 @@ fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdI
                         props.gpu_id = gid_text.trim().parse().unwrap_or(0);
                     }
                 }
-                if props.gpu_id != 0 && decode_gfx_target_version(props.gfx_target_version).is_ok()
+                if props.gpu_id != 0 && resolve_gfx_target_version(props.gfx_target_version).is_ok()
                 {
-                    node_to_gpu_idx.insert(node_id, gpu_ord);
-                    gpu_ord += 1;
+                    if props.vram_bytes == 0 {
+                        if let Ok(banks) = std::fs::read_dir(path.join("mem_banks")) {
+                            for bank in banks.flatten() {
+                                if let Ok(btext) =
+                                    std::fs::read_to_string(bank.path().join("properties"))
+                                {
+                                    props.vram_bytes = props
+                                        .vram_bytes
+                                        .saturating_add(parse_kfd_mem_bank_sizes(&btext).0);
+                                }
+                            }
+                        }
+                    }
+                    candidate_nodes.push((node_id, props));
                 }
             }
         }
+    }
+    let drop_aux_igpu = candidate_nodes
+        .iter()
+        .any(|(_, p)| !is_auxiliary_display_igpu(p))
+        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
+    let mut node_to_gpu_idx = std::collections::HashMap::new();
+    let mut gpu_ord = 0usize;
+    for (node_id, props) in candidate_nodes {
+        if drop_aux_igpu && is_auxiliary_display_igpu(&props) {
+            continue;
+        }
+        node_to_gpu_idx.insert(node_id, gpu_ord);
+        gpu_ord += 1;
     }
 
     let mut edges = BTreeMap::new();
@@ -1587,20 +1827,18 @@ pub fn compute_kfd_queue_sizes_from_props(props: &KfdNodeProps) -> (KfdQueueBuff
         let (ctl_stack_bytes, per_xcc_cwsr) = if props.cwsr_size > 0 && props.ctl_stack_size > 0 {
             (props.ctl_stack_size as usize, props.cwsr_size)
         } else {
-            let vgpr_per_cu = if (gfxv / 100) * 100 == 90_400
-                || matches!(gfxv, 90_008 | 90_010 | 90_500)
-            {
+            let major = gfxv / 10_000;
+            let vgpr_per_cu = if (major == 9 && gfxv >= 90_008) || (gfxv / 100) * 100 == 90_400 {
                 0x80_000usize
-            } else if matches!(gfxv, 110_000 | 110_001 | 110_501 | 120_000 | 120_001) {
+            } else if major >= 12
+                || matches!(gfxv, 110_000 | 110_001)
+                || ((gfxv / 100) == 1105 && gfxv >= 110_501)
+            {
                 0x60_000usize
             } else {
                 0x40_000usize
             };
-            let lds_per_cu = if gfxv == 90_500 {
-                (props.lds_size_in_kb as usize) << 10
-            } else {
-                LDS_SIZE_PER_CU
-            };
+            let lds_per_cu = ((props.lds_size_in_kb as usize) << 10).max(LDS_SIZE_PER_CU);
             let wg_data_per_cu = vgpr_per_cu + SGPR_SIZE_PER_CU + lds_per_cu + HWREG_SIZE_PER_CU;
             let wg_data_size = (cu_per_xcc * wg_data_per_cu).div_ceil(KFD_PAGE) * KFD_PAGE;
             let cntl_per_wave = if gfxv >= 100_100 { 12usize } else { 8usize };
@@ -2056,15 +2294,29 @@ pub fn resolve_kernel_text_entry_offset(
     }
 }
 
-/// Converts parsed KFD node properties into a capability-driven [`DeviceInfo`].
+/// Converts parsed KFD node properties into a capability-driven [`DeviceInfo`] with 100% of
+/// execution geometry derived from KFD sysfs `properties` and `mem_banks`.
 pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<DeviceInfo, HalError> {
-    let isa = decode_gfx_target_version(props.gfx_target_version)?;
+    let resolution = resolve_gfx_target_version(props.gfx_target_version)?;
+    let isa = resolution.isa;
     let cus = (props.simd_count / props.simd_per_cu.max(1)).max(1);
-    let unified_memory =
-        props.vram_bytes == 0 || isa.is_apu() || props.gfx_target_version == 90_400;
+    let unified_memory = props.vram_bytes == 0
+        || props.cpu_cores_count > 0
+        || isa.is_apu()
+        || props.gfx_target_version == 90_400;
     let mut features = HardwareFeatures::from_isa(isa, cus, unified_memory);
     features.lds_bytes_per_cu = props.lds_size_in_kb.saturating_mul(1024);
     features.max_waves_per_cu = props.max_waves_per_simd.saturating_mul(props.simd_per_cu);
+    features.num_xcc = props.num_xcc.max(1);
+    features.is_synthesized = resolution.is_synthesized;
+    if matches!(props.wave_front_size, 32 | 64) {
+        features.wavefront_size = props.wave_front_size;
+        if props.wave_front_size == 64 {
+            features.wave64 = true;
+        } else {
+            features.wave32 = true;
+        }
+    }
 
     let effective_vram = if unified_memory {
         let pooled = props.vram_bytes.max(props.unified_mem_bytes);
@@ -2105,6 +2357,8 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
         uuid: Some(uuid),
         name: props.name.clone(),
         isa,
+        raw_gfx_name: resolution.raw_gfx_name,
+        is_synthesized: resolution.is_synthesized,
         vram_bytes: effective_vram,
         features,
         backend_name: "kfd",
@@ -2848,62 +3102,94 @@ pub mod linux {
         }
 
         /// Issues `AMDKFD_IOC_CREATE_QUEUE` using the struct size expected by `self.abi_version`
-        /// (`96` B on `>= v1.17`, `88` B on `< v1.17`), automatically probing the alternate struct
-        /// size on `EINVAL` so enterprise distro backports and `amdgpu-dkms` kernels where minor
-        /// version and struct size diverge still succeed.
+        /// (`96` B on `>= v1.17`, `88` B on `< v1.17`), automatically probing alternate `_IOC_SIZE`
+        /// candidates (`create_queue_size_candidates`) on `EINVAL` so enterprise distro backports,
+        /// `amdgpu-dkms` kernels, and forward Linux `6.13–7.x+` (`minor > LATEST_VERIFIED_KFD_MINOR`)
+        /// struct extensions all negotiate cleanly.
         fn ioctl_create_queue(
             &self,
             create_args: &mut KfdIoctlCreateQueueArgs,
         ) -> Result<(), std::io::Error> {
-            let try_extended = |args: &mut KfdIoctlCreateQueueArgs| -> Result<(), std::io::Error> {
-                let rc = unsafe {
-                    ioctl(
-                        self.kfd_fd,
-                        c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                        args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                    )
-                };
-                if rc < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
+            let try_size = |struct_bytes: usize,
+                            args: &mut KfdIoctlCreateQueueArgs|
+             -> Result<(), std::io::Error> {
+                if struct_bytes == size_of::<KfdIoctlCreateQueueArgs>() {
+                    let rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
+                            args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
+                        )
+                    };
+                    return if rc < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    };
                 }
-            };
-            let try_legacy = |args: &mut KfdIoctlCreateQueueArgs| -> Result<(), std::io::Error> {
-                let mut legacy = KfdIoctlCreateQueueArgsLegacy::from_extended(args);
+                if struct_bytes == size_of::<KfdIoctlCreateQueueArgsLegacy>() {
+                    let mut legacy = KfdIoctlCreateQueueArgsLegacy::from_extended(args);
+                    let rc = unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_CREATE_QUEUE_LEGACY),
+                            &mut legacy as *mut KfdIoctlCreateQueueArgsLegacy as *mut c_void,
+                        )
+                    };
+                    return if rc < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        legacy.write_outputs_to(args);
+                        Ok(())
+                    };
+                }
+                // Forward-compatible zero-padded buffer (`<= 128` B, 8-byte aligned) when a newer
+                // kernel extends `kfd_ioctl_create_queue_args` with trailing optional fields.
+                let mut padded = [0u64; 16];
+                debug_assert!(struct_bytes >= size_of::<KfdIoctlCreateQueueArgs>());
+                debug_assert!(struct_bytes <= size_of::<[u64; 16]>());
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (args as *const KfdIoctlCreateQueueArgs).cast::<u8>(),
+                        padded.as_mut_ptr().cast::<u8>(),
+                        size_of::<KfdIoctlCreateQueueArgs>(),
+                    );
+                }
+                let cmd = KfdAbiVersion::create_queue_cmd_for_size(struct_bytes);
                 let rc = unsafe {
                     ioctl(
                         self.kfd_fd,
-                        c_ulong::from(AMDKFD_IOC_CREATE_QUEUE_LEGACY),
-                        &mut legacy as *mut KfdIoctlCreateQueueArgsLegacy as *mut c_void,
+                        c_ulong::from(cmd),
+                        padded.as_mut_ptr().cast::<c_void>(),
                     )
                 };
                 if rc < 0 {
                     Err(std::io::Error::last_os_error())
                 } else {
-                    legacy.write_outputs_to(args);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            padded.as_ptr().cast::<u8>(),
+                            (args as *mut KfdIoctlCreateQueueArgs).cast::<u8>(),
+                            size_of::<KfdIoctlCreateQueueArgs>(),
+                        );
+                    }
                     Ok(())
                 }
             };
 
-            let prefer_extended = self.abi_version.supports_extended_create_queue();
-            let primary = if prefer_extended {
-                try_extended(create_args)
-            } else {
-                try_legacy(create_args)
-            };
-            match primary {
-                Ok(()) => Ok(()),
-                Err(err) if err.raw_os_error() == Some(EINVAL) => {
-                    let fallback = if prefer_extended {
-                        try_legacy(create_args)
-                    } else {
-                        try_extended(create_args)
-                    };
-                    fallback.or(Err(err))
+            let candidates = self.abi_version.create_queue_size_candidates();
+            let mut first_err: Option<std::io::Error> = None;
+            for (idx, &sz) in candidates.iter().enumerate() {
+                match try_size(sz, create_args) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if idx == 0 && err.raw_os_error() == Some(EINVAL) => {
+                        first_err = Some(err);
+                    }
+                    Err(_) if first_err.is_some() => {}
+                    Err(err) => return Err(err),
                 }
-                Err(err) => Err(err),
             }
+            Err(first_err.unwrap_or_else(|| std::io::Error::from_raw_os_error(EINVAL)))
         }
 
         fn next_handle(&self) -> u64 {
@@ -6789,15 +7075,18 @@ fn filter_visible_devices(
     (out, orig_to_new)
 }
 
-/// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs
-/// in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
-pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
-    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+/// Probes a KFD `topology/nodes` directory (`topo_root`) and returns `(KfdNodeProps, DeviceInfo)`
+/// pairs in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
+pub fn discover_kfd_topology_nodes_at(
+    topo_root: &std::path::Path,
+) -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
     let entries = std::fs::read_dir(topo_root).map_err(|e| {
         HalError::KfdError(format!(
-            "failed to read /sys/class/kfd/kfd/topology/nodes ({e})"
+            "failed to read {} ({e})",
+            topo_root.display()
         ))
     })?;
+    let is_live_host_sysfs = topo_root == std::path::Path::new(TOPOLOGY_NODES);
     let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     sorted_paths.sort_by(|a, b| {
         let key_a = a
@@ -6813,7 +7102,7 @@ pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, 
         key_a.cmp(&key_b).then_with(|| a.cmp(b))
     });
 
-    let mut out = Vec::new();
+    let mut raw_props = Vec::new();
     for node_path in sorted_paths {
         let prop_path = node_path.join("properties");
         if let Ok(text) = std::fs::read_to_string(&prop_path) {
@@ -6843,7 +7132,7 @@ pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, 
                 if props.vram_bytes == 0 && banked_vram > 0 {
                     props.vram_bytes = banked_vram;
                 }
-                if props.drm_render_minor >= 128 {
+                if is_live_host_sysfs && props.drm_render_minor >= 128 {
                     let gtt_path = format!(
                         "/sys/class/drm/renderD{}/device/mem_info_gtt_total",
                         props.drm_render_minor
@@ -6855,7 +7144,10 @@ pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, 
                     }
                 }
                 props.unified_mem_bytes = banked_sys;
-                if props.drm_render_minor >= 128 && props.name.starts_with("AMD GPU (") {
+                if is_live_host_sysfs
+                    && props.drm_render_minor >= 128
+                    && props.name.starts_with("AMD GPU (")
+                {
                     let prod_path = format!(
                         "/sys/class/drm/renderD{}/device/product_name",
                         props.drm_render_minor
@@ -6867,19 +7159,49 @@ pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, 
                         }
                     }
                 }
-                if let Ok(info) = device_info_from_kfd(out.len(), &props) {
-                    out.push((props, info));
+                if resolve_gfx_target_version(props.gfx_target_version).is_ok() {
+                    raw_props.push(props);
                 }
             }
         }
     }
 
+    let drop_aux_igpu = raw_props.iter().any(|p| !is_auxiliary_display_igpu(p))
+        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
+
+    let mut out = Vec::with_capacity(raw_props.len());
+    for props in raw_props {
+        if drop_aux_igpu && is_auxiliary_display_igpu(&props) {
+            continue;
+        }
+        if let Ok(info) = device_info_from_kfd(out.len(), &props) {
+            out.push((props, info));
+        }
+    }
+
     if out.is_empty() {
-        return Err(HalError::KfdError(
-            "no AMD GPU nodes found in /sys/class/kfd/kfd/topology/nodes".to_owned(),
-        ));
+        return Err(HalError::KfdError(format!(
+            "no AMD GPU nodes found in {}",
+            topo_root.display()
+        )));
     }
     Ok(out)
+}
+
+/// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs
+/// in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
+pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
+    discover_kfd_topology_nodes_at(std::path::Path::new(TOPOLOGY_NODES))
+}
+
+/// Discovers KFD GPU [`DeviceInfo`] entries purely from a sysfs `topology/nodes` root directory.
+pub fn discover_kfd_topology_devices_at(
+    topo_root: &std::path::Path,
+) -> Result<Vec<DeviceInfo>, HalError> {
+    Ok(discover_kfd_topology_nodes_at(topo_root)?
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect())
 }
 
 /// Discovers KFD GPU [`DeviceInfo`] entries purely via sysfs (without opening `/dev/kfd` or
@@ -6890,16 +7212,21 @@ pub fn discover_kfd_topology_devices() -> Result<Vec<DeviceInfo>, HalError> {
             "/sys/class/kfd is only available on Linux hosts",
         ));
     }
-    Ok(discover_kfd_topology_nodes()?
-        .into_iter()
-        .map(|(_, info)| info)
-        .collect())
+    discover_kfd_topology_devices_at(std::path::Path::new(TOPOLOGY_NODES))
+}
+
+/// Returns `true` when an optional `/dev/kfd` capability ioctl (such as `AMDKFD_IOC_EXPORT_DMABUF`)
+/// failed with a benign capability/permission errno (`EPERM`, `EACCES`, `EINVAL`, `ENOTTY`,
+/// `ENOSYS`, `EOPNOTSUPP`) so callers can degrade non-fatally to host-staged transfers.
+pub const fn is_nonfatal_optional_ioctl_errno(raw_errno: Option<i32>) -> bool {
+    matches!(raw_errno, Some(1 | 13 | 22 | 25 | 38 | 95))
 }
 
 /// Formats an actionable [`HalError::KfdError`] for `AMDKFD_IOC_EXPORT_DMABUF` /
 /// `AMDKFD_IOC_IMPORT_DMABUF` failures, naming the negotiated `KFD UAPI v<major>.<minor>` and
 /// minimum required kernel/ABI version when `EINVAL` (`22`) or `ENOTTY` (`25`) occurs on a kernel
-/// older than `v1.12` (Linux < 6.2 / 6.6 LTS).
+/// older than `v1.12` (Linux < 6.2 / 6.6 LTS), and annotating forward-compatible non-fatal probes
+/// when `minor > LATEST_VERIFIED_KFD_MINOR`.
 pub fn format_kfd_dmabuf_ioctl_error(
     ioctl_name: &str,
     abi_version: KfdAbiVersion,
@@ -6914,6 +7241,14 @@ pub fn format_kfd_dmabuf_ioctl_error(
         HalError::KfdError(format!(
             "{ioctl_name} unsupported on negotiated KFD UAPI {abi_version} \
              (requires KFD UAPI >= v{}.{KFD_IOCTL_MINOR_EXPORT_DMABUF}, Linux >= 6.2 / 6.6 LTS): {err_display}",
+            KFD_IOCTL_MAJOR_VERSION
+        ))
+    } else if abi_version.is_forward_compatible_minor()
+        && is_nonfatal_optional_ioctl_errno(raw_errno)
+    {
+        HalError::KfdError(format!(
+            "{ioctl_name} optional probe unavailable on KFD UAPI {abi_version} \
+             (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode, non-fatal fallback): {err_display}",
             KFD_IOCTL_MAJOR_VERSION
         ))
     } else {
@@ -7225,5 +7560,244 @@ mod topology_tests {
 
         let unloaded = HostKernelKfdSummary::from_raw(None, Some("  \n"), false);
         assert_eq!(unloaded.driver_variant_label(), "not loaded");
+    }
+
+    #[test]
+    fn allowlist_free_day0_gfx_target_resolution_and_bogus_version_rejection() {
+        // 1. All 13 explicitly enumerated SKUs map with `is_synthesized == false` and exact `raw_gfx_name`.
+        let exact_skus = [
+            (90_008u32, IsaTarget::Gfx908, "gfx908"),
+            (90_010, IsaTarget::Gfx90a, "gfx90a"),
+            (90_402, IsaTarget::Gfx942, "gfx942"),
+            (90_500, IsaTarget::Gfx950, "gfx950"),
+            (100_300, IsaTarget::Gfx1030, "gfx1030"),
+            (110_000, IsaTarget::Gfx1100, "gfx1100"),
+            (110_001, IsaTarget::Gfx1101, "gfx1101"),
+            (110_002, IsaTarget::Gfx1102, "gfx1102"),
+            (110_003, IsaTarget::Gfx1103, "gfx1103"),
+            (110_500, IsaTarget::Gfx1150, "gfx1150"),
+            (110_501, IsaTarget::Gfx1151, "gfx1151"),
+            (120_000, IsaTarget::Gfx1200, "gfx1200"),
+            (120_001, IsaTarget::Gfx1201, "gfx1201"),
+        ];
+        assert_eq!(exact_skus.len(), 13);
+        for (ver, expected_isa, expected_name) in exact_skus {
+            let res = resolve_gfx_target_version_with_override(ver, None)
+                .unwrap_or_else(|e| panic!("exact ver {ver} failed: {e}"));
+            assert_eq!(res.isa, expected_isa);
+            assert_eq!(res.raw_gfx_name, expected_name);
+            assert!(!res.is_synthesized, "exact SKU {ver} must not be synthesized");
+        }
+
+        // 2. Unseen Day-0 `gfx_target_version` steppings synthesize closest family `IsaTarget`.
+        let day0_cases = [
+            (90_012u32, IsaTarget::Gfx90a, "gfx90c"),
+            (90_401, IsaTarget::Gfx942, "gfx941"),
+            (90_502, IsaTarget::Gfx950, "gfx952"),
+            (90_600, IsaTarget::Gfx950, "gfx960"),
+            (100_304, IsaTarget::Gfx1030, "gfx1034"),
+            (110_502, IsaTarget::Gfx1151, "gfx1152"),
+            (120_002, IsaTarget::Gfx1201, "gfx1202"),
+            (120_500, IsaTarget::Gfx1201, "gfx1250"),
+        ];
+        for (ver, expected_isa, expected_name) in day0_cases {
+            let res = resolve_gfx_target_version_with_override(ver, None)
+                .unwrap_or_else(|e| panic!("Day-0 ver {ver} failed: {e}"));
+            assert_eq!(res.isa, expected_isa, "wrong family ISA for {ver}");
+            assert_eq!(res.raw_gfx_name, expected_name, "wrong raw_gfx_name for {ver}");
+            assert!(res.is_synthesized, "Day-0 ver {ver} must be marked synthesized");
+        }
+
+        // 3. Operator bringup override `AMDA_FORCE_GFX_ARCH` works for exact & prefix names.
+        let forced =
+            resolve_gfx_target_version_with_override(120_500, Some("gfx1100:xnack-")).unwrap();
+        assert_eq!(forced.isa, IsaTarget::Gfx1100);
+        assert_eq!(forced.raw_gfx_name, "gfx1250");
+        assert!(forced.is_synthesized);
+
+        let forced_exact =
+            resolve_gfx_target_version_with_override(90_402, Some("gfx950")).unwrap();
+        assert_eq!(forced_exact.isa, IsaTarget::Gfx950);
+        assert_eq!(forced_exact.raw_gfx_name, "gfx942");
+        assert!(forced_exact.is_synthesized);
+
+        // 4. Genuinely invalid major versions (`major < 9 || major > 15`) are rejected.
+        for bogus in [0u32, 80_001, 80_003, 160_000, 990_000] {
+            assert!(
+                resolve_gfx_target_version_with_override(bogus, None).is_err(),
+                "bogus ver {bogus} must be rejected"
+            );
+            assert!(
+                resolve_gfx_target_version_with_override(bogus, Some("gfx1201")).is_err(),
+                "bogus ver {bogus} must be rejected even with force_arch"
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_sysfs_discovers_day0_apu_and_day0_multi_xcc_cdna_gpu() {
+        let root = std::env::temp_dir().join(format!(
+            "amda-day0-kfd-topo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let write_file = |rel: &str, contents: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, contents).unwrap();
+        };
+
+        // Node 0: CPU-only node (must be skipped)
+        write_file(
+            "0/properties",
+            "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n",
+        );
+
+        // Node 1: Unseen Day-0 RDNA3.5 APU (`110502` -> `gfx1152`, 16 CUs, Wave32, 32 GiB GTT unified memory)
+        write_file(
+            "1/properties",
+            "\
+cpu_cores_count 0
+simd_count 32
+simd_per_cu 2
+max_waves_per_simd 16
+wave_front_size 32
+lds_size_in_kb 64
+gfx_target_version 110502
+num_xcc 1
+local_mem_size 0
+drm_render_minor 128
+",
+        );
+        write_file("1/gpu_id", "61152\n");
+        write_file(
+            "1/mem_banks/0/properties",
+            "heap_type 0\nsize_in_bytes 34359738368\n",
+        );
+
+        // Node 2: Unseen Day-0 CDNA GPU (`90600` -> `gfx960`, 320 CUs, 8 XCCs, 160 KiB LDS, 360 GiB HBM)
+        write_file(
+            "2/properties",
+            "\
+cpu_cores_count 0
+gpu_id 79600
+simd_count 1280
+simd_per_cu 4
+max_waves_per_simd 8
+wave_front_size 64
+lds_size_in_kb 160
+gfx_target_version 90600
+num_xcc 8
+array_count 32
+simd_arrays_per_engine 1
+local_mem_size 0
+drm_render_minor 129
+",
+        );
+        write_file(
+            "2/mem_banks/0/properties",
+            "heap_type 1\nsize_in_bytes 386547056640\n",
+        );
+
+        let discovered =
+            discover_kfd_topology_nodes_at(&root).expect("synthetic Day-0 sysfs must discover");
+        let devices =
+            discover_kfd_topology_devices_at(&root).expect("synthetic Day-0 devices must discover");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(devices.len(), 2);
+
+        let apu = &devices[0];
+        assert_eq!(apu.index, 0);
+        assert_eq!(apu.isa, IsaTarget::Gfx1151);
+        assert_eq!(apu.raw_gfx_name, "gfx1152");
+        assert!(apu.is_synthesized);
+        assert!(apu.features.is_synthesized);
+        assert_eq!(apu.features.compute_units, 16);
+        assert_eq!(apu.features.wavefront_size, 32);
+        assert_eq!(apu.features.lds_bytes_per_cu, 64 * 1024);
+        assert_eq!(apu.features.num_xcc, 1);
+        assert!(apu.features.unified_memory);
+        assert_eq!(apu.vram_bytes, 32 * 1024 * 1024 * 1024);
+        assert_eq!(apu.name, "AMD GPU (gfx1152)");
+
+        let (cdna_props, cdna) = &discovered[1];
+        assert_eq!(cdna.index, 1);
+        assert_eq!(cdna.isa, IsaTarget::Gfx950);
+        assert_eq!(cdna.raw_gfx_name, "gfx960");
+        assert!(cdna.is_synthesized);
+        assert!(cdna.features.is_synthesized);
+        assert_eq!(cdna.features.compute_units, 320);
+        assert_eq!(cdna.features.wavefront_size, 64);
+        assert_eq!(cdna.features.lds_bytes_per_cu, 160 * 1024);
+        assert_eq!(cdna.features.num_xcc, 8);
+        assert!(!cdna.features.unified_memory);
+        assert_eq!(cdna.vram_bytes, 360 * 1024 * 1024 * 1024);
+        assert_eq!(cdna.name, "AMD GPU (gfx960)");
+
+        // Verify queue CWSR sizing for unseen `90600` accounts for `160 KiB` LDS across `8` XCCs.
+        let (q_sizes, per_xcc_cwsr) = compute_kfd_queue_sizes_from_props(cdna_props);
+        assert!(per_xcc_cwsr > 40 * (0x80_000 + 160 * 1024));
+        assert_eq!(q_sizes.ctx_save_restore_bytes % 4096, 0);
+    }
+
+    #[test]
+    fn forward_kfd_abi_minor_version_resilience_and_doctor_formatting() {
+        assert_eq!(LATEST_VERIFIED_KFD_MINOR, 17);
+
+        let v1_17 = KfdAbiVersion::new(1, 17);
+        assert!(!v1_17.is_forward_compatible_minor());
+        assert_eq!(v1_17.create_queue_size_candidates(), &[96, 88]);
+
+        let v1_25 = KfdAbiVersion::new(1, 25);
+        assert_eq!(v1_25.validate_major().unwrap(), v1_25);
+        assert!(v1_25.is_forward_compatible_minor());
+        assert!(v1_25.supports_import_dmabuf());
+        assert!(v1_25.supports_export_dmabuf());
+        assert!(v1_25.supports_extended_create_queue());
+        assert!(v1_25.supports_sdma_engine_id());
+        assert_eq!(v1_25.primary_create_queue_cmd(), AMDKFD_IOC_CREATE_QUEUE);
+        assert_eq!(
+            v1_25.create_queue_size_candidates(),
+            &[96, 104, 112, 120, 128, 88]
+        );
+        assert_eq!(
+            KfdAbiVersion::create_queue_cmd_for_size(96),
+            AMDKFD_IOC_CREATE_QUEUE
+        );
+        assert_eq!(
+            KfdAbiVersion::create_queue_cmd_for_size(88),
+            AMDKFD_IOC_CREATE_QUEUE_LEGACY
+        );
+
+        let status = v1_25.format_doctor_status();
+        assert!(status.contains("v1.25"), "missing version in '{status}'");
+        assert!(
+            status.contains("forward-compatible >= v1.17 mode"),
+            "missing forward-compatible banner in '{status}'"
+        );
+        assert!(status.contains("96B extended"), "missing 96B queue mode in '{status}'");
+        assert!(status.contains("_IOC_SIZE fallback"), "missing _IOC_SIZE fallback in '{status}'");
+        assert!(status.ends_with("[OK]"), "expected [OK] suffix in '{status}'");
+
+        let probe_err = format_kfd_dmabuf_ioctl_error(
+            "AMDKFD_IOC_EXPORT_DMABUF",
+            v1_25,
+            Some(95),
+            &"Operation not supported (os error 95)",
+        );
+        assert!(
+            matches!(&probe_err, HalError::KfdError(msg)
+                if msg.contains("v1.25")
+                    && msg.contains("forward-compatible >= v1.17 mode")
+                    && msg.contains("non-fatal")),
+            "unexpected forward dmabuf error: {probe_err}"
+        );
     }
 }

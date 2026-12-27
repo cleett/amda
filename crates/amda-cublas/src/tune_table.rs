@@ -46,10 +46,42 @@ pub(crate) const fn canonical_m_bucket(m: u32) -> u32 {
     }
 }
 
-/// Interns a known AMDGPU ISA identifier into a `'static` tag so [`AutotuneKey`] stays `Copy`.
+/// Architectural compute family used by the Day-0 geometry-parameterized tile selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsaFamily {
+    /// Wave64 CDNA MFMA matrix-core family (`gfx908`, `gfx90a`, `gfx94x`, `gfx95x+`).
+    CdnaMfma,
+    /// Wave32 RDNA3 / RDNA3.5 / RDNA4+ WMMA matrix-core family (`gfx11xx`, `gfx12xx+`).
+    RdnaWmma,
+    /// Wave32 RDNA2 SIMT / `dp4a` family without hardware matrix cores (`gfx10xx`).
+    RdnaSimt,
+}
+
+impl IsaFamily {
+    pub(crate) fn from_isa_tag(isa_tag: &str) -> Self {
+        let lower = isa_tag.trim().to_ascii_lowercase();
+        if lower.starts_with("gfx9") {
+            Self::CdnaMfma
+        } else if lower.starts_with("gfx10") {
+            Self::RdnaSimt
+        } else {
+            Self::RdnaWmma
+        }
+    }
+}
+
+/// Interns a known AMDGPU ISA identifier (or Day-0 `gfx<major><minor><step>` string) into a
+/// canonical `'static` family tag so [`AutotuneKey`] stays `Copy`.
 pub(crate) fn intern_isa_tag(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "gfx908" => Some("gfx908"),
+    let trimmed = raw
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match trimmed.as_str() {
+        "gfx908" | "gfx909" => Some("gfx908"),
         "gfx90a" => Some("gfx90a"),
         "gfx942" => Some("gfx942"),
         "gfx950" => Some("gfx950"),
@@ -62,12 +94,34 @@ pub(crate) fn intern_isa_tag(raw: &str) -> Option<&'static str> {
         "gfx1151" => Some("gfx1151"),
         "gfx1200" => Some("gfx1200"),
         "gfx1201" => Some("gfx1201"),
+        s if s.starts_with("gfx90") && s.len() >= 6 => Some("gfx90a"),
+        s if (s.starts_with("gfx91")
+            || s.starts_with("gfx92")
+            || s.starts_with("gfx93")
+            || s.starts_with("gfx94"))
+            && s.len() >= 6 =>
+        {
+            Some("gfx942")
+        }
+        s if s.starts_with("gfx9") && s.len() >= 6 => Some("gfx950"),
+        s if s.starts_with("gfx10") && s.len() >= 7 => Some("gfx1030"),
+        s if s.starts_with("gfx115") && s.len() >= 7 => Some("gfx1151"),
+        s if s.starts_with("gfx11") && s.len() >= 7 => Some("gfx1100"),
+        s if (s.starts_with("gfx12")
+            || s.starts_with("gfx13")
+            || s.starts_with("gfx14")
+            || s.starts_with("gfx15"))
+            && s.len() >= 7 =>
+        {
+            Some("gfx1201")
+        }
         _ => None,
     }
 }
 
-/// Extracts the canonical AMDGPU ISA tag from a `cuDeviceGetName` string, falling back to
-/// `gfx950` (> 64 KiB LDS/CU) or `gfx942` when the device name does not identify an ISA.
+/// Extracts the canonical AMDGPU ISA tag from a `cuDeviceGetName` string (including synthesized
+/// Day-0 `gfx<maj><min><step>` device names), falling back to `gfx950` (> 64 KiB LDS/CU) or
+/// `gfx942` when the device name does not identify an ISA.
 pub(crate) fn parse_isa_tag_from_device_name(name: &str, is_fnuz_fp8: bool) -> &'static str {
     for tag in [
         "gfx950", "gfx942", "gfx90a", "gfx908", "gfx1201", "gfx1200", "gfx1151", "gfx1150",
@@ -75,6 +129,17 @@ pub(crate) fn parse_isa_tag_from_device_name(name: &str, is_fnuz_fp8: bool) -> &
     ] {
         if name.contains(tag) {
             return tag;
+        }
+    }
+    // Check any synthesized Day-0 `gfx...` token inside the device name (e.g. `AMD GPU (gfx1152)`).
+    for tok in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 6
+            && (tok.starts_with("gfx") || tok.starts_with("GFX"))
+            && tok[3..].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            if let Some(mapped) = intern_isa_tag(tok) {
+                return mapped;
+            }
         }
     }
     if name.contains("MI355") || name.contains("MI350") {
@@ -862,5 +927,604 @@ pub(crate) fn lookup_curated_sku_strategy(
             include_tile64,
         ),
         _ => None,
+    }
+}
+
+/// Returns `true` when `(isa_tag, cu_count)` corresponds to one of the hardware-benchmarked
+/// baseline SKUs whose uncurated shapes fall through to `select_gemm_strategy`.
+pub(crate) fn is_baseline_benchmarked_sku(isa_tag: &str, cu_count: u32) -> bool {
+    matches!(
+        (isa_tag, cu_count),
+        ("gfx942", 304) | ("gfx950", 256 | 288) | ("gfx1201", 64)
+    )
+}
+
+/// Geometry-parameterized Day-0 GEMM tile/strategy fallback keyed strictly by
+/// `(isa_family, cu_count, lds_bytes_per_cu, num_xcc)` and problem shape `(m, n, k, batch)`,
+/// enabling unseen `16`-CU APUs, `64`-CU workstation dGPUs, and `256+`-CU multi-XCC datacenter
+/// GPUs to select occupancy-balanced small/medium/large tiles without a hardcoded per-SKU table.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_geometry_fallback_strategy(
+    isa_family: IsaFamily,
+    cu_count: u32,
+    lds_bytes_per_cu: u32,
+    num_xcc: u32,
+    prec_tag: u8,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+    caps: GemmKernelCaps,
+    include_tile64: bool,
+) -> Option<GemmStrategy> {
+    if prec_tag == 0 {
+        return None;
+    }
+    let batch = batch.max(1);
+    let cu = u64::from(cu_count.max(1));
+    let xccs = u64::from(num_xcc.max(1));
+    let has_large_lds = lds_bytes_per_cu >= 131_072; // >= 128 KiB/CU (e.g. 160 KiB CDNA4+)
+
+    let tiles_64 = u64::from(m.div_ceil(SKINNY_64X64_MN))
+        .saturating_mul(u64::from(n.div_ceil(SKINNY_64X64_MN)))
+        .saturating_mul(u64::from(batch));
+    let tiles_128x64 = u64::from(m.div_ceil(SKINNY_128X64_M))
+        .saturating_mul(u64::from(n.div_ceil(SKINNY_128X64_N)))
+        .saturating_mul(u64::from(batch));
+    let tiles_128 = u64::from(m.div_ceil(TILE128_MN))
+        .saturating_mul(u64::from(n.div_ceil(TILE128_MN)))
+        .saturating_mul(u64::from(batch));
+    let tiles_256 = u64::from(m.div_ceil(TILE256_M))
+        .saturating_mul(u64::from(n.div_ceil(TILE256_N)))
+        .saturating_mul(u64::from(batch));
+
+    if isa_family == IsaFamily::RdnaSimt {
+        return pick_first_supported(&[GemmStrategy::Tile64], m, n, batch, caps, include_tile64);
+    }
+
+    // Tier A: Small APU / compact GPU (`<= 24` CUs, e.g. 16-CU Day-0 APU).
+    // Prioritize filling all CUs with low-VGPR / 2-WG-per-CU `64x64`, `128x64`, or `128x128` tiles
+    // before considering heavy `256x224` tiles.
+    if cu <= 24 && xccs == 1 {
+        if tiles_128 < cu {
+            if batch == 1 && k >= 256 {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::PersistStreamK,
+                        GemmStrategy::StreamK,
+                        GemmStrategy::Skinny64x64,
+                        GemmStrategy::Skinny128x64,
+                        GemmStrategy::Tile64,
+                        GemmStrategy::Tile128,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Skinny64x64,
+                    GemmStrategy::Tile64,
+                    GemmStrategy::Skinny128x64,
+                    GemmStrategy::Tile128,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        if n <= 512 && tiles_128x64 >= cu {
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Skinny128x64,
+                    GemmStrategy::Tile128,
+                    GemmStrategy::Tile64,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        if m >= 2048 && n >= 2048 && k >= 256 && tiles_256 >= 4 * cu {
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Tile128,
+                    GemmStrategy::Tile256,
+                    GemmStrategy::Tile64,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        return pick_first_supported(
+            &[
+                GemmStrategy::Tile128,
+                GemmStrategy::Skinny128x64,
+                GemmStrategy::Tile64,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+
+    // Tier B: Multi-XCC Datacenter GPU (`>= 129` CUs or `>= 4` XCCs, e.g. 256–320+ CUs across 8 XCCs).
+    if cu >= 129 || xccs >= 4 {
+        let min_full_xccs = cu.max(xccs * 16);
+        if m >= 2048 && n >= 2048 && k >= 128 {
+            if isa_family == IsaFamily::CdnaMfma && has_large_lds {
+                // >= 128 KiB LDS/CU unlocks 2-stage double-buffered Asm256x256 / Asm256x128.
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Asm256x256,
+                        GemmStrategy::Asm256x224,
+                        GemmStrategy::Asm256x128,
+                        GemmStrategy::Tile256,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Tile128,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Asm256x224,
+                    GemmStrategy::Asm256x256,
+                    GemmStrategy::Tile256,
+                    GemmStrategy::Asm128x128,
+                    GemmStrategy::Tile128,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        if m >= 256 && tiles_128 >= (min_full_xccs * 3) / 4 {
+            if has_large_lds && m >= 1024 && n >= 2048 {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Asm256x128,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Tile256,
+                        GemmStrategy::Tile128,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Asm128x128,
+                    GemmStrategy::Asm128x64,
+                    GemmStrategy::Tile128,
+                    GemmStrategy::Skinny128x64,
+                    GemmStrategy::Tile64,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        // Small-M prefill / decode batch on high-CU multi-XCC silicon: spread work across all XCCs
+        // via 64x64 tiles or Stream-K / Persistent Stream-K K-splitting.
+        if batch == 1 && k >= 512 && tiles_64 < min_full_xccs {
+            return pick_first_supported(
+                &[
+                    GemmStrategy::Asm64x64,
+                    GemmStrategy::PersistStreamK,
+                    GemmStrategy::StreamK,
+                    GemmStrategy::Skinny64x64,
+                    GemmStrategy::Tile64,
+                    GemmStrategy::Tile128,
+                ],
+                m,
+                n,
+                batch,
+                caps,
+                include_tile64,
+            );
+        }
+        return pick_first_supported(
+            &[
+                GemmStrategy::Asm64x64,
+                GemmStrategy::Asm128x64,
+                GemmStrategy::Skinny64x64,
+                GemmStrategy::PersistStreamK,
+                GemmStrategy::StreamK,
+                GemmStrategy::Tile128,
+                GemmStrategy::Tile64,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+
+    // Tier C: Workstation / Mid-range dGPU (`25..=128` CUs, e.g. 64-CU Day-0 workstation GPU).
+    let half_cu = (cu / 2).max(16);
+    if m >= 1024 && n >= 1024 && k >= 128 && tiles_256 >= half_cu / 2 {
+        if isa_family == IsaFamily::CdnaMfma {
+            let prefs: &[GemmStrategy] = if has_large_lds {
+                &[
+                    GemmStrategy::Asm256x256,
+                    GemmStrategy::Asm256x224,
+                    GemmStrategy::Tile256,
+                    GemmStrategy::Asm128x128,
+                    GemmStrategy::Tile128,
+                ]
+            } else {
+                &[
+                    GemmStrategy::Asm256x224,
+                    GemmStrategy::Tile256,
+                    GemmStrategy::Asm128x128,
+                    GemmStrategy::Tile128,
+                ]
+            };
+            return pick_first_supported(prefs, m, n, batch, caps, include_tile64);
+        }
+        return pick_first_supported(
+            &[
+                GemmStrategy::Tile256,
+                GemmStrategy::Tile128,
+                GemmStrategy::Skinny128x64,
+                GemmStrategy::Tile64,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+    if m >= 128 && (64..=512).contains(&n) && k >= 256 && tiles_128x64 >= half_cu {
+        return pick_first_supported(
+            &[
+                GemmStrategy::Skinny128x64,
+                GemmStrategy::Asm128x64,
+                GemmStrategy::Tile128,
+                GemmStrategy::Tile64,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+    if m >= 128 && tiles_128 >= half_cu {
+        return pick_first_supported(
+            &[
+                GemmStrategy::Asm128x128,
+                GemmStrategy::Tile128,
+                GemmStrategy::Skinny128x64,
+                GemmStrategy::Tile64,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+    if batch == 1 && k >= 256 && tiles_128 < cu {
+        return pick_first_supported(
+            &[
+                GemmStrategy::PersistStreamK,
+                GemmStrategy::StreamK,
+                GemmStrategy::Skinny64x64,
+                GemmStrategy::Tile64,
+                GemmStrategy::Tile128,
+            ],
+            m,
+            n,
+            batch,
+            caps,
+            include_tile64,
+        );
+    }
+    pick_first_supported(
+        &[
+            GemmStrategy::Skinny64x64,
+            GemmStrategy::Tile128,
+            GemmStrategy::Tile64,
+        ],
+        m,
+        n,
+        batch,
+        caps,
+        include_tile64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day0_device_names_normalize_to_closest_isa_family_tag() {
+        assert_eq!(
+            parse_isa_tag_from_device_name("AMD GPU (gfx1152)", false),
+            "gfx1151"
+        );
+        assert_eq!(
+            parse_isa_tag_from_device_name("AMD GPU (gfx1250)", false),
+            "gfx1201"
+        );
+        assert_eq!(
+            parse_isa_tag_from_device_name("AMD GPU (gfx960)", false),
+            "gfx950"
+        );
+        assert_eq!(
+            parse_isa_tag_from_device_name("AMD GPU (gfx1034)", true),
+            "gfx1030"
+        );
+        assert_eq!(IsaFamily::from_isa_tag("gfx960"), IsaFamily::CdnaMfma);
+        assert_eq!(IsaFamily::from_isa_tag("gfx1152"), IsaFamily::RdnaWmma);
+        assert_eq!(IsaFamily::from_isa_tag("gfx1034"), IsaFamily::RdnaSimt);
+    }
+
+    #[test]
+    fn geometry_fallback_scales_across_16cu_apu_64cu_workstation_and_320cu_multi_xcc() {
+        let rdna_full_caps = GemmKernelCaps {
+            has_256: true,
+            has_128: true,
+            has_skinny_128x64: true,
+            has_skinny_64x64: true,
+            has_persist_sk: true,
+            has_sk: true,
+            ..Default::default()
+        };
+
+        // 1. 16-CU Day-0 APU (`RdnaWmma`, 16 CUs, 64 KiB LDS, 1 XCC):
+        //    - Small `128x512x4096` (`4` 128x128 tiles < 16 CUs) splits K via PersistStreamK.
+        //    - Medium `512x4096x4096` (`128` 128x128 tiles) and `4096^3` select 2-WG/CU `Tile128`
+        //      instead of over-committing VGPRs on `Tile256`.
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                16,
+                65_536,
+                1,
+                1,
+                128,
+                512,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::PersistStreamK)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                16,
+                65_536,
+                1,
+                1,
+                512,
+                4096,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Tile128)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                16,
+                65_536,
+                1,
+                1,
+                4096,
+                4096,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Tile128)
+        );
+
+        // 2. 64-CU Day-0 workstation dGPU (`RdnaWmma`, 64 CUs, 64 KiB LDS, 1 XCC):
+        //    - Large `4096^3` selects `Tile256`;
+        //    - Tall-skinny `4096x256x4096` selects `Skinny128x64`;
+        //    - Medium prefill `512x4096x4096` selects `Tile128`;
+        //    - Small `128x1024x4096` (`8` 128x128 tiles < 64 CUs) selects `PersistStreamK`.
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                64,
+                65_536,
+                1,
+                1,
+                4096,
+                4096,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Tile256)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                64,
+                65_536,
+                1,
+                1,
+                4096,
+                256,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Skinny128x64)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                64,
+                65_536,
+                1,
+                1,
+                512,
+                4096,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Tile128)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaWmma,
+                64,
+                65_536,
+                1,
+                1,
+                128,
+                1024,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::PersistStreamK)
+        );
+
+        // 3. 320-CU Day-0 multi-XCC CDNA GPU (`CdnaMfma`, 320 CUs, 8 XCCs):
+        //    - With `160 KiB` LDS (`163_840` B), `4096^3` selects 2-stage `Asm256x256`;
+        //    - With `64 KiB` LDS (`65_536` B), `4096^3` selects single-stage `Asm256x224`;
+        //    - FFN prefill `512x14336x4096` (`448` WGs >= 240 threshold) selects `Asm128x128`;
+        //    - Short prefill `128x4096x4096` (`128` 64x64 WGs < 320 CUs) selects `Asm64x64` / `PersistStreamK`.
+        let cdna_caps = GemmKernelCaps {
+            has_asm_256x256: true,
+            has_asm_256: true,
+            has_asm_256x128: true,
+            has_asm_128: true,
+            has_asm_128x64: true,
+            has_asm_64x64: true,
+            has_256: true,
+            has_128: true,
+            has_persist_sk: true,
+            has_sk: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::CdnaMfma,
+                320,
+                163_840,
+                8,
+                2,
+                4096,
+                4096,
+                4096,
+                1,
+                cdna_caps,
+                true,
+            ),
+            Some(GemmStrategy::Asm256x256)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::CdnaMfma,
+                320,
+                65_536,
+                8,
+                2,
+                4096,
+                4096,
+                4096,
+                1,
+                cdna_caps,
+                true,
+            ),
+            Some(GemmStrategy::Asm256x224)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::CdnaMfma,
+                320,
+                163_840,
+                8,
+                2,
+                512,
+                14336,
+                4096,
+                1,
+                cdna_caps,
+                true,
+            ),
+            Some(GemmStrategy::Asm128x128)
+        );
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::CdnaMfma,
+                320,
+                163_840,
+                8,
+                2,
+                128,
+                4096,
+                4096,
+                1,
+                GemmKernelCaps {
+                    has_asm_64x64: false,
+                    ..cdna_caps
+                },
+                true,
+            ),
+            Some(GemmStrategy::PersistStreamK)
+        );
+
+        // 4. Non-matrix-core SIMT (`RdnaSimt`) always selects padded-LDS `Tile64`.
+        assert_eq!(
+            select_geometry_fallback_strategy(
+                IsaFamily::RdnaSimt,
+                40,
+                65_536,
+                1,
+                1,
+                4096,
+                4096,
+                4096,
+                1,
+                rdna_full_caps,
+                true,
+            ),
+            Some(GemmStrategy::Tile64)
+        );
     }
 }

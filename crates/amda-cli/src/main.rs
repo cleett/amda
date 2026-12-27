@@ -179,7 +179,7 @@ fn print_usage() {
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
-    println!("  amda tune [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,1024x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]");
+    println!("  amda tune [--quick] [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,1024x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]");
     println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--no-op-shims] [--dry-run]");
 }
 
@@ -191,7 +191,21 @@ fn cmd_info() -> Result<(), String> {
         let f = &dev.features;
         println!("Device [{}]: {}", dev.index, dev.name);
         println!("  Backend       : {}", dev.backend_name);
-        println!("  ISA Target    : {} (native wave {})", dev.isa, dev.isa.native_wave_size());
+        if dev.is_synthesized {
+            println!(
+                "  ISA Target    : {} (Day-0 synthesized via {} {}, native wave {})",
+                dev.raw_gfx_name,
+                dev.isa,
+                doctor_isa_family_label(dev.isa),
+                f.wavefront_size
+            );
+        } else {
+            println!(
+                "  ISA Target    : {} (native wave {})",
+                dev.isa,
+                dev.isa.native_wave_size()
+            );
+        }
         println!("  VRAM          : {} MiB", dev.vram_bytes / (1024 * 1024));
         println!("  Compute Units : {}", f.compute_units);
         println!("  LDS / CU      : {} KiB", f.lds_bytes_per_cu / 1024);
@@ -2106,28 +2120,58 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
 }
 
 fn doctor_format_kfd_abi_status(abi: amda_hal::KfdAbiVersion) -> String {
-    if !abi.is_supported_major() {
-        return format!(
-            "{abi} [ERROR: unsupported major version, expected v{}.x]",
-            amda_hal::KFD_IOCTL_MAJOR_VERSION
-        );
+    abi.format_doctor_status()
+}
+
+const fn doctor_isa_family_label(isa: IsaTarget) -> &'static str {
+    match isa {
+        IsaTarget::Gfx908 => "CDNA1",
+        IsaTarget::Gfx90a => "CDNA2",
+        IsaTarget::Gfx942 => "CDNA3",
+        IsaTarget::Gfx950 => "CDNA4",
+        IsaTarget::Gfx1030 => "RDNA2",
+        IsaTarget::Gfx1100 | IsaTarget::Gfx1101 | IsaTarget::Gfx1102 | IsaTarget::Gfx1103 => {
+            "RDNA3"
+        }
+        IsaTarget::Gfx1150 | IsaTarget::Gfx1151 => "RDNA3.5",
+        IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => "RDNA4",
     }
-    let queue_mode = if abi.supports_extended_create_queue() {
-        "96B extended, SDMA engine select=supported"
+}
+
+fn doctor_format_gpu_line(d: &amda_hal::DeviceInfo) -> String {
+    if d.is_synthesized {
+        format!(
+            "    GPU [{}] {} — {} (Day-0 synthesized via {} {} family, {} CUs, {} KiB LDS, Wave{}, {} XCC{}, {} MiB, backend={}) — run 'amda tune --quick' to persist hardware-timed GEMM tiles",
+            d.index,
+            d.name,
+            d.raw_gfx_name,
+            d.isa,
+            doctor_isa_family_label(d.isa),
+            d.features.compute_units,
+            d.features.lds_bytes_per_cu / 1024,
+            d.features.wavefront_size,
+            d.features.num_xcc,
+            if d.features.num_xcc == 1 { "" } else { "s" },
+            d.vram_bytes / (1024 * 1024),
+            d.backend_name
+        )
     } else {
-        "88B legacy, SDMA engine select=n/a"
-    };
-    let dmabuf_mode = if abi.supports_export_dmabuf() {
-        "supported"
-    } else {
-        "import-only (EXPORT_DMABUF requires >= v1.12 / Linux 6.2+)"
-    };
-    format!("{abi} (CREATE_QUEUE: {queue_mode}; DMA-BUF IPC: {dmabuf_mode}) [OK]")
+        format!(
+            "    GPU [{}] {} — {} ({} CUs, wave{}, {} MiB, backend={})",
+            d.index,
+            d.name,
+            d.isa,
+            d.features.compute_units,
+            d.isa.native_wave_size(),
+            d.vram_bytes / (1024 * 1024),
+            d.backend_name
+        )
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn doctor_kfd_abi_status_formats_lts_baselines_and_major_mismatch() {
+fn doctor_kfd_abi_status_formats_lts_baselines_forward_minor_and_day0_gpu() {
     let v5_15 = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(1, 6));
     assert!(v5_15.contains("v1.6"));
     assert!(v5_15.contains("88B legacy"));
@@ -2143,9 +2187,29 @@ fn doctor_kfd_abi_status_formats_lts_baselines_and_major_mismatch() {
     assert!(v6_12.contains("96B extended"));
     assert!(v6_12.contains("SDMA engine select=supported"));
     assert!(v6_12.contains("DMA-BUF IPC: supported"));
+    assert!(!v6_12.contains("forward-compatible"));
+
+    let v_future = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(1, 25));
+    assert!(v_future.contains("v1.25"));
+    assert!(v_future.contains("forward-compatible >= v1.17 mode"));
+    assert!(v_future.contains("_IOC_SIZE fallback"));
 
     let bad = doctor_format_kfd_abi_status(amda_hal::KfdAbiVersion::new(2, 0));
     assert!(bad.contains("unsupported major version"));
+
+    let day0_props = amda_hal::parse_kfd_topology_properties(
+        "gpu_id 61152\nsimd_count 32\nsimd_per_cu 2\nwave_front_size 32\nlds_size_in_kb 64\ngfx_target_version 110502\n",
+    )
+    .expect("Day-0 APU props");
+    let day0_dev = amda_hal::device_info_from_kfd(0, &day0_props).expect("Day-0 DeviceInfo");
+    let line = doctor_format_gpu_line(&day0_dev);
+    assert!(line.contains("gfx1152"), "expected raw_gfx_name in '{line}'");
+    assert!(
+        line.contains("Day-0 synthesized via gfx1151 RDNA3.5 family"),
+        "expected synthesized banner in '{line}'"
+    );
+    assert!(line.contains("16 CUs, 64 KiB LDS, Wave32"));
+    assert!(line.contains("amda tune --quick"));
 }
 
 fn cmd_doctor() -> Result<(), String> {
@@ -2228,16 +2292,7 @@ fn cmd_doctor() -> Result<(), String> {
         (total_vram_mib as f64) / 1024.0
     );
     for d in devs {
-        println!(
-            "    GPU [{}] {} — {} ({} CUs, wave{}, {} MiB, backend={})",
-            d.index,
-            d.name,
-            d.isa,
-            d.features.compute_units,
-            d.isa.native_wave_size(),
-            d.vram_bytes / (1024 * 1024),
-            d.backend_name
-        );
+        println!("{}", doctor_format_gpu_line(d));
     }
     println!("  Signal Watchdog : AMDA_WATCHDOG_MS={watchdog} (quarantine-on-timeout enabled) [OK]");
 
@@ -2920,6 +2975,16 @@ const DEFAULT_TUNE_SHAPES: &[(u32, u32, u32)] = &[
     (4096, 4096, 4096),
 ];
 
+const QUICK_TUNE_SHAPES: &[(u32, u32, u32)] = &[
+    (1024, 1024, 1024),
+    (4096, 4096, 4096),
+    (128, 4096, 4096),
+    (512, 14336, 4096),
+];
+
+const QUICK_TUNE_WARMUP: usize = 1;
+const QUICK_TUNE_ITERS: usize = 3;
+
 const fn default_sku_cu_count(isa: IsaTarget) -> u32 {
     match isa {
         IsaTarget::Gfx942 => 304,
@@ -3461,23 +3526,44 @@ fn resolve_default_tune_output_path(isa: IsaTarget, cu_count: u32) -> Option<std
         })
 }
 
-fn cmd_tune(args: &[String]) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TuneCliOptions {
+    target_override: Option<IsaTarget>,
+    cu_override: Option<u32>,
+    shapes: Vec<(u32, u32, u32)>,
+    explicit_dtypes: Option<Vec<TuneDtype>>,
+    warmup: usize,
+    iters: usize,
+    quick: bool,
+    mock_flag: bool,
+    output_override: Option<std::path::PathBuf>,
+    show_help: bool,
+}
+
+fn parse_tune_cli_options(args: &[String]) -> Result<TuneCliOptions, String> {
     let mut target_override: Option<IsaTarget> = None;
     let mut cu_override: Option<u32> = None;
-    let mut shapes: Vec<(u32, u32, u32)> = DEFAULT_TUNE_SHAPES.to_vec();
+    let mut explicit_shapes: Option<Vec<(u32, u32, u32)>> = None;
     let mut explicit_dtypes: Option<Vec<TuneDtype>> = None;
-    let mut warmup: usize = 3;
-    let mut iters: usize = 9;
+    let mut explicit_warmup: Option<usize> = None;
+    let mut explicit_iters: Option<usize> = None;
+    let mut quick = false;
     let mut mock_flag = false;
     let mut output_override: Option<std::path::PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--quick" => quick = true,
             "--target" => {
                 i += 1;
                 let s = args.get(i).ok_or("missing ISA after --target")?;
-                target_override = Some(IsaTarget::from_str(s).map_err(|e| e.to_string())?);
+                target_override = Some(
+                    IsaTarget::from_str(s)
+                        .ok()
+                        .or_else(|| amda_hal::parse_gfx_arch_override(s))
+                        .ok_or_else(|| format!("unsupported --target '{s}'"))?,
+                );
             }
             "--cu" => {
                 i += 1;
@@ -3492,7 +3578,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
             "--shapes" => {
                 i += 1;
                 let s = args.get(i).ok_or("missing MxNxK CSV after --shapes")?;
-                shapes = parse_tune_shapes_csv(s)?;
+                explicit_shapes = Some(parse_tune_shapes_csv(s)?);
             }
             "--dtypes" => {
                 i += 1;
@@ -3502,18 +3588,20 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
             "--warmup" => {
                 i += 1;
                 let s = args.get(i).ok_or("missing integer after --warmup")?;
-                warmup = s
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --warmup '{s}'"))?;
+                explicit_warmup = Some(
+                    s.parse::<usize>()
+                        .map_err(|_| format!("invalid --warmup '{s}'"))?,
+                );
             }
             "--iters" => {
                 i += 1;
                 let s = args.get(i).ok_or("missing integer after --iters")?;
-                iters = s
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("invalid --iters '{s}' (must be >= 1)"))?;
+                explicit_iters = Some(
+                    s.parse::<usize>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("invalid --iters '{s}' (must be >= 1)"))?,
+                );
             }
             "--mock" => mock_flag = true,
             "-o" | "--output" => {
@@ -3522,15 +3610,68 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                 output_override = Some(std::path::PathBuf::from(s));
             }
             "--help" | "-h" => {
-                println!(
-                    "USAGE: amda tune [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]"
-                );
-                return Ok(());
+                return Ok(TuneCliOptions {
+                    target_override: None,
+                    cu_override: None,
+                    shapes: Vec::new(),
+                    explicit_dtypes: None,
+                    warmup: 0,
+                    iters: 0,
+                    quick: false,
+                    mock_flag: false,
+                    output_override: None,
+                    show_help: true,
+                });
             }
             other => return Err(format!("unknown tune option '{other}'")),
         }
         i += 1;
     }
+
+    let shapes = explicit_shapes.unwrap_or_else(|| {
+        if quick {
+            QUICK_TUNE_SHAPES.to_vec()
+        } else {
+            DEFAULT_TUNE_SHAPES.to_vec()
+        }
+    });
+    let warmup = explicit_warmup.unwrap_or(if quick { QUICK_TUNE_WARMUP } else { 3 });
+    let iters = explicit_iters.unwrap_or(if quick { QUICK_TUNE_ITERS } else { 9 });
+
+    Ok(TuneCliOptions {
+        target_override,
+        cu_override,
+        shapes,
+        explicit_dtypes,
+        warmup,
+        iters,
+        quick,
+        mock_flag,
+        output_override,
+        show_help: false,
+    })
+}
+
+fn cmd_tune(args: &[String]) -> Result<(), String> {
+    let parsed = parse_tune_cli_options(args)?;
+    if parsed.show_help {
+        println!(
+            "USAGE: amda tune [--quick] [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]"
+        );
+        return Ok(());
+    }
+    let TuneCliOptions {
+        target_override,
+        cu_override,
+        shapes,
+        explicit_dtypes,
+        warmup,
+        iters,
+        quick: _,
+        mock_flag,
+        output_override,
+        show_help: _,
+    } = parsed;
 
     let host_rt = if mock_flag { None } else { Runtime::new().ok() };
     let (live_rt, isa, cu_count, features) = match host_rt {
@@ -4320,6 +4461,72 @@ mod tests {
             Some(v) => env::set_var("AMDA_TUNE_DIR", v),
             None => env::remove_var("AMDA_TUNE_DIR"),
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_tune_quick_flag_parses_representative_4_shape_sweep_and_persists_tsv() {
+        let defaults = parse_tune_cli_options(&[]).expect("default tune args");
+        assert!(!defaults.quick);
+        assert_eq!(defaults.shapes, DEFAULT_TUNE_SHAPES);
+        assert_eq!(defaults.warmup, 3);
+        assert_eq!(defaults.iters, 9);
+
+        let quick = parse_tune_cli_options(&[
+            "--quick".to_owned(),
+            "--target".to_owned(),
+            "gfx1152".to_owned(),
+            "--cu".to_owned(),
+            "16".to_owned(),
+        ])
+        .expect("--quick tune args with Day-0 synthesized target prefix");
+        assert!(quick.quick);
+        assert_eq!(quick.target_override, Some(IsaTarget::Gfx1151));
+        assert_eq!(quick.cu_override, Some(16));
+        assert_eq!(
+            quick.shapes,
+            vec![
+                (1024, 1024, 1024),
+                (4096, 4096, 4096),
+                (128, 4096, 4096),
+                (512, 14336, 4096),
+            ]
+        );
+        assert_eq!(quick.iters, 3);
+        assert_eq!(quick.warmup, 1);
+
+        // Explicit `--iters` and `--shapes` override `--quick` defaults regardless of flag order.
+        let quick_overridden = parse_tune_cli_options(&[
+            "--iters".to_owned(),
+            "5".to_owned(),
+            "--quick".to_owned(),
+            "--shapes".to_owned(),
+            "2048x2048x2048".to_owned(),
+        ])
+        .expect("--quick with explicit overrides");
+        assert_eq!(quick_overridden.iters, 5);
+        assert_eq!(quick_overridden.shapes, vec![(2048, 2048, 2048)]);
+
+        let tmp = env::temp_dir().join(format!("amda_cli_tune_quick_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out_tsv = tmp.join("gfx1151_16cu_v1.tsv");
+        cmd_tune(&[
+            "--quick".to_owned(),
+            "--target".to_owned(),
+            "gfx1152".to_owned(),
+            "--cu".to_owned(),
+            "16".to_owned(),
+            "--dtypes".to_owned(),
+            "f16".to_owned(),
+            "--mock".to_owned(),
+            "-o".to_owned(),
+            out_tsv.to_string_lossy().into_owned(),
+        ])
+        .expect("amda tune --quick --mock should succeed for 16-CU Day-0 APU");
+        let parsed =
+            amda_compiler::parse_tuning_tsv(&fs::read_to_string(&out_tsv).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 4);
         let _ = fs::remove_dir_all(&tmp);
     }
 
