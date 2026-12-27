@@ -7,7 +7,7 @@ use amda_compiler::{
     fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32, isa_lds_bytes_per_cu,
     llvm_toolchain::read_external_llvm_env_lock, lower_ptx_to_ir, parse_ptx, scan_fatbin_stream,
     select_tier, tier1_has_external_llvm, unpack_fatbin, validate_llvm_ir, CompileTier, Compiler,
-    IrKernel, TierPolicy,
+    IrKernel, LlvmToolchain, TierPolicy,
 };
 use amda_elf::{
     inspect_host_elf64, parse_hsaco, ElfError, HostElfInspection, IsaTarget, EM_AARCH64, EM_X86_64,
@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 include!(concat!(env!("OUT_DIR"), "/builtin_amda_exports.rs"));
 
@@ -965,7 +966,11 @@ struct FileFatbinScan {
     amdgpu_elf_fatbins: usize,
     ptx_archs: BTreeSet<u32>,
     sass_archs: BTreeSet<u32>,
-    extracted_ptx: Vec<String>,
+    has_relfatbin: bool,
+    /// Absolute byte ranges `(start, end)` inside `elf_bytes` for fatbin records carrying PTX.
+    ptx_record_ranges: Vec<(usize, usize)>,
+    /// Section byte ranges `(off, len)` (used only for small RDC linking).
+    section_ranges: Vec<(usize, usize)>,
 }
 
 fn parse_ptx_target_arch_code(ptx_src: &str) -> Option<u32> {
@@ -1009,9 +1014,42 @@ fn ptx_uses_rdc_extern(ptx_src: &str) -> bool {
     false
 }
 
+const MAX_NON_RELFATBIN_RDC_RECORDS: usize = 8;
+
+fn probe_llc_supports_target(target: IsaTarget) -> bool {
+    let Some(llc) = LlvmToolchain::discover().llc else {
+        return false;
+    };
+    let mut child = match Command::new(&llc)
+        .args([
+            "-march=amdgcn",
+            &format!("-mcpu={}", target.as_str()),
+            "-filetype=null",
+            "-o",
+            "/dev/null",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    // Close stdin immediately so llc compiles an empty module and exits fast.
+    drop(child.stdin.take());
+    match child.wait_with_output() {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            out.status.success() && !stderr.contains("is not a recognized processor")
+        }
+        Err(_) => false,
+    }
+}
+
 fn scan_elf_fatbins(elf_bytes: &[u8], info: &HostElfInspection) -> FileFatbinScan {
     let mut result = FileFatbinScan::default();
-    let mut raw_sections: Vec<(&str, &[u8])> = Vec::new();
+    let mut raw_sections: Vec<(&str, usize, &[u8])> = Vec::new();
 
     if info.fatbin_sections.is_empty() {
         // Only fall back to full-buffer fatbin stream check if section headers were completely stripped.
@@ -1020,13 +1058,14 @@ fn scan_elf_fatbins(elf_bytes: &[u8], info: &HostElfInspection) -> FileFatbinSca
             .map(|s| u16::from_le_bytes([s[0], s[1]]))
         {
             if e_shnum == 0 && !elf_bytes.is_empty() {
-                raw_sections.push(("<stripped>", elf_bytes));
+                raw_sections.push(("<stripped>", 0, elf_bytes));
             }
         }
     } else {
         for (name, off, len) in &info.fatbin_sections {
             if let Some(slice) = elf_bytes.get(*off..off.saturating_add(*len)) {
-                raw_sections.push((name.as_str(), slice));
+                raw_sections.push((name.as_str(), *off, slice));
+                result.section_ranges.push((*off, slice.len()));
             }
         }
     }
@@ -1035,12 +1074,11 @@ fn scan_elf_fatbins(elf_bytes: &[u8], info: &HostElfInspection) -> FileFatbinSca
         return result;
     }
 
-    let has_relfatbin = raw_sections
+    result.has_relfatbin = raw_sections
         .iter()
-        .any(|(name, slice)| *name == "__nv_relfatbin" && !slice.is_empty());
-    let mut per_record_ptx = Vec::new();
+        .any(|(name, _, slice)| *name == "__nv_relfatbin" && !slice.is_empty());
 
-    for &(_sec_name, slice) in &raw_sections {
+    for &(_sec_name, base_off, slice) in &raw_sections {
         if let Ok(stream_summary) = scan_fatbin_stream(Cursor::new(slice)) {
             for arch in stream_summary.cubin_archs {
                 result.sass_archs.insert(arch);
@@ -1132,15 +1170,12 @@ fn scan_elf_fatbins(elf_bytes: &[u8], info: &HostElfInspection) -> FileFatbinSca
 
             if valid_entries > 0 {
                 result.total_fatbins += 1;
-                let record = &slice[idx..end];
                 if has_ptx {
                     result.ptx_fatbins += 1;
-                    if let Ok(ptx_text) = unpack_fatbin(record) {
-                        if let Some(code) = parse_ptx_target_arch_code(&ptx_text) {
-                            result.ptx_archs.insert(code);
-                        }
-                        per_record_ptx.push(ptx_text);
-                    }
+                    // Defer PTX decompression until streaming dry-compile waves so peak RSS stays bounded.
+                    result
+                        .ptx_record_ranges
+                        .push((base_off + idx, base_off + end));
                 } else if has_amdgpu {
                     result.amdgpu_elf_fatbins += 1;
                 } else if has_cubin {
@@ -1151,27 +1186,6 @@ fn scan_elf_fatbins(elf_bytes: &[u8], info: &HostElfInspection) -> FileFatbinSca
                 pos = idx + 4;
             }
         }
-    }
-
-    let needs_rdc_link = has_relfatbin
-        || (per_record_ptx.len() > 1 && per_record_ptx.iter().any(|p| ptx_uses_rdc_extern(p)));
-
-    if needs_rdc_link && !per_record_ptx.is_empty() {
-        let total_cap: usize = raw_sections.iter().map(|(_, s)| (s.len() + 7) & !7).sum();
-        let mut combined = Vec::with_capacity(total_cap);
-        for &(_, sec) in &raw_sections {
-            while !combined.len().is_multiple_of(8) {
-                combined.push(0);
-            }
-            combined.extend_from_slice(sec);
-        }
-        if let Ok(Some(linked)) = extract_and_link_rdc_ptx_from_nv_fatbin_section(&combined, None) {
-            result.extracted_ptx.push(linked);
-        } else {
-            result.extracted_ptx = per_record_ptx;
-        }
-    } else {
-        result.extracted_ptx = per_record_ptx;
     }
 
     result
@@ -1230,7 +1244,7 @@ fn dry_compile_ptx_all_targets(
     module: DeduplicatedPtxModule,
     targets: &[IsaTarget],
     tier0_only: bool,
-    tier1_available: bool,
+    target_tier1_ok: &[bool],
 ) -> Vec<(usize, ModuleTargetCompileOutcome)> {
     let source_label = format!("{} (ptx#{:016x})", module.first_source, module.fnv_hash);
 
@@ -1297,7 +1311,7 @@ fn dry_compile_ptx_all_targets(
 
         let natural_tier = select_tier(&ir, TierPolicy::Auto, 0, false, 16);
 
-        let hsaco_res = if tier0_only || !tier1_available {
+        let hsaco_res = if tier0_only || !target_tier1_ok[t_idx] {
             if natural_tier == CompileTier::Tier1Optimizing {
                 // Skip ForceTier0 entirely on Tier-1-only constructs in low-memory / zero-LLVM mode.
                 let llvm = emit_llvm_ir(&ir, target);
@@ -1465,7 +1479,7 @@ fn drain_and_compile_ptx_batch(
     targets: &[IsaTarget],
     jobs: Option<usize>,
     tier0_only: bool,
-    tier1_available: bool,
+    target_tier1_ok: &[bool],
     per_isa_ptx: &mut [PerIsaPtxSummary],
     fingerprint_set: &mut BTreeSet<FingerprintedKernelEntry>,
     lds_spill_kernels: &mut Vec<LdsSpillEntry>,
@@ -1488,7 +1502,7 @@ fn drain_and_compile_ptx_batch(
 
         let wave_outcomes: Vec<Vec<(usize, ModuleTargetCompileOutcome)>> = if wave.len() == 1 {
             wave.into_iter()
-                .map(|m| dry_compile_ptx_all_targets(m, targets, tier0_only, tier1_available))
+                .map(|m| dry_compile_ptx_all_targets(m, targets, tier0_only, target_tier1_ok))
                 .collect()
         } else {
             let mut collected = Vec::with_capacity(wave.len());
@@ -1496,7 +1510,7 @@ fn drain_and_compile_ptx_batch(
                 let mut handles = Vec::with_capacity(wave.len());
                 for m in wave {
                     handles.push(s.spawn(move || {
-                        dry_compile_ptx_all_targets(m, targets, tier0_only, tier1_available)
+                        dry_compile_ptx_all_targets(m, targets, tier0_only, target_tier1_ok)
                     }));
                 }
                 for h in handles {
@@ -1560,6 +1574,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
 
     let _llvm_env_guard = read_external_llvm_env_lock();
     let tier1_available = !opts.tier0_only && tier1_has_external_llvm();
+    // Probe each requested ISA once so targets newer than host `llc` (e.g. gfx950 on LLVM 18)
+    // degrade gracefully to Tier 0 / structural LLVM IR checks instead of aborting `llc`.
+    let target_tier1_ok: Vec<bool> = targets
+        .iter()
+        .map(|&isa| tier1_available && probe_llc_supports_target(isa))
+        .collect();
 
     let mut per_isa_ptx: Vec<PerIsaPtxSummary> = targets
         .iter()
@@ -1621,11 +1641,10 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
             });
         }
 
-        // Check 2: Fatbin & stripped-PTX wheel shim classification.
+        // Check 2: Fatbin & stripped-PTX wheel shim classification (metadata + byte ranges only).
         let fb = scan_elf_fatbins(&bytes, &info);
-        // Drop raw ELF bytes and parsed symbol tables immediately before compiling PTX blobs.
+        // Drop parsed symbol tables immediately before streaming PTX decompression & compile.
         drop(info);
-        drop(bytes);
 
         total_fatbins += fb.total_fatbins;
         ptx_fatbins += fb.ptx_fatbins;
@@ -1655,35 +1674,174 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
             }
         }
 
-        // Check 3 (streaming per ELF): deduplicate & dry-compile this file's PTX blobs immediately
-        // so peak RSS stays bounded on huge wheels like `libtorch_cuda.so`.
-        let mut file_ptx_modules: Vec<DeduplicatedPtxModule> = Vec::new();
-        for ptx_blob in fb.extracted_ptx {
-            let trimmed = ptx_blob.trim();
-            if trimmed.is_empty() {
-                continue;
+        // Check 3 (bounded streaming): only RDC-link explicit `__nv_relfatbin` sections or small
+        // (`<= 8` record) PTX sets containing `.extern` declarations. Huge multi-fatbin libraries
+        // like `libtorch_cuda.so` (477 records) must never be concatenated into one mega-module.
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let wave_cap = opts.jobs.unwrap_or_else(|| avail.clamp(1, 2)).clamp(1, 16);
+
+        let small_ptx_rdc = !fb.has_relfatbin
+            && fb.ptx_record_ranges.len() > 1
+            && fb.ptx_record_ranges.len() <= MAX_NON_RELFATBIN_RDC_RECORDS;
+        let try_rdc_link = fb.has_relfatbin || small_ptx_rdc;
+
+        let mut handled_via_rdc = false;
+        if try_rdc_link && !fb.ptx_record_ranges.is_empty() && !fb.section_ranges.is_empty() {
+            let mut small_unpacked = Vec::new();
+            let mut needs_rdc = fb.has_relfatbin;
+            if !needs_rdc {
+                for &(start, end) in &fb.ptx_record_ranges {
+                    if let Some(rec) = bytes.get(start..end) {
+                        if let Ok(ptx_text) = unpack_fatbin(rec) {
+                            if let Some(code) = parse_ptx_target_arch_code(&ptx_text) {
+                                all_ptx_archs.insert(code);
+                            }
+                            if ptx_uses_rdc_extern(&ptx_text) {
+                                needs_rdc = true;
+                            }
+                            small_unpacked.push(ptx_text);
+                        }
+                    }
+                }
             }
-            let h = fnv1a_64(trimmed.as_bytes());
-            if seen_ptx_hashes.insert((h, trimmed.len())) {
-                file_ptx_modules.push(DeduplicatedPtxModule {
-                    fnv_hash: h,
-                    first_source: disp_path.clone(),
-                    ptx_src: ptx_blob,
-                });
+            if needs_rdc {
+                let total_cap: usize = fb
+                    .section_ranges
+                    .iter()
+                    .map(|&(_, len)| (len + 7) & !7)
+                    .sum();
+                let mut combined = Vec::with_capacity(total_cap);
+                for &(off, len) in &fb.section_ranges {
+                    if let Some(sec) = bytes.get(off..off.saturating_add(len)) {
+                        while !combined.len().is_multiple_of(8) {
+                            combined.push(0);
+                        }
+                        combined.extend_from_slice(sec);
+                    }
+                }
+                if let Ok(Some(linked)) =
+                    extract_and_link_rdc_ptx_from_nv_fatbin_section(&combined, None)
+                {
+                    if let Some(code) = parse_ptx_target_arch_code(&linked) {
+                        all_ptx_archs.insert(code);
+                    }
+                    let trimmed = linked.trim();
+                    if !trimmed.is_empty() {
+                        let h = fnv1a_64(trimmed.as_bytes());
+                        if seen_ptx_hashes.insert((h, trimmed.len())) {
+                            ptx_modules_unique += 1;
+                            let mut batch = vec![DeduplicatedPtxModule {
+                                fnv_hash: h,
+                                first_source: disp_path.clone(),
+                                ptx_src: linked,
+                            }];
+                            drain_and_compile_ptx_batch(
+                                &mut batch,
+                                &targets,
+                                opts.jobs,
+                                opts.tier0_only,
+                                &target_tier1_ok,
+                                &mut per_isa_ptx,
+                                &mut fingerprint_set,
+                                &mut lds_spill_kernels,
+                                &mut ptx_compile_errors,
+                            );
+                        }
+                    }
+                    handled_via_rdc = true;
+                }
+                drop(combined);
+            }
+            if !handled_via_rdc && !small_unpacked.is_empty() {
+                let mut batch = Vec::new();
+                for ptx_blob in small_unpacked {
+                    let trimmed = ptx_blob.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let h = fnv1a_64(trimmed.as_bytes());
+                    if seen_ptx_hashes.insert((h, trimmed.len())) {
+                        ptx_modules_unique += 1;
+                        batch.push(DeduplicatedPtxModule {
+                            fnv_hash: h,
+                            first_source: disp_path.clone(),
+                            ptx_src: ptx_blob,
+                        });
+                    }
+                }
+                drain_and_compile_ptx_batch(
+                    &mut batch,
+                    &targets,
+                    opts.jobs,
+                    opts.tier0_only,
+                    &target_tier1_ok,
+                    &mut per_isa_ptx,
+                    &mut fingerprint_set,
+                    &mut lds_spill_kernels,
+                    &mut ptx_compile_errors,
+                );
+                handled_via_rdc = true;
             }
         }
-        ptx_modules_unique += file_ptx_modules.len();
-        drain_and_compile_ptx_batch(
-            &mut file_ptx_modules,
-            &targets,
-            opts.jobs,
-            opts.tier0_only,
-            tier1_available,
-            &mut per_isa_ptx,
-            &mut fingerprint_set,
-            &mut lds_spill_kernels,
-            &mut ptx_compile_errors,
-        );
+
+        if !handled_via_rdc {
+            // Stream PTX decompression & compile in bounded waves of `wave_cap` records so at most
+            // `wave_cap` decompressed PTX strings are live in memory at once.
+            let mut batch: Vec<DeduplicatedPtxModule> = Vec::with_capacity(wave_cap);
+            for &(start, end) in &fb.ptx_record_ranges {
+                let Some(rec) = bytes.get(start..end) else {
+                    continue;
+                };
+                let Ok(ptx_blob) = unpack_fatbin(rec) else {
+                    continue;
+                };
+                if let Some(code) = parse_ptx_target_arch_code(&ptx_blob) {
+                    all_ptx_archs.insert(code);
+                }
+                let trimmed = ptx_blob.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let h = fnv1a_64(trimmed.as_bytes());
+                if seen_ptx_hashes.insert((h, trimmed.len())) {
+                    ptx_modules_unique += 1;
+                    batch.push(DeduplicatedPtxModule {
+                        fnv_hash: h,
+                        first_source: disp_path.clone(),
+                        ptx_src: ptx_blob,
+                    });
+                    if batch.len() >= wave_cap {
+                        drain_and_compile_ptx_batch(
+                            &mut batch,
+                            &targets,
+                            opts.jobs,
+                            opts.tier0_only,
+                            &target_tier1_ok,
+                            &mut per_isa_ptx,
+                            &mut fingerprint_set,
+                            &mut lds_spill_kernels,
+                            &mut ptx_compile_errors,
+                        );
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                drain_and_compile_ptx_batch(
+                    &mut batch,
+                    &targets,
+                    opts.jobs,
+                    opts.tier0_only,
+                    &target_tier1_ok,
+                    &mut per_isa_ptx,
+                    &mut fingerprint_set,
+                    &mut lds_spill_kernels,
+                    &mut ptx_compile_errors,
+                );
+            }
+        }
+        drop(bytes);
     }
     drop(_llvm_env_guard);
 
@@ -2529,6 +2687,58 @@ mod tests {
         );
         JsonValidator::validate(&report.to_json()).expect("valid JSON with fingerprinted_kernels");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_relfatbin_many_extern_ptx_records_stream_without_rdc_concat() {
+        let tmp = env::temp_dir().join(format!("amda_audit_many_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut nv_fatbin = Vec::new();
+        for idx in 0..10usize {
+            let ptx = format!(
+                ".version 8.0\n\
+                 .target sm_80\n\
+                 .address_size 64\n\
+                 .extern .func (.param .u32 res) helper_{idx}(.param .u32 x);\n\
+                 .visible .entry k_stream_{idx}(.param .u64 out, .param .u32 n) {{\n\
+                     .reg .pred %p<2>;\n\
+                     .reg .b32 %r<5>;\n\
+                     .reg .b64 %rd<3>;\n\
+                     ld.param.u64 %rd1, [out];\n\
+                     ld.param.u32 %r1, [n];\n\
+                     mov.u32 %r2, %tid.x;\n\
+                     setp.ge.u32 %p1, %r2, %r1;\n\
+                     @%p1 bra DONE_{idx};\n\
+                     mad.wide.u32 %rd2, %r2, 4, %rd1;\n\
+                     add.u32 %r3, %r2, {idx};\n\
+                     st.global.u32 [%rd2], %r3;\n\
+                 DONE_{idx}:\n\
+                     ret;\n\
+                 }}\n"
+            );
+            nv_fatbin.extend_from_slice(&build_lz4_ptx_fatbin(&ptx));
+            while !nv_fatbin.len().is_multiple_of(8) {
+                nv_fatbin.push(0);
+            }
+        }
+        let elf = build_test_host_elf64(ET_DYN, &[], &[], &[], Some(&nv_fatbin));
+        let path = tmp.join("libmany_fatbins.so");
+        fs::write(&path, elf).unwrap();
+
+        let report = run_audit(&AuditOptions {
+            paths: vec![path],
+            targets: vec![IsaTarget::Gfx942],
+            tier0_only: true,
+            jobs: Some(2),
+            ..AuditOptions::default()
+        })
+        .expect("run_audit streaming >8 non-relfatbin PTX records");
+
+        assert!(report.passed(), "unexpected errors: {:?}", report.ptx_compile_errors);
+        assert_eq!(report.fatbins.total, 10);
+        assert_eq!(report.ptx_modules_unique, 10, "must not concatenate >8 non-relfatbin records");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
