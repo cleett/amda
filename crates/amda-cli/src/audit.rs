@@ -2,12 +2,12 @@
 //! (`amda audit`, `docs/ZERO_DAY_PLAN.md` §5, Issue #215).
 
 use amda_compiler::{
-    emit_llvm_ir, extract_and_link_rdc_ptx_from_nv_fatbin_section, fingerprint_ggml_fattn_tile,
-    fingerprint_ggml_mmq, fingerprint_ggml_mmq_few_with_ir, fingerprint_ggml_mmvq,
-    fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32, isa_lds_bytes_per_cu,
-    llvm_toolchain::read_external_llvm_env_lock, lower_ptx_to_ir, parse_ptx, scan_fatbin_stream,
-    select_tier, tier1_has_external_llvm, unpack_fatbin, validate_llvm_ir, CompileTier, Compiler,
-    IrKernel, LlvmToolchain, TierPolicy,
+    compile_tier0_native, emit_llvm_ir, extract_and_link_rdc_ptx_from_nv_fatbin_section,
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few_with_ir,
+    fingerprint_ggml_mmvq, fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32,
+    isa_lds_bytes_per_cu, llvm_toolchain::read_external_llvm_env_lock, lower_ptx_to_ir, parse_ptx,
+    scan_fatbin_stream, select_tier, tier1_has_external_llvm, unpack_fatbin, validate_llvm_ir,
+    CompileTier, Compiler, IrKernel, LlvmToolchain, TierPolicy,
 };
 use amda_elf::{
     inspect_host_elf64, parse_hsaco, ElfError, HostElfInspection, IsaTarget, EM_AARCH64, EM_X86_64,
@@ -1322,16 +1322,21 @@ fn dry_compile_ptx_all_targets(
                     Err(ve) => Err(format!("Tier 1 LLVM IR validation failed: {ve}")),
                 }
             } else {
-                compiler
-                    .compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0)
-                    .map(|art| Some(art.hsaco))
-                    .map_err(|e| format!("Tier 0 codegen error: {e}"))
+                // Compile directly from the already-lowered `IrModule` instead of re-parsing PTX.
+                match compile_tier0_native(&ir, target) {
+                    Ok(native) => {
+                        if !ir.kernels.is_empty() && native.combined_text.is_empty() {
+                            Err("Tier 0 codegen error: empty .text machine code section".to_owned())
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => Err(format!("Tier 0 codegen error: {e}")),
+                }
             }
         } else {
             if natural_tier == CompileTier::Tier0Fast {
-                if let Err(e) =
-                    compiler.compile_ptx_with_policy(&module.ptx_src, target, TierPolicy::ForceTier0)
-                {
+                if let Err(e) = compile_tier0_native(&ir, target) {
                     results.push((
                         t_idx,
                         ModuleTargetCompileOutcome {
@@ -1787,6 +1792,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
         }
 
         if !handled_via_rdc {
+            let ptx_rec_count = fb.ptx_record_ranges.len();
+            if ptx_rec_count >= 10 {
+                eprintln!(
+                    "[amda audit] scanning {ptx_rec_count} PTX records in {disp_path} ..."
+                );
+            }
             // Stream PTX decompression & compile in bounded waves of `wave_cap` records so at most
             // `wave_cap` decompressed PTX strings are live in memory at once.
             let mut batch: Vec<DeduplicatedPtxModule> = Vec::with_capacity(wave_cap);
@@ -1807,6 +1818,11 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
                 let h = fnv1a_64(trimmed.as_bytes());
                 if seen_ptx_hashes.insert((h, trimmed.len())) {
                     ptx_modules_unique += 1;
+                    if ptx_modules_unique.is_multiple_of(50) {
+                        eprintln!(
+                            "[amda audit] progress: {ptx_modules_unique} unique PTX modules audited"
+                        );
+                    }
                     batch.push(DeduplicatedPtxModule {
                         fnv_hash: h,
                         first_source: disp_path.clone(),

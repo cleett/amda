@@ -32,20 +32,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  canary:
-    name: Zero-GPU Upstream ELF / Fatbin / PTX Audit
+  audit-llamacpp:
+    name: "Audit 1: llama.cpp & baseline (${{ inputs.targets || 'all' }})"
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'llamacpp'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       AUDIT_TARGETS: ${{ inputs.targets || 'gfx942,gfx950,gfx1201,gfx1100,gfx1030' }}
-      AUDIT_SUITE: ${{ inputs.suite || 'all' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install host LLVM & Python packaging tools
+      - name: Install host LLVM & packaging tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -63,9 +63,6 @@ jobs:
           ./scripts/install_dropin_shims.sh target/release dist/lib
 
       - name: "Audit 1: Upstream llama.cpp CUDA release & AMDA C/CUDA baseline binaries"
-        id: audit_llamacpp
-        if: env.AUDIT_SUITE == 'all' || env.AUDIT_SUITE == 'llamacpp'
-        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -73,7 +70,6 @@ jobs:
           mkdir -p "${STAGE_DIR}/baseline" "${STAGE_DIR}/upstream"
           trap 'rm -rf "${STAGE_DIR}"' EXIT
 
-          # 1. Compile AMDA's C & .cu baseline CUDA binaries against drop-in shims as deterministic smoke check.
           for src in examples/c_*.c; do
             [[ -f "${src}" ]] || continue
             bin_name="$(basename "${src%.c}")"
@@ -92,7 +88,6 @@ jobs:
               -o "${STAGE_DIR}/baseline/c_m5_clang_kernel"
           fi
 
-          # 2. Query latest upstream ggml-org/llama.cpp GitHub Release for Linux/Ubuntu x64 CUDA or binary assets.
           RELEASE_JSON="$(mktemp)"
           if curl -fsSL \
             -H "Accept: application/vnd.github+json" \
@@ -147,10 +142,71 @@ jobs:
             --json \
             -o audit-llamacpp.json
 
-      - name: "Audit 2: Upstream Python CUDA wheels (PyTorch + Triton + vLLM + SGLang + FlashAttention)"
-        id: audit_python
-        if: env.AUDIT_SUITE == 'all' || env.AUDIT_SUITE == 'python'
-        continue-on-error: true
+      - name: Upload llama.cpp audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-day-audit-llamacpp-${{ github.run_id }}
+          path: audit-llamacpp.json
+          if-no-files-found: warn
+
+  audit-python:
+    name: "Audit 2: Python CUDA wheels (${{ matrix.target }})"
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'python'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - gfx942
+          - gfx950
+          - gfx1201
+          - gfx1100
+          - gfx1030
+    env:
+      AUDIT_TARGETS: ${{ inputs.targets || 'gfx942,gfx950,gfx1201,gfx1100,gfx1030' }}
+
+    steps:
+      - name: Check whether matrix target is requested
+        id: check_target
+        shell: bash
+        run: |
+          SELECTED=",$(echo "${AUDIT_TARGETS}" | tr -d ' '),"
+          if [[ "${SELECTED}" == *",${{ matrix.target }},"* ]]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Skipping ${{ matrix.target }} (not in requested targets: ${AUDIT_TARGETS})"
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_target.outputs.run == 'true'
+        uses: actions/checkout@v7
+
+      - name: Install host LLVM & Python packaging tools
+        if: steps.check_target.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld jq curl unzip ca-certificates python3-venv python3-pip
+
+      - name: Setup Rust toolchain
+        if: steps.check_target.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        if: steps.check_target.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build AMDA release workspace and install drop-in CUDA shims
+        if: steps.check_target.outputs.run == 'true'
+        run: |
+          cargo build --release --workspace
+          ./scripts/install_dropin_shims.sh target/release dist/lib
+
+      - name: "Audit 2 (${{ matrix.target }}): Upstream Python CUDA wheels"
+        if: steps.check_target.outputs.run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -173,7 +229,6 @@ jobs:
                   name = info.filename
                   if name.endswith("/"):
                       continue
-                  # Extract ELF shared libraries, Triton ptxas binaries, and lightweight .pth/.py package roots
                   keep = (
                       ".so" in os.path.basename(name)
                       or "/bin/ptxas" in name
@@ -214,7 +269,6 @@ jobs:
             rm -rf "${WHL_DIR:?}"/*
           }
 
-          # Companion NVIDIA wheel dirs + Triton + shimmed inference engines + PyTorch nightly/cu130 (+PTX)
           download_and_extract_pkg "nvidia-cuda-runtime-cu12"
           download_and_extract_pkg "nvidia-cublas-cu12"
           download_and_extract_pkg "triton"
@@ -227,46 +281,81 @@ jobs:
 
           RUST_BACKTRACE=1 ./target/release/amda audit \
             "${VENV_DIR}" \
-            --targets "${AUDIT_TARGETS}" \
+            --targets "${{ matrix.target }}" \
             --shim-dir dist/lib \
             --tier0-only \
-            --jobs 2 \
+            --jobs 3 \
             --json \
-            -o audit-python.json
+            -o "audit-python-${{ matrix.target }}.json"
 
-      - name: Upload JSON audit reports
-        if: always()
+      - name: Upload Python audit report (${{ matrix.target }})
+        if: always() && steps.check_target.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: zero-day-audit-reports-${{ github.run_id }}
-          path: audit-*.json
+          name: zero-day-audit-python-${{ matrix.target }}-${{ github.run_id }}
+          path: audit-python-${{ matrix.target }}.json
           if-no-files-found: warn
 
-      - name: Deduplicated 0-day-radar issue update on regression
-        if: always() && (steps.audit_llamacpp.outcome == 'failure' || steps.audit_python.outcome == 'failure')
+  report:
+    name: Aggregate Reports & Update 0-day-radar
+    needs:
+      - audit-llamacpp
+      - audit-python
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AUDIT_TARGETS: ${{ inputs.targets || 'gfx942,gfx950,gfx1201,gfx1100,gfx1030' }}
+      RES_LLAMACPP: ${{ needs.audit-llamacpp.result }}
+      RES_PYTHON: ${{ needs.audit-python.result }}
+
+    steps:
+      - name: Download all audit reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: reports
+          pattern: zero-day-audit-*-${{ github.run_id }}
+          merge-multiple: true
+
+      - name: Summarize or open deduplicated 0-day-radar issue
         shell: bash
         run: |
           set -euo pipefail
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-          SUMMARY_MD="$(python3 - "${RUN_URL}" "${AUDIT_TARGETS}" <<'PY'
+          FAILED=0
+          if [[ "${RES_LLAMACPP}" == "failure" || "${RES_LLAMACPP}" == "cancelled" ]]; then
+            FAILED=1
+          fi
+          if [[ "${RES_PYTHON}" == "failure" || "${RES_PYTHON}" == "cancelled" ]]; then
+            FAILED=1
+          fi
+
+          SUMMARY_MD="$(python3 - "${RUN_URL}" "${AUDIT_TARGETS}" "${RES_LLAMACPP}" "${RES_PYTHON}" <<'PY'
           import glob, json, os, sys
-          run_url, targets = sys.argv[1], sys.argv[2]
+          run_url, targets, res_llama, res_py = sys.argv[1:5]
           lines = [
-              "## Automated M12 `0-day-radar` Compatibility Canary Failure",
+              "## Automated M12 `0-day-radar` Compatibility Canary Report",
               "",
               f"- **Workflow Run**: {run_url}",
               f"- **Audited ISA Targets**: `{targets}`",
+              f"- **Job Results**: `audit-llamacpp={res_llama}`, `audit-python={res_py}`",
               "",
           ]
-          for path in sorted(glob.glob("audit-*.json")):
+          reports = sorted(glob.glob("reports/audit-*.json"))
+          if not reports:
+              lines.append("_No JSON audit reports were uploaded._")
+          for path in reports:
+              name = os.path.basename(path)
               try:
                   rep = json.load(open(path))
               except Exception as exc:
-                  lines.append(f"### `{path}` (failed to parse JSON: `{exc}`)")
+                  lines.append(f"### `{name}` (failed to parse JSON: `{exc}`)")
                   continue
               status = "PASS" if rep.get("passed") else "FAIL"
-              lines.append(f"### `{path}` — **{status}** (`files_scanned={rep.get('files_scanned', 0)}`)")
+              lines.append(f"### `{name}` — **{status}** (`files_scanned={rep.get('files_scanned', 0)}`, `ptx_modules_unique={rep.get('ptx_modules_unique', 0)}`)")
               missing = rep.get("missing_symbols", [])
               if missing:
                   lines.append(f"- **Missing CUDA Symbols ({len(missing)})**:")
@@ -288,6 +377,12 @@ jobs:
           print("\n".join(lines))
           PY
           )"
+
+          printf '%s\n' "${SUMMARY_MD}"
+          if [[ "${FAILED}" -eq 0 ]]; then
+            echo "All zero-day canary audit jobs passed."
+            exit 0
+          fi
 
           BODY_FILE="$(mktemp)"
           printf '%s\n' "${SUMMARY_MD}" > "${BODY_FILE}"
