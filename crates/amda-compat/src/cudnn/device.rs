@@ -97,6 +97,22 @@ pub fn is_high_cu_gpu() -> bool {
 }
 
 pub fn launch(name: &'static CStr, stream: usize, count: usize, args: &mut [usize]) -> Result<()> {
+    launch_grid(
+        name,
+        stream,
+        [count.div_ceil(128) as u32, 1, 1],
+        [128, 1, 1],
+        args,
+    )
+}
+
+pub fn launch_grid(
+    name: &'static CStr,
+    stream: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+    args: &mut [usize],
+) -> Result<()> {
     type Cache = Mutex<HashMap<usize, (usize, HashMap<&'static CStr, usize>)>>;
     static MODULES: LazyLock<Cache> = LazyLock::new(Default::default);
     let (ctx, Driver { load, get, run, .. }) = context()?;
@@ -124,12 +140,12 @@ pub fn launch(name: &'static CStr, stream: usize, count: usize, args: &mut [usiz
     unsafe {
         success(run(
             f,
-            count.div_ceil(128) as u32,
-            1,
-            1,
-            128,
-            1,
-            1,
+            grid[0],
+            grid[1],
+            grid[2],
+            block[0],
+            block[1],
+            block[2],
             0,
             stream,
             params.as_mut_ptr(),

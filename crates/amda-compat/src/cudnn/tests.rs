@@ -480,9 +480,110 @@ mod conv_gemm_tests {
         }
     }
 
+    unsafe fn run_nhwc_igemm(args: &[usize]) {
+        let [xp, wp, yp, zp, bp, ty, n_dim, c_dim, k_dim, h, w_in, r_dim, s_dim, oh, ow, sh, sw, dh, dw, ph, pw, relu, scale_bits, bs, bt] =
+            args[..25].try_into().unwrap();
+        let scale = f32::from_bits(scale_bits as u32);
+        let [sh, sw, dh, dw, ph, pw] = [
+            sh as i32, sw as i32, dh as i32, dw as i32, ph as i32, pw as i32,
+        ];
+        let crs = c_dim * r_dim * s_dim;
+        for n in 0..n_dim {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let m_idx = (n * oh + oy) * ow + ox;
+                    for k in 0..k_dim {
+                        let mut acc = 0.0f32;
+                        for r in 0..r_dim {
+                            let ih = oy as i32 * sh - ph + r as i32 * dh;
+                            if ih < 0 || ih >= h as i32 {
+                                continue;
+                            }
+                            for s in 0..s_dim {
+                                let iw = ox as i32 * sw - pw + s as i32 * dw;
+                                if iw < 0 || iw >= w_in as i32 {
+                                    continue;
+                                }
+                                let xb = ((n * h + ih as usize) * w_in + iw as usize) * c_dim;
+                                let wb = k * crs + (r * s_dim + s) * c_dim;
+                                for c in 0..c_dim {
+                                    acc += load(xp, xb + c, ty) * load(wp, wb + c, ty);
+                                }
+                            }
+                        }
+                        let out = m_idx * k_dim + k;
+                        if zp != 0 && scale != 0.0 {
+                            acc += scale * load(zp, out, ty);
+                        }
+                        if bp != 0 {
+                            acc += load(bp, k * bs, bt);
+                        }
+                        if relu != 0 && acc < 0.0 {
+                            acc = 0.0;
+                        }
+                        store(yp, out, ty, acc);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn run_nchw_direct_3x3(args: &[usize]) {
+        let [xp, wp, yp, zp, bp, ty, n_dim, c_dim, k_dim, groups, h, w_in, relu, scale_bits, bs, bt] =
+            args[..16].try_into().unwrap();
+        let scale = f32::from_bits(scale_bits as u32);
+        let cg = c_dim / groups;
+        let kg = k_dim / groups;
+        let hw = h * w_in;
+        for n in 0..n_dim {
+            for g in 0..groups {
+                for kl in 0..kg {
+                    let k = g * kg + kl;
+                    for oy in 0..h {
+                        for ox in 0..w_in {
+                            let mut acc = 0.0f32;
+                            for c in 0..cg {
+                                for r in 0..3usize {
+                                    let ih = oy as i32 + r as i32 - 1;
+                                    if ih < 0 || ih >= h as i32 {
+                                        continue;
+                                    }
+                                    for s in 0..3usize {
+                                        let iw = ox as i32 + s as i32 - 1;
+                                        if iw < 0 || iw >= w_in as i32 {
+                                            continue;
+                                        }
+                                        let xi = (n * c_dim + g * cg + c) * hw
+                                            + ih as usize * w_in
+                                            + iw as usize;
+                                        let wi = (k * cg + c) * 9 + r * 3 + s;
+                                        acc += load(xp, xi, ty) * load(wp, wi, ty);
+                                    }
+                                }
+                            }
+                            let out = (n * k_dim + k) * hw + oy * w_in + ox;
+                            if zp != 0 && scale != 0.0 {
+                                acc += scale * load(zp, out, ty);
+                            }
+                            if bp != 0 {
+                                acc += load(bp, k * bs, bt);
+                            }
+                            if relu != 0 && acc < 0.0 {
+                                acc = 0.0;
+                            }
+                            store(yp, out, ty, acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Trace {
         conv_launches: usize,
+        igemm_launches: usize,
+        direct3x3_launches: usize,
         im2col_launches: usize,
         epilogue_launches: usize,
         epilogue_z_ptrs: Vec<usize>,
@@ -501,6 +602,14 @@ mod conv_gemm_tests {
                     b"convolution" => {
                         tr.conv_launches += 1;
                         unsafe { run_scalar_conv(args) };
+                    }
+                    b"conv_nhwc_igemm" => {
+                        tr.igemm_launches += 1;
+                        unsafe { run_nhwc_igemm(args) };
+                    }
+                    b"conv_nchw_direct_3x3" => {
+                        tr.direct3x3_launches += 1;
+                        unsafe { run_nchw_direct_3x3(args) };
                     }
                     b"im2col" => {
                         tr.im2col_launches += 1;
@@ -867,6 +976,8 @@ mod conv_gemm_tests {
         let out = trace.borrow();
         Trace {
             conv_launches: out.conv_launches,
+            igemm_launches: out.igemm_launches,
+            direct3x3_launches: out.direct3x3_launches,
             im2col_launches: out.im2col_launches,
             epilogue_launches: out.epilogue_launches,
             epilogue_z_ptrs: out.epilogue_z_ptrs.clone(),
@@ -894,9 +1005,17 @@ mod conv_gemm_tests {
                     relu: false,
                 };
                 let tr = execute_and_check(&spec_bias, false, None, "conv+bias");
-                assert_eq!(tr.conv_launches, 0);
-                assert!(tr.gemm_calls > 0);
-                assert_eq!(tr.epilogue_launches, 1);
+                if last {
+                    // NHWC 3x3 with C=4 <= 32 (or FP32) routes to fused zero-workspace iGEMM.
+                    assert_eq!(tr.igemm_launches, 1);
+                    assert_eq!(tr.conv_launches, 0);
+                    assert_eq!(tr.gemm_calls, 0);
+                    assert_eq!(tr.epilogue_launches, 0);
+                } else {
+                    assert_eq!(tr.conv_launches, 0);
+                    assert!(tr.gemm_calls > 0);
+                    assert_eq!(tr.epilogue_launches, 1);
+                }
 
                 let spec_full = ConvSpec {
                     has_z: true,
@@ -905,13 +1024,18 @@ mod conv_gemm_tests {
                     ..spec_bias
                 };
                 let tr = execute_and_check(&spec_full, false, None, "conv+z+bias+relu");
-                assert_eq!(tr.conv_launches, 0);
-                assert!(tr.gemm_calls > 0);
-                assert_eq!(tr.epilogue_launches, 1);
-                assert_ne!(tr.epilogue_z_ptrs[0], 0);
-                assert!(tr.gemm_betas.iter().all(|&b| b == 0.0));
+                if last {
+                    assert_eq!(tr.igemm_launches, 1);
+                    assert_eq!(tr.epilogue_launches, 0);
+                } else {
+                    assert_eq!(tr.conv_launches, 0);
+                    assert!(tr.gemm_calls > 0);
+                    assert_eq!(tr.epilogue_launches, 1);
+                    assert_ne!(tr.epilogue_z_ptrs[0], 0);
+                    assert!(tr.gemm_betas.iter().all(|&b| b == 0.0));
+                }
 
-                // In-place residual z == y with no bias/relu uses beta = scale and ZERO epilogue launch.
+                // In-place residual z == y with no bias/relu uses beta = scale (GEMM) or fused iGEMM.
                 let spec_inplace = ConvSpec {
                     has_z: true,
                     z_scale: 0.5,
@@ -920,18 +1044,28 @@ mod conv_gemm_tests {
                     ..spec_bias
                 };
                 let tr = execute_and_check(&spec_inplace, true, None, "conv+z inplace");
-                assert_eq!(tr.conv_launches, 0);
-                assert!(tr.gemm_calls > 0);
-                assert_eq!(tr.epilogue_launches, 0);
-                assert!(tr.gemm_betas.iter().all(|&b| b == 0.5));
+                if last {
+                    assert_eq!(tr.igemm_launches, 1);
+                    assert_eq!(tr.epilogue_launches, 0);
+                } else {
+                    assert_eq!(tr.conv_launches, 0);
+                    assert!(tr.gemm_calls > 0);
+                    assert_eq!(tr.epilogue_launches, 0);
+                    assert!(tr.gemm_betas.iter().all(|&b| b == 0.5));
+                }
 
-                // In-place residual z == y WITH bias + relu uses beta = scale and passes z = 0 to epilogue.
+                // In-place residual z == y WITH bias + relu.
                 let tr = execute_and_check(&spec_full, true, None, "conv+z(inplace)+bias+relu");
-                assert_eq!(tr.conv_launches, 0);
-                assert!(tr.gemm_calls > 0);
-                assert_eq!(tr.epilogue_launches, 1);
-                assert_eq!(tr.epilogue_z_ptrs[0], 0);
-                assert!(tr.gemm_betas.iter().all(|&b| b == 0.75));
+                if last {
+                    assert_eq!(tr.igemm_launches, 1);
+                    assert_eq!(tr.epilogue_launches, 0);
+                } else {
+                    assert_eq!(tr.conv_launches, 0);
+                    assert!(tr.gemm_calls > 0);
+                    assert_eq!(tr.epilogue_launches, 1);
+                    assert_eq!(tr.epilogue_z_ptrs[0], 0);
+                    assert!(tr.gemm_betas.iter().all(|&b| b == 0.75));
+                }
             }
         }
     }
@@ -956,7 +1090,8 @@ mod conv_gemm_tests {
                 relu: false,
             };
             let tr = execute_and_check(&spec_rgb, false, None, "small_cout_large_r");
-            assert_eq!(tr.conv_launches, 1);
+            assert_eq!(tr.direct3x3_launches, 1);
+            assert_eq!(tr.conv_launches, 0);
             assert_eq!(tr.gemm_calls, 0);
 
             // C_out = 8, C_in = 3, 7x7 -> r = 147 >= 64, cout = 8 >= 8 -> uses GEMM everywhere.
@@ -971,7 +1106,7 @@ mod conv_gemm_tests {
             assert_eq!(tr.conv_launches, 0);
             assert_eq!(tr.gemm_calls, 1);
 
-            // C_out = 3, C_in = 4, 3x3 -> r = 36 < 64 -> stays on scalar convolution.
+            // C_out = 3, C_in = 4, 3x3 pad=1 -> routes to LDS-tiled direct 3x3.
             let spec_small = ConvSpec {
                 x_dims: &[1, 4, 4, 4],
                 w_dims: &[3, 4, 3, 3],
@@ -979,15 +1114,17 @@ mod conv_gemm_tests {
                 ..spec_rgb
             };
             let tr = execute_and_check(&spec_small, false, None, "small_cout_small_r");
-            assert_eq!(tr.conv_launches, 1);
+            assert_eq!(tr.direct3x3_launches, 1);
+            assert_eq!(tr.conv_launches, 0);
             assert_eq!(tr.gemm_calls, 0);
 
-            // Batched NHWC 3x3 with N = 3, m = 6 -> total = 18 rows split into chunks of 5 across image boundaries.
+            // Batched NHWC 3x3 with N = 3, m = 6 -> total = 18 rows; C=64 FP16/BF16 stays on
+            // multi-chunk im2col+GEMM, while FP32 (or C<=32) routes to zero-workspace iGEMM.
             let spec_nhwc = ConvSpec {
                 ty,
                 last: true,
-                x_dims: &[3, 4, 2, 3],
-                w_dims: &[8, 4, 3, 3],
+                x_dims: &[3, 64, 2, 3],
+                w_dims: &[8, 64, 3, 3],
                 y_dims: &[3, 8, 2, 3],
                 stride: [1, 1],
                 pad: [1, 1],
@@ -998,10 +1135,15 @@ mod conv_gemm_tests {
                 relu: true,
             };
             let tr = execute_and_check(&spec_nhwc, false, Some(5), "batched_nhwc_multichunk");
-            assert_eq!(tr.conv_launches, 0);
-            assert_eq!(tr.gemm_calls, 4); // 5 + 5 + 5 + 3 = 18 rows in one batched pass.
-            assert_eq!(tr.im2col_launches, 4);
-            assert_eq!(tr.epilogue_launches, 1);
+            if ty == 0 {
+                assert_eq!(tr.igemm_launches, 1);
+                assert_eq!(tr.gemm_calls, 0);
+            } else {
+                assert_eq!(tr.conv_launches, 0);
+                assert_eq!(tr.gemm_calls, 4); // 5 + 5 + 5 + 3 = 18 rows in one batched pass.
+                assert_eq!(tr.im2col_launches, 4);
+                assert_eq!(tr.epilogue_launches, 1);
+            }
         }
     }
 
@@ -1044,7 +1186,7 @@ mod conv_gemm_tests {
             assert_eq!(tr.epilogue_launches, 0);
             assert!(tr.gemm_betas.iter().all(|&b| b == 0.5));
 
-            // Grouped NCHW with cg=32, kg=32 (< 64, Issue #197) stays on scalar convolution.
+            // Grouped NCHW with cg=32, kg=32 (< 64, Issue #197/#204) routes to LDS-tiled direct 3x3.
             let spec_small_g = ConvSpec {
                 x_dims: &[1, 64, 3, 3],
                 w_dims: &[64, 32, 3, 3],
@@ -1052,7 +1194,8 @@ mod conv_gemm_tests {
                 ..spec_g3
             };
             let tr = execute_and_check(&spec_small_g, false, None, "grouped_nchw_small_cg");
-            assert_eq!(tr.conv_launches, 1);
+            assert_eq!(tr.direct3x3_launches, 1);
+            assert_eq!(tr.conv_launches, 0);
             assert_eq!(tr.gemm_calls, 0);
 
             // Grouped NHWC stays on scalar convolution.
@@ -1130,10 +1273,36 @@ mod conv_gemm_tests {
         let mut handle = null_mut();
         assert_eq!(cudnnCreate(&mut handle), 0);
 
-        // 8x64x56x56 64->64 3x3 NHWC: 25,088 rows, width = 576.
-        // FP32 splits into 2 balanced 64-aligned chunks of 12,544 rows (28.9 MiB each <= 48 MiB).
-        let spec_f32 = ConvSpec {
-            ty: 0,
+        // FP32 NHWC 3x3 and large 7x7 (FP32 & FP16) now route to zero-workspace Implicit GEMM.
+        for (ty, x_dims, w_dims, y_dims, pad) in [
+            (0, [8, 64, 56, 56], [64, 64, 3, 3], [8, 64, 56, 56], [1, 1]),
+            (0, [8, 3, 224, 224], [64, 3, 7, 7], [8, 64, 224, 224], [3, 3]),
+            (2, [8, 3, 224, 224], [64, 3, 7, 7], [8, 64, 224, 224], [3, 3]),
+        ] {
+            let spec = ConvSpec {
+                ty,
+                last: true,
+                x_dims: &x_dims,
+                w_dims: &w_dims,
+                y_dims: &y_dims,
+                stride: [1, 1],
+                pad,
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            };
+            let (plan, _, ws, to_destroy) = build_exec_plan(handle, &spec);
+            assert_eq!(ws, 0, "expected zero workspace for iGEMM shape ty={ty} w={w_dims:?}");
+            for d in to_destroy.into_iter().chain([plan]) {
+                assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+            }
+        }
+
+        // FP16 C=64 3x3 NHWC fits all 25,088 rows in one im2col+GEMM chunk (27.6 MiB <= 48 MiB).
+        let spec_f16_single = ConvSpec {
+            ty: 2,
             last: true,
             x_dims: &[8, 64, 56, 56],
             w_dims: &[64, 64, 3, 3],
@@ -1146,42 +1315,70 @@ mod conv_gemm_tests {
             bias_stride: 1,
             relu: false,
         };
-        let (plan, _, ws_f32, to_destroy) = build_exec_plan(handle, &spec_f32);
-        assert_eq!(ws_f32, 12_544 * 576 * 4);
+        let (plan, _, ws_single, to_destroy) = build_exec_plan(handle, &spec_f16_single);
+        assert_eq!(ws_single, 25_088 * 576 * 2);
         for d in to_destroy.into_iter().chain([plan]) {
             assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
         }
 
-        // FP16 fits all 25,088 rows in one single launch (28.9 MiB <= 48 MiB).
-        let spec_f16 = ConvSpec { ty: 2, ..spec_f32 };
-        let (plan, _, ws_f16, to_destroy) = build_exec_plan(handle, &spec_f16);
-        assert_eq!(ws_f16, 25_088 * 576 * 2);
-        for d in to_destroy.into_iter().chain([plan]) {
-            assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
-        }
-
-        // Large 8x3x224x224 3->64 7x7 NHWC FP32: width = 147, chunks cleanly <= 48 MiB and 64-aligned.
-        let spec_large = ConvSpec {
-            ty: 0,
-            last: true,
-            x_dims: &[8, 3, 224, 224],
-            w_dims: &[64, 3, 7, 7],
-            y_dims: &[8, 64, 224, 224],
-            stride: [1, 1],
-            pad: [3, 3],
-            has_z: false,
-            z_scale: 1.0,
-            bias_ty: None,
-            bias_stride: 1,
-            relu: false,
+        // FP16 C=128 3x3 NHWC (55.1 MiB > 48 MiB) splits into 2 balanced 64-aligned chunks of 12,544 rows.
+        let spec_f16_split = ConvSpec {
+            x_dims: &[8, 128, 56, 56],
+            w_dims: &[64, 128, 3, 3],
+            ..spec_f16_single
         };
-        let (plan, _, ws_large, to_destroy) = build_exec_plan(handle, &spec_large);
-        assert!(ws_large > 0 && ws_large <= 48 * 1024 * 1024);
-        assert_eq!(ws_large % (147 * 4 * 64), 0);
+        let (plan, _, ws_split, to_destroy) = build_exec_plan(handle, &spec_f16_split);
+        assert_eq!(ws_split, 12_544 * 1152 * 2);
         for d in to_destroy.into_iter().chain([plan]) {
             assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
         }
 
         assert_eq!(cudnnDestroy(handle), 0);
+    }
+
+    #[test]
+    fn issue204_igemm_and_direct_3x3_accuracy_and_zero_workspace() {
+        for ty in [0, 2, 9] {
+            // NHWC iGEMM with odd spatial dims, stride=2, pad=1, fused z + bias + relu.
+            let spec_igemm = ConvSpec {
+                ty,
+                last: true,
+                x_dims: &[2, 5, 7, 9],
+                w_dims: &[11, 5, 3, 3],
+                y_dims: &[2, 11, 4, 5],
+                stride: [2, 2],
+                pad: [1, 1],
+                has_z: true,
+                z_scale: 0.5,
+                bias_ty: Some(0),
+                bias_stride: 2,
+                relu: true,
+            };
+            let tr = execute_and_check(&spec_igemm, false, None, "issue204_igemm_odd");
+            assert_eq!(tr.igemm_launches, 1);
+            assert_eq!(tr.gemm_calls, 0);
+            assert_eq!(tr.epilogue_launches, 0);
+
+            // Grouped NCHW 3x3 with odd H/W, g=2, cg=3, kg=5, fused in-place z + bias + relu.
+            let spec_d3x3 = ConvSpec {
+                ty,
+                last: false,
+                x_dims: &[2, 6, 17, 19],
+                w_dims: &[10, 3, 3, 3],
+                y_dims: &[2, 10, 17, 19],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: true,
+                z_scale: 0.25,
+                bias_ty: Some(ty),
+                bias_stride: 1,
+                relu: true,
+            };
+            let tr = execute_and_check(&spec_d3x3, true, None, "issue204_d3x3_grouped");
+            assert_eq!(tr.direct3x3_launches, 1);
+            assert_eq!(tr.conv_launches, 0);
+            assert_eq!(tr.gemm_calls, 0);
+            assert_eq!(tr.epilogue_launches, 0);
+        }
     }
 }

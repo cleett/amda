@@ -98,6 +98,13 @@ const SCRATCH: usize = 64 * 1024 * 1024;
 /// inside `64–128 MiB` Infinity Cache, `96 MiB` on `>=128-CU` CDNA3/4 GPUs with `256 MiB` LLC).
 const NHWC_SCRATCH_BYTES_DEFAULT: usize = 48 * 1024 * 1024;
 const NHWC_SCRATCH_BYTES_HIGH_CU: usize = 96 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastConv {
+    None,
+    NhwcIgemm,
+    NchwDirect3x3,
+}
+
 pub struct Plan {
     x: Tensor,
     w: Tensor,
@@ -111,6 +118,7 @@ pub struct Plan {
     stride: [usize; 3],
     dilation: [usize; 3],
     pad: [usize; 3],
+    fast: FastConv,
     gemm: Option<bool>,
     /// Output pixels per matrix product.
     rows: usize,
@@ -192,16 +200,55 @@ impl Plan {
         let point = w.dim[2..] == [1; 3] && stride == [1; 3] && pad == [0; 3] && post == [0; 3];
         let (k, m) = (w.dim[0], y.dim[2..].iter().product::<usize>());
         let r = w.count() / k;
-        let gemm = [false, true].into_iter().find(|&last| {
-            let group_ok = groups == 1
-                || (!last && op == 0 && x.dim[1] / groups >= 64 && w.dim[0] / groups >= 64);
-            (ops.len() == 1 || op == 0)
-                && group_ok
-                && (point || last || w.dim[0] >= 16 || (r >= 64 && (w.dim[0] >= 8 || high_cu())))
-                && x.dense(last)
-                && w.dense(last)
-                && y.dense(last)
-        });
+        let is_2d = op == 0 && x.dim[2] == 1 && w.dim[2] == 1 && y.dim[2] == 1;
+        let allow_igemm = std::env::var("AMDA_CUDNN_IGEMM").as_deref() != Ok("0");
+        let allow_d3x3 = std::env::var("AMDA_CUDNN_DIRECT_3X3").as_deref() != Ok("0");
+        let fast = if is_2d
+            && allow_igemm
+            && groups == 1
+            && !point
+            && x.dense(true)
+            && w.dense(true)
+            && y.dense(true)
+            && (x.ty == 0 || x.dim[1] <= 32 || w.dim[3] * w.dim[4] >= 25)
+        {
+            FastConv::NhwcIgemm
+        } else if is_2d
+            && allow_d3x3
+            && x.dense(false)
+            && w.dense(false)
+            && y.dense(false)
+            && w.dim[3] == 3
+            && w.dim[4] == 3
+            && stride == [1, 1, 1]
+            && dilation == [1, 1, 1]
+            && pad == [0, 1, 1]
+            && y.dim[3] == x.dim[3]
+            && y.dim[4] == x.dim[4]
+            && (w.dim[0] < 16
+                || (groups > 1 && (x.dim[1] / groups < 64 || w.dim[0] / groups < 64)))
+        {
+            FastConv::NchwDirect3x3
+        } else {
+            FastConv::None
+        };
+        let gemm = if fast != FastConv::None {
+            None
+        } else {
+            [false, true].into_iter().find(|&last| {
+                let group_ok = groups == 1
+                    || (!last && op == 0 && x.dim[1] / groups >= 64 && w.dim[0] / groups >= 64);
+                (ops.len() == 1 || op == 0)
+                    && group_ok
+                    && (point
+                        || last
+                        || w.dim[0] >= 16
+                        || (r >= 64 && (w.dim[0] >= 8 || high_cu())))
+                    && x.dense(last)
+                    && w.dense(last)
+                    && y.dense(last)
+            })
+        };
         // The images of a batch are blocks of rows. For the filter gradient and forward NHWC
         // they share one product. Filter gradient NCHW copies rows to keep low precision sums
         // from rounding per image.
@@ -242,6 +289,7 @@ impl Plan {
             stride,
             dilation,
             pad,
+            fast,
             gemm,
             rows,
             scratch,
@@ -295,18 +343,95 @@ impl Plan {
             self.bias.as_ref().map_or(0, |b| b.s[1]),
             self.bias.as_ref().map_or(0, |b| b.ty),
         ]);
-        if let Some(last) = self.gemm {
-            let work = v.val(1003).unwrap_or(0) as usize;
-            check(
-                self.scratch == 0
-                    || (work != 0
-                        && ![xp, wp, yp].contains(&work)
-                        && (zp == 0 || work != zp)
-                        && (bp == 0 || work != bp)),
-            )?;
-            self.products([xp, wp, yp, zp, bp, work], last, stream)
-        } else {
-            launch_kernel(c"convolution", stream, args[5], &mut args)
+        match self.fast {
+            FastConv::NhwcIgemm => {
+                let (n, c, k) = (x.dim[0], x.dim[1], w.dim[0]);
+                let (h, w_in) = (x.dim[3], x.dim[4]);
+                let (r, s) = (w.dim[3], w.dim[4]);
+                let (oh, ow) = (y.dim[3], y.dim[4]);
+                let mut fargs = [
+                    xp,
+                    wp,
+                    yp,
+                    zp,
+                    bp,
+                    x.ty,
+                    n,
+                    c,
+                    k,
+                    h,
+                    w_in,
+                    r,
+                    s,
+                    oh,
+                    ow,
+                    self.stride[1],
+                    self.stride[2],
+                    self.dilation[1],
+                    self.dilation[2],
+                    self.pad[1],
+                    self.pad[2],
+                    self.relu as usize,
+                    self.scale.to_bits() as usize,
+                    self.bias.as_ref().map_or(0, |b| b.s[1]),
+                    self.bias.as_ref().map_or(0, |b| b.ty),
+                ];
+                let grid = [
+                    (n * oh * ow).div_ceil(64) as u32,
+                    k.div_ceil(64) as u32,
+                    1,
+                ];
+                launch_kernel_grid(c"conv_nhwc_igemm", stream, grid, [256, 1, 1], &mut fargs)
+            }
+            FastConv::NchwDirect3x3 => {
+                let (n, c, k, g) = (x.dim[0], x.dim[1], w.dim[0], self.groups);
+                let (h, w_in) = (x.dim[3], x.dim[4]);
+                let mut fargs = [
+                    xp,
+                    wp,
+                    yp,
+                    zp,
+                    bp,
+                    x.ty,
+                    n,
+                    c,
+                    k,
+                    g,
+                    h,
+                    w_in,
+                    self.relu as usize,
+                    self.scale.to_bits() as usize,
+                    self.bias.as_ref().map_or(0, |b| b.s[1]),
+                    self.bias.as_ref().map_or(0, |b| b.ty),
+                ];
+                let grid = [
+                    (h.div_ceil(16) * w_in.div_ceil(16)) as u32,
+                    (k / g).div_ceil(8) as u32,
+                    (n * g) as u32,
+                ];
+                launch_kernel_grid(
+                    c"conv_nchw_direct_3x3",
+                    stream,
+                    grid,
+                    [256, 1, 1],
+                    &mut fargs,
+                )
+            }
+            FastConv::None => {
+                if let Some(last) = self.gemm {
+                    let work = v.val(1003).unwrap_or(0) as usize;
+                    check(
+                        self.scratch == 0
+                            || (work != 0
+                                && ![xp, wp, yp].contains(&work)
+                                && (zp == 0 || work != zp)
+                                && (bp == 0 || work != bp)),
+                    )?;
+                    self.products([xp, wp, yp, zp, bp, work], last, stream)
+                } else {
+                    launch_kernel(c"convolution", stream, args[5], &mut args)
+                }
+            }
         }
     }
     /// Matrix products over blocks of rows. NCHW uses M x R columns and R x K weights.
@@ -468,6 +593,17 @@ impl Plan {
 }
 
 #[cfg(not(test))]
+fn launch_kernel_grid(
+    name: &'static std::ffi::CStr,
+    stream: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+    args: &mut [usize],
+) -> Result<()> {
+    device::launch_grid(name, stream, grid, block, args)
+}
+
+#[cfg(not(test))]
 fn launch_kernel(
     name: &'static std::ffi::CStr,
     stream: usize,
@@ -495,6 +631,22 @@ impl BlasRunner {
     ) -> Result<()> {
         self.0.mul(ty, trans, mnk, ptrs, lds, beta)
     }
+}
+
+#[cfg(test)]
+fn launch_kernel_grid(
+    name: &'static std::ffi::CStr,
+    stream: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+    args: &mut [usize],
+) -> Result<()> {
+    mock::call_launch(
+        name,
+        stream,
+        (grid[0] as usize) * (block[0] as usize),
+        args,
+    )
 }
 
 #[cfg(test)]

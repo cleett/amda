@@ -297,3 +297,178 @@ ENTRY void batch_apply(const void *x,const void *dy,void *out,const float *scale
     } else z=z*scale[c]+bias[c];
     store(out,n*on+c*oc+s*os,type,z);
 }
+
+#ifndef HOST
+// Zero-workspace LDS-tiled implicit GEMM for dense 2D NHWC forward convolution (G == 1).
+// Block: (256, 1, 1); Grid: (ceil(N*OH*OW / 64), ceil(K / 64), 1).
+ENTRY void conv_nhwc_igemm(const void *x,const void *w,void *y,const void *z,const void *bias,
+    int type,int N,int C,int K,int H,int W,int R,int S,int OH,int OW,
+    int sh,int sw,int dh,int dw,int ph,int pw,int relu,float scale,int bs,int bt) {
+    __attribute__((shared)) static float smem_a[16][65];
+    __attribute__((shared)) static float smem_b[16][65];
+    int tid=__nvvm_read_ptx_sreg_tid_x();
+    int p0=__nvvm_read_ptx_sreg_ctaid_x()*64;
+    int k0=__nvvm_read_ptx_sreg_ctaid_y()*64;
+    int spatial=OH*OW;
+    int M=N*spatial;
+    int CRS=C*R*S;
+    int a_p=tid&63;
+    int a_kk=tid>>6;
+    int p_ld=p0+a_p;
+    bool p_ok=p_ld<M;
+    int n_ld=p_ok?p_ld/spatial:0;
+    int o_ld=p_ok?p_ld-n_ld*spatial:0;
+    int oh_ld=o_ld/OW;
+    int ow_ld=o_ld-oh_ld*OW;
+    int ih0=oh_ld*sh-ph;
+    int iw0=ow_ld*sw-pw;
+    int x_base_n=n_ld*H*W*C;
+    int b_k=tid>>4;
+    int b_kk=tid&15;
+    int ty=tid>>4;
+    int tx=tid&15;
+    float acc[4][4]={};
+    for(int kt=0;kt<CRS;kt+=16) {
+        #pragma unroll
+        for(int step=0;step<4;step++) {
+            int kk=a_kk+step*4;
+            int crs=kt+kk;
+            float xv=0.f;
+            if(crs<CRS && p_ok) {
+                int rs=crs/C;
+                int c=crs-rs*C;
+                int r=rs/S;
+                int s=rs-r*S;
+                int ih=ih0+r*dh;
+                int iw=iw0+s*dw;
+                if(unsigned(ih)<unsigned(H) && unsigned(iw)<unsigned(W))
+                    xv=load(x,x_base_n+(ih*W+iw)*C+c,type);
+            }
+            smem_a[kk][a_p]=xv;
+        }
+        #pragma unroll
+        for(int step=0;step<4;step++) {
+            int lk=b_k+step*16;
+            int wk=k0+lk;
+            int crs=kt+b_kk;
+            float wv=(wk<K && crs<CRS)?load(w,wk*CRS+crs,type):0.f;
+            smem_b[b_kk][lk]=wv;
+        }
+        asm volatile("bar.sync 0;":::"memory");
+        #pragma unroll
+        for(int kk=0;kk<16;kk++) {
+            float ar[4],br[4];
+            #pragma unroll
+            for(int i=0;i<4;i++) ar[i]=smem_a[kk][ty+i*16];
+            #pragma unroll
+            for(int j=0;j<4;j++) br[j]=smem_b[kk][tx+j*16];
+            #pragma unroll
+            for(int i=0;i<4;i++)
+                #pragma unroll
+                for(int j=0;j<4;j++)
+                    acc[i][j]+=ar[i]*br[j];
+        }
+        asm volatile("bar.sync 0;":::"memory");
+    }
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        int m_idx=p0+ty+i*16;
+        if(m_idx>=M) continue;
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int n_idx=k0+tx+j*16;
+            if(n_idx>=K) continue;
+            int out_idx=m_idx*K+n_idx;
+            float v=acc[i][j];
+            if(z && scale!=0.f) v+=scale*load(z,out_idx,type);
+            if(bias) v+=load(bias,n_idx*bs,bt);
+            if(relu && v<0.f) v=0.f;
+            store(y,out_idx,type,v);
+        }
+    }
+}
+
+// Zero-workspace LDS-tiled direct 3x3 stride-1 dilation-1 pad-1 NCHW forward conv (any G >= 1).
+// Block: (256, 1, 1); Grid: (ceil(H/16)*ceil(W/16), ceil((K/G)/8), N*G).
+ENTRY void conv_nchw_direct_3x3(const void *x,const void *w,void *y,const void *z,const void *bias,
+    int type,int N,int C,int K,int G,int H,int W,int relu,float scale,int bs,int bt) {
+    __attribute__((shared)) static float smem_x[4][18][18];
+    __attribute__((shared)) static float smem_w[8][4][9];
+    int tid=__nvvm_read_ptx_sreg_tid_x();
+    int bx=__nvvm_read_ptx_sreg_ctaid_x();
+    int by=__nvvm_read_ptx_sreg_ctaid_y();
+    int bz=__nvvm_read_ptx_sreg_ctaid_z();
+    int cg=C/G,kg=K/G;
+    int wtiles=(W+15)>>4;
+    int ty_tile=bx/wtiles;
+    int tx_tile=bx-ty_tile*wtiles;
+    int h0=ty_tile<<4;
+    int w0=tx_tile<<4;
+    int k0_loc=by<<3;
+    int n=bz/G;
+    int g=bz-n*G;
+    int HW=H*W;
+    int x_ng_off=(n*C+g*cg)*HW;
+    int ty=tid>>4;
+    int tx=tid&15;
+    float acc[8]={};
+    for(int c0=0;c0<cg;c0+=4) {
+        for(int idx=tid;idx<1296;idx+=256) {
+            int cc=idx/324;
+            int rem=idx-cc*324;
+            int ly=rem/18;
+            int lx=rem-ly*18;
+            int c_idx=c0+cc;
+            int ih=h0+ly-1;
+            int iw=w0+lx-1;
+            float xv=(c_idx<cg && unsigned(ih)<unsigned(H) && unsigned(iw)<unsigned(W))
+                ? load(x,x_ng_off+c_idx*HW+ih*W+iw,type) : 0.f;
+            smem_x[cc][ly][lx]=xv;
+        }
+        for(int idx=tid;idx<288;idx+=256) {
+            int kk=idx/36;
+            int rem=idx-kk*36;
+            int cc=rem/9;
+            int f=rem-cc*9;
+            int k_loc=k0_loc+kk;
+            int c_idx=c0+cc;
+            float wv=(k_loc<kg && c_idx<cg)
+                ? load(w,((g*kg+k_loc)*cg+c_idx)*9+f,type) : 0.f;
+            smem_w[kk][cc][f]=wv;
+        }
+        asm volatile("bar.sync 0;":::"memory");
+        #pragma unroll
+        for(int cc=0;cc<4;cc++) {
+            #pragma unroll
+            for(int r=0;r<3;r++) {
+                #pragma unroll
+                for(int s=0;s<3;s++) {
+                    float xv=smem_x[cc][ty+r][tx+s];
+                    int f=r*3+s;
+                    #pragma unroll
+                    for(int kk=0;kk<8;kk++)
+                        acc[kk]+=xv*smem_w[kk][cc][f];
+                }
+            }
+        }
+        asm volatile("bar.sync 0;":::"memory");
+    }
+    int oh=h0+ty;
+    int ow=w0+tx;
+    if(oh<H && ow<W) {
+        int pix=oh*W+ow;
+        #pragma unroll
+        for(int kk=0;kk<8;kk++) {
+            int k_loc=k0_loc+kk;
+            if(k_loc>=kg) break;
+            int k_glob=g*kg+k_loc;
+            int out_idx=(n*K+k_glob)*HW+pix;
+            float v=acc[kk];
+            if(z && scale!=0.f) v+=scale*load(z,out_idx,type);
+            if(bias) v+=load(bias,k_glob*bs,bt);
+            if(relu && v<0.f) v=0.f;
+            store(y,out_idx,type,v);
+        }
+    }
+}
+#endif

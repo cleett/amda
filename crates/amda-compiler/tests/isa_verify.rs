@@ -2217,3 +2217,38 @@ fn tier0_disassembly_roundtrip_all_targets() {
         }
     }
 }
+
+#[test]
+fn issue204_cudnn_igemm_and_direct_3x3_compile_zero_spill() {
+    if !LlvmToolchain::discover().has_codegen_tools()
+        || std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let ptx = include_str!("../../amda-compat/src/cudnn/kernels.ptx");
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    for target in [
+        IsaTarget::Gfx1030,
+        IsaTarget::Gfx1100,
+        IsaTarget::Gfx1200,
+        IsaTarget::Gfx942,
+        IsaTarget::Gfx950,
+    ] {
+        let art = compiler
+            .compile_ptx_with_policy(ptx, target, amda_compiler::TierPolicy::Auto)
+            .unwrap_or_else(|e| panic!("compile cudnn kernels.ptx failed on {target}: {e}"));
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse cudnn HSACO");
+        for name in ["conv_nhwc_igemm", "conv_nchw_direct_3x3"] {
+            let k = parsed
+                .kernels
+                .iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing kernel {name} on {target}"));
+            assert_eq!(
+                k.private_segment_fixed_size, 0,
+                "kernel {name} on {target} spilled {} bytes to scratch",
+                k.private_segment_fixed_size
+            );
+        }
+    }
+}
