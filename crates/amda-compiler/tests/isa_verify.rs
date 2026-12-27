@@ -1108,13 +1108,46 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
                     "missing v_mfma_f32_16x16x32_fp8_fp8 on {target}"
                 );
                 if tc.has_asm_tools() {
+                    let expected_lds: &[(amda_compiler::cdna3_asm_gemm::AsmGemmShape, u32)] = &[
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile256x256, 131_072),
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile256x224, 131_072),
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile256x128, 98_304),
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile128x128, 65_536),
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile128x64, 49_152),
+                        (amda_compiler::cdna3_asm_gemm::AsmGemmShape::Tile64x64, 65_536),
+                    ];
+                    for &(shape, lds) in expected_lds {
+                        let kname = amda_compiler::cdna4_asm_gemm::cdna4_asm_gemm_kernel_name(
+                            shape,
+                            amda_compiler::cdna3_asm_gemm::AsmGemmDtype::F16,
+                        );
+                        let kmeta = tile_img
+                            .kernels
+                            .iter()
+                            .find(|k| k.name == kname)
+                            .unwrap_or_else(|| panic!("missing gfx950 asm kernel {kname}"));
+                        assert_eq!(kmeta.group_segment_fixed_size, lds, "unexpected LDS size for {kname}");
+                        assert_eq!(kmeta.private_segment_fixed_size, 0, "unexpected spill for {kname}");
+                    }
                     assert!(
                         dis.contains("v_mfma_f32_16x16x32_f16"),
                         "missing v_mfma_f32_16x16x32_f16 on {target}"
                     );
                     assert!(
-                        dis.contains("v_mfma_f32_32x32x16_f16"),
-                        "missing v_mfma_f32_32x32x16_f16 on {target}"
+                        dis.contains("v_mfma_f32_16x16x32_bf16"),
+                        "missing v_mfma_f32_16x16x32_bf16 on {target}"
+                    );
+                    assert!(
+                        !dis.contains("v_mfma_f32_32x32x16_f16"),
+                        "Tile256x256 FP16 must use 16x16x32 on {target}"
+                    );
+                    assert!(
+                        dis.contains("v_cvt_pk_bf16_f32"),
+                        "missing native v_cvt_pk_bf16_f32 on {target}"
+                    );
+                    assert!(
+                        dis.contains("buffer_load_dwordx4") && dis.contains("offen lds"),
+                        "missing direct-to-LDS buffer_load_dwordx4 ... offen lds on {target}"
                     );
                     assert!(
                         dis.contains("v_mfma_f32_16x16x128_f8f6f4"),

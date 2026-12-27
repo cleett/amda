@@ -275,6 +275,11 @@ impl AotBundleBuilder {
         self.entries.insert(key, (target, tier, hsaco));
     }
 
+    /// Removes the entry stored under `key`, returning `true` if it was present.
+    pub fn remove(&mut self, key: &[u8; 32]) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
     /// Imports every entry from an existing parsed [`AotIndex`] into this builder.
     ///
     /// Used to preserve pre-built HSACOs (such as M8 LLVM 18.1.3 `gfx942` tile kernels)

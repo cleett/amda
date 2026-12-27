@@ -968,6 +968,31 @@ enum AsmShapeIdx {
     S64x64 = 5,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AsmArch {
+    Cdna3,
+    Cdna4,
+    Rdna4,
+}
+
+impl AsmArch {
+    fn from_isa(isa_tag: &str, is_fnuz_fp8: bool) -> Self {
+        if isa_tag.starts_with("gfx12") {
+            Self::Rdna4
+        } else if isa_tag.starts_with("gfx95") || !is_fnuz_fp8 {
+            Self::Cdna4
+        } else {
+            Self::Cdna3
+        }
+    }
+}
+
+fn is_fnuz_fp8_for_device(lds_bytes_per_cu: u32, isa_tag: &str) -> bool {
+    // CDNA3 (gfx942, FNUZ FP8) has 64 KiB LDS/CU; CDNA4 (gfx950, OCP FP8) has 160 KiB.
+    // RDNA4 (gfx12xx) also has 64 KiB LDS but uses OCP FP8, so it must not apply alpha * 4.
+    lds_bytes_per_cu <= 65_536 && !isa_tag.starts_with("gfx12")
+}
+
 impl AsmShapeIdx {
     const fn bm(self) -> u32 {
         match self {
@@ -986,30 +1011,50 @@ impl AsmShapeIdx {
         }
     }
 
-    const fn bk_bytes(self, is_cdna3: bool) -> u32 {
-        match self {
-            Self::S64x64 => 256,
-            Self::S128x64 if !is_cdna3 => 256,
-            Self::S256x256
-            | Self::S256x224
-            | Self::S256x128
-            | Self::S128x128
-            | Self::S128x64 => 128,
+    const fn bk_bytes(self, arch: AsmArch) -> u32 {
+        match arch {
+            AsmArch::Rdna4 => 64,
+            AsmArch::Cdna3 | AsmArch::Cdna4 => match self {
+                Self::S64x64 => 256,
+                Self::S256x256
+                | Self::S256x224
+                | Self::S256x128
+                | Self::S128x128
+                | Self::S128x64 => 128,
+            },
         }
     }
 
-    const fn threads(self, is_cdna3: bool) -> u32 {
-        match self {
-            Self::S128x64 if is_cdna3 => 256,
-            _ => 512,
+    const fn threads(self, arch: AsmArch) -> u32 {
+        match arch {
+            AsmArch::Cdna3 => match self {
+                Self::S128x64 => 256,
+                _ => 512,
+            },
+            AsmArch::Cdna4 => 512,
+            AsmArch::Rdna4 => match self {
+                Self::S256x128 | Self::S256x256 | Self::S256x224 => 256,
+                Self::S128x128 | Self::S128x64 | Self::S64x64 => 128,
+            },
         }
     }
 
-    const fn wgs_per_cu(self, is_cdna3: bool) -> u32 {
-        match self {
-            Self::S128x128 | Self::S64x64 => 2,
-            Self::S128x64 if is_cdna3 => 2,
-            Self::S256x256 | Self::S256x224 | Self::S256x128 | Self::S128x64 => 1,
+    const fn wgs_per_cu(self, arch: AsmArch) -> u32 {
+        match arch {
+            AsmArch::Cdna3 => match self {
+                Self::S128x128 | Self::S128x64 | Self::S64x64 => 2,
+                Self::S256x256 | Self::S256x224 | Self::S256x128 => 1,
+            },
+            AsmArch::Cdna4 => match self {
+                Self::S128x64 => 3,
+                Self::S128x128 | Self::S64x64 => 2,
+                Self::S256x256 | Self::S256x224 | Self::S256x128 => 1,
+            },
+            AsmArch::Rdna4 => match self {
+                Self::S256x128 | Self::S256x256 | Self::S256x224 => 1,
+                Self::S128x128 | Self::S128x64 => 2,
+                Self::S64x64 => 4,
+            },
         }
     }
 
@@ -1063,7 +1108,7 @@ impl AsmDtypeIdx {
 fn compute_asm_split_k(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
-    is_cdna3: bool,
+    arch: AsmArch,
     m: u32,
     n: u32,
     k: u32,
@@ -1102,7 +1147,7 @@ fn compute_asm_split_k(
     } else {
         return (n_tiles, 1, false);
     };
-    let bk = shape.bk_bytes(is_cdna3) / dtype.elem_bytes();
+    let bk = shape.bk_bytes(arch) / dtype.elem_bytes();
     let k_iters = (k / bk.max(1)).max(1);
     let max_by_k = (k_iters / 8).max(1);
     let max_sk = max_by_ws.min(max_by_k);
@@ -1122,7 +1167,7 @@ fn compute_asm_split_k(
             return (n_tiles, sk, use_sp);
         }
     }
-    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu(is_cdna3));
+    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu(arch));
     let work = u64::from(m).saturating_mul(u64::from(n)).saturating_mul(u64::from(k));
     if (work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2) || n_tiles >= (slots * 2) / 3 {
         return (n_tiles, 1, use_sp);
@@ -1142,7 +1187,7 @@ fn compute_asm_split_k(
 fn asm_eligible_for_shape(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
-    is_cdna3: bool,
+    arch: AsmArch,
     d_a: u64,
     d_b: u64,
     d_c: u64,
@@ -1200,7 +1245,7 @@ fn asm_eligible_for_shape(
     if a_bytes >= a_limit || b_bytes >= 0xF000_0000 {
         return false;
     }
-    let bk = shape.bk_bytes(is_cdna3) / dtype.elem_bytes();
+    let bk = shape.bk_bytes(arch) / dtype.elem_bytes();
     k >= bk && k.is_multiple_of(bk)
 }
 
@@ -1220,6 +1265,7 @@ fn launch_asm_gemm_kernel(
     reduce_flat_fn: usize,
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    arch: AsmArch,
     is_fnuz_fp8: bool,
     mut d_a: u64,
     mut d_b: u64,
@@ -1261,7 +1307,7 @@ fn launch_asm_gemm_kernel(
     let (n_tiles, mut split_k, use_sp) = compute_asm_split_k(
         shape,
         dtype,
-        is_fnuz_fp8,
+        arch,
         m,
         n,
         k,
@@ -1301,7 +1347,7 @@ fn launch_asm_gemm_kernel(
         n_tiles,
         split_k,
         batch,
-        shape.threads(is_fnuz_fp8),
+        shape.threads(arch),
         1,
         1,
         0,
@@ -3210,9 +3256,9 @@ fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
     let ext_api = resolve_extended_cuda_api();
     let cu_count = device_cu_count(ext_api);
     let lds_bytes_per_cu = device_lds_bytes_per_cu(ext_api);
-    // CDNA3 (gfx942, FNUZ FP8) has 64 KiB LDS/CU; CDNA4 (gfx950, OCP FP8) has 160 KiB.
-    let is_fnuz_fp8 = lds_bytes_per_cu <= 65_536;
-    let (isa_tag, named_r9700) = detect_device_isa_tag(ext_api, is_fnuz_fp8);
+    let raw_fnuz = lds_bytes_per_cu <= 65_536;
+    let (isa_tag, named_r9700) = detect_device_isa_tag(ext_api, raw_fnuz);
+    let is_fnuz_fp8 = is_fnuz_fp8_for_device(lds_bytes_per_cu, isa_tag);
     let mut module: CUmodule = core::ptr::null_mut();
     let rc = (api.cu_module_load_data)(&mut module, GEMM_KERNELS_PTX.as_ptr() as *const c_void);
     if rc != CUDA_SUCCESS {
@@ -3726,7 +3772,7 @@ fn dispatch_gemm(
                             _ => AsmShapeIdx::S64x64,
                         },
                         dt,
-                        kernels.is_fnuz_fp8,
+                        AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                         d_a as u64,
                         d_b as u64,
                         d_c as u64,
@@ -3828,6 +3874,7 @@ fn dispatch_gemm(
                 fast.splitk_reduce_flat,
                 shape,
                 dt,
+                AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                 kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
@@ -4397,7 +4444,7 @@ fn dispatch_gemm(
             && asm_eligible_for_shape(
                 shape,
                 dt,
-                kernels.is_fnuz_fp8,
+                AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7622,7 +7669,7 @@ fn dispatch_gemm_lt(
                                 _ => AsmShapeIdx::S64x64,
                             },
                             dt,
-                            kernels.is_fnuz_fp8,
+                            AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                             d_a as u64,
                             d_b as u64,
                             d_c as u64,
@@ -7717,7 +7764,7 @@ fn dispatch_gemm_lt(
             && asm_eligible_for_shape(
                 shape,
                 dt,
-                kernels.is_fnuz_fp8,
+                AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7824,6 +7871,7 @@ fn dispatch_gemm_lt(
                 kernels.fast.splitk_reduce_flat,
                 shape,
                 dt,
+                AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8),
                 kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
@@ -12348,6 +12396,39 @@ mod tests {
             select_gemm_strategy(14336, 512, 4096, 1, 304, caps),
             GemmStrategy::Asm128x128
         );
+        // CDNA4 (gfx950) S128x64 occupancy = 3 WGs/CU (`48 KiB * 3 = 144 <= 160 KiB`), `slots = 768`.
+        assert_eq!(AsmShapeIdx::S128x64.wgs_per_cu(AsmArch::Cdna4), 3);
+        assert_eq!(AsmShapeIdx::S128x64.wgs_per_cu(AsmArch::Cdna3), 2);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(AsmArch::Cdna4), 128);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(AsmArch::Cdna3), 128);
+        let (_, sk_3584, _) = compute_asm_split_k(
+            AsmShapeIdx::S128x64,
+            AsmDtypeIdx::F16,
+            AsmArch::Cdna4,
+            3584,
+            512,
+            4096,
+            1,
+            256,
+            ASM_SPLITK_WS_BYTES,
+            true,
+            true,
+        );
+        assert_eq!(sk_3584, 3);
+        let (_, sk_4096, _) = compute_asm_split_k(
+            AsmShapeIdx::S128x64,
+            AsmDtypeIdx::F16,
+            AsmArch::Cdna4,
+            4096,
+            256,
+            4096,
+            1,
+            256,
+            ASM_SPLITK_WS_BYTES,
+            true,
+            true,
+        );
+        assert!(sk_4096 >= 4, "expected sk >= 4 for 4096x256 on gfx950, got {sk_4096}");
     }
 
     #[test]

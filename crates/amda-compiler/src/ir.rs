@@ -20149,6 +20149,10 @@ ret;
 
     #[test]
     fn cdna_mma_sync_m16n8k16_merges_subwarps_into_single_output_gather() {
+        let _llvm_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        if !crate::cache::tier1_has_external_llvm() {
+            return;
+        }
         let ptx = r#"
 .version 8.0
 .target sm_80
