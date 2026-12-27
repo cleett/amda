@@ -769,7 +769,7 @@ impl<'a> Builder<'a> {
                 let p_full = self.tmp(PtxType::Pred);
                 let lbl_id = self.counter;
                 self.counter += 1;
-                let zero_lbl = format!("$L__sm80_cp_zero_{lbl_id}");
+                let full_lbl = format!("$L__sm80_cp_full_{lbl_id}");
                 let done_lbl = format!("$L__sm80_cp_done_{lbl_id}");
 
                 if let Some(outer_p) = &outer {
@@ -813,21 +813,14 @@ impl<'a> Builder<'a> {
                 self.emit_guarded(
                     Some(PtxPredicate {
                         reg: p_full,
-                        negated: true,
+                        negated: false,
                     }),
                     "bra",
                     &[],
-                    vec![PtxOperand::Ident(zero_lbl.clone())],
+                    vec![PtxOperand::Ident(full_lbl.clone())],
                 );
-
-                // Hot fall-through: full vector copy (`src_size >= cp_size`)
-                self.emit_cp_async_vec_copy(
-                    None, &dst_base, dst_off, &src_base, src_off, cp_size,
-                );
-                self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
 
                 // Cold masked / partial path (`src_size < cp_size`)
-                self.out.push(PtxStatement::Label(zero_lbl));
                 if is_binary_full_or_zero {
                     self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
                 } else {
@@ -859,6 +852,13 @@ impl<'a> Builder<'a> {
                         &szr,
                     );
                 }
+                self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
+
+                // Full vector copy (`src_size >= cp_size`)
+                self.out.push(PtxStatement::Label(full_lbl));
+                self.emit_cp_async_vec_copy(
+                    None, &dst_base, dst_off, &src_base, src_off, cp_size,
+                );
 
                 self.out.push(PtxStatement::Label(done_lbl));
             }

@@ -13529,7 +13529,8 @@ impl<'a> LlvmEmitter<'a> {
         end_pc: usize,
         span_by_start: &HashMap<u32, &LlvmSpan>,
     ) {
-        const MAX_CLUSTER_CHAINS: usize = 16;
+        let allow_k_chain = true;
+        let max_cluster_chains: usize = 16;
         self.ensure_open_block();
         self.flush_all_mma_chains();
 
@@ -13771,7 +13772,7 @@ impl<'a> LlvmEmitter<'a> {
                 touched.extend_from_slice(&c0);
                 touched.extend_from_slice(&c1);
                 self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
-                if chains.len() >= MAX_CLUSTER_CHAINS {
+                if chains.len() >= max_cluster_chains {
                     let evicted = chains.remove(0);
                     self.flush_cdna_cluster_chain(evicted, &geom);
                 }
@@ -13796,15 +13797,30 @@ impl<'a> LlvmEmitter<'a> {
                 );
                 caches.invalidate_regs(&d0);
                 caches.invalidate_regs(&d1);
-                chains.push(CdnaClusterChain::Paired {
-                    kind: k0,
-                    dsts0: d0,
-                    dsts1: d1,
-                    acc_sw0: nxt[0].clone(),
-                    acc_sw1: nxt[1].clone(),
-                    base_c0,
-                    base_c1,
-                });
+                if allow_k_chain {
+                    chains.push(CdnaClusterChain::Paired {
+                        kind: k0,
+                        dsts0: d0,
+                        dsts1: d1,
+                        acc_sw0: nxt[0].clone(),
+                        acc_sw1: nxt[1].clone(),
+                        base_c0,
+                        base_c1,
+                    });
+                } else {
+                    self.flush_cdna_cluster_chain(
+                        CdnaClusterChain::Paired {
+                            kind: k0,
+                            dsts0: d0,
+                            dsts1: d1,
+                            acc_sw0: nxt[0].clone(),
+                            acc_sw1: nxt[1].clone(),
+                            base_c0,
+                            base_c1,
+                        },
+                        &geom,
+                    );
+                }
                 idx = pair_pc + 1;
                 continue;
             }
@@ -13924,7 +13940,7 @@ impl<'a> LlvmEmitter<'a> {
                 touched.extend_from_slice(&b0);
                 touched.extend_from_slice(&c0);
                 self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
-                if chains.len() >= MAX_CLUSTER_CHAINS {
+                if chains.len() >= max_cluster_chains {
                     let evicted = chains.remove(0);
                     self.flush_cdna_cluster_chain(evicted, &geom);
                 }
@@ -13941,13 +13957,26 @@ impl<'a> LlvmEmitter<'a> {
                     &mut caches,
                 );
                 caches.invalidate_regs(&d0);
-                chains.push(CdnaClusterChain::Single {
-                    kind: k0,
-                    dsts: d0,
-                    acc_sw0: nxt[0].clone(),
-                    acc_sw1: nxt[1].clone(),
-                    base_c,
-                });
+                if allow_k_chain {
+                    chains.push(CdnaClusterChain::Single {
+                        kind: k0,
+                        dsts: d0,
+                        acc_sw0: nxt[0].clone(),
+                        acc_sw1: nxt[1].clone(),
+                        base_c,
+                    });
+                } else {
+                    self.flush_cdna_cluster_chain(
+                        CdnaClusterChain::Single {
+                            kind: k0,
+                            dsts: d0,
+                            acc_sw0: nxt[0].clone(),
+                            acc_sw1: nxt[1].clone(),
+                            base_c,
+                        },
+                        &geom,
+                    );
+                }
                 idx += 1;
                 continue;
             }
@@ -15481,13 +15510,17 @@ fn format_llvm_f64(v: f64) -> String {
     format!("0x{:016X}", v.to_bits())
 }
 
-fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
+fn emit_mma_fb_math_body(
+    out: &mut String,
+    tmp: &mut usize,
+    kind: MmaSyncKind,
+    hw_lane: &str,
+    a_vals: [&str; 4],
+    b_vals: [&str; 2],
+    c_vals: [&str; 4],
+) -> [String; 4] {
     let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
     let is_bf16 = kind == MmaSyncKind::F32Bf16M16N8K16;
-    let acc_llvm = if is_s8 { "i32" } else { "float" };
-    let ret_ty = format!("{{ {acc_llvm}, {acc_llvm}, {acc_llvm}, {acc_llvm} }}");
-    let sym = format!("@__amda_mma_fb_{}", kind.fb_suffix());
-    let mut tmp = 0usize;
     let next = |tmp: &mut usize| -> String {
         *tmp += 1;
         format!("%t{}", *tmp)
@@ -15534,27 +15567,22 @@ fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
         }
     };
 
-    let _ = writeln!(
-        out,
-        "define internal fastcc {ret_ty} {sym}(i32 %hw_lane, i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, {acc_llvm} %c0, {acc_llvm} %c1, {acc_llvm} %c2, {acc_llvm} %c3) #{attr_idx} {{"
-    );
-    let _ = writeln!(out, "entry:");
-    let fb_ptx = next(&mut tmp);
-    let fb_g = next(&mut tmp);
-    let fb_t = next(&mut tmp);
-    let fb_wb = next(&mut tmp);
-    let fb_ga4 = next(&mut tmp);
-    let fb_a0 = next(&mut tmp);
-    let fb_ce = next(&mut tmp);
-    let fb_co = next(&mut tmp);
-    let fb_be4 = next(&mut tmp);
-    let fb_bo4 = next(&mut tmp);
-    let fb_be0 = next(&mut tmp);
-    let fb_bo0 = next(&mut tmp);
-    let _ = writeln!(out, "  {fb_ptx} = and i32 %hw_lane, 31");
+    let fb_ptx = next(tmp);
+    let fb_g = next(tmp);
+    let fb_t = next(tmp);
+    let fb_wb = next(tmp);
+    let fb_ga4 = next(tmp);
+    let fb_a0 = next(tmp);
+    let fb_ce = next(tmp);
+    let fb_co = next(tmp);
+    let fb_be4 = next(tmp);
+    let fb_bo4 = next(tmp);
+    let fb_be0 = next(tmp);
+    let fb_bo0 = next(tmp);
+    let _ = writeln!(out, "  {fb_ptx} = and i32 {hw_lane}, 31");
     let _ = writeln!(out, "  {fb_g} = lshr i32 {fb_ptx}, 2");
     let _ = writeln!(out, "  {fb_t} = and i32 {fb_ptx}, 3");
-    let _ = writeln!(out, "  {fb_wb} = and i32 %hw_lane, 32");
+    let _ = writeln!(out, "  {fb_wb} = and i32 {hw_lane}, 32");
     let _ = writeln!(out, "  {fb_ga4} = shl i32 {fb_g}, 2");
     let _ = writeln!(out, "  {fb_a0} = or i32 {fb_wb}, {fb_ga4}");
     let _ = writeln!(out, "  {fb_ce} = shl i32 {fb_t}, 1");
@@ -15564,60 +15592,93 @@ fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
     let _ = writeln!(out, "  {fb_be0} = or i32 {fb_wb}, {fb_be4}");
     let _ = writeln!(out, "  {fb_bo0} = or i32 {fb_wb}, {fb_bo4}");
 
-    let a_vals = ["%a0", "%a1", "%a2", "%a3"];
-    let b_vals = ["%b0", "%b1"];
-    let mut acc = vec!["%c0".to_owned(), "%c1".to_owned(), "%c2".to_owned(), "%c3".to_owned()];
+    let mut acc = [
+        c_vals[0].to_owned(),
+        c_vals[1].to_owned(),
+        c_vals[2].to_owned(),
+        c_vals[3].to_owned(),
+    ];
     for kh in 0..2usize {
         let a_lo = a_vals[kh * 2];
         let a_hi = a_vals[kh * 2 + 1];
         let b_reg = b_vals[kh];
         for kt in 0..4u32 {
-            let la = next(&mut tmp);
-            let lbe = next(&mut tmp);
-            let lbo = next(&mut tmp);
+            let la = next(tmp);
+            let lbe = next(tmp);
+            let lbo = next(tmp);
             let _ = writeln!(out, "  {la} = or i32 {fb_a0}, {kt}");
             let _ = writeln!(out, "  {lbe} = or i32 {fb_be0}, {kt}");
             let _ = writeln!(out, "  {lbo} = or i32 {fb_bo0}, {kt}");
-            let av0 = emit_bperm(out, &mut tmp, &la, a_lo);
-            let av1 = emit_bperm(out, &mut tmp, &la, a_hi);
-            let bve = emit_bperm(out, &mut tmp, &lbe, b_reg);
-            let bvo = emit_bperm(out, &mut tmp, &lbo, b_reg);
+            let av0 = emit_bperm(out, tmp, &la, a_lo);
+            let av1 = emit_bperm(out, tmp, &la, a_hi);
+            let bve = emit_bperm(out, tmp, &lbe, b_reg);
+            let bvo = emit_bperm(out, tmp, &lbo, b_reg);
             if is_s8 {
-                let n0 = next(&mut tmp);
-                let n1 = next(&mut tmp);
-                let n2 = next(&mut tmp);
-                let n3 = next(&mut tmp);
-                let _ = writeln!(out, "  {n0} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bve}, i32 {}, i1 false)", acc[0]);
-                let _ = writeln!(out, "  {n1} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bvo}, i32 {}, i1 false)", acc[1]);
-                let _ = writeln!(out, "  {n2} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bve}, i32 {}, i1 false)", acc[2]);
-                let _ = writeln!(out, "  {n3} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bvo}, i32 {}, i1 false)", acc[3]);
-                acc = vec![n0, n1, n2, n3];
+                let n0 = next(tmp);
+                let n1 = next(tmp);
+                let n2 = next(tmp);
+                let n3 = next(tmp);
+                let _ = writeln!(
+                    out,
+                    "  {n0} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bve}, i32 {}, i1 false)",
+                    acc[0]
+                );
+                let _ = writeln!(
+                    out,
+                    "  {n1} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bvo}, i32 {}, i1 false)",
+                    acc[1]
+                );
+                let _ = writeln!(
+                    out,
+                    "  {n2} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bve}, i32 {}, i1 false)",
+                    acc[2]
+                );
+                let _ = writeln!(
+                    out,
+                    "  {n3} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bvo}, i32 {}, i1 false)",
+                    acc[3]
+                );
+                acc = [n0, n1, n2, n3];
             } else if let Some((a_e5m2, b_e5m2)) = kind.fp8_operand_pair() {
-                let a_hlp = if a_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
-                let b_hlp = if b_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
-                let decode4 = |out: &mut String, tmp: &mut usize, word: &str, hlp: &str| -> [String; 4] {
-                    core::array::from_fn(|byte_idx| {
-                        let sh = if byte_idx == 0 {
-                            word.to_owned()
-                        } else {
-                            let s = next(tmp);
-                            let _ = writeln!(out, "  {s} = lshr i32 {word}, {}", byte_idx * 8);
-                            s
-                        };
-                        let b8 = next(tmp);
-                        let h = next(tmp);
-                        let f = next(tmp);
-                        let _ = writeln!(out, "  {b8} = trunc i32 {sh} to i8");
-                        let _ = writeln!(out, "  {h} = call half {hlp}(i8 {b8})");
-                        let _ = writeln!(out, "  {f} = fpext half {h} to float");
-                        f
-                    })
+                let a_hlp = if a_e5m2 {
+                    "@__amda_e5m2_to_f16"
+                } else {
+                    "@__amda_e4m3_to_f16"
                 };
-                let a0s = decode4(out, &mut tmp, &av0, a_hlp);
-                let a1s = decode4(out, &mut tmp, &av1, a_hlp);
-                let bes = decode4(out, &mut tmp, &bve, b_hlp);
-                let bos = decode4(out, &mut tmp, &bvo, b_hlp);
-                let fma4 = |out: &mut String, tmp: &mut usize, af: &[String; 4], bf: &[String; 4], init: &str| -> String {
+                let b_hlp = if b_e5m2 {
+                    "@__amda_e5m2_to_f16"
+                } else {
+                    "@__amda_e4m3_to_f16"
+                };
+                let decode4 =
+                    |out: &mut String, tmp: &mut usize, word: &str, hlp: &str| -> [String; 4] {
+                        core::array::from_fn(|byte_idx| {
+                            let sh = if byte_idx == 0 {
+                                word.to_owned()
+                            } else {
+                                let s = next(tmp);
+                                let _ = writeln!(out, "  {s} = lshr i32 {word}, {}", byte_idx * 8);
+                                s
+                            };
+                            let b8 = next(tmp);
+                            let h = next(tmp);
+                            let f = next(tmp);
+                            let _ = writeln!(out, "  {b8} = trunc i32 {sh} to i8");
+                            let _ = writeln!(out, "  {h} = call half {hlp}(i8 {b8})");
+                            let _ = writeln!(out, "  {f} = fpext half {h} to float");
+                            f
+                        })
+                    };
+                let a0s = decode4(out, tmp, &av0, a_hlp);
+                let a1s = decode4(out, tmp, &av1, a_hlp);
+                let bes = decode4(out, tmp, &bve, b_hlp);
+                let bos = decode4(out, tmp, &bvo, b_hlp);
+                let fma4 = |out: &mut String,
+                            tmp: &mut usize,
+                            af: &[String; 4],
+                            bf: &[String; 4],
+                            init: &str|
+                 -> String {
                     let mut cur = init.to_owned();
                     for idx in 0..4usize {
                         let m = next(tmp);
@@ -15630,31 +15691,70 @@ fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
                     }
                     cur
                 };
-                let n0 = fma4(out, &mut tmp, &a0s, &bes, &acc[0]);
-                let n1 = fma4(out, &mut tmp, &a0s, &bos, &acc[1]);
-                let n2 = fma4(out, &mut tmp, &a1s, &bes, &acc[2]);
-                let n3 = fma4(out, &mut tmp, &a1s, &bos, &acc[3]);
-                acc = vec![n0, n1, n2, n3];
+                let n0 = fma4(out, tmp, &a0s, &bes, &acc[0]);
+                let n1 = fma4(out, tmp, &a0s, &bos, &acc[1]);
+                let n2 = fma4(out, tmp, &a1s, &bes, &acc[2]);
+                let n3 = fma4(out, tmp, &a1s, &bos, &acc[3]);
+                acc = [n0, n1, n2, n3];
             } else {
-                let (a0f0, a0f1) = emit_unpack2(out, &mut tmp, &av0);
-                let (a1f0, a1f1) = emit_unpack2(out, &mut tmp, &av1);
-                let (bef0, bef1) = emit_unpack2(out, &mut tmp, &bve);
-                let (bof0, bof1) = emit_unpack2(out, &mut tmp, &bvo);
-                let fma2 = |out: &mut String, tmp: &mut usize, af0: &str, af1: &str, bf0: &str, bf1: &str, cur: &str| {
+                let (a0f0, a0f1) = emit_unpack2(out, tmp, &av0);
+                let (a1f0, a1f1) = emit_unpack2(out, tmp, &av1);
+                let (bef0, bef1) = emit_unpack2(out, tmp, &bve);
+                let (bof0, bof1) = emit_unpack2(out, tmp, &bvo);
+                let fma2 = |out: &mut String,
+                            tmp: &mut usize,
+                            af0: &str,
+                            af1: &str,
+                            bf0: &str,
+                            bf1: &str,
+                            cur: &str| {
                     let m0 = next(tmp);
                     let m1 = next(tmp);
-                    let _ = writeln!(out, "  {m0} = call float @llvm.fma.f32(float {af0}, float {bf0}, float {cur})");
-                    let _ = writeln!(out, "  {m1} = call float @llvm.fma.f32(float {af1}, float {bf1}, float {m0})");
+                    let _ = writeln!(
+                        out,
+                        "  {m0} = call float @llvm.fma.f32(float {af0}, float {bf0}, float {cur})"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {m1} = call float @llvm.fma.f32(float {af1}, float {bf1}, float {m0})"
+                    );
                     m1
                 };
-                let n0 = fma2(out, &mut tmp, &a0f0, &a0f1, &bef0, &bef1, &acc[0]);
-                let n1 = fma2(out, &mut tmp, &a0f0, &a0f1, &bof0, &bof1, &acc[1]);
-                let n2 = fma2(out, &mut tmp, &a1f0, &a1f1, &bef0, &bef1, &acc[2]);
-                let n3 = fma2(out, &mut tmp, &a1f0, &a1f1, &bof0, &bof1, &acc[3]);
-                acc = vec![n0, n1, n2, n3];
+                let n0 = fma2(out, tmp, &a0f0, &a0f1, &bef0, &bef1, &acc[0]);
+                let n1 = fma2(out, tmp, &a0f0, &a0f1, &bof0, &bof1, &acc[1]);
+                let n2 = fma2(out, tmp, &a1f0, &a1f1, &bef0, &bef1, &acc[2]);
+                let n3 = fma2(out, tmp, &a1f0, &a1f1, &bof0, &bof1, &acc[3]);
+                acc = [n0, n1, n2, n3];
             }
         }
     }
+    acc
+}
+
+fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
+    let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+    let acc_llvm = if is_s8 { "i32" } else { "float" };
+    let ret_ty = format!("{{ {acc_llvm}, {acc_llvm}, {acc_llvm}, {acc_llvm} }}");
+    let sym = format!("@__amda_mma_fb_{}", kind.fb_suffix());
+    let mut tmp = 0usize;
+    let _ = writeln!(
+        out,
+        "define internal fastcc {ret_ty} {sym}(i32 %hw_lane, i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, {acc_llvm} %c0, {acc_llvm} %c1, {acc_llvm} %c2, {acc_llvm} %c3) #{attr_idx} {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let acc = emit_mma_fb_math_body(
+        out,
+        &mut tmp,
+        kind,
+        "%hw_lane",
+        ["%a0", "%a1", "%a2", "%a3"],
+        ["%b0", "%b1"],
+        ["%c0", "%c1", "%c2", "%c3"],
+    );
+    let next = |tmp: &mut usize| -> String {
+        *tmp += 1;
+        format!("%t{}", *tmp)
+    };
     let r0 = next(&mut tmp);
     let r1 = next(&mut tmp);
     let r2 = next(&mut tmp);
@@ -17299,7 +17399,7 @@ fn find_cdna_mma_cluster_end(
     span_by_start: &HashMap<u32, &LlvmSpan>,
     start_pc: usize,
 ) -> Option<usize> {
-    if target.native_wave_size() != 64 {
+    if target.native_wave_size() != 64 || crate::lds_spill::is_lds_spill_kernel(kernel) {
         return None;
     }
     let start_inst = kernel.insts.get(start_pc)?;
@@ -19148,6 +19248,7 @@ mod track1_hecbench_tests {
     use crate::ptx::parse_ptx;
 
     fn lower_and_emit(ptx: &str, target: IsaTarget) -> (IrModule, String) {
+        let _llvm_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let parsed = parse_ptx(ptx).expect("parse_ptx");
         let ir = lower_ptx_to_ir(&parsed, target).expect("lower_ptx_to_ir");
         let llvm = emit_llvm_ir(&ir, target);

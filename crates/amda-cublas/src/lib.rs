@@ -1406,9 +1406,8 @@ fn select_gemm_strategy(
         let t64 = u64::from(m.div_ceil(64))
             .saturating_mul(u64::from(n.div_ceil(64)))
             .saturating_mul(u64::from(batch.max(1)));
-        let skinny_mid = ((n <= 512 && (2048..=8192).contains(&m))
-            || (m <= 512 && (2048..=8192).contains(&n)))
-            && t_128x64 >= cu;
+        let skinny_mid = (n <= 512 && (2048..=8192).contains(&m))
+            || (m <= 512 && (2048..=8192).contains(&n));
         let skinny_small = (n <= 512 && (256..=8192).contains(&m))
             || (m <= 512 && (256..=8192).contains(&n));
         let skinny_tiny = (n <= 512 && m <= 8192) || (m <= 512 && n <= 8192);
@@ -1488,14 +1487,6 @@ fn select_gemm_strategy(
         }
         if caps.has_asm_256x128 && n <= 1024 && t_256x128 >= (cu * 3) / 4 {
             return GemmStrategy::Asm256x128;
-        }
-        if cu_count >= 256
-            && caps.has_asm_64x64
-            && (1536..=2048).contains(&m)
-            && (1536..=2048).contains(&n)
-            && t64 <= cu * 4
-        {
-            return GemmStrategy::Asm64x64;
         }
         if caps.has_asm_128x64 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
             return GemmStrategy::Asm128x64;
@@ -11957,11 +11948,11 @@ mod tests {
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x224);
         assert_eq!(select_gemm_strategy(8192, 8192, 8192, 1, 304, asm_caps), GemmStrategy::Asm256x224);
         assert_eq!(select_gemm_strategy(4096, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x256);
-        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm64x64);
-        assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm64x64);
-        assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm64x64);
-        assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm64x64);
-        assert_eq!(select_gemm_strategy(256, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm64x64);
+        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(256, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
         assert_eq!(select_gemm_strategy(512, 18944, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
         assert_eq!(select_gemm_strategy(14336, 512, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);

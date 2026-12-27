@@ -89,7 +89,7 @@ fn high_cu() -> bool {
 
 #[cfg(test)]
 fn high_cu() -> bool {
-    false
+    mock::is_high_cu()
 }
 
 /// Returns `(mul, shift)` such that for all `0 <= x <= i32::MAX` and `1 <= d <= i32::MAX`:
@@ -242,15 +242,12 @@ impl Plan {
         let total_m = x.dim[0] * m;
         let cg = x.dim[1] / groups;
         let kg = w.dim[0] / groups;
-        let mfma_thin_k_f32 =
-            x.ty == 0 && groups == 1 && kg < 16 && total_m.div_ceil(64) >= 128;
-        let mfma_shape_ok = groups > 1 || cg <= 32 || mfma_thin_k_f32;
-        let mfma_kg_ok = kg >= 16 || mfma_thin_k_f32;
+        let mfma_shape_ok = groups > 1 || cg <= 32;
         let mfma_layout = if is_2d
             && allow_mfma
             && !point
             && matches!(x.ty, 0 | 2 | 9)
-            && mfma_kg_ok
+            && kg >= 16
             && mfma_shape_ok
         {
             if x.dense(true) && w.dense(true) && y.dense(true) {
@@ -301,7 +298,7 @@ impl Plan {
             && pad == [0, 1, 1]
             && y.dim[3] == x.dim[3]
             && y.dim[4] == x.dim[4]
-            && (w.dim[0] < 16
+            && ((w.dim[0] < 16 && (!high_cu() || r < 64))
                 || (groups > 1 && (x.dim[1] / groups < 64 || w.dim[0] / groups < 64)))
         {
             FastConv::NchwDirect3x3
@@ -1065,6 +1062,7 @@ pub(super) mod mock {
         static GEMM: RefCell<Option<Box<GemmFn>>> = RefCell::new(None);
         static MAX_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         static MFMA_AVAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static HIGH_CU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub struct Guard;
@@ -1074,6 +1072,7 @@ pub(super) mod mock {
             GEMM.with(|c| *c.borrow_mut() = None);
             MAX_ROWS.with(|c| c.set(None));
             MFMA_AVAIL.with(|c| c.set(false));
+            HIGH_CU.with(|c| c.set(false));
         }
     }
 
@@ -1082,6 +1081,7 @@ pub(super) mod mock {
         GEMM.with(|c| *c.borrow_mut() = Some(gemm));
         MAX_ROWS.with(|c| c.set(None));
         MFMA_AVAIL.with(|c| c.set(false));
+        HIGH_CU.with(|c| c.set(false));
         Guard
     }
 
@@ -1091,6 +1091,14 @@ pub(super) mod mock {
 
     pub fn set_mfma_available(avail: bool) {
         MFMA_AVAIL.with(|c| c.set(avail));
+    }
+
+    pub fn set_high_cu(high: bool) {
+        HIGH_CU.with(|c| c.set(high));
+    }
+
+    pub(super) fn is_high_cu() -> bool {
+        HIGH_CU.with(|c| c.get())
     }
 
     pub(super) fn mfma_fn(_name: &'static std::ffi::CStr) -> Option<usize> {

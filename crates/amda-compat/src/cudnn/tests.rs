@@ -1612,6 +1612,7 @@ mod conv_gemm_tests {
             assert_eq!(cudnnCreate(&mut handle), 0);
             let (guard, trace) = install_cpu_mock();
             conv::mock::set_mfma_available(true);
+            conv::mock::set_high_cu(true);
             MFMA_GROUPS.with(|g| g.set(groups));
             let (plan, out_uid, workspace, to_destroy) = build_exec_plan(handle, spec);
             if expect_zero_ws {
@@ -1856,13 +1857,40 @@ mod conv_gemm_tests {
             assert_eq!(tr.mfma_launches, 0, "{label} should bypass MFMA iGEMM");
         }
 
-        // Small-spatial thin-K f32 (total_m = 16 < 8192) stays on conv_nchw_direct_3x3_kg4_f32
+        // High-CU (>=128 CUs, 256 MiB LLC, e.g. MI300X): thin-K f32 with large reduction
+        // width `r >= 64` (e.g. i197_128to4_3x3_nchw_f32, r = 1152) routes to batched
+        // `im2col_tn + cublas` TN FP32 MFMA Split-K instead of 64-thread scalar direct 3x3!
         let tr = execute_mfma(
             &ConvSpec {
                 ty: 0,
                 last: false,
-                x_dims: &[1, 128, 4, 4],
+                x_dims: &[2, 128, 4, 4],
                 w_dims: &[4, 128, 3, 3],
+                y_dims: &[2, 4, 4, 4],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            },
+            1,
+            false,
+            "i197_128to4_3x3_nchw_f32_high_cu_gemm",
+        );
+        assert_eq!(tr.mfma_launches, 0);
+        assert_eq!(tr.direct3x3_launches, 0);
+        assert!(tr.gemm_calls >= 1);
+
+        // Small-r thin-K f32 (`r = 27 < 64`) stays on zero-workspace conv_nchw_direct_3x3_kg4_f32
+        // even on high-CU GPUs (and on <128-CU GPUs like RX 6800 XT all w.dim[0] < 16 stay direct).
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 0,
+                last: false,
+                x_dims: &[1, 3, 4, 4],
+                w_dims: &[4, 3, 3, 3],
                 y_dims: &[1, 4, 4, 4],
                 stride: [1, 1],
                 pad: [1, 1],
@@ -1874,21 +1902,27 @@ mod conv_gemm_tests {
             },
             1,
             true,
-            "i197_128to4_3x3_nchw_f32_small",
+            "thin_k_small_r_direct_3x3_kg4_f32",
         );
         assert_eq!(tr.mfma_launches, 0);
         assert_eq!(tr.direct3x3_launches, 1);
         assert_eq!(tr.direct3x3_names[0], "conv_nchw_direct_3x3_kg4_f32");
 
-        // Large-spatial thin-K f32 (total_m = 8192 >= 128 * 64, e.g. i197_128to4_3x3_nchw_f32)
-        // routes to zero-workspace amda_conv_igemm_f32_mfma on CDNA3/4!
-        let tr = execute_mfma(
-            &ConvSpec {
+        // Low-CU (<128 CUs, e.g. RX 6800 XT gfx1030): even large-r `w.dim[0] < 16` stays on
+        // zero-workspace `conv_nchw_direct_3x3_kg4_f32` to prevent Infinity Cache workspace spill.
+        {
+            let mut handle = null_mut();
+            assert_eq!(cudnnCreate(&mut handle), 0);
+            let (_guard, trace) = install_cpu_mock();
+            conv::mock::set_mfma_available(false);
+            conv::mock::set_high_cu(false);
+            MFMA_GROUPS.with(|g| g.set(1));
+            let spec = ConvSpec {
                 ty: 0,
                 last: false,
-                x_dims: &[4, 8, 64, 32],
-                w_dims: &[4, 8, 3, 3],
-                y_dims: &[4, 4, 64, 32],
+                x_dims: &[2, 128, 4, 4],
+                w_dims: &[4, 128, 3, 3],
+                y_dims: &[2, 4, 4, 4],
                 stride: [1, 1],
                 pad: [1, 1],
                 has_z: false,
@@ -1896,13 +1930,14 @@ mod conv_gemm_tests {
                 bias_ty: None,
                 bias_stride: 1,
                 relu: false,
-            },
-            1,
-            true,
-            "i197_thin_k_3x3_nchw_f32_large_m",
-        );
-        assert_eq!(tr.mfma_launches, 1);
-        assert_eq!(tr.mfma_names[0], "amda_conv_igemm_f32_mfma");
-        assert_eq!(tr.direct3x3_launches, 0);
+            };
+            let (_plan, _out_uid, workspace, to_destroy) = build_exec_plan(handle, &spec);
+            assert_eq!(workspace, 0, "gfx1030 low-CU i197_128to4 must stay zero-workspace");
+            let _ = trace;
+            for d in to_destroy {
+                assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+            }
+            assert_eq!(cudnnDestroy(handle), 0);
+        }
     }
 }

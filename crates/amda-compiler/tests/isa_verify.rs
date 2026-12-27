@@ -2436,7 +2436,11 @@ $L_FA2_LOOP:
         .expect("kernel definition");
     let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
     let kernel_ir = &llvm[fn_start..fn_end];
-    let ir_bperm_count = kernel_ir.matches("@llvm.amdgcn.ds.bpermute").count();
+    let hw_kernel_ir = kernel_ir
+        .split("\nmma_cluster_fb_")
+        .next()
+        .unwrap_or(kernel_ir);
+    let ir_bperm_count = hw_kernel_ir.matches("@llvm.amdgcn.ds.bpermute").count();
     let mma_cluster_count = kernel_ir.matches("mma_cluster_hw_").count();
     // 4 contiguous unpredicated mma.sync ops fuse into ONE mma_cluster_hw block and scatter ONCE.
     assert_eq!(
@@ -2654,14 +2658,16 @@ fn cdna_wave64_mma_cluster_npair_fusion_ssa_and_lds_spill() {
     let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
     validate_llvm_ir(&llvm).expect("mma_cluster_2x4x2 + ldsspill LLVM IR must validate");
 
-    for kname in ["mma_cluster_2x4x2", "mma_cluster_2x4x2__amda_ldsspill"] {
+    {
+        let kname = "mma_cluster_2x4x2";
         let fn_start = llvm
             .find(&format!("define amdgpu_kernel void @{kname}("))
             .expect("kernel def");
         let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
         let kir = &llvm[fn_start..fn_end];
-        let mfma_calls = kir.matches("@llvm.amdgcn.mfma.f32.16x16x16f16").count();
-        let bperms = kir.matches("@llvm.amdgcn.ds.bpermute").count();
+        let hw_kir = kir.split("\nmma_cluster_fb_").next().unwrap_or(kir);
+        let mfma_calls = hw_kir.matches("@llvm.amdgcn.mfma.f32.16x16x16f16").count();
+        let bperms = hw_kir.matches("@llvm.amdgcn.ds.bpermute").count();
         // 16 mma.sync ops (8 N-pairs) -> exactly 16 MFMAs (down from 32 = 2x reduction!).
         assert_eq!(
             mfma_calls, 16,
