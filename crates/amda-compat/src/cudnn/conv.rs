@@ -94,8 +94,10 @@ fn high_cu() -> bool {
 
 /// Scratch limit in elements. Larger problems run in several blocks of rows.
 const SCRATCH: usize = 64 * 1024 * 1024;
-/// Smaller scratch cap for batched NHWC forward (`48 MiB` FP32) to stay inside RDNA2/CDNA3 LLC.
-const NHWC_SCRATCH: usize = 12 * 1024 * 1024;
+/// Byte budget for batched NHWC forward `im2col` scratch (`48 MiB` on `<128-CU` GPUs to stay
+/// inside `64–128 MiB` Infinity Cache, `96 MiB` on `>=128-CU` CDNA3/4 GPUs with `256 MiB` LLC).
+const NHWC_SCRATCH_BYTES_DEFAULT: usize = 48 * 1024 * 1024;
+const NHWC_SCRATCH_BYTES_HIGH_CU: usize = 96 * 1024 * 1024;
 pub struct Plan {
     x: Tensor,
     w: Tensor,
@@ -206,14 +208,25 @@ impl Plan {
         let copies = op == 1 && x.dim[0] > 1 && gemm == Some(false);
         let batched = op == 1 || (op == 0 && gemm == Some(true));
         let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
+        let elem_bytes = if x.ty == 0 { 4 } else { 2 };
+        let nhwc_elems = (if high_cu() {
+            NHWC_SCRATCH_BYTES_HIGH_CU
+        } else {
+            NHWC_SCRATCH_BYTES_DEFAULT
+        }) / elem_bytes;
         if gemm.is_some() && (!point || copies) {
             let width = if copies { r + k } else { r };
-            let cap = if op == 0 && gemm == Some(true) {
-                (NHWC_SCRATCH / width).max(m).min((SCRATCH / width).max(1))
+            if op == 0 && gemm == Some(true) {
+                let cap = (nhwc_elems / width).max(m).min((SCRATCH / width).max(1));
+                if rows > cap {
+                    let chunks = rows.div_ceil(cap);
+                    let balanced = rows.div_ceil(chunks);
+                    rows = balanced.next_multiple_of(64).min(cap).min(rows);
+                }
             } else {
-                (SCRATCH / width).max(1)
-            };
-            rows = rows.min(cap);
+                let cap = (SCRATCH / width).max(1);
+                rows = rows.min(cap);
+            }
             scratch = rows * width;
         }
         Ok(Self {

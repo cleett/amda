@@ -1124,4 +1124,64 @@ mod conv_gemm_tests {
         }
         assert_eq!(cudnnDestroy(handle), 0);
     }
+
+    #[test]
+    fn nhwc_byte_budget_and_balanced_64_aligned_chunking() {
+        let mut handle = null_mut();
+        assert_eq!(cudnnCreate(&mut handle), 0);
+
+        // 8x64x56x56 64->64 3x3 NHWC: 25,088 rows, width = 576.
+        // FP32 splits into 2 balanced 64-aligned chunks of 12,544 rows (28.9 MiB each <= 48 MiB).
+        let spec_f32 = ConvSpec {
+            ty: 0,
+            last: true,
+            x_dims: &[8, 64, 56, 56],
+            w_dims: &[64, 64, 3, 3],
+            y_dims: &[8, 64, 56, 56],
+            stride: [1, 1],
+            pad: [1, 1],
+            has_z: false,
+            z_scale: 1.0,
+            bias_ty: None,
+            bias_stride: 1,
+            relu: false,
+        };
+        let (plan, _, ws_f32, to_destroy) = build_exec_plan(handle, &spec_f32);
+        assert_eq!(ws_f32, 12_544 * 576 * 4);
+        for d in to_destroy.into_iter().chain([plan]) {
+            assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+        }
+
+        // FP16 fits all 25,088 rows in one single launch (28.9 MiB <= 48 MiB).
+        let spec_f16 = ConvSpec { ty: 2, ..spec_f32 };
+        let (plan, _, ws_f16, to_destroy) = build_exec_plan(handle, &spec_f16);
+        assert_eq!(ws_f16, 25_088 * 576 * 2);
+        for d in to_destroy.into_iter().chain([plan]) {
+            assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+        }
+
+        // Large 8x3x224x224 3->64 7x7 NHWC FP32: width = 147, chunks cleanly <= 48 MiB and 64-aligned.
+        let spec_large = ConvSpec {
+            ty: 0,
+            last: true,
+            x_dims: &[8, 3, 224, 224],
+            w_dims: &[64, 3, 7, 7],
+            y_dims: &[8, 64, 224, 224],
+            stride: [1, 1],
+            pad: [3, 3],
+            has_z: false,
+            z_scale: 1.0,
+            bias_ty: None,
+            bias_stride: 1,
+            relu: false,
+        };
+        let (plan, _, ws_large, to_destroy) = build_exec_plan(handle, &spec_large);
+        assert!(ws_large > 0 && ws_large <= 48 * 1024 * 1024);
+        assert_eq!(ws_large % (147 * 4 * 64), 0);
+        for d in to_destroy.into_iter().chain([plan]) {
+            assert_eq!(cudnnBackendDestroyDescriptor(d), 0);
+        }
+
+        assert_eq!(cudnnDestroy(handle), 0);
+    }
 }
