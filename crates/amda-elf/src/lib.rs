@@ -11,7 +11,9 @@ pub use descriptor::{
 };
 pub use elf64::{
     append_amda_sections_to_hsaco, build_hsaco, build_hsaco_with_rodata, build_ir_only_hsaco,
-    parse_hsaco, ElfSection, HsacoImage, IsaTarget, ELF_MAGIC, EM_AMDGPU, NT_AMDGPU_METADATA,
+    inspect_host_elf64, parse_hsaco, ElfSection, HostElfInspection, HsacoImage, IsaTarget,
+    ELF_MAGIC, EM_AARCH64, EM_AMDGPU, EM_X86_64, ET_DYN, ET_EXEC, ET_REL, NT_AMDGPU_METADATA,
+    SHN_UNDEF, SHT_DYNAMIC, SHT_DYNSYM, STB_GLOBAL, STB_LOCAL, STB_WEAK,
 };
 pub use error::ElfError;
 pub use metadata::{

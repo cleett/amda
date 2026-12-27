@@ -1,0 +1,322 @@
+name: Zero-Day Upstream Compatibility Canary
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated AMDGPU ISA targets to dry-compile against"
+        required: false
+        default: "gfx942,gfx950,gfx1201,gfx1100,gfx1030"
+        type: string
+      suite:
+        description: "Audit suite to execute (all, llamacpp, python)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - llamacpp
+          - python
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  canary:
+    name: Zero-GPU Upstream ELF / Fatbin / PTX Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AUDIT_TARGETS: ${{ inputs.targets || 'gfx942,gfx950,gfx1201,gfx1100,gfx1030' }}
+      AUDIT_SUITE: ${{ inputs.suite || 'all' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install host LLVM & Python packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld jq curl unzip ca-certificates python3-venv python3-pip
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build AMDA release workspace and install drop-in CUDA shims
+        run: |
+          cargo build --release --workspace
+          ./scripts/install_dropin_shims.sh target/release dist/lib
+
+      - name: "Audit 1: Upstream llama.cpp CUDA release & AMDA C/CUDA baseline binaries"
+        id: audit_llamacpp
+        if: env.AUDIT_SUITE == 'all' || env.AUDIT_SUITE == 'llamacpp'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d /tmp/amda-canary-llamacpp.XXXXXX)"
+          mkdir -p "${STAGE_DIR}/baseline" "${STAGE_DIR}/upstream"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+          # 1. Compile AMDA's C & .cu baseline CUDA binaries against drop-in shims as deterministic smoke check.
+          for src in examples/c_*.c; do
+            [[ -f "${src}" ]] || continue
+            bin_name="$(basename "${src%.c}")"
+            clang -O2 \
+              -Icrates/amda-cuda/include \
+              -Icrates/amda-cublas/include \
+              -Icrates/amda-nccl/include \
+              -Icrates/amda-nvml/include \
+              "${src}" \
+              -Ldist/lib -lcublas -lcudart -lcuda -lnccl -lnvidia-ml -lm -lpthread \
+              -o "${STAGE_DIR}/baseline/${bin_name}"
+          done
+          if [[ -f examples/c_m5_clang_kernel.cu ]]; then
+            ./target/release/amda cc examples/c_m5_clang_kernel.cu --mode ptx \
+              --targets "${AUDIT_TARGETS}" \
+              -o "${STAGE_DIR}/baseline/c_m5_clang_kernel"
+          fi
+
+          # 2. Query latest upstream ggml-org/llama.cpp GitHub Release for Linux/Ubuntu x64 CUDA or binary assets.
+          RELEASE_JSON="$(mktemp)"
+          if curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+            -o "${RELEASE_JSON}"; then
+            TAG_NAME="$(jq -r '.tag_name // "unknown"' "${RELEASE_JSON}")"
+            ASSET_URL="$(python3 - "${RELEASE_JSON}" <<'PY'
+          import fnmatch, json, sys
+          data = json.load(open(sys.argv[1]))
+          assets = [a for a in data.get("assets", []) if isinstance(a.get("name"), str)]
+          preferred = [
+              "*linux*cuda*x64*",
+              "*ubuntu*cuda*x64*",
+              "*linux*cuda*",
+              "*ubuntu*x64*",
+          ]
+          chosen = ""
+          for pat in preferred:
+              for a in assets:
+                  lower = a["name"].lower()
+                  if any(lower.endswith(ext) for ext in (".zip", ".tar.gz", ".tgz")) and fnmatch.fnmatch(lower, pat):
+                      if "vulkan" not in lower and "rocm" not in lower and "hip" not in lower and "sycl" not in lower:
+                          chosen = a.get("browser_download_url", "")
+                          break
+              if chosen:
+                  break
+          print(chosen)
+          PY
+            )"
+            if [[ -n "${ASSET_URL}" ]]; then
+              ARCHIVE="${STAGE_DIR}/llamacpp_asset"
+              echo "Downloading llama.cpp (${TAG_NAME}) asset: ${ASSET_URL}"
+              if curl -fsSL -L "${ASSET_URL}" -o "${ARCHIVE}"; then
+                case "${ASSET_URL}" in
+                  *.zip) unzip -q "${ARCHIVE}" -d "${STAGE_DIR}/upstream" ;;
+                  *.tar.gz|*.tgz) tar -xzf "${ARCHIVE}" -C "${STAGE_DIR}/upstream" ;;
+                esac
+                rm -f "${ARCHIVE}"
+              fi
+            else
+              echo "No Linux/Ubuntu x64 CUDA/CPU binary archive in llama.cpp ${TAG_NAME}; auditing baseline suite."
+            fi
+          fi
+          rm -f "${RELEASE_JSON}"
+
+          ./target/release/amda audit \
+            "${STAGE_DIR}/baseline" \
+            "${STAGE_DIR}/upstream" \
+            --targets "${AUDIT_TARGETS}" \
+            --shim-dir dist/lib \
+            --json \
+            -o audit-llamacpp.json
+
+      - name: "Audit 2: Upstream Python CUDA wheels (PyTorch + Triton + vLLM + SGLang + FlashAttention)"
+        id: audit_python
+        if: env.AUDIT_SUITE == 'all' || env.AUDIT_SUITE == 'python'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d /tmp/amda-canary-py.XXXXXX)"
+          VENV_DIR="${WORK_DIR}/venv"
+          WHL_DIR="${WORK_DIR}/wheels"
+          mkdir -p "${WHL_DIR}"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          python3 -m venv "${VENV_DIR}"
+          SITE_PKGS="$("${VENV_DIR}/bin/python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+
+          extract_wheel_bounded() {
+            local whl="$1"
+            python3 - "${whl}" "${SITE_PKGS}" <<'PY'
+          import os, stat, sys, zipfile
+          whl_path, dst_root = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(whl_path) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.endswith("/"):
+                      continue
+                  # Extract ELF shared libraries, Triton ptxas binaries, and lightweight .pth/.py package roots
+                  keep = (
+                      ".so" in os.path.basename(name)
+                      or "/bin/ptxas" in name
+                      or name.endswith("__init__.py")
+                  )
+                  if not keep:
+                      continue
+                  out_path = os.path.realpath(os.path.join(dst_root, name))
+                  if not out_path.startswith(os.path.realpath(dst_root) + os.sep):
+                      continue
+                  os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                  with zf.open(info) as src, open(out_path, "wb") as dst:
+                      while True:
+                          chunk = src.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          dst.write(chunk)
+                  mode = info.external_attr >> 16
+                  if mode & 0o111:
+                      os.chmod(out_path, os.stat(out_path).st_mode | stat.S_IXUSR)
+          PY
+            rm -f "${whl}"
+          }
+
+          download_and_extract_pkg() {
+            local pkg="$1"
+            shift
+            rm -rf "${WHL_DIR:?}"/*
+            if "${VENV_DIR}/bin/pip" download --no-cache-dir --no-deps --only-binary=:all: "$@" -d "${WHL_DIR}" "${pkg}"; then
+              for whl in "${WHL_DIR}"/*.whl; do
+                [[ -f "${whl}" ]] || continue
+                echo "Extracting ELF artifacts from $(basename "${whl}")"
+                extract_wheel_bounded "${whl}"
+              done
+            else
+              echo "Note: binary wheel for '${pkg}' unavailable for current runner platform; skipping download."
+            fi
+            rm -rf "${WHL_DIR:?}"/*
+          }
+
+          # Companion NVIDIA wheel dirs + Triton + shimmed inference engines + PyTorch nightly/cu130 (+PTX)
+          download_and_extract_pkg "nvidia-cuda-runtime-cu12"
+          download_and_extract_pkg "nvidia-cublas-cu12"
+          download_and_extract_pkg "triton"
+          download_and_extract_pkg "vllm"
+          download_and_extract_pkg "sgl-kernel"
+          download_and_extract_pkg "flash-attn"
+          download_and_extract_pkg "torch" --pre --index-url https://download.pytorch.org/whl/nightly/cu130
+
+          ./target/release/amda python-setup --venv "${VENV_DIR}" --lib-dir "$(pwd)/dist/lib"
+
+          ./target/release/amda audit \
+            "${VENV_DIR}" \
+            --targets "${AUDIT_TARGETS}" \
+            --shim-dir dist/lib \
+            --tier0-only \
+            --json \
+            -o audit-python.json
+
+      - name: Upload JSON audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-day-audit-reports-${{ github.run_id }}
+          path: audit-*.json
+          if-no-files-found: warn
+
+      - name: Deduplicated 0-day-radar issue update on regression
+        if: always() && (steps.audit_llamacpp.outcome == 'failure' || steps.audit_python.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          SUMMARY_MD="$(python3 - "${RUN_URL}" "${AUDIT_TARGETS}" <<'PY'
+          import glob, json, os, sys
+          run_url, targets = sys.argv[1], sys.argv[2]
+          lines = [
+              "## Automated M12 `0-day-radar` Compatibility Canary Failure",
+              "",
+              f"- **Workflow Run**: {run_url}",
+              f"- **Audited ISA Targets**: `{targets}`",
+              "",
+          ]
+          for path in sorted(glob.glob("audit-*.json")):
+              try:
+                  rep = json.load(open(path))
+              except Exception as exc:
+                  lines.append(f"### `{path}` (failed to parse JSON: `{exc}`)")
+                  continue
+              status = "PASS" if rep.get("passed") else "FAIL"
+              lines.append(f"### `{path}` — **{status}** (`files_scanned={rep.get('files_scanned', 0)}`)")
+              missing = rep.get("missing_symbols", [])
+              if missing:
+                  lines.append(f"- **Missing CUDA Symbols ({len(missing)})**:")
+                  for item in missing[:30]:
+                      files = ", ".join(f"`{os.path.basename(f)}`" for f in item.get("files", [])[:4])
+                      lines.append(f"  - `{item.get('symbol')}` (in {files})")
+              unshimmed = rep.get("unshimmed_sass_only", [])
+              if unshimmed:
+                  lines.append(f"- **Unshimmed SASS-Only Binaries ({len(unshimmed)})**:")
+                  for item in unshimmed[:20]:
+                      archs = ", ".join(item.get("sass_archs", []))
+                      lines.append(f"  - `{item.get('file')}` (`{item.get('fatbins')} fatbins` [{archs}])")
+              ptx_errs = rep.get("ptx_compile_errors", [])
+              if ptx_errs:
+                  lines.append(f"- **PTX Dry-Compile Errors ({len(ptx_errs)})**:")
+                  for item in ptx_errs[:20]:
+                      lines.append(f"  - `[{item.get('target')}]` `{item.get('source')}`: `{item.get('error')}`")
+              lines.append("")
+          print("\n".join(lines))
+          PY
+          )"
+
+          BODY_FILE="$(mktemp)"
+          printf '%s\n' "${SUMMARY_MD}" > "${BODY_FILE}"
+
+          gh label create "0-day-radar" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --color "D93F0B" \
+            --description "Automated upstream 0-day symbol/fatbin/PTX compatibility radar" \
+            --force || true
+
+          EXISTING_ISSUE="$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --label "0-day-radar" \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [[ -n "${EXISTING_ISSUE}" ]]; then
+            echo "Updating existing open 0-day-radar issue #${EXISTING_ISSUE}"
+            gh issue edit "${EXISTING_ISSUE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --body-file "${BODY_FILE}"
+          else
+            echo "Creating new deduplicated 0-day-radar issue"
+            gh issue create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "[0-day-radar] Upstream CUDA symbol / fatbin / PTX compatibility regression" \
+              --label "0-day-radar" \
+              --body-file "${BODY_FILE}"
+          fi
+          rm -f "${BODY_FILE}"
+          exit 1

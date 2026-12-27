@@ -1,5 +1,6 @@
-//! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`, `amda tune`).
+//! AMDA CLI tool (`amda info`, `amda doctor`, `amda audit`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`, `amda tune`, `amda python-setup`).
 
+mod audit;
 mod wheel_shims;
 
 use amda_compiler::{
@@ -147,6 +148,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") => cmd_info(),
         Some("doctor") => cmd_doctor(),
+        Some("audit") => audit::cmd_audit(&args[1..]),
         Some("profile") => cmd_profile(&args[1..]),
         Some("cc" | "nvcc") => cmd_cc(&args[1..]),
         Some("compile") => cmd_compile(&args[1..]),
@@ -171,6 +173,7 @@ fn print_usage() {
     println!("USAGE:");
     println!("  amda info");
     println!("  amda doctor");
+    println!("  amda audit <path>... [--targets gfx942,gfx950,gfx1201,gfx1100,gfx1030] [--shim-dir <dir>] [--tier0-only] [--json] [-o <report.json>]");
     println!("  amda profile [--json out.json] -- <command> [args...]");
     println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx950,gfx1100]");
     println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx950|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");

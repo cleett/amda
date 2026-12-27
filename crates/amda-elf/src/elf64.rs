@@ -15,13 +15,23 @@ pub const EI_DATA_LSB: u8 = 1;
 pub const ELFOSABI_AMDGPU_HSA: u8 = 64;
 /// AMDGPU HSA ABI version v2 (Code Object v4/v5).
 pub const ELFABIVERSION_AMDGPU_HSA_V4: u8 = 2;
+/// Relocatable object ELF type (`ET_REL`).
+pub const ET_REL: u16 = 1;
+/// Executable ELF type (`ET_EXEC`).
+pub const ET_EXEC: u16 = 2;
 /// Shared object / relocatable code object ELF type (`ET_DYN`).
 pub const ET_DYN: u16 = 3;
+/// ELF machine architecture for AMD64 / x86-64 (`EM_X86_64`).
+pub const EM_X86_64: u16 = 62;
+/// ELF machine architecture for ARM64 / AArch64 (`EM_AARCH64`).
+pub const EM_AARCH64: u16 = 183;
 /// ELF machine architecture for AMD GPUs (`EM_AMDGPU`).
 pub const EM_AMDGPU: u16 = 224;
 
 /// Program header type: loadable segment.
 pub const PT_LOAD: u32 = 1;
+/// Program header type: dynamic linking tables.
+pub const PT_DYNAMIC: u32 = 2;
 /// Program header type: auxiliary note information.
 pub const PT_NOTE: u32 = 4;
 
@@ -33,9 +43,21 @@ pub const PF_R: u32 = 4;
 /// Section header types.
 pub const SHT_NULL: u32 = 0;
 pub const SHT_PROGBITS: u32 = 1;
+pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
+pub const SHT_DYNAMIC: u32 = 6;
 pub const SHT_NOTE: u32 = 7;
 pub const SHT_NOBITS: u32 = 8;
+pub const SHT_DYNSYM: u32 = 11;
+
+/// Special section index: undefined symbol (`SHN_UNDEF`).
+pub const SHN_UNDEF: u16 = 0;
+
+/// ELF symbol bindings (`ELF64_ST_BIND`).
+pub const STB_LOCAL: u8 = 0;
+pub const STB_GLOBAL: u8 = 1;
+pub const STB_WEAK: u8 = 2;
+pub const STB_GNU_UNIQUE: u8 = 10;
 
 /// Section header flags.
 pub const SHF_WRITE: u64 = 1;
@@ -1070,6 +1092,387 @@ fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
+const ELF64_DYN_SIZE: usize = 16;
+const ELF64_SYM_SIZE: usize = 24;
+const SHN_XINDEX: usize = 0xFFFF;
+const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
+const DT_STRTAB: i64 = 5;
+const DT_STRSZ: i64 = 10;
+const STT_SECTION: u8 = 3;
+const STT_FILE: u8 = 4;
+const STV_DEFAULT: u8 = 0;
+const STV_PROTECTED: u8 = 3;
+
+/// Dynamic symbol, dependency, and CUDA fatbin section summary of a host ELF64 binary or `.so`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostElfInspection {
+    /// ELF file type (`ET_EXEC` or `ET_DYN`).
+    pub e_type: u16,
+    /// ELF machine architecture (`EM_X86_64` or `EM_AARCH64`).
+    pub e_machine: u16,
+    /// Shared library SONAME dependencies from `.dynamic` `DT_NEEDED` entries via `.dynstr`.
+    pub dt_needed: Vec<String>,
+    /// Defined non-local exported symbols in `.dynsym` (`st_shndx != SHN_UNDEF`, `@version` stripped).
+    pub exported_symbols: Vec<String>,
+    /// Non-weak undefined symbols in `.dynsym` (`st_shndx == SHN_UNDEF` and binding `!= STB_WEAK`).
+    pub undefined_symbols: Vec<String>,
+    /// `(section_name, file_offset, byte_len)` for `.nv_fatbin`, `__nv_relfatbin`, and `.nvFatBinSegment`.
+    pub fatbin_sections: Vec<(String, usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct RawShdrMeta {
+    sh_name: u32,
+    sh_type: u32,
+    sh_offset: usize,
+    sh_size: usize,
+    sh_link: u32,
+    sh_entsize: usize,
+}
+
+fn strip_elf_sym_version(raw: &str) -> &str {
+    match raw.find('@') {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    }
+}
+
+fn parse_dynamic_needed(dyn_bytes: &[u8], dynstr: &[u8], entry_stride: usize) -> Result<Vec<String>, ElfError> {
+    let stride = if entry_stride >= ELF64_DYN_SIZE {
+        entry_stride
+    } else {
+        ELF64_DYN_SIZE
+    };
+    let mut needed = Vec::new();
+    let mut off = 0usize;
+    while let Some(end) = off.checked_add(ELF64_DYN_SIZE) {
+        if end > dyn_bytes.len() {
+            break;
+        }
+        let tag = read_u64_le(dyn_bytes, off)? as i64;
+        let val = read_u64_le(dyn_bytes, off + 8)?;
+        if tag == DT_NULL {
+            break;
+        }
+        if tag == DT_NEEDED {
+            let str_off = usize::try_from(val).map_err(|_| ElfError::OutOfBounds)?;
+            let soname = read_c_string(dynstr, str_off);
+            if !soname.is_empty() && !needed.contains(&soname) {
+                needed.push(soname);
+            }
+        }
+        off = match off.checked_add(stride) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    Ok(needed)
+}
+
+fn parse_dynsym_table(
+    sym_bytes: &[u8],
+    dynstr: &[u8],
+    sh_entsize: usize,
+) -> Result<(Vec<String>, Vec<String>), ElfError> {
+    let stride = if sh_entsize == 0 {
+        ELF64_SYM_SIZE
+    } else if sh_entsize >= ELF64_SYM_SIZE {
+        sh_entsize
+    } else {
+        return Err(ElfError::Truncated);
+    };
+
+    let mut exported = Vec::new();
+    let mut undefined = Vec::new();
+
+    // Index 0 in `.dynsym` is always `STN_UNDEF`.
+    let mut off = stride;
+    while let Some(end) = off.checked_add(ELF64_SYM_SIZE) {
+        if end > sym_bytes.len() {
+            break;
+        }
+        let st_name = read_u32_le(sym_bytes, off)? as usize;
+        let st_info = sym_bytes[off + 4];
+        let st_other = sym_bytes[off + 5];
+        let st_shndx = read_u16_le(sym_bytes, off + 6)?;
+
+        let binding = st_info >> 4;
+        let sym_type = st_info & 0x0f;
+        let visibility = st_other & 0x03;
+
+        if binding != STB_LOCAL && sym_type != STT_SECTION && sym_type != STT_FILE {
+            let raw_name = read_c_string(dynstr, st_name);
+            let clean = strip_elf_sym_version(&raw_name);
+            if !clean.is_empty() {
+                if st_shndx == SHN_UNDEF {
+                    if binding != STB_WEAK {
+                        undefined.push(clean.to_owned());
+                    }
+                } else if matches!(
+                    binding,
+                    STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE
+                ) && matches!(visibility, STV_DEFAULT | STV_PROTECTED)
+                {
+                    exported.push(clean.to_owned());
+                }
+            }
+        }
+
+        off = match off.checked_add(stride) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    exported.sort_unstable();
+    exported.dedup();
+    undefined.sort_unstable();
+    undefined.dedup();
+    Ok((exported, undefined))
+}
+
+/// Inspects a little-endian host ELF64 executable (`ET_EXEC`) or shared library (`ET_DYN`) on
+/// `x86_64` or `aarch64`, extracting `DT_NEEDED` libraries, exported and non-weak undefined
+/// `.dynsym` symbols, and CUDA fatbin section extents without copying non-metadata payloads.
+pub fn inspect_host_elf64(bytes: &[u8]) -> Result<HostElfInspection, ElfError> {
+    if bytes.len() < ELF64_EHDR_SIZE {
+        return Err(ElfError::Truncated);
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(ElfError::InvalidMagic);
+    }
+    if bytes[4] != EI_CLASS_64 || bytes[5] != EI_DATA_LSB {
+        return Err(ElfError::UnsupportedClass);
+    }
+
+    let e_type = read_u16_le(bytes, 16)?;
+    let e_machine = read_u16_le(bytes, 18)?;
+    if !matches!(e_machine, EM_X86_64 | EM_AARCH64) {
+        return Err(ElfError::UnsupportedMachine(e_machine));
+    }
+    if !matches!(e_type, ET_EXEC | ET_DYN) {
+        return Err(ElfError::UnsupportedType(e_type));
+    }
+
+    let e_phoff = usize::try_from(read_u64_le(bytes, 32)?).map_err(|_| ElfError::OutOfBounds)?;
+    let e_shoff = usize::try_from(read_u64_le(bytes, 40)?).map_err(|_| ElfError::OutOfBounds)?;
+    let e_phentsize = usize::from(read_u16_le(bytes, 54)?);
+    let e_phnum = usize::from(read_u16_le(bytes, 56)?);
+    let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
+    let raw_shnum = usize::from(read_u16_le(bytes, 60)?);
+    let raw_shstrndx = usize::from(read_u16_le(bytes, 62)?);
+
+    let mut shdrs = Vec::new();
+    let mut shstrndx = raw_shstrndx;
+
+    if e_shoff != 0 && (raw_shnum > 0 || raw_shstrndx == SHN_XINDEX) {
+        if e_shentsize < ELF64_SHDR_SIZE {
+            return Err(ElfError::Truncated);
+        }
+        let first_end = e_shoff
+            .checked_add(ELF64_SHDR_SIZE)
+            .ok_or(ElfError::OutOfBounds)?;
+        if first_end > bytes.len() {
+            return Err(ElfError::OutOfBounds);
+        }
+        let shnum = if raw_shnum == 0 {
+            usize::try_from(read_u64_le(bytes, e_shoff + 32)?).map_err(|_| ElfError::OutOfBounds)?
+        } else {
+            raw_shnum
+        };
+        if raw_shstrndx == SHN_XINDEX {
+            shstrndx = read_u32_le(bytes, e_shoff + 40)? as usize;
+        }
+        shdrs.reserve(shnum.min(4096));
+        for i in 0..shnum {
+            let off = e_shoff
+                .checked_add(i.checked_mul(e_shentsize).ok_or(ElfError::OutOfBounds)?)
+                .ok_or(ElfError::OutOfBounds)?;
+            let end = off
+                .checked_add(ELF64_SHDR_SIZE)
+                .ok_or(ElfError::OutOfBounds)?;
+            if end > bytes.len() {
+                return Err(ElfError::OutOfBounds);
+            }
+            let sh_name = read_u32_le(bytes, off)?;
+            let sh_type = read_u32_le(bytes, off + 4)?;
+            let sh_offset =
+                usize::try_from(read_u64_le(bytes, off + 24)?).map_err(|_| ElfError::OutOfBounds)?;
+            let sh_size =
+                usize::try_from(read_u64_le(bytes, off + 32)?).map_err(|_| ElfError::OutOfBounds)?;
+            let sh_link = read_u32_le(bytes, off + 40)?;
+            let sh_entsize =
+                usize::try_from(read_u64_le(bytes, off + 56)?).map_err(|_| ElfError::OutOfBounds)?;
+
+            if sh_type != SHT_NULL && sh_type != SHT_NOBITS && sh_size > 0 {
+                let sec_end = sh_offset
+                    .checked_add(sh_size)
+                    .ok_or(ElfError::OutOfBounds)?;
+                if sec_end > bytes.len() {
+                    return Err(ElfError::OutOfBounds);
+                }
+            }
+            shdrs.push(RawShdrMeta {
+                sh_name,
+                sh_type,
+                sh_offset,
+                sh_size,
+                sh_link,
+                sh_entsize,
+            });
+        }
+    }
+
+    let section_slice = |sec: &RawShdrMeta| -> &[u8] {
+        if sec.sh_type == SHT_NULL || sec.sh_type == SHT_NOBITS || sec.sh_size == 0 {
+            &[]
+        } else {
+            &bytes[sec.sh_offset..sec.sh_offset + sec.sh_size]
+        }
+    };
+
+    let shstrtab: &[u8] = shdrs
+        .get(shstrndx)
+        .filter(|s| s.sh_type == SHT_STRTAB)
+        .map(section_slice)
+        .unwrap_or(&[]);
+
+    let mut fallback_dynstr: Option<&[u8]> = None;
+    let mut dynsym_sec: Option<RawShdrMeta> = None;
+    let mut dynamic_sec: Option<RawShdrMeta> = None;
+    let mut fatbin_sections = Vec::new();
+
+    for sec in &shdrs {
+        let name = read_c_string(shstrtab, sec.sh_name as usize);
+        if name == ".dynstr" && sec.sh_type == SHT_STRTAB {
+            fallback_dynstr = Some(section_slice(sec));
+        }
+        if sec.sh_type == SHT_DYNSYM && dynsym_sec.is_none() {
+            dynsym_sec = Some(*sec);
+        }
+        if (sec.sh_type == SHT_DYNAMIC || name == ".dynamic") && dynamic_sec.is_none() {
+            dynamic_sec = Some(*sec);
+        }
+        if matches!(
+            name.as_str(),
+            ".nv_fatbin" | "__nv_relfatbin" | ".nvFatBinSegment"
+        ) && sec.sh_type != SHT_NULL
+            && sec.sh_type != SHT_NOBITS
+            && sec.sh_size > 0
+        {
+            fatbin_sections.push((name, sec.sh_offset, sec.sh_size));
+        }
+    }
+
+    let resolve_linked_strtab = |link_idx: u32| -> &[u8] {
+        let idx = link_idx as usize;
+        if idx > 0 {
+            if let Some(s) = shdrs.get(idx).filter(|s| s.sh_type == SHT_STRTAB) {
+                return section_slice(s);
+            }
+        }
+        fallback_dynstr.unwrap_or(&[])
+    };
+
+    let (exported_symbols, undefined_symbols) = if let Some(dsym) = dynsym_sec {
+        let strtab = resolve_linked_strtab(dsym.sh_link);
+        parse_dynsym_table(section_slice(&dsym), strtab, dsym.sh_entsize)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut dt_needed = if let Some(dyn_sec) = dynamic_sec {
+        let strtab = resolve_linked_strtab(dyn_sec.sh_link);
+        parse_dynamic_needed(section_slice(&dyn_sec), strtab, dyn_sec.sh_entsize)?
+    } else {
+        Vec::new()
+    };
+
+    // Fallback to `PT_DYNAMIC` + `PT_LOAD` virtual-address mapping if section headers were stripped.
+    if dt_needed.is_empty() && dynamic_sec.is_none() && e_phnum > 0 && e_phoff != 0 {
+        if e_phentsize < ELF64_PHDR_SIZE {
+            return Err(ElfError::Truncated);
+        }
+        let mut load_segs: Vec<(u64, u64, usize)> = Vec::new();
+        let mut pt_dyn_slice: Option<&[u8]> = None;
+        for i in 0..e_phnum {
+            let off = e_phoff
+                .checked_add(i.checked_mul(e_phentsize).ok_or(ElfError::OutOfBounds)?)
+                .ok_or(ElfError::OutOfBounds)?;
+            let end = off
+                .checked_add(ELF64_PHDR_SIZE)
+                .ok_or(ElfError::OutOfBounds)?;
+            if end > bytes.len() {
+                return Err(ElfError::OutOfBounds);
+            }
+            let p_type = read_u32_le(bytes, off)?;
+            let p_offset =
+                usize::try_from(read_u64_le(bytes, off + 8)?).map_err(|_| ElfError::OutOfBounds)?;
+            let p_vaddr = read_u64_le(bytes, off + 16)?;
+            let p_filesz =
+                usize::try_from(read_u64_le(bytes, off + 32)?).map_err(|_| ElfError::OutOfBounds)?;
+            if p_filesz > 0 {
+                let seg_end = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or(ElfError::OutOfBounds)?;
+                if seg_end > bytes.len() {
+                    return Err(ElfError::OutOfBounds);
+                }
+                if p_type == PT_LOAD {
+                    load_segs.push((p_vaddr, p_filesz as u64, p_offset));
+                } else if p_type == PT_DYNAMIC && pt_dyn_slice.is_none() {
+                    pt_dyn_slice = Some(&bytes[p_offset..seg_end]);
+                }
+            }
+        }
+        if let Some(dyn_slice) = pt_dyn_slice {
+            let mut strtab_vaddr: Option<u64> = None;
+            let mut strtab_sz: usize = 0;
+            let mut off = 0usize;
+            while off + ELF64_DYN_SIZE <= dyn_slice.len() {
+                let tag = read_u64_le(dyn_slice, off)? as i64;
+                let val = read_u64_le(dyn_slice, off + 8)?;
+                if tag == DT_NULL {
+                    break;
+                }
+                if tag == DT_STRTAB {
+                    strtab_vaddr = Some(val);
+                } else if tag == DT_STRSZ {
+                    strtab_sz = usize::try_from(val).unwrap_or(0);
+                }
+                off += ELF64_DYN_SIZE;
+            }
+            if let Some(vaddr) = strtab_vaddr {
+                for &(seg_va, seg_filesz, seg_off) in &load_segs {
+                    if vaddr >= seg_va && vaddr < seg_va.saturating_add(seg_filesz) {
+                        let delta = (vaddr - seg_va) as usize;
+                        let start = seg_off.saturating_add(delta);
+                        let avail = bytes.len().saturating_sub(start);
+                        let len = if strtab_sz > 0 {
+                            strtab_sz.min(avail)
+                        } else {
+                            avail
+                        };
+                        dt_needed =
+                            parse_dynamic_needed(dyn_slice, &bytes[start..start + len], 0)?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(HostElfInspection {
+        e_type,
+        e_machine,
+        dt_needed,
+        exported_symbols,
+        undefined_symbols,
+        fatbin_sections,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,5 +1507,275 @@ mod tests {
                 "unexpected fallback s_endpgm encoding for {isa}"
             );
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_synthetic_host_elf64(
+        e_type: u16,
+        e_machine: u16,
+        dt_needed: &[&str],
+        dynsyms: &[(&str, u8, u8, u16)],
+        extra_sections: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let mut shstrtab = Vec::new();
+        let idx_null = push_shstr(&mut shstrtab, "");
+        let idx_dynstr = push_shstr(&mut shstrtab, ".dynstr");
+        let idx_dynsym = push_shstr(&mut shstrtab, ".dynsym");
+        let idx_dynamic = push_shstr(&mut shstrtab, ".dynamic");
+        let mut extra_name_idxs = Vec::with_capacity(extra_sections.len());
+        for (name, _) in extra_sections {
+            extra_name_idxs.push(push_shstr(&mut shstrtab, name));
+        }
+        let idx_shstrtab = push_shstr(&mut shstrtab, ".shstrtab");
+
+        let mut dynstr = vec![0u8];
+        let mut push_dynstr = |s: &str| -> u32 {
+            let off = dynstr.len() as u32;
+            dynstr.extend_from_slice(s.as_bytes());
+            dynstr.push(0);
+            off
+        };
+
+        let mut dynamic = Vec::new();
+        for lib in dt_needed {
+            let off = push_dynstr(lib);
+            dynamic.extend_from_slice(&(DT_NEEDED as u64).to_le_bytes());
+            dynamic.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        dynamic.extend_from_slice(&(DT_NULL as u64).to_le_bytes());
+        dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+        // Mandatory STN_UNDEF symbol 0
+        let mut dynsym = vec![0u8; ELF64_SYM_SIZE];
+        for &(name, bind, vis, shndx) in dynsyms {
+            let name_off = push_dynstr(name);
+            let mut sym = [0u8; ELF64_SYM_SIZE];
+            write_u32_le(&mut sym, 0, name_off);
+            sym[4] = (bind << 4) | 2; // STT_FUNC = 2
+            sym[5] = vis;
+            write_u16_le(&mut sym, 6, shndx);
+            write_u64_le(&mut sym, 8, if shndx == SHN_UNDEF { 0 } else { 0x2000 });
+            write_u64_le(&mut sym, 16, 16);
+            dynsym.extend_from_slice(&sym);
+        }
+
+        let mut buf = vec![0u8; ELF64_EHDR_SIZE];
+        let align_pad = |b: &mut Vec<u8>, align: usize| {
+            while !b.len().is_multiple_of(align) {
+                b.push(0);
+            }
+        };
+
+        align_pad(&mut buf, 8);
+        let dynstr_off = buf.len();
+        buf.extend_from_slice(&dynstr);
+
+        align_pad(&mut buf, 8);
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&dynsym);
+
+        align_pad(&mut buf, 8);
+        let dynamic_off = buf.len();
+        buf.extend_from_slice(&dynamic);
+
+        let mut extra_offsets = Vec::with_capacity(extra_sections.len());
+        for &(_, payload) in extra_sections {
+            align_pad(&mut buf, 8);
+            let off = buf.len();
+            buf.extend_from_slice(payload);
+            extra_offsets.push((off, payload.len()));
+        }
+
+        align_pad(&mut buf, 4);
+        let shstrtab_off = buf.len();
+        buf.extend_from_slice(&shstrtab);
+
+        align_pad(&mut buf, 8);
+        let shoff = buf.len();
+        let num_shdrs = 5 + extra_sections.len();
+        let shstrndx = (num_shdrs - 1) as u16;
+        buf.resize(shoff + num_shdrs * ELF64_SHDR_SIZE, 0);
+
+        // ELF64 header
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = EI_CLASS_64;
+        buf[5] = EI_DATA_LSB;
+        buf[6] = 1;
+        write_u16_le(&mut buf, 16, e_type);
+        write_u16_le(&mut buf, 18, e_machine);
+        write_u32_le(&mut buf, 20, 1);
+        write_u64_le(&mut buf, 40, shoff as u64);
+        write_u16_le(&mut buf, 52, ELF64_EHDR_SIZE as u16);
+        write_u16_le(&mut buf, 58, ELF64_SHDR_SIZE as u16);
+        write_u16_le(&mut buf, 60, num_shdrs as u16);
+        write_u16_le(&mut buf, 62, shstrndx);
+
+        // Section 0: NULL
+        write_shdr(&mut buf[shoff..shoff + 64], idx_null, SHT_NULL, 0, 0, 0, 0, 0);
+        // Section 1: .dynstr
+        let s1 = shoff + ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut buf[s1..s1 + 64],
+            idx_dynstr,
+            SHT_STRTAB,
+            SHF_ALLOC,
+            0,
+            dynstr_off as u64,
+            dynstr.len() as u64,
+            1,
+        );
+        // Section 2: .dynsym (sh_link = 1 -> .dynstr, sh_entsize = 24)
+        let s2 = shoff + 2 * ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut buf[s2..s2 + 64],
+            idx_dynsym,
+            SHT_DYNSYM,
+            SHF_ALLOC,
+            0,
+            dynsym_off as u64,
+            dynsym.len() as u64,
+            8,
+        );
+        write_u32_le(&mut buf[s2..s2 + 64], 40, 1); // sh_link
+        write_u64_le(&mut buf[s2..s2 + 64], 56, ELF64_SYM_SIZE as u64); // sh_entsize
+
+        // Section 3: .dynamic (sh_link = 1 -> .dynstr, sh_entsize = 16)
+        let s3 = shoff + 3 * ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut buf[s3..s3 + 64],
+            idx_dynamic,
+            SHT_DYNAMIC,
+            SHF_ALLOC | SHF_WRITE,
+            0,
+            dynamic_off as u64,
+            dynamic.len() as u64,
+            8,
+        );
+        write_u32_le(&mut buf[s3..s3 + 64], 40, 1); // sh_link
+        write_u64_le(&mut buf[s3..s3 + 64], 56, ELF64_DYN_SIZE as u64); // sh_entsize
+
+        for (i, (&name_idx, &(off, len))) in
+            extra_name_idxs.iter().zip(extra_offsets.iter()).enumerate()
+        {
+            let sh = shoff + (4 + i) * ELF64_SHDR_SIZE;
+            write_shdr(
+                &mut buf[sh..sh + 64],
+                name_idx,
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                0,
+                off as u64,
+                len as u64,
+                8,
+            );
+        }
+
+        let s_last = shoff + (num_shdrs - 1) * ELF64_SHDR_SIZE;
+        write_shdr(
+            &mut buf[s_last..s_last + 64],
+            idx_shstrtab,
+            SHT_STRTAB,
+            0,
+            0,
+            shstrtab_off as u64,
+            shstrtab.len() as u64,
+            1,
+        );
+
+        buf
+    }
+
+    #[test]
+    fn inspect_host_elf64_extracts_needed_exports_undefs_and_fatbins() {
+        let elf = build_synthetic_host_elf64(
+            ET_DYN,
+            EM_X86_64,
+            &["libcudart.so.12", "libcublas.so.12", "libc.so.6"],
+            &[
+                ("cudaMalloc@@libcudart.so.12", STB_GLOBAL, STV_DEFAULT, 1),
+                ("cudaMalloc@libcudart.so.13", STB_GLOBAL, STV_DEFAULT, 1),
+                ("weakExportedHelper", STB_WEAK, STV_DEFAULT, 1),
+                ("localInternalFn", STB_LOCAL, STV_DEFAULT, 1),
+                ("hiddenInternalFn", STB_GLOBAL, 2, 1), // STV_HIDDEN = 2
+                ("cuLaunchKernel", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF),
+                ("cublasSgemm_v2@libcublas.so.12", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF),
+                ("__gmon_start__", STB_WEAK, STV_DEFAULT, SHN_UNDEF),
+                ("optionalCudaHook", STB_WEAK, STV_DEFAULT, SHN_UNDEF),
+            ],
+            &[
+                (".nv_fatbin", b"\x50\xED\x55\xBAfatbin_a"),
+                ("__nv_relfatbin", b"\x50\xED\x55\xBAfatbin_b"),
+                (".nvFatBinSegment", &[0xB1, 0x43, 0x62, 0x46, 1, 0, 0, 0]),
+                (".rodata", b"unrelated"),
+            ],
+        );
+
+        let info = inspect_host_elf64(&elf).expect("synthetic x86_64 ET_DYN must parse");
+        assert_eq!(info.e_type, ET_DYN);
+        assert_eq!(info.e_machine, EM_X86_64);
+        assert_eq!(
+            info.dt_needed,
+            vec![
+                "libcudart.so.12".to_owned(),
+                "libcublas.so.12".to_owned(),
+                "libc.so.6".to_owned(),
+            ]
+        );
+        assert_eq!(
+            info.exported_symbols,
+            vec!["cudaMalloc".to_owned(), "weakExportedHelper".to_owned()]
+        );
+        assert_eq!(
+            info.undefined_symbols,
+            vec!["cuLaunchKernel".to_owned(), "cublasSgemm_v2".to_owned()]
+        );
+        assert_eq!(info.fatbin_sections.len(), 3);
+        assert_eq!(info.fatbin_sections[0].0, ".nv_fatbin");
+        assert_eq!(info.fatbin_sections[0].2, 12);
+        assert_eq!(info.fatbin_sections[1].0, "__nv_relfatbin");
+        assert_eq!(info.fatbin_sections[2].0, ".nvFatBinSegment");
+    }
+
+    #[test]
+    fn inspect_host_elf64_supports_aarch64_exec_and_rejects_invalid_inputs() {
+        let arm_exec = build_synthetic_host_elf64(
+            ET_EXEC,
+            EM_AARCH64,
+            &["libcuda.so.1"],
+            &[("cuInit", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF)],
+            &[],
+        );
+        let info = inspect_host_elf64(&arm_exec).expect("aarch64 ET_EXEC must parse");
+        assert_eq!(info.e_type, ET_EXEC);
+        assert_eq!(info.e_machine, EM_AARCH64);
+        assert_eq!(info.dt_needed, vec!["libcuda.so.1".to_owned()]);
+        assert_eq!(info.undefined_symbols, vec!["cuInit".to_owned()]);
+
+        assert_eq!(inspect_host_elf64(b"short"), Err(ElfError::Truncated));
+
+        let mut bad_magic = arm_exec.clone();
+        bad_magic[0] = 0;
+        assert_eq!(inspect_host_elf64(&bad_magic), Err(ElfError::InvalidMagic));
+
+        let mut elf32 = arm_exec.clone();
+        elf32[4] = 1; // ELFCLASS32
+        assert_eq!(inspect_host_elf64(&elf32), Err(ElfError::UnsupportedClass));
+
+        let rel_obj = build_synthetic_host_elf64(ET_REL, EM_X86_64, &[], &[], &[]);
+        assert_eq!(
+            inspect_host_elf64(&rel_obj),
+            Err(ElfError::UnsupportedType(ET_REL))
+        );
+
+        let amdgpu_elf = build_synthetic_host_elf64(ET_DYN, EM_AMDGPU, &[], &[], &[]);
+        assert_eq!(
+            inspect_host_elf64(&amdgpu_elf),
+            Err(ElfError::UnsupportedMachine(EM_AMDGPU))
+        );
+
+        // Corrupt e_shoff out of bounds -> panic-free Err(ElfError::OutOfBounds)
+        let mut oob = arm_exec;
+        write_u64_le(&mut oob, 40, 0xFFFF_FFFF);
+        assert_eq!(inspect_host_elf64(&oob), Err(ElfError::OutOfBounds));
     }
 }
