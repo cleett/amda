@@ -1,5 +1,7 @@
 # AMDA benchmark report
 
+> **Looking for the latest scorecard?** See [PERFORMANCE.md](PERFORMANCE.md) for the consolidated up-to-date snapshot across PyTorch, Triton, `cuDNN`, GEMM, `llama.cpp`, and `8× MI300X` collectives (including honest open gaps).
+
 This file collects reproducible microbenchmarks from `amda-cli bench` (`crates/amda-cli/src/main.rs`) on RDNA3 (`gfx1100`, Wave32) and CDNA3 (`gfx942`, Wave64), followed by chronological MI300X and MI325X kernel and `llama.cpp` runs compared against Stock ROCm 10.2.
 
 ## Test environments
@@ -657,3 +659,24 @@ Measured on 1× AMD Radeon AI PRO R9700 (`gfx1201`, `32,624 MiB`, `64` CUs, `300
 ### [4] BLAS and quantized microbenchmarks
 - `cuBLAS SGEMM (32x32x32 steady)`: `0.039 ms/gemm` (`39 µs`) on live MI325X `/dev/kfd` (`12.723 ms` / `12.239 ms` on CPU-interpreted `MockBackend`).
 - `GGML Q4_0 x Q8_1 (16x128 cold+run)`: `53.503 ms` on live MI325X, mostly spent in the one-time `~35.6 ms` cold Tier 1 `opt+llc+ld.lld` compile of the `dp4a`/`prmt`/warp-shuffle kernel before sub-100 µs GPU execution.
+
+### 22. `Qwen4-35B-A3B v36` (`#138`) & `1× MI300X` Parity Sweeps (`#199` / `#203`, `ecda250`)
+
+#### 22.1 `Qwen4-35B-A3B` (`v36`, [`#138`](https://github.com/cleett/amda/pull/138), `1× MI300X` vs Stock ROCm 10.2 `ggml-hip`)
+
+| Model | Build | AMDA `pp512` (`tok/s`) | ROCm `pp512` (`tok/s`) | Delta | AMDA `tg128` (`tok/s`) | ROCm `tg128` (`tok/s`) | Delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen4-35B-A3B Q8_0` | `b13603` (`sm_89`) | **`7,641.4`** | `6,860.8` | **`+11.4%`** | **`138.7`** | `136.2` | **`+1.9%`** |
+| `Qwen4-35B-A3B Q8_0` | `b13146` (`sm_89`) | **`7,846.8`** | `6,666.3` | **`+17.7%`** | **`137.4`** | `137.4` | **`100.0%`** |
+| `Qwen4-35B-A3B UD-Q4_K_M` | `b13603` (`sm_89`) | **`7,539.0`** | `6,902.0` | **`+9.2%`** | **`133.8`** | `132.4` | **`+1.1%`** |
+| `Qwen4-35B-A3B UD-Q4_K_M` | `b13146` (`sm_89`) | **`7,782.9`** | `6,732.5` | **`+15.6%`** | **`133.3`** | `131.9` | **`+1.0%`** |
+
+#### 22.2 Dec 26–27 `1× MI300X` Parity Highlights ([`gfx942-20261227-ecda250.md`](hardware_reports/gfx942-20261227-ecda250.md))
+
+Measured back-to-back on AMD Developer Cloud `1× MI300X` (`gfx942`, `51` AOT HSACOs, `14.24 MiB` tarball, `BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`, `EXT_ACC_FAILURES=0`, `16/16` `mm_acc` PASS, `5/5` `sdpa_acc` PASS) against `/opt/rocm/core-10.2` (`7.17.26434`) and `torch 2.14.0.dev20260804+rocm7.1`:
+
+- **PyTorch `SDPA` (`#203`):** `sdpa_f16_b2_h32_s2048` jumped from `18.59 ms` (`3.70 TF/s`, `0.02×`) to **`0.2860 ms` (`240.28 TF/s`, `1.09×` ROCm)**; `sdpa_f16_b4_h32_s1024` jumped from `10.07 ms` (`0.02×`) to **`0.1656 ms` (`207.49 TF/s`, `1.18×` ROCm)** (`60.8×–65.0×` faster).
+- **Triton & FP8:** `triton_rmsnorm_4096×4096_bf16` **`16.5 µs` (`1.31×` ROCm)**; PyTorch `_scaled_mm` FP8 `8192³` **`1,153–1,211 TF/s` (`1.06×–1.08×` ROCm)**; `cudaEventElapsedTime` (`#200`) fixed (`0.4251 ms`, `late_query` `0.3931 ms`).
+- **Suite A GEMM (`#199`, `634181830`, `37.9°C` idle):** `1024³` FP16 **`251.65 TF/s` (`1.07×` ROCm `234.83`)**, `4096³` FP16/BF16 `716.06` / `709.36 TF/s` (`0.94×` / `0.93×`), `8192³` FP16 `746.22` (`0.91×`), `4096×14336×4096` `782.44` (`0.94×`), FP8 `E4M3×E4M3` / `E5M2` `1,269.4` / `1,289.9 TF/s` (`0.93×` / `0.95×`).
+- **`cuDNN` vs MIOpen (`#203`, `634255585`):** Wins on `conv1x1` (`3.03×`), `unet_1280_16_nhwc_bf16` (`2.04×`), `conv3x3_nhwc_bf16` (`1.96×`), `conv1d_audio` (`1.96×`), `unet_1280_16_nhwc_f16` (`1.82×`), `conv3x3_nhwc_f16` (`1.46×`), `lstm` (`1.44×`), `unet_640_32_nhwc_bf16` (`1.14×`), and `unet_320_64_nhwc_f16` (`1.06×`).
+- **Open gaps:** `triton_fa2_f16_b2_h16_s2048` (`0.06×`), medium/skinny GEMMs (`0.69×–0.74×`), and `cuDNN` `i197_*` / `conv3x3_grp4` (`0.08×–0.36×`, targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) / Issue [`#204`](https://github.com/cleett/amda/issues/204), pending live `1× MI300X` run).
