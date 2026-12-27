@@ -81,6 +81,7 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
     if target.native_wave_size() != 64
         || crate::lds_spill::is_lds_spill_kernel(kernel)
         || kernel_uses_extern_shared_or_mma(kernel)
+        || !kernel.funcs.is_empty()
         || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
         || (max_wg != 32 && max_wg < 64)
     {
@@ -1779,8 +1780,15 @@ fn lower_kernel(
         };
         offset = align_up_u32(offset, align);
 
+        // LLVM's `NonGlobalValueMaxNameSize` defaults to 1024 bytes and truncates longer SSA
+        // argument names (`%arg_...`), causing `LLParser` to fail with `redefinition of argument`.
+        let ir_param_name = if p.name.len() > 256 {
+            format!("__p{idx}")
+        } else {
+            sanitize_llvm_ident(&p.name)
+        };
         ir_params.push(IrParam {
-            name: p.name.clone(),
+            name: ir_param_name,
             ty: ir_ty,
             offset,
             size,
@@ -1933,6 +1941,13 @@ fn lower_kernel(
             &global_vars,
             &const_data,
         )?;
+        if ir_fn.name.starts_with("__amda_noinline_mma_")
+            || ir_fn.insts.iter().any(|i| {
+                matches!(i.op, IrOp::WarpShuffle { .. } | IrOp::WarpVote { .. })
+            })
+        {
+            uses_warp_ops = true;
+        }
         lowered_funcs.push(ir_fn);
         for c in extra_callees {
             if !lowered_func_names.contains(&c) {
@@ -2061,6 +2076,10 @@ fn detect_recursive_funcs(funcs: &[PtxFunc]) -> HashSet<String> {
 
     let mut recursive = HashSet::new();
     for f in funcs {
+        if f.name.starts_with("__amda_noinline_") {
+            recursive.insert(f.name.clone());
+            continue;
+        }
         let start = f.name.as_str();
         let mut stack: Vec<&str> = adj.get(start).cloned().unwrap_or_default();
         let mut visited: HashSet<&str> = HashSet::new();
@@ -10502,10 +10521,10 @@ pub(crate) fn emit_llvm_ir_with_bf16(
         );
     }
     if let Some(attr_idx) = fn_attr_idx {
-        // Recursive device functions must not carry `alwaysinline`.
+        // Recursive and outlined device functions must not carry `alwaysinline`.
         let _ = writeln!(
             out,
-            "attributes #{attr_idx} = {{ noinline nounwind \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
+            "attributes #{attr_idx} = {{ noinline nounwind convergent \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
             target.as_str(),
             wave_feat
         );
@@ -17205,6 +17224,11 @@ fn emit_llvm_recursive_func(
         );
     }
 
+    let func_uses_warp = func.name.starts_with("__amda_noinline_mma_")
+        || func
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::WarpShuffle { .. } | IrOp::WarpVote { .. }));
     let synth_kernel = IrKernel {
         name: func.name.clone(),
         params: Vec::new(),
@@ -17213,6 +17237,8 @@ fn emit_llvm_recursive_func(
         private_bytes: func.private_bytes,
         wave_mode: if target.is_rdna() {
             WaveMode::NativeWave32
+        } else if func_uses_warp {
+            WaveMode::EmulatedWave32OnWave64
         } else {
             WaveMode::NativeWave64
         },
@@ -20867,6 +20893,24 @@ O_ZERO:
         {%r4, %r5, %r6, %r7},
         {%r8, %r9, %r11, %r12},
         %r1, 0x0;
+    mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.f16.f16.f32
+        {%f8, %f9, %f10, %f11},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5, %r6, %r7},
+        {%f4, %f5, %f6, %f7},
+        %r1, 0x0;
+    mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32
+        {%f12, %f13, %f14, %f15},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5, %r6, %r7},
+        {%f8, %f9, %f10, %f11},
+        %r1, 0x0;
+    mma.sp::ordered_metadata.sync.aligned.m16n8k16.row.col.f32.tf32.tf32.f32
+        {%f4, %f5, %f6, %f7},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5, %r6, %r7},
+        {%f12, %f13, %f14, %f15},
+        %r1, 0x0;
 
     @%p1 st.global.s32 [%rd2+32], %r16;
     @%p2 st.global.f32 [%rd2+36], %f4;
@@ -20925,5 +20969,24 @@ O_ZERO:
                 crate::CompileTier::Tier0Fast
             );
         }
+
+        // >1024-char C++ mangled CUTLASS `.param` name compacts to `%arg___p0` so LLVM `opt`
+        // never trips `NonGlobalValueMaxNameSize` truncation (`redefinition of argument`).
+        let long_sym = format!("_ZN7cutlass6Kernel{}E", "X".repeat(1600));
+        let long_param = format!("{long_sym}_param_0");
+        let long_ptx = format!(
+            ".version 9.0\n.target sm_120\n.address_size 64\n\
+             .visible .entry {long_sym}(.param .align 8 .b8 {long_param}[64]) {{\n\
+                 .reg .u32 %r<2>;\n\
+                 ld.param.u32 %r0, [{long_param}+0];\n\
+                 ret;\n\
+             }}\n"
+        );
+        let long_mod = crate::parse_ptx(&long_ptx).expect("parse >1024-char param PTX");
+        let long_ir = lower_ptx_to_ir(&long_mod, IsaTarget::Gfx942).expect("lower >1024-char param");
+        assert_eq!(long_ir.kernels[0].params[0].name, "__p0");
+        let long_llvm = emit_llvm_ir(&long_ir, IsaTarget::Gfx942);
+        assert!(long_llvm.contains("%arg___p0)"));
+        validate_llvm_ir(&long_llvm).expect("validate >1024-char param LLVM IR");
     }
 }
