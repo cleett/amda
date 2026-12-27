@@ -229,7 +229,7 @@ pub use q4_gemv::{
 };
 pub use llvm_toolchain::{
     assemble_amdgpu_asm_to_obj, compile_llvm_ir_and_asm_to_hsaco, compile_llvm_ir_to_hsaco,
-    disassemble_hsaco_with_objdump, LlvmToolchain,
+    compile_llvm_ir_to_hsaco_with_opt, disassemble_hsaco_with_objdump, LlvmToolchain,
 };
 pub use mmq::{
     decode_ggml_mmq_few_launch, decode_ggml_mmq_few_launch_for_target, decode_ggml_mmq_fixup_ptrs,
@@ -1431,7 +1431,12 @@ impl Compiler {
                     ));
                 }
                 let llvm = emit_mmq_module_llvm_ir(target)?;
-                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                // Preserve zero-spill register allocation for the large (>4 MiB) MMQ module.
+                let llvm_hsaco = if llvm.len() > 4 * 1024 * 1024 {
+                    compile_llvm_ir_to_hsaco_with_opt(&llvm, target, "-O1", "-O1")?
+                } else {
+                    compile_llvm_ir_to_hsaco(&llvm, target)?
+                };
                 let mut metas = mmq_module_kernel_metadata_list(target);
                 let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
                 let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)

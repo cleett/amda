@@ -12906,7 +12906,14 @@ impl<'a> LlvmEmitter<'a> {
             .and_then(|i| i.pred);
         let dsts_distinct = (0..4).all(|i| ((i + 1)..4).all(|j| dsts[i] != dsts[j]));
         let ab_overlap_dsts = a.iter().chain(b.iter()).any(|r| dsts.contains(r));
-        if hw_supported && !wave32 && cur_inst_pred.is_none() && dsts_distinct && !ab_overlap_dsts {
+        const MAX_ACTIVE_MMA_CHAINS: usize = 4;
+        if hw_supported
+            && !wave32
+            && !self.lds_spill
+            && cur_inst_pred.is_none()
+            && dsts_distinct
+            && !ab_overlap_dsts
+        {
             // Check if continuing an existing active chain (in-place or dead-source SSA move).
             let cont_idx = self.active_mma_chains.iter().position(|ch| {
                 ch.kind == kind
@@ -13000,7 +13007,8 @@ impl<'a> LlvmEmitter<'a> {
             touched.extend_from_slice(&c);
             self.flush_mma_chains_overlapping(&touched);
 
-            if (c == dsts || !c.iter().any(|r| dsts.contains(r)))
+            if self.active_mma_chains.len() < MAX_ACTIVE_MMA_CHAINS
+                && (c == dsts || !c.iter().any(|r| dsts.contains(r)))
                 && self.can_mma_chain_continue(self.current_pc as usize, dsts, kind)
             {
                 let mut a_vals = Vec::with_capacity(4);
