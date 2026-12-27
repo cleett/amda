@@ -361,13 +361,6 @@ fn bitset_set(words: &mut [u64], bit: usize) {
 }
 
 #[inline]
-fn bitset_clear(words: &mut [u64], bit: usize) {
-    if let Some(w) = words.get_mut(bit / 64) {
-        *w &= !(1u64 << (bit % 64));
-    }
-}
-
-#[inline]
 fn bitset_or_assign(dst: &mut [u64], src: &[u64]) -> bool {
     let mut changed = false;
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -597,7 +590,6 @@ fn compute_live_instructions_and_roles(
             max_reg = max_reg.max(u as usize + 1);
         }
     }
-    let reg_words = max_reg.max(1).div_ceil(64);
 
     // 1. Build CFG successors per PC.
     let mut label_pc: HashMap<&str, usize> = HashMap::new();
@@ -667,58 +659,168 @@ fn compute_live_instructions_and_roles(
     }
     blocks.push((b_start, n_insts));
 
-    // 2. Backward DCE-aware liveness fixed-point pass. Live sets are kept per block, not per
-    // instruction: an expanded `mma.sync` kernel has 180k instructions and as many registers.
-    let mut live_in = vec![0u64; blocks.len() * reg_words];
-    let mut live = vec![0u64; reg_words];
+    // Cap dense block dataflow matrices to 32 MiB (`4M * 8 B`) so pathological upstream kernels
+    // (e.g. expanded `mma.sync` / FlashAttention in `libtorch_cuda.so`) can never trigger OOM.
+    const MAX_DATAFLOW_WORDS: usize = 4 * 1024 * 1024;
+
+    // Identify upward-exposed (cross-block) registers once in O(n_insts). Block-local temporaries
+    // never need to be stored in `live_in` or `block_in`.
+    let mut is_ue = vec![false; max_reg];
+    let mut defined_in_block = vec![u32::MAX; max_reg];
+    for (b_idx, &(start, end)) in blocks.iter().enumerate() {
+        let stamp = b_idx as u32;
+        for (pc, info) in du.iter().enumerate().take(end).skip(start) {
+            for &u in &info.uses {
+                let r = u as usize;
+                if defined_in_block[r] != stamp {
+                    is_ue[r] = true;
+                }
+            }
+            if k.insts[pc].pred.is_none() {
+                for &d in &info.defs[..info.def_len as usize] {
+                    defined_in_block[d as usize] = stamp;
+                }
+            }
+        }
+    }
+    drop(defined_in_block);
+
+    let mut ue_regs: Vec<usize> = Vec::new();
+    let mut reg_to_ue = vec![u32::MAX; max_reg];
+    for (r, &ue) in is_ue.iter().enumerate() {
+        if ue {
+            reg_to_ue[r] = ue_regs.len() as u32;
+            ue_regs.push(r);
+        }
+    }
+    let ue_words = ue_regs.len().max(1).div_ceil(64);
+
+    // 2. Backward DCE-aware liveness fixed-point pass. `live_in` stores only upward-exposed
+    // registers (exact equivalence), with a sound flow-insensitive fallback past 32 MiB.
     let mut inst_is_live = vec![false; n_insts];
     let mut atomic_dst_is_live = vec![false; n_insts];
 
-    loop {
-        let mut changed = false;
-        for (b_idx, &(start, end)) in blocks.iter().enumerate().rev() {
-            live.fill(0);
-            for &s in &succs[end - 1] {
-                if s < n_insts {
-                    let sb = pc_to_block[s];
-                    bitset_or_assign(&mut live, &live_in[sb * reg_words..(sb + 1) * reg_words]);
+    let live_in_words = blocks.len().checked_mul(ue_words);
+    if let Some(total_words) = live_in_words.filter(|&w| w <= MAX_DATAFLOW_WORDS) {
+        let mut live_in = vec![0u64; total_words];
+        let mut live_stamp = vec![0u32; max_reg];
+        let mut cur_stamp = 0u32;
+        let mut active_ue: Vec<usize> = Vec::new();
+        let mut next_in = vec![0u64; ue_words];
+
+        loop {
+            let mut changed = false;
+            for (b_idx, &(start, end)) in blocks.iter().enumerate().rev() {
+                if cur_stamp == u32::MAX {
+                    live_stamp.fill(0);
+                    cur_stamp = 1;
+                } else {
+                    cur_stamp += 1;
+                }
+                active_ue.clear();
+                for &s in &succs[end - 1] {
+                    if s < n_insts {
+                        let sb = pc_to_block[s];
+                        let s_in = &live_in[sb * ue_words..(sb + 1) * ue_words];
+                        for (wi, &word) in s_in.iter().enumerate() {
+                            let mut w = word;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let u_idx = wi * 64 + tz;
+                                let r = ue_regs[u_idx];
+                                if live_stamp[r] != cur_stamp {
+                                    live_stamp[r] = cur_stamp;
+                                    active_ue.push(u_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                for pc in (start..end).rev() {
+                    let info = &du[pc];
+                    let defs_slice = &info.defs[..info.def_len as usize];
+                    let def_live = defs_slice.iter().any(|&d| live_stamp[d as usize] == cur_stamp);
+                    if let IrOp::Atomic { dst: Some(d), .. } = k.insts[pc].op {
+                        atomic_dst_is_live[pc] = live_stamp[d as usize] == cur_stamp;
+                    }
+                    let live_now = info.is_root_sink || def_live;
+                    if live_now != inst_is_live[pc] {
+                        inst_is_live[pc] = live_now;
+                        changed = true;
+                    }
+                    if k.insts[pc].pred.is_none() {
+                        for &d in defs_slice {
+                            let dr = d as usize;
+                            if live_stamp[dr] == cur_stamp {
+                                live_stamp[dr] = 0;
+                            }
+                        }
+                    }
+                    if live_now {
+                        for &u in &info.uses {
+                            let ur = u as usize;
+                            if live_stamp[ur] != cur_stamp {
+                                live_stamp[ur] = cur_stamp;
+                                let u_idx = reg_to_ue[ur];
+                                if u_idx != u32::MAX {
+                                    active_ue.push(u_idx as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+                next_in.fill(0);
+                for &u_idx in &active_ue {
+                    if live_stamp[ue_regs[u_idx]] == cur_stamp {
+                        bitset_set(&mut next_in, u_idx);
+                    }
+                }
+                let cur_in = &mut live_in[b_idx * ue_words..(b_idx + 1) * ue_words];
+                if cur_in != next_in.as_slice() {
+                    cur_in.copy_from_slice(&next_in);
+                    changed = true;
                 }
             }
-            for pc in (start..end).rev() {
+            if !changed {
+                break;
+            }
+        }
+    } else {
+        // Sound flat flow-insensitive backward DCE fallback (never clears defs).
+        let mut live = vec![false; max_reg];
+        for _ in 0..16 {
+            let mut changed = false;
+            for pc in (0..n_insts).rev() {
                 let info = &du[pc];
                 let defs_slice = &info.defs[..info.def_len as usize];
-                let def_live = defs_slice.iter().any(|&d| bitset_test(&live, d as usize));
+                let def_live = defs_slice.iter().any(|&d| live[d as usize]);
                 if let IrOp::Atomic { dst: Some(d), .. } = k.insts[pc].op {
-                    atomic_dst_is_live[pc] = bitset_test(&live, d as usize);
+                    atomic_dst_is_live[pc] = live[d as usize];
                 }
                 let live_now = info.is_root_sink || def_live;
                 if live_now != inst_is_live[pc] {
                     inst_is_live[pc] = live_now;
                     changed = true;
                 }
-                if k.insts[pc].pred.is_none() {
-                    for &d in defs_slice {
-                        bitset_clear(&mut live, d as usize);
-                    }
-                }
                 if live_now {
                     for &u in &info.uses {
-                        bitset_set(&mut live, u as usize);
+                        let ur = u as usize;
+                        if !live[ur] {
+                            live[ur] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
-            let cur_in = &mut live_in[b_idx * reg_words..(b_idx + 1) * reg_words];
-            if cur_in != live.as_slice() {
-                cur_in.copy_from_slice(&live);
-                changed = true;
+            if !changed {
+                break;
             }
-        }
-        if !changed {
-            break;
         }
     }
 
-    // 3. Flow-sensitive basic-block forward pointer-base provenance over live instructions.
+    // 3. Flow-sensitive basic-block forward pointer-base provenance over live instructions,
+    // compressed strictly to registers that may carry a 64-bit pointer base.
     let mut param_live = vec![false; num_params];
     for (pc, inst) in k.insts.iter().enumerate() {
         if !inst_is_live[pc] {
@@ -736,10 +838,100 @@ fn compute_live_instructions_and_roles(
         }
     }
 
+    let is_imm = |op: &IrOperand| {
+        matches!(
+            op,
+            IrOperand::ImmU64(_) | IrOperand::ImmI64(_) | IrOperand::ImmF64(_)
+        )
+    };
+
+    let mut may_be_ptr = vec![false; max_reg];
+    let op_may_be_ptr = |op: &IrOperand, flags: &[bool]| -> bool {
+        match op {
+            IrOperand::Reg(r) => flags.get(*r as usize).copied().unwrap_or(false),
+            IrOperand::Param(_) => true,
+            _ => false,
+        }
+    };
+    for _ in 0..16 {
+        let mut changed = false;
+        for (pc, inst) in k.insts.iter().enumerate() {
+            if !inst_is_live[pc] {
+                continue;
+            }
+            let produces_ptr = match &inst.op {
+                IrOp::LoadParam { ty, .. } if ty.byte_size() == 8 => true,
+                IrOp::Mov { ty, src, .. } if ty.byte_size() == 8 => op_may_be_ptr(src, &may_be_ptr),
+                IrOp::CvtaToGlobal { src, .. } => op_may_be_ptr(src, &may_be_ptr),
+                IrOp::Cvt {
+                    dst_ty,
+                    src_ty,
+                    src,
+                    ..
+                } if dst_ty.byte_size() == 8 && src_ty.byte_size() == 8 => {
+                    op_may_be_ptr(src, &may_be_ptr)
+                }
+                IrOp::Bin {
+                    op: BinOp::Add | BinOp::Sub,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if ty.byte_size() == 8 => {
+                    op_may_be_ptr(lhs, &may_be_ptr) || op_may_be_ptr(rhs, &may_be_ptr)
+                }
+                IrOp::Bin {
+                    op: BinOp::And | BinOp::Or | BinOp::Xor,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if ty.byte_size() == 8 => {
+                    (is_imm(rhs) && op_may_be_ptr(lhs, &may_be_ptr))
+                        || (is_imm(lhs) && op_may_be_ptr(rhs, &may_be_ptr))
+                }
+                IrOp::Mad { ty, c, .. } if ty.byte_size() == 8 => op_may_be_ptr(c, &may_be_ptr),
+                IrOp::Selp { ty, a, b, .. } if ty.byte_size() == 8 => {
+                    op_may_be_ptr(a, &may_be_ptr) || op_may_be_ptr(b, &may_be_ptr)
+                }
+                _ => false,
+            };
+            if produces_ptr {
+                let info = &du[pc];
+                for &d in &info.defs[..info.def_len as usize] {
+                    let dr = d as usize;
+                    if dr < max_reg && !may_be_ptr[dr] {
+                        may_be_ptr[dr] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut ptr_regs: Vec<usize> = Vec::new();
+    let mut reg_to_ptr = vec![u32::MAX; max_reg];
+    for (r, &mp) in may_be_ptr.iter().enumerate() {
+        if mp {
+            reg_to_ptr[r] = ptr_regs.len() as u32;
+            ptr_regs.push(r);
+        }
+    }
+    let mut ptr_ue_regs: Vec<usize> = Vec::new();
+    for (pi, &r) in ptr_regs.iter().enumerate() {
+        if is_ue[r] {
+            ptr_ue_regs.push(pi);
+        }
+    }
+    drop(may_be_ptr);
+    drop(is_ue);
+    drop(ue_regs);
+    drop(reg_to_ue);
+
     let param_words = num_params.div_ceil(64);
-    let block_stride = max_reg * param_words;
-    let mut block_in = vec![0u64; blocks.len() * block_stride];
-    let mut cur_prov = vec![0u64; block_stride];
     let mut tmp_prov = vec![0u64; param_words];
     let mut rhs_prov = vec![0u64; param_words];
 
@@ -749,7 +941,11 @@ fn compute_live_instructions_and_roles(
             IrOperand::Reg(r) => {
                 let idx = *r as usize;
                 if idx < max_reg {
-                    out.copy_from_slice(&prov[idx * param_words..(idx + 1) * param_words]);
+                    let pi = reg_to_ptr[idx];
+                    if pi != u32::MAX {
+                        let p_idx = pi as usize;
+                        out.copy_from_slice(&prov[p_idx * param_words..(p_idx + 1) * param_words]);
+                    }
                 }
             }
             IrOperand::Param(p) => {
@@ -760,13 +956,6 @@ fn compute_live_instructions_and_roles(
             }
             _ => {}
         }
-    };
-
-    let is_imm = |op: &IrOperand| {
-        matches!(
-            op,
-            IrOperand::ImmU64(_) | IrOperand::ImmI64(_) | IrOperand::ImmF64(_)
-        )
     };
 
     struct ParamAccessRecorder<'a> {
@@ -794,9 +983,11 @@ fn compute_live_instructions_and_roles(
                           cur: &mut [u64],
                           t1: &mut [u64],
                           t2: &mut [u64],
-                          mut record_access: Option<&mut ParamAccessRecorder<'_>>| {
+                          monotone: bool,
+                          mut record_access: Option<&mut ParamAccessRecorder<'_>>|
+     -> bool {
         if !inst_is_live[pc] {
-            return;
+            return false;
         }
         let inst = &k.insts[pc];
         if let Some(rec) = record_access.as_deref_mut() {
@@ -906,42 +1097,28 @@ fn compute_live_instructions_and_roles(
             _ => {}
         }
 
+        let mut changed = false;
         let info = &du[pc];
         for &d in &info.defs[..info.def_len as usize] {
             let d_idx = d as usize;
             if d_idx < max_reg {
-                let slot = &mut cur[d_idx * param_words..(d_idx + 1) * param_words];
-                if inst.pred.is_none() {
-                    slot.copy_from_slice(t1);
-                } else {
-                    bitset_or_assign(slot, t1);
-                }
-            }
-        }
-    };
-
-    for _ in 0..8 {
-        let mut changed = false;
-        for (b_idx, &(start, end)) in blocks.iter().enumerate() {
-            cur_prov.copy_from_slice(&block_in[b_idx * block_stride..(b_idx + 1) * block_stride]);
-            for pc in start..end {
-                step_inst_prov(pc, &mut cur_prov, &mut tmp_prov, &mut rhs_prov, None);
-            }
-            let last_pc = end - 1;
-            for &s in &succs[last_pc] {
-                if s < n_insts {
-                    let sb = pc_to_block[s];
-                    let dst_in = &mut block_in[sb * block_stride..(sb + 1) * block_stride];
-                    if bitset_or_assign(dst_in, &cur_prov) {
+                let pi = reg_to_ptr[d_idx];
+                if pi != u32::MAX {
+                    let p_idx = pi as usize;
+                    let slot = &mut cur[p_idx * param_words..(p_idx + 1) * param_words];
+                    if monotone || inst.pred.is_some() {
+                        if bitset_or_assign(slot, t1) {
+                            changed = true;
+                        }
+                    } else if slot != &*t1 {
+                        slot.copy_from_slice(t1);
                         changed = true;
                     }
                 }
             }
         }
-        if !changed {
-            break;
-        }
-    }
+        changed
+    };
 
     let mut global_read = vec![false; num_params];
     let mut global_write = vec![false; num_params];
@@ -951,16 +1128,143 @@ fn compute_live_instructions_and_roles(
         write: &mut global_write,
         bytes: &mut access_bytes,
     };
-    for (b_idx, &(start, end)) in blocks.iter().enumerate() {
-        cur_prov.copy_from_slice(&block_in[b_idx * block_stride..(b_idx + 1) * block_stride]);
-        for pc in start..end {
-            step_inst_prov(
+
+    let cur_prov_words = ptr_regs.len().checked_mul(param_words);
+    let block_in_words = blocks
+        .len()
+        .checked_mul(ptr_ue_regs.len())
+        .and_then(|v| v.checked_mul(param_words));
+
+    if ptr_regs.is_empty() {
+        let mut empty_prov: Vec<u64> = Vec::new();
+        for pc in 0..n_insts {
+            let _ = step_inst_prov(
+                pc,
+                &mut empty_prov,
+                &mut tmp_prov,
+                &mut rhs_prov,
+                false,
+                Some(&mut recorder),
+            );
+        }
+    } else if let (Some(cp_words), Some(bi_words)) = (
+        cur_prov_words.filter(|&w| w <= MAX_DATAFLOW_WORDS),
+        block_in_words.filter(|&w| w <= MAX_DATAFLOW_WORDS),
+    ) {
+        let ptr_ue_stride = ptr_ue_regs.len() * param_words;
+        let mut block_in = vec![0u64; bi_words];
+        let mut cur_prov = vec![0u64; cp_words];
+
+        for _ in 0..8 {
+            let mut changed = false;
+            for (b_idx, &(start, end)) in blocks.iter().enumerate() {
+                cur_prov.fill(0);
+                if ptr_ue_stride > 0 {
+                    let b_slice = &block_in[b_idx * ptr_ue_stride..(b_idx + 1) * ptr_ue_stride];
+                    for (u_idx, &pi) in ptr_ue_regs.iter().enumerate() {
+                        cur_prov[pi * param_words..(pi + 1) * param_words].copy_from_slice(
+                            &b_slice[u_idx * param_words..(u_idx + 1) * param_words],
+                        );
+                    }
+                }
+                for pc in start..end {
+                    let _ = step_inst_prov(
+                        pc,
+                        &mut cur_prov,
+                        &mut tmp_prov,
+                        &mut rhs_prov,
+                        false,
+                        None,
+                    );
+                }
+                if ptr_ue_stride > 0 {
+                    let last_pc = end - 1;
+                    for &s in &succs[last_pc] {
+                        if s < n_insts {
+                            let sb = pc_to_block[s];
+                            let dst_in = &mut block_in[sb * ptr_ue_stride..(sb + 1) * ptr_ue_stride];
+                            for (u_idx, &pi) in ptr_ue_regs.iter().enumerate() {
+                                if bitset_or_assign(
+                                    &mut dst_in[u_idx * param_words..(u_idx + 1) * param_words],
+                                    &cur_prov[pi * param_words..(pi + 1) * param_words],
+                                ) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (b_idx, &(start, end)) in blocks.iter().enumerate() {
+            cur_prov.fill(0);
+            if ptr_ue_stride > 0 {
+                let b_slice = &block_in[b_idx * ptr_ue_stride..(b_idx + 1) * ptr_ue_stride];
+                for (u_idx, &pi) in ptr_ue_regs.iter().enumerate() {
+                    cur_prov[pi * param_words..(pi + 1) * param_words]
+                        .copy_from_slice(&b_slice[u_idx * param_words..(u_idx + 1) * param_words]);
+                }
+            }
+            for pc in start..end {
+                let _ = step_inst_prov(
+                    pc,
+                    &mut cur_prov,
+                    &mut tmp_prov,
+                    &mut rhs_prov,
+                    false,
+                    Some(&mut recorder),
+                );
+            }
+        }
+    } else if let Some(cp_words) = cur_prov_words.filter(|&w| w <= MAX_DATAFLOW_WORDS) {
+        // Sound flow-insensitive monotone provenance fallback when `blocks * ptr_ue_regs * P > 32 MiB`.
+        let mut cur_prov = vec![0u64; cp_words];
+        for _ in 0..8 {
+            let mut changed = false;
+            for pc in 0..n_insts {
+                if step_inst_prov(
+                    pc,
+                    &mut cur_prov,
+                    &mut tmp_prov,
+                    &mut rhs_prov,
+                    true,
+                    None,
+                ) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for pc in 0..n_insts {
+            let _ = step_inst_prov(
                 pc,
                 &mut cur_prov,
                 &mut tmp_prov,
                 &mut rhs_prov,
+                true,
                 Some(&mut recorder),
             );
+        }
+    } else {
+        // Extreme fallback if even `ptr_regs * param_words > 32 MiB`: conservatively treat every
+        // live 8-byte parameter as read/write global pointer so it is never misclassified as scalar.
+        for (p, &is_live) in param_live.iter().enumerate().take(num_params) {
+            let arg_size = meta
+                .args
+                .get(p)
+                .map(|a| a.size)
+                .or_else(|| k.params.get(p).map(|ip| ip.size))
+                .unwrap_or(8);
+            if is_live && arg_size == 8 {
+                recorder.read[p] = true;
+                recorder.write[p] = true;
+            }
         }
     }
 
@@ -1793,6 +2097,20 @@ pub fn fingerprint_ggml_mmvq(
     meta: &KernelMetadata,
     ir: Option<&IrKernel>,
 ) -> Option<ParsedGgmlMmvqSymbol> {
+    let a = &meta.args;
+    let maybe_v1 = a.len() >= 7
+        && a[0..3].iter().all(|x| x.size == 8)
+        && a[3..7].iter().all(|x| x.size == 4);
+    let maybe_master = a.len() >= 19
+        && a[0].size == 8
+        && a[1].size == 8
+        && a[2].size == 8
+        && a[3].size >= 76
+        && a[4].size == 8;
+    if !maybe_v1 && !maybe_master {
+        return None;
+    }
+
     let sig = ir.map(|k| compute_ir_signature(k, meta));
     match try_parse_mmvq_symbol_hint(name, meta, sig.as_ref()) {
         SymbolHint::Matched(parsed) => return Some(parsed),
@@ -4005,5 +4323,100 @@ mod tests {
         }));
         let k_write = build_ir_kernel(&meta, 10, write_insts);
         assert!(fingerprint_ggml_fattn_tile(valid_10_sym, &meta, Some(&k_write)).is_none());
+    }
+
+    #[test]
+    fn mmvq_prefilter_rejects_huge_non_mmvq_kernel_without_dataflow() {
+        let meta = build_meta_from_sizes("huge_torch_kernel", &[8, 8, 4, 4, 4], 0);
+        let mut insts = Vec::with_capacity(4000 * 2 + 1);
+        for b in 0..4000u32 {
+            insts.push(unpred(IrOp::Label(format!("BB_{b}"))));
+            insts.push(unpred(IrOp::Mov {
+                dst: b,
+                ty: IrType::U64,
+                src: IrOperand::ImmU64(b as u64),
+            }));
+        }
+        insts.push(unpred(IrOp::Return));
+        let k = build_ir_kernel(&meta, 50_000, insts);
+        assert!(fingerprint_ggml_mmvq("huge_torch_kernel", &meta, Some(&k)).is_none());
+        assert!(
+            k.signature.0.get().is_none(),
+            "non-mmvq meta.args must be rejected before running compute_ir_signature"
+        );
+    }
+
+    #[test]
+    fn compute_live_instructions_and_roles_handles_huge_block_and_reg_counts_without_oom() {
+        // 6,000 basic blocks * 25,000 regs would allocate ~1.2 GiB in the old dense `block_in` matrix.
+        let meta = build_meta_from_sizes("huge_cfg_roles", &[8, 8, 4, 4], 0);
+        let mut insts = Vec::with_capacity(6000 * 2 + 16);
+        insts.push(unpred(IrOp::LoadParam {
+            dst: 0,
+            ty: IrType::U64,
+            param_idx: 0,
+            offset: meta.args[0].offset,
+        }));
+        insts.push(unpred(IrOp::LoadParam {
+            dst: 1,
+            ty: IrType::U64,
+            param_idx: 1,
+            offset: meta.args[1].offset,
+        }));
+        insts.push(unpred(IrOp::LoadParam {
+            dst: 2,
+            ty: IrType::U32,
+            param_idx: 2,
+            offset: meta.args[2].offset,
+        }));
+        for b in 0..6000u32 {
+            insts.push(unpred(IrOp::Label(format!("B_{b}"))));
+            // Block-local temporary register (>2) defined and immediately overwritten/unused.
+            insts.push(unpred(IrOp::Mov {
+                dst: 10 + (b % 20_000),
+                ty: IrType::U64,
+                src: IrOperand::ImmU64(b as u64),
+            }));
+        }
+        insts.push(unpred(IrOp::Label("END".to_owned())));
+        insts.push(unpred(IrOp::Load {
+            dst: 3,
+            ty: IrType::F32,
+            space: AddressSpace::Global,
+            base: IrOperand::Reg(0),
+            offset: 0,
+        }));
+        insts.push(unpred(IrOp::Cvt {
+            dst: 4,
+            dst_ty: IrType::F32,
+            src_ty: IrType::U32,
+            src: IrOperand::Reg(2),
+        }));
+        insts.push(unpred(IrOp::Bin {
+            op: BinOp::Add,
+            dst: 5,
+            ty: IrType::F32,
+            lhs: IrOperand::Reg(3),
+            rhs: IrOperand::Reg(4),
+        }));
+        insts.push(unpred(IrOp::Store {
+            ty: IrType::F32,
+            space: AddressSpace::Global,
+            base: IrOperand::Reg(1),
+            offset: 0,
+            src: IrOperand::Reg(5),
+        }));
+        insts.push(unpred(IrOp::Return));
+        let k = build_ir_kernel(&meta, 25_000, insts);
+        let (_, roles, _) = compute_live_instructions_and_roles(&k, &meta);
+        assert_eq!(
+            roles,
+            vec![
+                ParamRole::LiveGlobalReadPtr,
+                ParamRole::LiveGlobalWritePtr,
+                ParamRole::LiveScalar,
+                ParamRole::DeadIgnored,
+            ]
+        );
     }
 }

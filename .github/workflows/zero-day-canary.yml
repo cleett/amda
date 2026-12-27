@@ -139,7 +139,7 @@ jobs:
           fi
           rm -f "${RELEASE_JSON}"
 
-          ./target/release/amda audit \
+          RUST_BACKTRACE=1 ./target/release/amda audit \
             "${STAGE_DIR}/baseline" \
             "${STAGE_DIR}/upstream" \
             --targets "${AUDIT_TARGETS}" \
@@ -225,7 +225,7 @@ jobs:
 
           ./target/release/amda python-setup --venv "${VENV_DIR}" --lib-dir "$(pwd)/dist/lib"
 
-          ./target/release/amda audit \
+          RUST_BACKTRACE=1 ./target/release/amda audit \
             "${VENV_DIR}" \
             --targets "${AUDIT_TARGETS}" \
             --shim-dir dist/lib \
