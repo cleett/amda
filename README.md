@@ -150,9 +150,10 @@ cargo build --release --workspace
 The workspace is split across 11 `std`-only crates: [`amda-elf`](crates/amda-elf), [`amda-compiler`](crates/amda-compiler), [`amda-hal`](crates/amda-hal), [`amda-runtime`](crates/amda-runtime), [`amda-cuda`](crates/amda-cuda), [`amda-cublas`](crates/amda-cublas), [`amda-nccl`](crates/amda-nccl), [`amda-nvml`](crates/amda-nvml), [`amda-nvrtc`](crates/amda-nvrtc), [`amda-compat`](crates/amda-compat), and [`amda-cli`](crates/amda-cli).
 
 - [Architecture](docs/ARCHITECTURE.md): 5-layer stack, Tier 0/1 JIT, single-flight cache, IR-first fingerprinting, and KFD AQL rings
-- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9`, Post-M9, `M11`, `M10` `1× MI300X` verification (`8×` pending), and community `M9.5` bringup
+- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9`, Post-M9, `M11`, `M10` `1× MI300X` verification (`8×` pending), community `M9.5` bringup, and planned `M12` 0-day support
 - [M10 plan](docs/M10_PLAN.md): unmodified PyTorch, Triton, and vLLM serving (`1× MI300X` verified; `8×` pending hardware)
 - [M11 plan](docs/M11_PLAN.md): single-flight `flock` cache and workload AOT packs, per-SKU `amda tune` and IR-first fingerprinting, Linux `5.15`–`6.12` `/dev/kfd` UAPI matrix, and clean-room PyPI wheel op shims (`flash-attn`, `vllm._C`, `bitsandbytes`)
+- [M12 0-day plan](docs/ZERO_DAY_PLAN.md): Day-0 Python `.cu` JIT (`amda_cuda_home`) and `SGLang`/`vLLM` MoE & FP8 wheel shims, SKU-aware fatbin/PTX `8.7–9.x` forward-compatibility, zero-allowlist AMD silicon synthesis, and `amda audit` canary CI
 - [Performance scorecard](docs/PERFORMANCE.md): latest verified silicon numbers vs Stock ROCm across PyTorch/Triton/cuDNN, GEMM, `llama.cpp`, and `8×` collectives, plus open gaps
 - [Benchmarks](docs/BENCHMARKS.md): reproducible Tier 0/1, AQL graph, `cublasLt`, `MMQ`, `llama.cpp`, and PyTorch/vLLM measurements
 - [1× MI300X parity report (`ecda250`)](docs/hardware_reports/gfx942-20261227-ecda250.md): PR `#199` & `#203` GEMM, `cuDNN` vs MIOpen, and PyTorch/Triton/SDPA results
