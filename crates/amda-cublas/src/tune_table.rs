@@ -820,11 +820,40 @@ pub(crate) fn lookup_curated_sku_strategy(
                 );
             }
             if (257..=512).contains(&m) && n >= 12288 {
-                // e.g. 512x14336x4096 FFN gate/up prefill: 4x112 = 448 WGs at 2 WGs/CU (608 slots).
-                return pick_first_supported(
+                // Prefer Asm256x128 when 1 wave fills >= 93.75% of 304 CUs (e.g. 512x18944 -> 296 WGs),
+                // and Asm128x128 for 512x14336 (4x112 = 448 WGs at 2 WGs/CU).
+                let t_256x128 = u64::from(m.div_ceil(256))
+                    .saturating_mul(u64::from(n.div_ceil(128)))
+                    .saturating_mul(u64::from(batch));
+                let prefs: &[GemmStrategy] = if t_256x128 >= (u64::from(key.cu_count.max(304)) * 15) / 16 {
+                    &[
+                        GemmStrategy::Asm256x128,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Tile128,
+                    ]
+                } else {
                     &[
                         GemmStrategy::Asm128x128,
                         GemmStrategy::Asm64x64,
+                        GemmStrategy::Tile128,
+                    ]
+                };
+                return pick_first_supported(prefs, m, n, batch, caps, include_tile64);
+            }
+            if batch == 1
+                && (((n <= 512 && (256..=8192).contains(&m))
+                    || (m <= 512 && (256..=8192).contains(&n)))
+                    && u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)))
+                        < u64::from(key.cu_count.max(304))
+                    || ((1024..=2048).contains(&m) && (1024..=2048).contains(&n)))
+            {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::PersistStreamK,
+                        GemmStrategy::StreamK,
                         GemmStrategy::Tile128,
                     ],
                     m,

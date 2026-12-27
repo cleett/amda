@@ -2437,17 +2437,17 @@ $L_FA2_LOOP:
     let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
     let kernel_ir = &llvm[fn_start..fn_end];
     let ir_bperm_count = kernel_ir.matches("@llvm.amdgcn.ds.bpermute").count();
-    let mma_scatter_count = kernel_ir.matches("mma_scatter_hw_").count();
-    // 4 chained mma.sync ops should scatter ONCE (16 bpermutes) instead of 4x (64 bpermutes).
+    let mma_cluster_count = kernel_ir.matches("mma_cluster_hw_").count();
+    // 4 contiguous unpredicated mma.sync ops fuse into ONE mma_cluster_hw block and scatter ONCE.
     assert_eq!(
-        mma_scatter_count, 2, // branch target + label definition for the single scatter block
-        "expected exactly one K-chain scatter block for 4 chained mma.sync ops:\n{kernel_ir}"
+        mma_cluster_count, 2, // branch target + label definition for the single cluster block
+        "expected exactly one fused CDNA MMA cluster block for 4 chained mma.sync ops:\n{kernel_ir}"
     );
-    // 2 ldmatrix.x4 (8 + 8 = 16 bpermutes) + 4 chained mma (4 * 20 + 16 = 96 bpermutes) = 112.
-    // Unchained pre-optimization would emit 16 + 4 * 40 = 176 bpermutes.
+    // 2 ldmatrix.x4 (16 bpermutes) + cached A (16) + 2 cached B (8) + 1 scatter (16) = 56 bpermutes
+    // (down from 176 unchained and 112 pre-cluster).
     assert!(
-        ir_bperm_count < 140,
-        "expected chained mma.sync + merged B-bpermutes (< 140 ds.bpermute in kernel IR), got {ir_bperm_count}"
+        ir_bperm_count < 80,
+        "expected cluster-cached mma.sync (< 80 ds.bpermute in kernel IR), got {ir_bperm_count}"
     );
 
     let tools = LlvmToolchain::discover();
@@ -2514,4 +2514,244 @@ $L_FA2_LOOP:
         ir_bperm_count,
         isa_bperm
     );
+}
+
+#[test]
+fn cdna_wave64_mma_cluster_npair_fusion_ssa_and_lds_spill() {
+    // M=2 x N=4 x K=2 = 16 pure-SSA `mma.sync.aligned.m16n8k16` ops (D != C across K=0 -> K=1,
+    // non-zero initial C, and interleaved `mov.b32` prep ops between N-pair members) plus `.shared`
+    // usage so `lds_spill_kernel` (`__amda_ldsspill`) is also generated and verified.
+    let ptx = r#"
+.version 8.0
+.target sm_89
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry mma_cluster_2x4x2(
+    .param .u64 in_ptr,
+    .param .u64 out_ptr
+) {
+    .reg .b32 %r<8>;
+    .reg .b32 %a<16>;
+    .reg .b32 %b<20>;
+    .reg .f32 %c<32>;
+    .reg .f32 %t<32>;
+    .reg .f32 %d<32>;
+    .reg .u64 %rd<6>;
+
+    ld.param.u64 %rd0, [in_ptr];
+    ld.param.u64 %rd1, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 4;
+    mov.u32 %r2, smem;
+    add.u32 %r3, %r2, %r1;
+    ld.shared.v4.u32 {%a0, %a1, %a2, %a3}, [%r3];
+    ld.shared.v4.u32 {%a4, %a5, %a6, %a7}, [%r3 + 1024];
+    ld.shared.v4.u32 {%a8, %a9, %a10, %a11}, [%r3 + 2048];
+    ld.shared.v4.u32 {%a12, %a13, %a14, %a15}, [%r3 + 3072];
+    ld.shared.v4.u32 {%b0, %b1, %b2, %b3}, [%r3 + 4096];
+    ld.shared.v4.u32 {%b4, %b5, %b6, %b7}, [%r3 + 5120];
+    ld.shared.v4.u32 {%b8, %b9, %b10, %b11}, [%r3 + 6144];
+    ld.shared.v4.u32 {%b12, %b13, %b14, %b15}, [%r3 + 7168];
+
+    mul.wide.u32 %rd2, %r0, 128;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%rd3];
+    ld.global.v4.f32 {%c4, %c5, %c6, %c7}, [%rd3 + 16];
+    ld.global.v4.f32 {%c8, %c9, %c10, %c11}, [%rd3 + 32];
+    ld.global.v4.f32 {%c12, %c13, %c14, %c15}, [%rd3 + 48];
+    ld.global.v4.f32 {%c16, %c17, %c18, %c19}, [%rd3 + 64];
+    ld.global.v4.f32 {%c20, %c21, %c22, %c23}, [%rd3 + 80];
+    ld.global.v4.f32 {%c24, %c25, %c26, %c27}, [%rd3 + 96];
+    ld.global.v4.f32 {%c28, %c29, %c30, %c31}, [%rd3 + 112];
+
+    // K = 0 (8 mma.sync ops -> 4 N-pairs, with interleaved mov.b32 prep before odd member)
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t0, %t1, %t2, %t3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0, %c1, %c2, %c3};
+    mov.b32 %b16, %b2;
+    mov.b32 %b17, %b3;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t4, %t5, %t6, %t7}, {%a0, %a1, %a2, %a3}, {%b16, %b17}, {%c4, %c5, %c6, %c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t8, %t9, %t10, %t11}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%c8, %c9, %c10, %c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t12, %t13, %t14, %t15}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%c12, %c13, %c14, %c15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t16, %t17, %t18, %t19}, {%a4, %a5, %a6, %a7}, {%b0, %b1}, {%c16, %c17, %c18, %c19};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t20, %t21, %t22, %t23}, {%a4, %a5, %a6, %a7}, {%b16, %b17}, {%c20, %c21, %c22, %c23};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t24, %t25, %t26, %t27}, {%a4, %a5, %a6, %a7}, {%b4, %b5}, {%c24, %c25, %c26, %c27};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%t28, %t29, %t30, %t31}, {%a4, %a5, %a6, %a7}, {%b6, %b7}, {%c28, %c29, %c30, %c31};
+
+    // K = 1 (pure SSA continuation %t* -> %d*, %t* never read elsewhere)
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a8, %a9, %a10, %a11}, {%b8, %b9}, {%t0, %t1, %t2, %t3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a8, %a9, %a10, %a11}, {%b10, %b11}, {%t4, %t5, %t6, %t7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d8, %d9, %d10, %d11}, {%a8, %a9, %a10, %a11}, {%b12, %b13}, {%t8, %t9, %t10, %t11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d12, %d13, %d14, %d15}, {%a8, %a9, %a10, %a11}, {%b14, %b15}, {%t12, %t13, %t14, %t15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d16, %d17, %d18, %d19}, {%a12, %a13, %a14, %a15}, {%b8, %b9}, {%t16, %t17, %t18, %t19};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d20, %d21, %d22, %d23}, {%a12, %a13, %a14, %a15}, {%b10, %b11}, {%t20, %t21, %t22, %t23};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d24, %d25, %d26, %d27}, {%a12, %a13, %a14, %a15}, {%b12, %b13}, {%t24, %t25, %t26, %t27};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d28, %d29, %d30, %d31}, {%a12, %a13, %a14, %a15}, {%b14, %b15}, {%t28, %t29, %t30, %t31};
+
+    add.u64 %rd4, %rd1, %rd2;
+    st.global.v4.f32 [%rd4], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd4 + 16], {%d4, %d5, %d6, %d7};
+    st.global.v4.f32 [%rd4 + 32], {%d8, %d9, %d10, %d11};
+    st.global.v4.f32 [%rd4 + 48], {%d12, %d13, %d14, %d15};
+    st.global.v4.f32 [%rd4 + 64], {%d16, %d17, %d18, %d19};
+    st.global.v4.f32 [%rd4 + 80], {%d20, %d21, %d22, %d23};
+    st.global.v4.f32 [%rd4 + 96], {%d24, %d25, %d26, %d27};
+    st.global.v4.f32 [%rd4 + 112], {%d28, %d29, %d30, %d31};
+    ret;
+}
+"#;
+    let parsed = parse_ptx(ptx).expect("parse mma_cluster_2x4x2");
+    let mut ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower mma_cluster_2x4x2");
+    let spill_k =
+        amda_compiler::lds_spill::lds_spill_kernel(&ir.kernels[0]).expect("lds_spill variant");
+    ir.kernels.push(spill_k);
+
+    // Also verify `cp.async` with binary `{0, 16}` (`selp`) elides the partial byte loop completely,
+    // while dynamic `src_size` uses a compact counted loop (`1` byte load instead of `16`).
+    let cp_ptx = r#"
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry cp_async_selp_and_dyn(.param .u64 src_ptr, .param .u32 dyn_sz, .param .u32 mask_u) {
+    .shared .align 16 .b8 sbuf[64];
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [src_ptr];
+    ld.param.u32 %r0, [dyn_sz];
+    ld.param.u32 %r1, [mask_u];
+    cvta.to.global.u64 %rd1, %rd0;
+    mov.u32 %r2, sbuf;
+    setp.ne.u32 %p0, %r1, 0;
+    selp.b32 %r3, 16, 0, %p0;
+    cp.async.cg.shared.global [%r2], [%rd1], 16, %r3;
+    cp.async.cg.shared.global [%r2 + 16], [%rd1 + 16], 16, %r0;
+    ret;
+}
+"#;
+    let cp_ir =
+        lower_ptx_to_ir(&parse_ptx(cp_ptx).expect("parse cp_ptx"), IsaTarget::Gfx942).expect("lower cp_ptx");
+    let cp_llvm = amda_compiler::emit_llvm_ir(&cp_ir, IsaTarget::Gfx942);
+    validate_llvm_ir(&cp_llvm).expect("cp_async_selp_and_dyn LLVM IR must validate");
+    let cp_start = cp_llvm
+        .find("define amdgpu_kernel void @cp_async_selp_and_dyn(")
+        .expect("cp_async_selp_and_dyn def");
+    let cp_end = cp_llvm[cp_start..].find("\n}\n").expect("cp_async_selp_and_dyn end") + cp_start;
+    let cp_fn = &cp_llvm[cp_start..cp_end];
+    assert_eq!(
+        cp_fn.matches("_L__sm80_cp_part_").count(),
+        2, // branch target + label definition ONLY for the dynamic second cp.async (0 for selp!)
+        "selp {{16, 0}} cp.async must elide partial byte loop:\n{cp_fn}"
+    );
+    assert_eq!(
+        cp_fn.matches("load i8, ptr addrspace(1)").count(),
+        1, // compact counted loop has 1 load i8 (down from 32 across two cp.async ops!)
+        "dynamic cp.async partial tail must use compact counted loop:\n{cp_fn}"
+    );
+
+    let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
+    validate_llvm_ir(&llvm).expect("mma_cluster_2x4x2 + ldsspill LLVM IR must validate");
+
+    for kname in ["mma_cluster_2x4x2", "mma_cluster_2x4x2__amda_ldsspill"] {
+        let fn_start = llvm
+            .find(&format!("define amdgpu_kernel void @{kname}("))
+            .expect("kernel def");
+        let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
+        let kir = &llvm[fn_start..fn_end];
+        let mfma_calls = kir.matches("@llvm.amdgcn.mfma.f32.16x16x16f16").count();
+        let bperms = kir.matches("@llvm.amdgcn.ds.bpermute").count();
+        // 16 mma.sync ops (8 N-pairs) -> exactly 16 MFMAs (down from 32 = 2x reduction!).
+        assert_eq!(
+            mfma_calls, 16,
+            "{kname}: expected 16 N-pair fused MFMA calls (2x reduction from 32), got {mfma_calls}"
+        );
+        // 4 distinct A (4*16=64) + 8 distinct B (8*4=32) + 8 final output scatters (8*16=128) = 224 bpermutes
+        // (down from 16 * 36 = 576 unchained/unpaired bpermutes!).
+        assert_eq!(
+            bperms, 224,
+            "{kname}: expected exact 224 ds.bpermutes (64 A + 32 B + 128 D), got {bperms}"
+        );
+    }
+
+    let tools = LlvmToolchain::discover();
+    if !(tools.has_codegen_tools() && tools.objdump.is_some()) {
+        return;
+    }
+    let hsaco = compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942).expect("compile HSACO");
+    let elf = amda_elf::parse_hsaco(&hsaco).expect("parse HSACO");
+    for kname in ["mma_cluster_2x4x2", "mma_cluster_2x4x2__amda_ldsspill"] {
+        let meta = elf
+            .kernels
+            .iter()
+            .find(|m| m.name == kname)
+            .expect("kernel metadata");
+        assert_eq!(
+            meta.private_segment_fixed_size, 0,
+            "{kname}: expected 0 scratch spills, got {}",
+            meta.private_segment_fixed_size
+        );
+    }
+
+    if let Ok(hsaco_path) = std::env::var("AMDA_BENCH_IR_HSACO") {
+        let raw = std::fs::read(&hsaco_path).expect("read AMDA_BENCH_IR_HSACO");
+        let old_elf = amda_elf::parse_hsaco(&raw).expect("parse captured HSACO");
+        let ir_bytes = old_elf
+            .amda_ir_payload
+            .as_ref()
+            .expect("captured HSACO .amda.ir");
+        let mut ir_mod = amda_compiler::IrModule::from_bytes(ir_bytes).expect("decode IrModule");
+        if let Some(sk) = ir_mod
+            .kernels
+            .first()
+            .and_then(amda_compiler::lds_spill::lds_spill_kernel)
+        {
+            ir_mod.kernels.push(sk);
+        }
+        let new_llvm = amda_compiler::emit_llvm_ir(&ir_mod, IsaTarget::Gfx942);
+        validate_llvm_ir(&new_llvm).expect("re-emitted captured LLVM IR must validate");
+        let new_hsaco =
+            compile_llvm_ir_to_hsaco(&new_llvm, IsaTarget::Gfx942).expect("compile captured IR");
+        let new_elf = amda_elf::parse_hsaco(&new_hsaco).expect("parse new HSACO");
+        let old_text = old_elf
+            .sections
+            .iter()
+            .find(|s| s.name == ".text")
+            .map_or(0, |s| s.data.len());
+        let new_text = new_elf
+            .sections
+            .iter()
+            .find(|s| s.name == ".text")
+            .map_or(0, |s| s.data.len());
+        let dis = disassemble_hsaco_with_objdump(&new_hsaco, IsaTarget::Gfx942)
+            .expect("disasm new HSACO")
+            .expect("objdump");
+        eprintln!(
+            "AMDA_BENCH_IR_HSACO ({hsaco_path}): old_text={old_text} B -> new_text={new_text} B, llvm_ir={} B, kernels={:?}",
+            new_llvm.len(),
+            new_elf
+                .kernels
+                .iter()
+                .map(|k| (
+                    &k.name,
+                    k.private_segment_fixed_size,
+                    k.kernarg_segment_size,
+                    k.group_segment_fixed_size
+                ))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "  ISA counts: mfma_f16={}, ds_bpermute={}, s_waitcnt={}, v_accvgpr_read={}, v_cndmask={}, s_cbranch={}, s_swappc={}, buffer_load={}, flat_load={}",
+            dis.matches("v_mfma_f32_16x16x16_f16").count(),
+            dis.matches("ds_bpermute_b32").count(),
+            dis.matches("s_waitcnt").count(),
+            dis.matches("v_accvgpr_read_b32").count(),
+            dis.matches("v_cndmask_b32").count(),
+            dis.matches("s_cbranch_").count(),
+            dis.matches("s_swappc_b64").count(),
+            dis.matches("buffer_load_").count(),
+            dis.matches("flat_load_").count(),
+        );
+    }
 }

@@ -194,6 +194,86 @@ fn reg_type_map(regs: &[PtxRegDecl]) -> HashMap<String, PtxType> {
     map
 }
 
+fn detect_binary_cp_async_sizes(stmts: &[PtxStatement]) -> HashMap<String, i64> {
+    let mut def_counts: HashMap<&str, usize> = HashMap::new();
+    for st in stmts {
+        let PtxStatement::Instruction(inst) = st else {
+            continue;
+        };
+        if matches!(
+            inst.opcode.as_str(),
+            "st" | "bra" | "bar" | "membar" | "ret" | "exit" | "cp" | "mbarrier"
+        ) {
+            continue;
+        }
+        if let Some(first) = inst.operands.first() {
+            match first {
+                PtxOperand::Reg(r) => {
+                    *def_counts.entry(r.as_str()).or_insert(0) += 1;
+                }
+                PtxOperand::Tuple(items) => {
+                    for it in items {
+                        if let PtxOperand::Reg(r) = it {
+                            *def_counts.entry(r.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for st in stmts {
+        let PtxStatement::Instruction(inst) = st else {
+            continue;
+        };
+        if inst.pred.is_some() {
+            continue;
+        }
+        let Some(PtxOperand::Reg(dst)) = inst.operands.first() else {
+            continue;
+        };
+        if def_counts.get(dst.as_str()).copied() != Some(1) {
+            continue;
+        }
+        match inst.opcode.as_str() {
+            "selp" => {
+                if let (Some(PtxOperand::ImmInt(a)), Some(PtxOperand::ImmInt(b))) =
+                    (inst.operands.get(1), inst.operands.get(2))
+                {
+                    let hi = (*a).max(*b);
+                    let lo = (*a).min(*b);
+                    if lo == 0 && matches!(hi, 4 | 8 | 16) {
+                        out.insert(dst.clone(), hi as i64);
+                    }
+                }
+            }
+            "and" => {
+                for op in [inst.operands.get(1), inst.operands.get(2)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let PtxOperand::ImmInt(k) = op {
+                        if matches!(*k, 4 | 8 | 16) {
+                            out.insert(dst.clone(), *k as i64);
+                        }
+                    }
+                }
+            }
+            "mov" | "cvt" => {
+                if let Some(PtxOperand::Reg(src)) = inst.operands.get(1) {
+                    if let Some(&k) = out.get(src.as_str()) {
+                        out.insert(dst.clone(), k);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn reg(name: &str) -> PtxOperand {
     PtxOperand::Reg(name.to_owned())
 }
@@ -213,6 +293,7 @@ struct Builder<'a> {
     counter: usize,
     out: Vec<PtxStatement>,
     pred: Option<PtxPredicate>,
+    binary_cp_sizes: HashMap<String, i64>,
 }
 
 impl<'a> Builder<'a> {
@@ -224,6 +305,7 @@ impl<'a> Builder<'a> {
             counter: 0,
             out: Vec::new(),
             pred: None,
+            binary_cp_sizes: HashMap::new(),
         }
     }
 
@@ -297,6 +379,7 @@ impl<'a> Builder<'a> {
     }
 
     fn expand_all(&mut self, stmts: Vec<PtxStatement>) -> Result<Vec<PtxStatement>, CompileError> {
+        self.binary_cp_sizes = detect_binary_cp_async_sizes(&stmts);
         for st in stmts {
             match st {
                 PtxStatement::Instruction(inst)
@@ -501,71 +584,137 @@ impl<'a> Builder<'a> {
 
     fn emit_cp_async_byte_loop(
         &mut self,
-        outer: Option<&PtxPredicate>,
         dst: (&str, i64),
         src: (&str, i64),
         cp_size: i64,
         szr: &str,
     ) {
+        // Cold partial-tail path (`0 < szr < cp_size`): zero-fill the aligned `cp_size` destination
+        // slot once, then copy `szr` bytes in a compact counted loop instead of 16x unrolling.
         let (dst_base, dst_off) = dst;
         let (src_base, src_off) = src;
-        let p = self.tmp(PtxType::Pred);
-        for i in 0..cp_size {
-            let t = self.tmp(PtxType::B16);
-            self.emit_guarded(outer.cloned(), "mov", &["b16"], vec![reg(&t), imm(0)]);
+        self.emit_cp_async_vec_zero(None, dst_base, dst_off, cp_size);
+
+        let src_ptr = self.tmp(PtxType::U64);
+        let is_src32 = matches!(
+            self.reg_tys.get(src_base),
+            Some(PtxType::U32 | PtxType::B32 | PtxType::S32)
+        );
+        if is_src32 {
             self.emit_guarded(
-                outer.cloned(),
-                "setp",
-                &["lt", "u32"],
-                vec![reg(&p), imm(i128::from(i)), reg(szr)],
+                None,
+                "cvt",
+                &["u64", "u32"],
+                vec![reg(&src_ptr), reg(src_base)],
             );
-            let guard = match outer {
-                Some(outer) => {
-                    // Combine with the outer guard: p = p && outer.
-                    self.emit_guarded(
-                        Some(PtxPredicate {
-                            reg: outer.reg.clone(),
-                            negated: !outer.negated,
-                        }),
-                        "setp",
-                        &["ne", "u32"],
-                        vec![reg(&p), imm(0), imm(0)],
-                    );
-                    Some(PtxPredicate {
-                        reg: p.clone(),
-                        negated: false,
-                    })
-                }
-                None => Some(PtxPredicate {
-                    reg: p.clone(),
-                    negated: false,
-                }),
-            };
+        } else if self.reg_tys.contains_key(src_base) || src_base.starts_with('%') {
+            self.emit_guarded(None, "mov", &["u64"], vec![reg(&src_ptr), reg(src_base)]);
+        } else {
             self.emit_guarded(
-                guard,
-                "ld",
-                &["global", "u8"],
-                vec![
-                    reg(&t),
-                    PtxOperand::Mem {
-                        base: src_base.to_owned(),
-                        offset: src_off + i,
-                    },
-                ],
-            );
-            self.emit_guarded(
-                outer.cloned(),
-                "st",
-                &["shared", "u8"],
-                vec![
-                    PtxOperand::Mem {
-                        base: dst_base.to_owned(),
-                        offset: dst_off + i,
-                    },
-                    reg(&t),
-                ],
+                None,
+                "mov",
+                &["u64"],
+                vec![reg(&src_ptr), PtxOperand::Ident(src_base.to_owned())],
             );
         }
+        if src_off != 0 {
+            self.emit_guarded(
+                None,
+                "add",
+                &["s64"],
+                vec![reg(&src_ptr), reg(&src_ptr), imm(i128::from(src_off))],
+            );
+        }
+
+        let dst_ptr = self.tmp(PtxType::U32);
+        let is_dst64 = matches!(
+            self.reg_tys.get(dst_base),
+            Some(PtxType::U64 | PtxType::B64 | PtxType::S64)
+        );
+        if is_dst64 {
+            self.emit_guarded(
+                None,
+                "cvt",
+                &["u32", "u64"],
+                vec![reg(&dst_ptr), reg(dst_base)],
+            );
+        } else if self.reg_tys.contains_key(dst_base) || dst_base.starts_with('%') {
+            self.emit_guarded(None, "mov", &["u32"], vec![reg(&dst_ptr), reg(dst_base)]);
+        } else {
+            self.emit_guarded(
+                None,
+                "mov",
+                &["u32"],
+                vec![reg(&dst_ptr), PtxOperand::Ident(dst_base.to_owned())],
+            );
+        }
+        if dst_off != 0 {
+            self.emit_guarded(
+                None,
+                "add",
+                &["u32"],
+                vec![reg(&dst_ptr), reg(&dst_ptr), imm(i128::from(dst_off))],
+            );
+        }
+
+        let rem = self.tmp(PtxType::U32);
+        let b = self.tmp(PtxType::B16);
+        let p = self.tmp(PtxType::Pred);
+        let loop_lbl = self.label();
+        self.emit_guarded(None, "mov", &["u32"], vec![reg(&rem), reg(szr)]);
+        self.out.push(PtxStatement::Label(loop_lbl.clone()));
+        self.emit_guarded(
+            None,
+            "ld",
+            &["global", "u8"],
+            vec![
+                reg(&b),
+                PtxOperand::Mem {
+                    base: src_ptr.clone(),
+                    offset: 0,
+                },
+            ],
+        );
+        self.emit_guarded(
+            None,
+            "st",
+            &["shared", "u8"],
+            vec![
+                PtxOperand::Mem {
+                    base: dst_ptr.clone(),
+                    offset: 0,
+                },
+                reg(&b),
+            ],
+        );
+        self.emit_guarded(
+            None,
+            "add",
+            &["s64"],
+            vec![reg(&src_ptr), reg(&src_ptr), imm(1)],
+        );
+        self.emit_guarded(
+            None,
+            "add",
+            &["u32"],
+            vec![reg(&dst_ptr), reg(&dst_ptr), imm(1)],
+        );
+        self.emit_guarded(None, "sub", &["u32"], vec![reg(&rem), reg(&rem), imm(1)]);
+        self.emit_guarded(
+            None,
+            "setp",
+            &["ne", "u32"],
+            vec![reg(&p), reg(&rem), imm(0)],
+        );
+        self.emit_guarded(
+            Some(PtxPredicate {
+                reg: p,
+                negated: false,
+            }),
+            "bra",
+            &[],
+            vec![PtxOperand::Ident(loop_lbl)],
+        );
     }
 
     fn expand_cp_async(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
@@ -609,14 +758,17 @@ impl<'a> Builder<'a> {
                 self.emit_cp_async_vec_zero(outer, &dst_base, dst_off, cp_size);
             }
             Some(sz) => {
-                // 3-way fast path: full vector copy when src_size >= cp_size, zero vector store
-                // when src_size == 0, byte loop only for partial tails (0 < src_size < cp_size).
+                // Keep the hot `src_size >= cp_size` vector copy on fall-through; when `sz` is
+                // provably `{0, cp_size}` (e.g. Triton's `selp.b32 %sz, 16, 0, %mask`), omit the
+                // unreachable partial-byte loop completely.
+                let is_binary_full_or_zero = matches!(
+                    &sz,
+                    PtxOperand::Reg(r) if self.binary_cp_sizes.get(r.as_str()) == Some(&cp_size)
+                );
                 let szr = self.tmp(PtxType::U32);
                 let p_full = self.tmp(PtxType::Pred);
-                let p_zero = self.tmp(PtxType::Pred);
                 let lbl_id = self.counter;
                 self.counter += 1;
-                let full_lbl = format!("$L__sm80_cp_full_{lbl_id}");
                 let zero_lbl = format!("$L__sm80_cp_zero_{lbl_id}");
                 let done_lbl = format!("$L__sm80_cp_done_{lbl_id}");
 
@@ -661,48 +813,52 @@ impl<'a> Builder<'a> {
                 self.emit_guarded(
                     Some(PtxPredicate {
                         reg: p_full,
-                        negated: false,
-                    }),
-                    "bra",
-                    &[],
-                    vec![PtxOperand::Ident(full_lbl.clone())],
-                );
-                self.emit_guarded(
-                    None,
-                    "setp",
-                    &["eq", "u32"],
-                    vec![reg(&p_zero), reg(&szr), imm(0)],
-                );
-                self.emit_guarded(
-                    Some(PtxPredicate {
-                        reg: p_zero,
-                        negated: false,
+                        negated: true,
                     }),
                     "bra",
                     &[],
                     vec![PtxOperand::Ident(zero_lbl.clone())],
                 );
 
-                // Partial copy (0 < src_size < cp_size)
-                self.emit_cp_async_byte_loop(
-                    None,
-                    (&dst_base, dst_off),
-                    (&src_base, src_off),
-                    cp_size,
-                    &szr,
-                );
-                self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
-
-                // Full copy fast path (src_size >= cp_size)
-                self.out.push(PtxStatement::Label(full_lbl));
+                // Hot fall-through: full vector copy (`src_size >= cp_size`)
                 self.emit_cp_async_vec_copy(
                     None, &dst_base, dst_off, &src_base, src_off, cp_size,
                 );
                 self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
 
-                // Zero fill fast path (src_size == 0)
+                // Cold masked / partial path (`src_size < cp_size`)
                 self.out.push(PtxStatement::Label(zero_lbl));
-                self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
+                if is_binary_full_or_zero {
+                    self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
+                } else {
+                    let p_zero = self.tmp(PtxType::Pred);
+                    let part_lbl = format!("$L__sm80_cp_part_{lbl_id}");
+                    self.emit_guarded(
+                        None,
+                        "setp",
+                        &["ne", "u32"],
+                        vec![reg(&p_zero), reg(&szr), imm(0)],
+                    );
+                    self.emit_guarded(
+                        Some(PtxPredicate {
+                            reg: p_zero,
+                            negated: false,
+                        }),
+                        "bra",
+                        &[],
+                        vec![PtxOperand::Ident(part_lbl.clone())],
+                    );
+                    self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
+                    self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
+
+                    self.out.push(PtxStatement::Label(part_lbl));
+                    self.emit_cp_async_byte_loop(
+                        (&dst_base, dst_off),
+                        (&src_base, src_off),
+                        cp_size,
+                        &szr,
+                    );
+                }
 
                 self.out.push(PtxStatement::Label(done_lbl));
             }

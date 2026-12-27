@@ -239,15 +239,18 @@ impl Plan {
         let allow_mfma = std::env::var("AMDA_CUDNN_MFMA_IGEMM").as_deref() != Ok("0");
         let allow_igemm = std::env::var("AMDA_CUDNN_IGEMM").as_deref() != Ok("0");
         let allow_d3x3 = std::env::var("AMDA_CUDNN_DIRECT_3X3").as_deref() != Ok("0");
+        let total_m = x.dim[0] * m;
         let cg = x.dim[1] / groups;
         let kg = w.dim[0] / groups;
-        let has_fused_epilogue = z.is_some() || bias.is_some() || relu;
-        let mfma_shape_ok = groups > 1 || cg <= 32 || (has_fused_epilogue && cg <= 64);
+        let mfma_thin_k_f32 =
+            x.ty == 0 && groups == 1 && kg < 16 && total_m.div_ceil(64) >= 128;
+        let mfma_shape_ok = groups > 1 || cg <= 32 || mfma_thin_k_f32;
+        let mfma_kg_ok = kg >= 16 || mfma_thin_k_f32;
         let mfma_layout = if is_2d
             && allow_mfma
             && !point
             && matches!(x.ty, 0 | 2 | 9)
-            && kg >= 16
+            && mfma_kg_ok
             && mfma_shape_ok
         {
             if x.dense(true) && w.dense(true) && y.dense(true) {
@@ -261,8 +264,8 @@ impl Plan {
             None
         };
         let mfma_choice = mfma_layout.and_then(|last| {
-            let total_m = x.dim[0] * m;
             let want_128 = x.ty != 0
+                && kg > 32
                 && total_m >= 128
                 && total_m.div_ceil(128) * kg.div_ceil(64) * groups >= 64;
             let primary = if want_128 { 128 } else { 64 };

@@ -1781,7 +1781,7 @@ mod conv_gemm_tests {
         assert_eq!(tr.mfma_launches, 1);
         assert_eq!(tr.epilogue_launches, 0);
 
-        // conv3x3_fused_add_relu_f16 (groups=1, cg=64, fused epilogue) -> MFMA iGEMM
+        // conv3x3_fused_add_relu_f16 (groups=1, cg=64, fused epilogue) -> im2col_tn + cublas + vec4 epilogue
         let tr = execute_mfma(
             &ConvSpec {
                 ty: 2,
@@ -1798,11 +1798,11 @@ mod conv_gemm_tests {
                 relu: true,
             },
             1,
-            true,
+            false,
             "conv3x3_fused_add_relu_cg64_f16",
         );
-        assert_eq!(tr.mfma_launches, 1);
-        assert_eq!(tr.epilogue_launches, 0);
+        assert_eq!(tr.mfma_launches, 0);
+        assert_eq!(tr.epilogue_launches, 1);
 
         // small-C (cg=16, groups=1) with real UNet K values stays on MFMA iGEMM
         for k in [320i64, 640, 1280] {
@@ -1856,7 +1856,7 @@ mod conv_gemm_tests {
             assert_eq!(tr.mfma_launches, 0, "{label} should bypass MFMA iGEMM");
         }
 
-        // i197_128to4_3x3_nchw_f32 (kg=4 < 16) MUST stay on fast conv_nchw_direct_3x3_kg4_f32!
+        // Small-spatial thin-K f32 (total_m = 16 < 8192) stays on conv_nchw_direct_3x3_kg4_f32
         let tr = execute_mfma(
             &ConvSpec {
                 ty: 0,
@@ -1874,10 +1874,35 @@ mod conv_gemm_tests {
             },
             1,
             true,
-            "i197_128to4_3x3_nchw_f32",
+            "i197_128to4_3x3_nchw_f32_small",
         );
         assert_eq!(tr.mfma_launches, 0);
         assert_eq!(tr.direct3x3_launches, 1);
         assert_eq!(tr.direct3x3_names[0], "conv_nchw_direct_3x3_kg4_f32");
+
+        // Large-spatial thin-K f32 (total_m = 8192 >= 128 * 64, e.g. i197_128to4_3x3_nchw_f32)
+        // routes to zero-workspace amda_conv_igemm_f32_mfma on CDNA3/4!
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 0,
+                last: false,
+                x_dims: &[4, 8, 64, 32],
+                w_dims: &[4, 8, 3, 3],
+                y_dims: &[4, 4, 64, 32],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            },
+            1,
+            true,
+            "i197_thin_k_3x3_nchw_f32_large_m",
+        );
+        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.mfma_names[0], "amda_conv_igemm_f32_mfma");
+        assert_eq!(tr.direct3x3_launches, 0);
     }
 }

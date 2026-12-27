@@ -9974,8 +9974,100 @@ struct LlvmEmitter<'a> {
     mma_chain_id: usize,
     active_mma_chains: Vec<MmaChainState>,
     block_full_wave: Option<String>,
+    lazy_reg_reads: Option<Vec<u32>>,
     func_ret_tys: Option<&'a [IrType]>,
     func_in_count: usize,
+}
+
+struct CdnaClusterGeom {
+    m_hi: String,
+    b_in_bounds: String,
+    k_hi: String,
+    s_sw: [[String; 2]; 2],
+    bs_even: [String; 2],
+    bs_odd: [String; 2],
+    e_idx: String,
+    dl_eff_even: [String; 4],
+    dl_eff_odd: [String; 4],
+}
+
+type CdnaACacheEntry = ((MmaSyncKind, [u32; 4]), [String; 2]);
+
+#[derive(Default)]
+struct CdnaClusterCaches {
+    a_cache: Vec<CdnaACacheEntry>,
+    b_even_cache: Vec<([u32; 2], [String; 2])>,
+    b_odd_cache: Vec<([u32; 2], [String; 2])>,
+}
+
+impl CdnaClusterCaches {
+    fn invalidate_reg(&mut self, reg: u32) {
+        self.a_cache.retain(|((_, k), _)| !k.contains(&reg));
+        self.b_even_cache.retain(|(k, _)| !k.contains(&reg));
+        self.b_odd_cache.retain(|(k, _)| !k.contains(&reg));
+    }
+
+    fn invalidate_regs(&mut self, regs: &[u32]) {
+        for &r in regs {
+            self.invalidate_reg(r);
+        }
+    }
+
+    fn invalidate_op_writes(&mut self, op: &IrOp) {
+        match op {
+            IrOp::MmaSync { dsts, .. } => self.invalidate_regs(dsts),
+            IrOp::Call { dsts, .. } => self.invalidate_regs(dsts),
+            _ => {
+                if let Some(d) = op_dst(op) {
+                    self.invalidate_reg(d);
+                }
+            }
+        }
+    }
+}
+
+enum CdnaClusterChain {
+    Single {
+        kind: MmaSyncKind,
+        dsts: [u32; 4],
+        acc_sw0: String,
+        acc_sw1: String,
+        base_c: [String; 4],
+    },
+    Paired {
+        kind: MmaSyncKind,
+        dsts0: [u32; 4],
+        dsts1: [u32; 4],
+        acc_sw0: String,
+        acc_sw1: String,
+        base_c0: [String; 4],
+        base_c1: [String; 4],
+    },
+}
+
+impl CdnaClusterChain {
+    fn overlaps_regs(&self, regs: &[u32]) -> bool {
+        match self {
+            Self::Single { dsts, .. } => dsts.iter().any(|r| regs.contains(r)),
+            Self::Paired { dsts0, dsts1, .. } => {
+                dsts0.iter().chain(dsts1.iter()).any(|r| regs.contains(r))
+            }
+        }
+    }
+
+    fn touches_op(&self, op: &IrOp) -> bool {
+        match self {
+            Self::Single { dsts, .. } => {
+                op_reads_any_reg(op, dsts) || dsts.iter().any(|&r| op_writes_reg(op, r))
+            }
+            Self::Paired { dsts0, dsts1, .. } => {
+                op_reads_any_reg(op, dsts0)
+                    || op_reads_any_reg(op, dsts1)
+                    || dsts0.iter().any(|&r| op_writes_reg(op, r))
+                    || dsts1.iter().any(|&r| op_writes_reg(op, r))
+            }
+        }
+    }
 }
 
 impl<'a> LlvmEmitter<'a> {
@@ -10023,6 +10115,7 @@ impl<'a> LlvmEmitter<'a> {
             mma_chain_id: 0,
             active_mma_chains: Vec::new(),
             block_full_wave: None,
+            lazy_reg_reads: None,
             func_ret_tys,
             func_in_count,
         }
@@ -12818,6 +12911,1135 @@ impl<'a> LlvmEmitter<'a> {
             pc += 1;
         }
         false
+    }
+
+    fn ensure_reg_reads(&mut self, span_by_start: &HashMap<u32, &LlvmSpan>) -> &[u32] {
+        if self.lazy_reg_reads.is_none() {
+            self.lazy_reg_reads = Some(count_reg_reads_in_kernel(self.kernel, span_by_start));
+        }
+        self.lazy_reg_reads.as_deref().unwrap_or(&[])
+    }
+
+    fn reg_killed_in_bb_unbounded(
+        &self,
+        start_pc: usize,
+        reg: u32,
+        span_by_start: &HashMap<u32, &LlvmSpan>,
+    ) -> bool {
+        let probe = [reg, reg, reg, reg];
+        let mut pc = start_pc;
+        while pc < self.kernel.insts.len() {
+            if let Some(span) = span_by_start.get(&(pc as u32)) {
+                let span_end = span.end_pc as usize;
+                let has_pred = (pc..=span_end)
+                    .any(|idx| self.kernel.insts.get(idx).and_then(|i| i.pred).is_some());
+                if has_pred || custom_op_touches_any_reg(&span.op, &probe) {
+                    return false;
+                }
+                pc = span_end + 1;
+                continue;
+            }
+            let inst = &self.kernel.insts[pc];
+            if inst.pred.is_some() {
+                return false;
+            }
+            if matches!(
+                inst.op,
+                IrOp::Label(_) | IrOp::Branch(_) | IrOp::Return | IrOp::Call { .. }
+            ) {
+                return false;
+            }
+            if op_reads_any_reg(&inst.op, &probe) {
+                return false;
+            }
+            if op_writes_reg(&inst.op, reg) {
+                return true;
+            }
+            pc += 1;
+        }
+        false
+    }
+
+    fn cluster_regs_dead_after(
+        &mut self,
+        after_pc: usize,
+        regs: &[u32; 4],
+        span_by_start: &HashMap<u32, &LlvmSpan>,
+    ) -> bool {
+        let _ = self.ensure_reg_reads(span_by_start);
+        let reads = self.lazy_reg_reads.as_deref().unwrap_or(&[]);
+        for &r in regs {
+            let single_consumer = reads.get(r as usize).copied() == Some(1);
+            if !single_consumer && !self.reg_killed_in_bb_unbounded(after_pc, r, span_by_start) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn emit_cdna_cluster_geom(&mut self) -> CdnaClusterGeom {
+        let hw_lane = self.emit_special(SpecialReg::LaneId);
+        let ptx_lane = self.next_tmp();
+        let g = self.next_tmp();
+        let t = self.next_tmp();
+        let l16 = self.next_tmp();
+        let lg = self.next_tmp();
+        let g_a = self.next_tmp();
+        let m_hi = self.next_tmp();
+        let b_in_bounds = self.next_tmp();
+        let ga4 = self.next_tmp();
+        let lg_bit0 = self.next_tmp();
+        let t0 = self.next_tmp();
+        let k_hi = self.next_tmp();
+        let base_src = self.next_tmp();
+        let s_sw0_1 = self.next_tmp();
+        let s_sw1_0 = self.next_tmp();
+        let s_sw1_1 = self.next_tmp();
+        let b_sw_off_even = self.next_tmp();
+        let bs_even_0 = self.next_tmp();
+        let bs_even_1 = self.next_tmp();
+        let b_sw_off_odd = self.next_tmp();
+        let bs_odd_0 = self.next_tmp();
+        let bs_odd_1 = self.next_tmp();
+        let is_sw1 = self.next_tmp();
+        let sw_col_off_even = self.next_tmp();
+        let sw_col_off_odd = self.next_tmp();
+        let lg0 = self.next_tmp();
+        let lg2 = self.next_tmp();
+        let e_idx = self.next_tmp();
+        let c0 = self.next_tmp();
+        let c1 = self.next_tmp();
+        let row0_base = self.next_tmp();
+        let row1_base = self.next_tmp();
+        let lane_d0 = self.next_tmp();
+        let lane_d1 = self.next_tmp();
+        let lane_d2 = self.next_tmp();
+        let lane_d3 = self.next_tmp();
+
+        let _ = writeln!(self.out, "  {ptx_lane} = and i32 {hw_lane}, 31");
+        let _ = writeln!(self.out, "  {g} = lshr i32 {ptx_lane}, 2");
+        let _ = writeln!(self.out, "  {t} = and i32 {ptx_lane}, 3");
+        let _ = writeln!(self.out, "  {l16} = and i32 {hw_lane}, 15");
+        let _ = writeln!(self.out, "  {lg} = lshr i32 {hw_lane}, 4");
+        let _ = writeln!(self.out, "  {g_a} = and i32 {l16}, 7");
+        let _ = writeln!(self.out, "  {m_hi} = icmp uge i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {b_in_bounds} = icmp ult i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {ga4} = shl i32 {g_a}, 2");
+        let _ = writeln!(self.out, "  {lg_bit0} = and i32 {lg}, 1");
+        let _ = writeln!(self.out, "  {t0} = shl i32 {lg_bit0}, 1");
+        let _ = writeln!(self.out, "  {k_hi} = icmp uge i32 {lg}, 2");
+        let _ = writeln!(self.out, "  {base_src} = add i32 {ga4}, {t0}");
+        let _ = writeln!(self.out, "  {s_sw0_1} = or i32 {base_src}, 1");
+        let _ = writeln!(self.out, "  {s_sw1_0} = or i32 {base_src}, 32");
+        let _ = writeln!(self.out, "  {s_sw1_1} = or i32 {s_sw1_0}, 1");
+        let _ = writeln!(self.out, "  {b_sw_off_even} = select i1 {m_hi}, i32 32, i32 0");
+        let _ = writeln!(self.out, "  {bs_even_0} = or i32 {base_src}, {b_sw_off_even}");
+        let _ = writeln!(self.out, "  {bs_even_1} = or i32 {bs_even_0}, 1");
+        let _ = writeln!(self.out, "  {b_sw_off_odd} = select i1 {m_hi}, i32 0, i32 32");
+        let _ = writeln!(self.out, "  {bs_odd_0} = or i32 {base_src}, {b_sw_off_odd}");
+        let _ = writeln!(self.out, "  {bs_odd_1} = or i32 {bs_odd_0}, 1");
+        let _ = writeln!(self.out, "  {is_sw1} = icmp uge i32 {hw_lane}, 32");
+        let _ = writeln!(self.out, "  {sw_col_off_even} = select i1 {is_sw1}, i32 8, i32 0");
+        let _ = writeln!(self.out, "  {sw_col_off_odd} = select i1 {is_sw1}, i32 0, i32 8");
+        let _ = writeln!(self.out, "  {lg0} = lshr i32 {g}, 2");
+        let _ = writeln!(self.out, "  {lg2} = add i32 {lg0}, 2");
+        let _ = writeln!(self.out, "  {e_idx} = and i32 {g}, 3");
+        let _ = writeln!(self.out, "  {c0} = shl i32 {t}, 1");
+        let _ = writeln!(self.out, "  {c1} = or i32 {c0}, 1");
+        let _ = writeln!(self.out, "  {row0_base} = shl i32 {lg0}, 4");
+        let _ = writeln!(self.out, "  {row1_base} = shl i32 {lg2}, 4");
+        let _ = writeln!(self.out, "  {lane_d0} = or i32 {row0_base}, {c0}");
+        let _ = writeln!(self.out, "  {lane_d1} = or i32 {row0_base}, {c1}");
+        let _ = writeln!(self.out, "  {lane_d2} = or i32 {row1_base}, {c0}");
+        let _ = writeln!(self.out, "  {lane_d3} = or i32 {row1_base}, {c1}");
+
+        let d_lanes = [lane_d0, lane_d1, lane_d2, lane_d3];
+        let dl_eff_even: [String; 4] = core::array::from_fn(|k| {
+            let dl_e = self.next_tmp();
+            let _ = writeln!(self.out, "  {dl_e} = or i32 {}, {sw_col_off_even}", d_lanes[k]);
+            dl_e
+        });
+        let dl_eff_odd: [String; 4] = core::array::from_fn(|k| {
+            let dl_o = self.next_tmp();
+            let _ = writeln!(self.out, "  {dl_o} = or i32 {}, {sw_col_off_odd}", d_lanes[k]);
+            dl_o
+        });
+
+        CdnaClusterGeom {
+            m_hi,
+            b_in_bounds,
+            k_hi,
+            s_sw: [[base_src, s_sw0_1], [s_sw1_0, s_sw1_1]],
+            bs_even: [bs_even_0, bs_even_1],
+            bs_odd: [bs_odd_0, bs_odd_1],
+            e_idx,
+            dl_eff_even,
+            dl_eff_odd,
+        }
+    }
+
+    fn emit_cdna_mfma_operand_cast(&mut self, kind: MmaSyncKind, v2_i32: &str) -> String {
+        let elem_16 = match self.bf16_abi {
+            Bf16OperandAbi::Bfloat => "bfloat",
+            Bf16OperandAbi::I16 => "i16",
+        };
+        match kind {
+            MmaSyncKind::F32F16M16N8K16 => {
+                let h = self.next_tmp();
+                let _ = writeln!(self.out, "  {h} = bitcast <2 x i32> {v2_i32} to <4 x half>");
+                h
+            }
+            MmaSyncKind::F32Bf16M16N8K16 => {
+                let bf = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {bf} = bitcast <2 x i32> {v2_i32} to <4 x {elem_16}>"
+                );
+                bf
+            }
+            MmaSyncKind::S32S8M16N8K32 => {
+                let i64v = self.next_tmp();
+                let _ = writeln!(self.out, "  {i64v} = bitcast <2 x i32> {v2_i32} to i64");
+                i64v
+            }
+            MmaSyncKind::F32E4m3E4m3M16N8K32
+            | MmaSyncKind::F32E4m3E5m2M16N8K32
+            | MmaSyncKind::F32E5m2E4m3M16N8K32
+            | MmaSyncKind::F32E5m2E5m2M16N8K32 => {
+                let raw = self.next_tmp();
+                let _ = writeln!(self.out, "  {raw} = bitcast <2 x i32> {v2_i32} to i64");
+                if self.target == IsaTarget::Gfx942 {
+                    let san = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {san} = call i64 @__amda_fp8_sanitize_negzero_i64(i64 {raw})"
+                    );
+                    san
+                } else {
+                    raw
+                }
+            }
+        }
+    }
+
+    fn emit_cdna_mfma_intrinsic(
+        &mut self,
+        kind: MmaSyncKind,
+        a_op: &str,
+        b_v2_i32: &str,
+        acc_cur: &str,
+    ) -> String {
+        let elem_16 = match self.bf16_abi {
+            Bf16OperandAbi::Bfloat => "bfloat",
+            Bf16OperandAbi::I16 => "i16",
+        };
+        let b_op = self.emit_cdna_mfma_operand_cast(kind, b_v2_i32);
+        let res_vec = self.next_tmp();
+        match kind {
+            MmaSyncKind::F32F16M16N8K16 => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> {a_op}, <4 x half> {b_op}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                );
+            }
+            MmaSyncKind::F32Bf16M16N8K16 => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x {elem_16}> {a_op}, <4 x {elem_16}> {b_op}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                );
+            }
+            MmaSyncKind::S32S8M16N8K32 => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call <4 x i32> @llvm.amdgcn.mfma.i32.16x16x32.i8(i64 {a_op}, i64 {b_op}, <4 x i32> {acc_cur}, i32 0, i32 0, i32 0)"
+                );
+            }
+            MmaSyncKind::F32E4m3E4m3M16N8K32
+            | MmaSyncKind::F32E4m3E5m2M16N8K32
+            | MmaSyncKind::F32E5m2E4m3M16N8K32
+            | MmaSyncKind::F32E5m2E5m2M16N8K32 => {
+                let (a_is_e5m2, b_is_e5m2) = kind.fp8_operand_pair().expect("fp8 pair");
+                let a_fmt = if a_is_e5m2 { "bf8" } else { "fp8" };
+                let b_fmt = if b_is_e5m2 { "bf8" } else { "fp8" };
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_op}, i64 {b_op}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                );
+            }
+        }
+        res_vec
+    }
+
+    fn emit_cdna_cluster_a_ops(
+        &mut self,
+        kind: MmaSyncKind,
+        a: [u32; 4],
+        geom: &CdnaClusterGeom,
+        caches: &mut CdnaClusterCaches,
+    ) -> [String; 2] {
+        if let Some((_, ops)) = caches.a_cache.iter().find(|((k, regs), _)| *k == kind && *regs == a)
+        {
+            return ops.clone();
+        }
+        let mut a_vals = [String::new(), String::new(), String::new(), String::new()];
+        for (i, &ar) in a.iter().enumerate() {
+            let (v, t) = self.load_reg(ar);
+            a_vals[i] = self.coerce_val(&v, t, IrType::U32);
+        }
+        let mut out = [String::new(), String::new()];
+        for (sw, out_sw) in out.iter_mut().enumerate() {
+            let mut a_words = Vec::with_capacity(2);
+            for s_lane in &geom.s_sw[sw] {
+                let bp_a0 = self.emit_bpermute_lane(s_lane, &a_vals[0]);
+                let bp_a1 = self.emit_bpermute_lane(s_lane, &a_vals[1]);
+                let bp_a2 = self.emit_bpermute_lane(s_lane, &a_vals[2]);
+                let bp_a3 = self.emit_bpermute_lane(s_lane, &a_vals[3]);
+                let sel_lo = self.next_tmp();
+                let sel_hi = self.next_tmp();
+                let aw = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {sel_lo} = select i1 {}, i32 {bp_a2}, i32 {bp_a0}",
+                    geom.k_hi
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {sel_hi} = select i1 {}, i32 {bp_a3}, i32 {bp_a1}",
+                    geom.k_hi
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {aw} = select i1 {}, i32 {sel_hi}, i32 {sel_lo}",
+                    geom.m_hi
+                );
+                a_words.push(aw);
+            }
+            let a_v2 = self.emit_i32_vec_from_words(&a_words);
+            *out_sw = self.emit_cdna_mfma_operand_cast(kind, &a_v2);
+        }
+        caches.a_cache.push(((kind, a), out.clone()));
+        out
+    }
+
+    fn emit_cdna_cluster_b_words(
+        &mut self,
+        b: [u32; 2],
+        odd: bool,
+        geom: &CdnaClusterGeom,
+        caches: &mut CdnaClusterCaches,
+    ) -> [String; 2] {
+        let table = if odd {
+            &caches.b_odd_cache
+        } else {
+            &caches.b_even_cache
+        };
+        if let Some((_, words)) = table.iter().find(|(regs, _)| *regs == b) {
+            return words.clone();
+        }
+        let (v0, t0) = self.load_reg(b[0]);
+        let b0 = self.coerce_val(&v0, t0, IrType::U32);
+        let (v1, t1) = self.load_reg(b[1]);
+        let b1 = self.coerce_val(&v1, t1, IrType::U32);
+        let bs_lanes = if odd { &geom.bs_odd } else { &geom.bs_even };
+        let words: [String; 2] = core::array::from_fn(|i| {
+            let bp0 = self.emit_bpermute_lane(&bs_lanes[i], &b0);
+            let bp1 = self.emit_bpermute_lane(&bs_lanes[i], &b1);
+            let sel = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {sel} = select i1 {}, i32 {bp1}, i32 {bp0}",
+                geom.k_hi
+            );
+            sel
+        });
+        if odd {
+            caches.b_odd_cache.push((b, words.clone()));
+        } else {
+            caches.b_even_cache.push((b, words.clone()));
+        }
+        words
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cdna_paired_mfma_step(
+        &mut self,
+        kind: MmaSyncKind,
+        a: [u32; 4],
+        b0: [u32; 2],
+        b1: [u32; 2],
+        acc_in: [&str; 2],
+        geom: &CdnaClusterGeom,
+        caches: &mut CdnaClusterCaches,
+    ) -> [String; 2] {
+        let a_ops = self.emit_cdna_cluster_a_ops(kind, a, geom, caches);
+        let b0_even = self.emit_cdna_cluster_b_words(b0, false, geom, caches);
+        let b1_odd = self.emit_cdna_cluster_b_words(b1, true, geom, caches);
+        let b_sw0_words: Vec<String> = (0..2)
+            .map(|i| {
+                let w = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {w} = select i1 {}, i32 {}, i32 {}",
+                    geom.m_hi, b1_odd[i], b0_even[i]
+                );
+                w
+            })
+            .collect();
+        let b_sw1_words: Vec<String> = (0..2)
+            .map(|i| {
+                let w = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {w} = select i1 {}, i32 {}, i32 {}",
+                    geom.m_hi, b0_even[i], b1_odd[i]
+                );
+                w
+            })
+            .collect();
+        let b_sw0_v2 = self.emit_i32_vec_from_words(&b_sw0_words);
+        let b_sw1_v2 = self.emit_i32_vec_from_words(&b_sw1_words);
+        let r0 = self.emit_cdna_mfma_intrinsic(kind, &a_ops[0], &b_sw0_v2, acc_in[0]);
+        let r1 = self.emit_cdna_mfma_intrinsic(kind, &a_ops[1], &b_sw1_v2, acc_in[1]);
+        [r0, r1]
+    }
+
+    fn emit_cdna_single_mfma_step(
+        &mut self,
+        kind: MmaSyncKind,
+        a: [u32; 4],
+        b: [u32; 2],
+        acc_in: [&str; 2],
+        geom: &CdnaClusterGeom,
+        caches: &mut CdnaClusterCaches,
+    ) -> [String; 2] {
+        let a_ops = self.emit_cdna_cluster_a_ops(kind, a, geom, caches);
+        let b_even = self.emit_cdna_cluster_b_words(b, false, geom, caches);
+        let b_sw0_words: Vec<String> = (0..2)
+            .map(|i| {
+                let w = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {w} = select i1 {}, i32 {}, i32 0",
+                    geom.b_in_bounds, b_even[i]
+                );
+                w
+            })
+            .collect();
+        let b_sw1_words: Vec<String> = (0..2)
+            .map(|i| {
+                let w = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {w} = select i1 {}, i32 {}, i32 0",
+                    geom.m_hi, b_even[i]
+                );
+                w
+            })
+            .collect();
+        let b_sw0_v2 = self.emit_i32_vec_from_words(&b_sw0_words);
+        let b_sw1_v2 = self.emit_i32_vec_from_words(&b_sw1_words);
+        let r0 = self.emit_cdna_mfma_intrinsic(kind, &a_ops[0], &b_sw0_v2, acc_in[0]);
+        let r1 = self.emit_cdna_mfma_intrinsic(kind, &a_ops[1], &b_sw1_v2, acc_in[1]);
+        [r0, r1]
+    }
+
+    fn emit_cdna_cluster_scatter_one(
+        &mut self,
+        is_s8: bool,
+        res_merged: &[String; 4],
+        dl_effs: &[String; 4],
+        e_idx: &str,
+        base_c: &[String; 4],
+        dsts: [u32; 4],
+    ) {
+        let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+        let acc_llvm = acc_ir_ty.llvm_ty();
+        let add_op = if is_s8 { "add" } else { "fadd" };
+        for k in 0..4usize {
+            let mut cands = [String::new(), String::new(), String::new(), String::new()];
+            for e in 0..4usize {
+                cands[e] = self.emit_bpermute_lane(&dl_effs[k], &res_merged[e]);
+            }
+            let picked = self.emit_sel_from_4(e_idx, &cands);
+            let val_acc = if is_s8 {
+                picked
+            } else {
+                let bc = self.next_tmp();
+                let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
+                bc
+            };
+            let added = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {added} = {add_op} {acc_llvm} {val_acc}, {}",
+                base_c[k]
+            );
+            self.store_reg(dsts[k], &added, acc_ir_ty);
+        }
+    }
+
+    fn extract_cdna_acc_i32_words(
+        &mut self,
+        kind: MmaSyncKind,
+        mut acc_sw0: String,
+        mut acc_sw1: String,
+    ) -> [[String; 4]; 2] {
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_llvm = if is_s8 { "i32" } else { "float" };
+        if self.target == IsaTarget::Gfx942 && kind.is_fp8() {
+            let s0 = self.next_tmp();
+            let s1 = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {s0} = fmul <4 x float> {acc_sw0}, <float 4.0, float 4.0, float 4.0, float 4.0>"
+            );
+            let _ = writeln!(
+                self.out,
+                "  {s1} = fmul <4 x float> {acc_sw1}, <float 4.0, float 4.0, float 4.0, float 4.0>"
+            );
+            acc_sw0 = s0;
+            acc_sw1 = s1;
+        }
+        let vecs = [acc_sw0, acc_sw1];
+        core::array::from_fn(|sw| {
+            core::array::from_fn(|e| {
+                let ext = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {ext} = extractelement <4 x {acc_llvm}> {}, i32 {e}",
+                    vecs[sw]
+                );
+                if is_s8 {
+                    ext
+                } else {
+                    let bc = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bc} = bitcast float {ext} to i32");
+                    bc
+                }
+            })
+        })
+    }
+
+    fn flush_cdna_cluster_chain(&mut self, chain: CdnaClusterChain, geom: &CdnaClusterGeom) {
+        match chain {
+            CdnaClusterChain::Single {
+                kind,
+                dsts,
+                acc_sw0,
+                acc_sw1,
+                base_c,
+            } => {
+                let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+                let sw_i32 = self.extract_cdna_acc_i32_words(kind, acc_sw0, acc_sw1);
+                let merged: [String; 4] = core::array::from_fn(|e| {
+                    let m_e = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {m_e} = select i1 {}, i32 {}, i32 {}",
+                        geom.m_hi, sw_i32[1][e], sw_i32[0][e]
+                    );
+                    m_e
+                });
+                self.emit_cdna_cluster_scatter_one(
+                    is_s8,
+                    &merged,
+                    &geom.dl_eff_even,
+                    &geom.e_idx,
+                    &base_c,
+                    dsts,
+                );
+            }
+            CdnaClusterChain::Paired {
+                kind,
+                dsts0,
+                dsts1,
+                acc_sw0,
+                acc_sw1,
+                base_c0,
+                base_c1,
+            } => {
+                let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+                let sw_i32 = self.extract_cdna_acc_i32_words(kind, acc_sw0, acc_sw1);
+                let merged0: [String; 4] = core::array::from_fn(|e| {
+                    let m_e = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {m_e} = select i1 {}, i32 {}, i32 {}",
+                        geom.m_hi, sw_i32[1][e], sw_i32[0][e]
+                    );
+                    m_e
+                });
+                let merged1: [String; 4] = core::array::from_fn(|e| {
+                    let m_e = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {m_e} = select i1 {}, i32 {}, i32 {}",
+                        geom.m_hi, sw_i32[0][e], sw_i32[1][e]
+                    );
+                    m_e
+                });
+                self.emit_cdna_cluster_scatter_one(
+                    is_s8,
+                    &merged0,
+                    &geom.dl_eff_even,
+                    &geom.e_idx,
+                    &base_c0,
+                    dsts0,
+                );
+                self.emit_cdna_cluster_scatter_one(
+                    is_s8,
+                    &merged1,
+                    &geom.dl_eff_odd,
+                    &geom.e_idx,
+                    &base_c1,
+                    dsts1,
+                );
+            }
+        }
+    }
+
+    fn flush_cluster_chains_overlapping(
+        &mut self,
+        chains: &mut Vec<CdnaClusterChain>,
+        regs: &[u32],
+        skip_idx: Option<usize>,
+        geom: &CdnaClusterGeom,
+    ) {
+        let mut i = 0usize;
+        let mut skipped_seen = false;
+        while i < chains.len() {
+            let is_skipped = !skipped_seen && skip_idx == Some(i);
+            if is_skipped {
+                skipped_seen = true;
+                i += 1;
+                continue;
+            }
+            if chains[i].overlaps_regs(regs) {
+                let ch = chains.remove(i);
+                self.flush_cdna_cluster_chain(ch, geom);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn emit_mma_cluster_cdna(
+        &mut self,
+        start_pc: usize,
+        end_pc: usize,
+        span_by_start: &HashMap<u32, &LlvmSpan>,
+    ) {
+        const MAX_CLUSTER_CHAINS: usize = 16;
+        self.ensure_open_block();
+        self.flush_all_mma_chains();
+
+        let full_wave = self.get_or_emit_block_full_wave();
+        let hw_lbl = self.next_bb("mma_cluster_hw");
+        let fb_lbl = self.next_bb("mma_cluster_fb");
+        let done_lbl = self.next_bb("mma_cluster_done");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {full_wave}, label %{hw_lbl}, label %{fb_lbl}\n\n{hw_lbl}:"
+        );
+
+        let geom = self.emit_cdna_cluster_geom();
+        let mut caches = CdnaClusterCaches::default();
+        let mut chains: Vec<CdnaClusterChain> = Vec::new();
+        let hw_supported = |target: IsaTarget, kind: MmaSyncKind| -> bool {
+            !kind.is_fp8() || matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+        };
+        let dsts_distinct_4 = |d: [u32; 4]| -> bool {
+            (0..4).all(|i| ((i + 1)..4).all(|j| d[i] != d[j]))
+        };
+        let dsts_distinct_8 = |d0: [u32; 4], d1: [u32; 4]| -> bool {
+            dsts_distinct_4(d0) && dsts_distinct_4(d1) && !d0.iter().any(|r| d1.contains(r))
+        };
+
+        let mut idx = start_pc;
+        while idx < end_pc {
+            self.current_pc = idx as u32;
+            let op = &self.kernel.insts[idx].op;
+            let IrOp::MmaSync {
+                kind: k0,
+                dsts: d0,
+                a: a0,
+                b: b0,
+                c: c0,
+            } = *op
+            else {
+                // Flush any active chains read or written by this non-MMA instruction.
+                let mut i = 0usize;
+                while i < chains.len() {
+                    if chains[i].touches_op(op) {
+                        let ch = chains.remove(i);
+                        self.flush_cdna_cluster_chain(ch, &geom);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.emit_op(op);
+                caches.invalidate_op_writes(op);
+                idx += 1;
+                continue;
+            };
+
+            // Check if we can pair `idx` with a subsequent `MmaSync` sharing `(k0, a0)`,
+            // optionally hoisting pure register/non-store prep ops in `idx + 1 .. pair_pc`
+            // that neither touch `d0` nor overwrite `a0, b0, c0`.
+            let pair_cand = if hw_supported(self.target, k0)
+                && dsts_distinct_4(d0)
+                && !a0.iter().chain(b0.iter()).any(|r| d0.contains(r))
+            {
+                let mut scan = idx + 1;
+                let mut hoist_ok = true;
+                while scan < end_pc {
+                    let mid = &self.kernel.insts[scan].op;
+                    if matches!(mid, IrOp::MmaSync { .. }) {
+                        break;
+                    }
+                    if matches!(mid, IrOp::Store { .. } | IrOp::Atomic { .. })
+                        || op_reads_any_reg(mid, &d0)
+                        || d0
+                            .iter()
+                            .chain(a0.iter())
+                            .chain(b0.iter())
+                            .chain(c0.iter())
+                            .any(|&r| op_writes_reg(mid, r))
+                    {
+                        hoist_ok = false;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if hoist_ok && scan < end_pc {
+                    if let IrOp::MmaSync {
+                        kind: k1,
+                        dsts: d1,
+                        a: a1,
+                        b: b1,
+                        c: c1,
+                    } = self.kernel.insts[scan].op
+                    {
+                        let ab_disjoint = !a0
+                            .iter()
+                            .chain(b0.iter())
+                            .chain(b1.iter())
+                            .any(|r| d0.contains(r) || d1.contains(r));
+                        let c1_no_d0 = !c1.iter().any(|r| d0.contains(r));
+                        if k1 == k0
+                            && a1 == a0
+                            && dsts_distinct_8(d0, d1)
+                            && ab_disjoint
+                            && c1_no_d0
+                        {
+                            Some((scan, d1, b1, c1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((pair_pc, d1, b1, c1)) = pair_cand {
+                // Hoist independent prep ops `idx + 1 .. pair_pc` first.
+                for mid_pc in (idx + 1)..pair_pc {
+                    self.current_pc = mid_pc as u32;
+                    let mid_op = &self.kernel.insts[mid_pc].op;
+                    let mut i = 0usize;
+                    while i < chains.len() {
+                        if chains[i].touches_op(mid_op) {
+                            let ch = chains.remove(i);
+                            self.flush_cdna_cluster_chain(ch, &geom);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    self.emit_op(mid_op);
+                    caches.invalidate_op_writes(mid_op);
+                }
+                self.current_pc = pair_pc as u32;
+
+                // Check if `(op0, op1)` continues an existing `CdnaClusterChain::Paired`.
+                let ab_touches_prev_c = a0
+                    .iter()
+                    .chain(b0.iter())
+                    .chain(b1.iter())
+                    .any(|r| c0.contains(r) || c1.contains(r));
+                let mut cont_pos = None;
+                if !ab_touches_prev_c {
+                    let cand_pos = chains.iter().position(|ch| {
+                        matches!(
+                            ch,
+                            CdnaClusterChain::Paired {
+                                kind,
+                                dsts0,
+                                dsts1,
+                                ..
+                            } if *kind == k0 && *dsts0 == c0 && *dsts1 == c1
+                        )
+                    });
+                    if let Some(p) = cand_pos {
+                        let d0_ok = c0 == d0
+                            || (!d0.iter().any(|r| c0.contains(r) || c1.contains(r))
+                                && self.cluster_regs_dead_after(
+                                    pair_pc + 1,
+                                    &c0,
+                                    span_by_start,
+                                ));
+                        let d1_ok = c1 == d1
+                            || (!d1.iter().any(|r| c0.contains(r) || c1.contains(r))
+                                && self.cluster_regs_dead_after(
+                                    pair_pc + 1,
+                                    &c1,
+                                    span_by_start,
+                                ));
+                        if d0_ok && d1_ok {
+                            cont_pos = Some(p);
+                        }
+                    }
+                }
+
+                if let Some(p) = cont_pos {
+                    let mut check_regs = Vec::with_capacity(16);
+                    check_regs.extend_from_slice(&d0);
+                    check_regs.extend_from_slice(&d1);
+                    check_regs.extend_from_slice(&a0);
+                    check_regs.extend_from_slice(&b0);
+                    check_regs.extend_from_slice(&b1);
+                    self.flush_cluster_chains_overlapping(&mut chains, &check_regs, Some(p), &geom);
+                    let pos = chains
+                        .iter()
+                        .position(|ch| {
+                            matches!(
+                                ch,
+                                CdnaClusterChain::Paired {
+                                    kind,
+                                    dsts0,
+                                    dsts1,
+                                    ..
+                                } if *kind == k0 && *dsts0 == c0 && *dsts1 == c1
+                            )
+                        })
+                        .expect("paired chain preserved");
+                    let (prev_sw0, prev_sw1) = match &chains[pos] {
+                        CdnaClusterChain::Paired {
+                            acc_sw0, acc_sw1, ..
+                        } => (acc_sw0.clone(), acc_sw1.clone()),
+                        CdnaClusterChain::Single { .. } => unreachable!(),
+                    };
+                    let nxt = self.emit_cdna_paired_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        b1,
+                        [&prev_sw0, &prev_sw1],
+                        &geom,
+                        &mut caches,
+                    );
+                    if let CdnaClusterChain::Paired {
+                        dsts0,
+                        dsts1,
+                        acc_sw0,
+                        acc_sw1,
+                        ..
+                    } = &mut chains[pos]
+                    {
+                        *dsts0 = d0;
+                        *dsts1 = d1;
+                        *acc_sw0 = nxt[0].clone();
+                        *acc_sw1 = nxt[1].clone();
+                    }
+                    caches.invalidate_regs(&d0);
+                    caches.invalidate_regs(&d1);
+                    idx = pair_pc + 1;
+                    continue;
+                }
+
+                // Start a fresh paired chain.
+                let mut touched = Vec::with_capacity(24);
+                touched.extend_from_slice(&d0);
+                touched.extend_from_slice(&d1);
+                touched.extend_from_slice(&a0);
+                touched.extend_from_slice(&b0);
+                touched.extend_from_slice(&b1);
+                touched.extend_from_slice(&c0);
+                touched.extend_from_slice(&c1);
+                self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
+                if chains.len() >= MAX_CLUSTER_CHAINS {
+                    let evicted = chains.remove(0);
+                    self.flush_cdna_cluster_chain(evicted, &geom);
+                }
+                let is_s8 = k0 == MmaSyncKind::S32S8M16N8K32;
+                let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+                let base_c0: [String; 4] = core::array::from_fn(|i| {
+                    let (v, t) = self.load_reg(c0[i]);
+                    self.coerce_val(&v, t, acc_ir_ty)
+                });
+                let base_c1: [String; 4] = core::array::from_fn(|i| {
+                    let (v, t) = self.load_reg(c1[i]);
+                    self.coerce_val(&v, t, acc_ir_ty)
+                });
+                let nxt = self.emit_cdna_paired_mfma_step(
+                    k0,
+                    a0,
+                    b0,
+                    b1,
+                    ["zeroinitializer", "zeroinitializer"],
+                    &geom,
+                    &mut caches,
+                );
+                caches.invalidate_regs(&d0);
+                caches.invalidate_regs(&d1);
+                chains.push(CdnaClusterChain::Paired {
+                    kind: k0,
+                    dsts0: d0,
+                    dsts1: d1,
+                    acc_sw0: nxt[0].clone(),
+                    acc_sw1: nxt[1].clone(),
+                    base_c0,
+                    base_c1,
+                });
+                idx = pair_pc + 1;
+                continue;
+            }
+
+            // Single (unpaired) MmaSync inside the cluster.
+            let is_s8 = k0 == MmaSyncKind::S32S8M16N8K32;
+            let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+            let ab_overlap = a0.iter().chain(b0.iter()).any(|r| d0.contains(r));
+            if !hw_supported(self.target, k0) {
+                let mut touched = Vec::with_capacity(14);
+                touched.extend_from_slice(&d0);
+                touched.extend_from_slice(&a0);
+                touched.extend_from_slice(&b0);
+                touched.extend_from_slice(&c0);
+                self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
+                let hw_lane = self.emit_special(SpecialReg::LaneId);
+                let a_vals: Vec<String> = a0
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let b_vals: Vec<String> = b0
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let c_vals: Vec<String> = c0
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    })
+                    .collect();
+                let fb_res = self.emit_mma_fb_call(k0, &hw_lane, &a_vals, &b_vals, &c_vals);
+                for (i, val) in fb_res.iter().enumerate() {
+                    self.store_reg(d0[i], val, acc_ir_ty);
+                }
+                caches.invalidate_regs(&d0);
+                idx += 1;
+                continue;
+            }
+
+            if dsts_distinct_4(d0) && !ab_overlap {
+                let ab_touches_c = a0.iter().chain(b0.iter()).any(|r| c0.contains(r));
+                let mut cont_pos = None;
+                if !ab_touches_c {
+                    let cand_pos = chains.iter().position(|ch| {
+                        matches!(
+                            ch,
+                            CdnaClusterChain::Single { kind, dsts, .. }
+                                if *kind == k0 && *dsts == c0
+                        )
+                    });
+                    if let Some(p) = cand_pos {
+                        let d_ok = c0 == d0
+                            || (!d0.iter().any(|r| c0.contains(r))
+                                && self.cluster_regs_dead_after(idx + 1, &c0, span_by_start));
+                        if d_ok {
+                            cont_pos = Some(p);
+                        }
+                    }
+                }
+
+                if let Some(p) = cont_pos {
+                    let mut check_regs = Vec::with_capacity(10);
+                    check_regs.extend_from_slice(&d0);
+                    check_regs.extend_from_slice(&a0);
+                    check_regs.extend_from_slice(&b0);
+                    self.flush_cluster_chains_overlapping(&mut chains, &check_regs, Some(p), &geom);
+                    let pos = chains
+                        .iter()
+                        .position(|ch| {
+                            matches!(
+                                ch,
+                                CdnaClusterChain::Single { kind, dsts, .. }
+                                    if *kind == k0 && *dsts == c0
+                            )
+                        })
+                        .expect("single chain preserved");
+                    let (prev_sw0, prev_sw1) = match &chains[pos] {
+                        CdnaClusterChain::Single {
+                            acc_sw0, acc_sw1, ..
+                        } => (acc_sw0.clone(), acc_sw1.clone()),
+                        CdnaClusterChain::Paired { .. } => unreachable!(),
+                    };
+                    let nxt = self.emit_cdna_single_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        [&prev_sw0, &prev_sw1],
+                        &geom,
+                        &mut caches,
+                    );
+                    if let CdnaClusterChain::Single {
+                        dsts,
+                        acc_sw0,
+                        acc_sw1,
+                        ..
+                    } = &mut chains[pos]
+                    {
+                        *dsts = d0;
+                        *acc_sw0 = nxt[0].clone();
+                        *acc_sw1 = nxt[1].clone();
+                    }
+                    caches.invalidate_regs(&d0);
+                    idx += 1;
+                    continue;
+                }
+
+                let mut touched = Vec::with_capacity(14);
+                touched.extend_from_slice(&d0);
+                touched.extend_from_slice(&a0);
+                touched.extend_from_slice(&b0);
+                touched.extend_from_slice(&c0);
+                self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
+                if chains.len() >= MAX_CLUSTER_CHAINS {
+                    let evicted = chains.remove(0);
+                    self.flush_cdna_cluster_chain(evicted, &geom);
+                }
+                let base_c: [String; 4] = core::array::from_fn(|i| {
+                    let (v, t) = self.load_reg(c0[i]);
+                    self.coerce_val(&v, t, acc_ir_ty)
+                });
+                let nxt = self.emit_cdna_single_mfma_step(
+                    k0,
+                    a0,
+                    b0,
+                    ["zeroinitializer", "zeroinitializer"],
+                    &geom,
+                    &mut caches,
+                );
+                caches.invalidate_regs(&d0);
+                chains.push(CdnaClusterChain::Single {
+                    kind: k0,
+                    dsts: d0,
+                    acc_sw0: nxt[0].clone(),
+                    acc_sw1: nxt[1].clone(),
+                    base_c,
+                });
+                idx += 1;
+                continue;
+            }
+
+            // Aliasing `dsts` (`d0` overlaps `a0`/`b0` or has duplicate reg IDs): flush and scatter immediately.
+            let mut touched = Vec::with_capacity(14);
+            touched.extend_from_slice(&d0);
+            touched.extend_from_slice(&a0);
+            touched.extend_from_slice(&b0);
+            touched.extend_from_slice(&c0);
+            self.flush_cluster_chains_overlapping(&mut chains, &touched, None, &geom);
+            let base_c: [String; 4] = core::array::from_fn(|i| {
+                let (v, t) = self.load_reg(c0[i]);
+                self.coerce_val(&v, t, acc_ir_ty)
+            });
+            let nxt = self.emit_cdna_single_mfma_step(
+                k0,
+                a0,
+                b0,
+                ["zeroinitializer", "zeroinitializer"],
+                &geom,
+                &mut caches,
+            );
+            self.flush_cdna_cluster_chain(
+                CdnaClusterChain::Single {
+                    kind: k0,
+                    dsts: d0,
+                    acc_sw0: nxt[0].clone(),
+                    acc_sw1: nxt[1].clone(),
+                    base_c,
+                },
+                &geom,
+            );
+            caches.invalidate_regs(&d0);
+            idx += 1;
+        }
+
+        for ch in chains {
+            self.flush_cdna_cluster_chain(ch, &geom);
+        }
+        let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
+        self.block_terminated = false;
+
+        // Cold partial-wave (<64 active lanes) fallback block: straight-line sequential semantics.
+        let fb_lane = self.emit_special(SpecialReg::LaneId);
+        for fb_pc in start_pc..end_pc {
+            self.current_pc = fb_pc as u32;
+            let op = &self.kernel.insts[fb_pc].op;
+            if let IrOp::MmaSync {
+                kind,
+                dsts,
+                a,
+                b,
+                c,
+            } = *op
+            {
+                let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+                let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+                let a_vals: Vec<String> = a
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let b_vals: Vec<String> = b
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let c_vals: Vec<String> = c
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    })
+                    .collect();
+                let fb_res = self.emit_mma_fb_call(kind, &fb_lane, &a_vals, &b_vals, &c_vals);
+                for (i, val) in fb_res.iter().enumerate() {
+                    self.store_reg(dsts[i], val, acc_ir_ty);
+                }
+            } else {
+                self.emit_op(op);
+            }
+        }
+        if !self.block_terminated {
+            let _ = writeln!(self.out, "  br label %{done_lbl}");
+        }
+        let _ = writeln!(self.out, "\n{done_lbl}:");
+        self.block_terminated = false;
     }
 
     fn can_mma_chain_continue(&self, start_pc: usize, dsts: [u32; 4], kind: MmaSyncKind) -> bool {
@@ -15645,6 +16867,11 @@ fn emit_llvm_kernel_with_attr(
                 });
                 pc = end;
             }
+        } else if let Some(cluster_end) =
+            find_cdna_mma_cluster_end(kernel, target, &span_by_start, pc)
+        {
+            emitter.emit_mma_cluster_cdna(pc, cluster_end, &span_by_start);
+            pc = cluster_end;
         } else {
             emitter.current_pc = pc as u32;
             emitter.emit_inst(&kernel.insts[pc]);
@@ -16064,6 +17291,264 @@ fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
         IrOp::Call { dsts, .. } => dsts.contains(&reg),
         _ => op_dst(op) == Some(reg),
     }
+}
+
+fn find_cdna_mma_cluster_end(
+    kernel: &IrKernel,
+    target: IsaTarget,
+    span_by_start: &HashMap<u32, &LlvmSpan>,
+    start_pc: usize,
+) -> Option<usize> {
+    if target.native_wave_size() != 64 {
+        return None;
+    }
+    let start_inst = kernel.insts.get(start_pc)?;
+    if start_inst.pred.is_some() || span_by_start.contains_key(&(start_pc as u32)) {
+        return None;
+    }
+    let IrOp::MmaSync { kind: k0, .. } = start_inst.op else {
+        return None;
+    };
+    if k0.is_fp8() && !matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+        return None;
+    }
+    let mut pc = start_pc;
+    let mut hw_mma_count = 0usize;
+    let mut last_hw_mma_pc = start_pc;
+    while pc < kernel.insts.len() {
+        let inst = &kernel.insts[pc];
+        if inst.pred.is_some() || span_by_start.contains_key(&(pc as u32)) {
+            break;
+        }
+        if matches!(
+            inst.op,
+            IrOp::Label(_)
+                | IrOp::Branch(_)
+                | IrOp::Barrier
+                | IrOp::MemBar
+                | IrOp::Return
+                | IrOp::Call { .. }
+        ) {
+            break;
+        }
+        if kernel.private_bytes > 0
+            && matches!(
+                inst.op,
+                IrOp::Load {
+                    space: AddressSpace::Generic,
+                    ..
+                } | IrOp::Store {
+                    space: AddressSpace::Generic,
+                    ..
+                } | IrOp::Atomic {
+                    space: AddressSpace::Generic,
+                    ..
+                }
+            )
+        {
+            break;
+        }
+        if let IrOp::MmaSync { kind, .. } = inst.op {
+            if !kind.is_fp8() || matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+                hw_mma_count += 1;
+                last_hw_mma_pc = pc;
+            }
+        }
+        pc += 1;
+    }
+    (hw_mma_count >= 2).then_some(last_hw_mma_pc + 1)
+}
+
+fn add_operand_read(reads: &mut [u32], op: &IrOperand) {
+    if let IrOperand::Reg(r) = op {
+        if let Some(slot) = reads.get_mut(*r as usize) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+}
+
+fn add_reg_read(reads: &mut [u32], r: u32, amount: u32) {
+    if let Some(slot) = reads.get_mut(r as usize) {
+        *slot = slot.saturating_add(amount);
+    }
+}
+
+fn add_op_reads(reads: &mut [u32], op: &IrOp) {
+    match op {
+        IrOp::LoadParam { .. }
+        | IrOp::Label(_)
+        | IrOp::Branch(_)
+        | IrOp::Barrier
+        | IrOp::MemBar
+        | IrOp::Return => {}
+        IrOp::Load { base, .. } => add_operand_read(reads, base),
+        IrOp::Store { base, src, .. } => {
+            add_operand_read(reads, base);
+            add_operand_read(reads, src);
+        }
+        IrOp::CvtaToGlobal { src, .. }
+        | IrOp::CvtaToShared { src, .. }
+        | IrOp::Mov { src, .. }
+        | IrOp::Cvt { src, .. }
+        | IrOp::Neg { src, .. }
+        | IrOp::Abs { src, .. }
+        | IrOp::UnaryMath { src, .. } => add_operand_read(reads, src),
+        IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
+            add_operand_read(reads, lhs);
+            add_operand_read(reads, rhs);
+        }
+        IrOp::Mad { a, b, c, .. } => {
+            add_operand_read(reads, a);
+            add_operand_read(reads, b);
+            add_operand_read(reads, c);
+        }
+        IrOp::Selp { a, b, pred, .. } => {
+            add_reg_read(reads, *pred, 1);
+            add_operand_read(reads, a);
+            add_operand_read(reads, b);
+        }
+        IrOp::Bfe { src, pos, len, .. } => {
+            add_operand_read(reads, src);
+            add_operand_read(reads, pos);
+            add_operand_read(reads, len);
+        }
+        IrOp::Bfi {
+            insert,
+            base,
+            pos,
+            len,
+            ..
+        } => {
+            add_operand_read(reads, insert);
+            add_operand_read(reads, base);
+            add_operand_read(reads, pos);
+            add_operand_read(reads, len);
+        }
+        IrOp::Prmt { a, b, sel, .. } => {
+            add_operand_read(reads, a);
+            add_operand_read(reads, b);
+            add_operand_read(reads, sel);
+        }
+        IrOp::Dp4a { a, b, c, .. } => {
+            add_operand_read(reads, a);
+            add_operand_read(reads, b);
+            add_operand_read(reads, c);
+        }
+        IrOp::Atomic { base, val, cmp, .. } => {
+            add_operand_read(reads, base);
+            add_operand_read(reads, val);
+            if let Some(c) = cmp {
+                add_operand_read(reads, c);
+            }
+        }
+        IrOp::WarpShuffle {
+            src, lane_delta, ..
+        } => {
+            add_operand_read(reads, src);
+            add_operand_read(reads, lane_delta);
+        }
+        IrOp::WarpVote { pred, .. } => add_reg_read(reads, *pred, 1),
+        IrOp::MmaSync { a, b, c, .. } => {
+            for &r in a.iter().chain(b.iter()).chain(c.iter()) {
+                add_reg_read(reads, r, 1);
+            }
+        }
+        IrOp::CvtFp8x2 { a, b, .. } => {
+            add_operand_read(reads, a);
+            if let Some(x) = b {
+                add_operand_read(reads, x);
+            }
+        }
+        IrOp::Call { args, .. } => {
+            for x in args {
+                add_operand_read(reads, x);
+            }
+        }
+    }
+}
+
+fn count_reg_reads_in_kernel(
+    kernel: &IrKernel,
+    span_by_start: &HashMap<u32, &LlvmSpan>,
+) -> Vec<u32> {
+    let mut reads = vec![0u32; kernel.reg_types.len()];
+    let mut pc = 0usize;
+    while pc < kernel.insts.len() {
+        if let Some(span) = span_by_start.get(&(pc as u32)) {
+            let span_end = span.end_pc as usize;
+            for idx in pc..=span_end {
+                if let Some(pg) = kernel.insts.get(idx).and_then(|i| i.pred) {
+                    add_reg_read(&mut reads, pg.reg, 2);
+                }
+            }
+            match &span.op {
+                LlvmCustomOp::Floating { op, .. } => {
+                    add_op_reads(&mut reads, op);
+                    if let Some(d) = op_dst(op) {
+                        add_reg_read(&mut reads, d, 2);
+                    }
+                }
+                LlvmCustomOp::Clz { dst, src, .. }
+                | LlvmCustomOp::Popc { dst, src, .. }
+                | LlvmCustomOp::Brev { dst, src, .. }
+                | LlvmCustomOp::CvtRound { dst, src, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    if let IrOperand::Reg(r) = src {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                }
+                LlvmCustomOp::F16x2 { dst, a, b, c, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    for op in [Some(a), b.as_ref(), c.as_ref()].into_iter().flatten() {
+                        if let IrOperand::Reg(r) = op {
+                            add_reg_read(&mut reads, *r, 2);
+                        }
+                    }
+                }
+                LlvmCustomOp::ReadCycleCounter { dst, .. } => add_reg_read(&mut reads, *dst, 2),
+                LlvmCustomOp::VolatileLoad { dst, base, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    if let IrOperand::Reg(r) = base {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                }
+                LlvmCustomOp::VolatileStore { base, src, .. } => {
+                    for op in [base, src] {
+                        if let IrOperand::Reg(r) = op {
+                            add_reg_read(&mut reads, *r, 2);
+                        }
+                    }
+                }
+                LlvmCustomOp::VolatileVecLoad { dsts, base, .. } => {
+                    for &d in dsts {
+                        add_reg_read(&mut reads, d, 2);
+                    }
+                    if let IrOperand::Reg(r) = base {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                }
+                LlvmCustomOp::VolatileVecStore { base, srcs, .. } => {
+                    if let IrOperand::Reg(r) = base {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                    for x in srcs {
+                        if let IrOperand::Reg(r) = x {
+                            add_reg_read(&mut reads, *r, 2);
+                        }
+                    }
+                }
+            }
+            pc = span_end + 1;
+        } else {
+            let inst = &kernel.insts[pc];
+            if let Some(pg) = inst.pred {
+                add_reg_read(&mut reads, pg.reg, 1);
+            }
+            add_op_reads(&mut reads, &inst.op);
+            pc += 1;
+        }
+    }
+    reads
 }
 
 fn operand_reads_any_reg(op: &IrOperand, regs: &[u32; 4]) -> bool {
