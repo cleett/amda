@@ -549,8 +549,8 @@ mod conv_gemm_tests {
         let [sh, sw, dh, dw, ph, pw] = [
             sh as i32, sw as i32, dh as i32, dw as i32, ph as i32, pw as i32,
         ];
-        // Infer group count from magic-div test runner via thread-local hint.
-        let groups = MFMA_GROUPS.with(|g| g.get()).max(1);
+        // Read explicit group count `G` passed as scalar #27 (`args[31]`).
+        let groups = args[31].max(1);
         let c_tot = cg * groups;
         let k_tot = kg * groups;
         let hw = h * w_in;

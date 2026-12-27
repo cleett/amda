@@ -1855,7 +1855,7 @@ impl Compiler {
     }
 
     /// Compiles or loads from AOT the native CDNA3/4 MFMA implicit GEMM convolution module
-    /// (`; AMDA_CONV_IGEMM_MODULE v1`).
+    /// (`; AMDA_CONV_IGEMM_MODULE v2`).
     pub fn compile_conv_igemm_module(
         &self,
         target: IsaTarget,

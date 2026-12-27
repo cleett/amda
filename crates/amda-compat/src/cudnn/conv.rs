@@ -467,6 +467,7 @@ impl Plan {
                     s_c,
                     m_s,
                     s_s,
+                    g as u32,
                 ];
                 let grid = [
                     (n * oh * ow).div_ceil(tile_m) as u32,
@@ -884,9 +885,9 @@ fn launch_mfma_igemm(
     grid: [u32; 3],
     block: [u32; 3],
     ptrs: &mut [usize; 5],
-    scalars: &mut [u32; 26],
+    scalars: &mut [u32; 27],
 ) -> Result<()> {
-    let mut params = [std::ptr::null_mut(); 31];
+    let mut params = [std::ptr::null_mut(); 32];
     for (i, p) in ptrs.iter_mut().enumerate() {
         params[i] = p as *mut usize;
     }
@@ -960,9 +961,9 @@ fn launch_mfma_igemm(
     grid: [u32; 3],
     block: [u32; 3],
     ptrs: &mut [usize; 5],
-    scalars: &mut [u32; 26],
+    scalars: &mut [u32; 27],
 ) -> Result<()> {
-    let mut flat = [0usize; 31];
+    let mut flat = [0usize; 32];
     flat[..5].copy_from_slice(ptrs);
     for (i, &s) in scalars.iter().enumerate() {
         flat[5 + i] = s as usize;

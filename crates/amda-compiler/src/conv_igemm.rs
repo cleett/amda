@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the native MFMA conv iGEMM module.
 pub const CONV_IGEMM_MODULE_SENTINEL: &str = "; AMDA_CONV_IGEMM_MODULE";
 /// AOT bundle / cache key tag for [`emit_conv_igemm_module_llvm_ir`].
-pub const CONV_IGEMM_AOT_TAG: &[u8] = b"; AMDA_CONV_IGEMM_MODULE v1";
+pub const CONV_IGEMM_AOT_TAG: &[u8] = b"; AMDA_CONV_IGEMM_MODULE v2";
 
 /// Kernel name: FP16 `64×64×32` MFMA implicit GEMM.
 pub const CONV_IGEMM_F16_MFMA: &str = "amda_conv_igemm_f16_mfma";
@@ -38,8 +38,8 @@ pub const CONV_IGEMM_F32_MFMA: &str = "amda_conv_igemm_f32_mfma";
 
 /// Threads per workgroup for all conv iGEMM kernels (4 Wave64s).
 pub const CONV_IGEMM_BLOCK_THREADS: u32 = 256;
-/// Shared kernarg size (5 pointers + 26 u32/i32/f32 scalars = 144 B).
-pub const CONV_IGEMM_KERNARG_BYTES: u32 = 144;
+/// Shared kernarg size (5 pointers + 27 u32/i32/f32 scalars = 148 B).
+pub const CONV_IGEMM_KERNARG_BYTES: u32 = 148;
 /// Number of kernels exported by the conv iGEMM module.
 pub const CONV_IGEMM_KERNEL_COUNT: usize = 5;
 
@@ -116,6 +116,7 @@ pub fn conv_igemm_kernel_args() -> Vec<KernelArgMetadata> {
         byval_arg("s_c", 132, 4),
         byval_arg("m_s", 136, 4),
         byval_arg("s_s", 140, 4),
+        byval_arg("G", 144, 4),
     ]
 }
 
@@ -190,7 +191,6 @@ pub fn emit_conv_igemm_module_llvm_ir(
          declare i32 @llvm.amdgcn.workgroup.id.x() #1\n\
          declare i32 @llvm.amdgcn.workgroup.id.y() #1\n\
          declare i32 @llvm.amdgcn.workgroup.id.z() #1\n\
-         declare i32 @llvm.amdgcn.grid.size.z() #1\n\
          declare void @llvm.amdgcn.s.barrier() #2\n\
          declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n\
          declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x {bf_elem}>, <4 x {bf_elem}>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n\
@@ -327,14 +327,13 @@ fn emit_conv_igemm_kernel(
          \x20 i32 %sh, i32 %sw, i32 %dh, i32 %dw, i32 %ph, i32 %pw,\n\
          \x20 i32 %flags, float %scale, i32 %bias_str,\n\
          \x20 i32 %m_sp, i32 %s_sp, i32 %m_ow, i32 %s_ow,\n\
-         \x20 i32 %m_c, i32 %s_c, i32 %m_s, i32 %s_s\n\
+         \x20 i32 %m_c, i32 %s_c, i32 %m_s, i32 %s_s, i32 %G\n\
          ) #0 {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
          \x20 %by = call i32 @llvm.amdgcn.workgroup.id.y()\n\
          \x20 %g = call i32 @llvm.amdgcn.workgroup.id.z()\n\
-         \x20 %G = call i32 @llvm.amdgcn.grid.size.z()\n\
          \x20 %spatial = mul i32 %OH, %OW\n\
          \x20 %M = mul i32 %N, %spatial\n\
          \x20 %RS = mul i32 %R, %S\n\
@@ -905,7 +904,44 @@ mod tests {
             conv_igemm_module_kernel_metadata_list().len(),
             CONV_IGEMM_KERNEL_COUNT
         );
-        assert!(is_conv_igemm_module_request(b"; AMDA_CONV_IGEMM_MODULE v1\0"));
+        assert!(is_conv_igemm_module_request(b"; AMDA_CONV_IGEMM_MODULE v2\0"));
         assert!(!is_conv_igemm_module_request(b"; AMDA_F32_MFMA_MODULE v1\0"));
+    }
+
+    #[test]
+    fn conv_igemm_module_assembles_no_swappc_no_spill() {
+        if !crate::cache::tier1_has_external_llvm() {
+            return;
+        }
+        let ir = emit_conv_igemm_module_llvm_ir(IsaTarget::Gfx942, Bf16OperandAbi::I16)
+            .expect("gfx942 conv_igemm IR");
+        let hsaco = crate::llvm_toolchain::compile_llvm_ir_to_hsaco(&ir, IsaTarget::Gfx942)
+            .expect("compile conv_igemm HSACO");
+        let parsed = amda_elf::parse_hsaco(&hsaco).expect("parse conv_igemm HSACO");
+        assert_eq!(parsed.isa, IsaTarget::Gfx942);
+        assert_eq!(parsed.kernel_descriptors.len(), CONV_IGEMM_KERNEL_COUNT);
+        for (idx, kd) in parsed.kernel_descriptors.iter().enumerate() {
+            assert_eq!(
+                kd.private_segment_fixed_size, 0,
+                "conv_igemm kernel {idx} spilled to scratch!"
+            );
+        }
+        let dis = crate::llvm_toolchain::disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
+            .expect("llvm-objdump")
+            .expect("disassembly text");
+        assert!(
+            !dis.contains("s_swappc_b64"),
+            "conv_igemm must not emit indirect s_swappc_b64 calls!"
+        );
+        assert!(
+            !dis.contains("gotpcrel"),
+            "conv_igemm must not emit GOT relocations!"
+        );
+        assert!(dis.contains("v_mfma_f32_16x16x16_f16"), "missing f16 MFMA");
+        assert!(
+            dis.contains("v_mfma_f32_16x16x16_bf16") || dis.contains("v_mfma_f32_16x16x16bf16"),
+            "missing bf16 MFMA"
+        );
+        assert!(dis.contains("v_mfma_f32_16x16x4_f32"), "missing f32 MFMA");
     }
 }

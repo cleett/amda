@@ -156,7 +156,7 @@ pub fn launch_grid(
 
 /// Cached CDNA3/4 native MFMA implicit GEMM module sentinel (handled by `amda-compiler`).
 #[cfg_attr(test, allow(dead_code))]
-const CONV_IGEMM_MODULE_SENTINEL: &[u8] = b"; AMDA_CONV_IGEMM_MODULE v1\0";
+const CONV_IGEMM_MODULE_SENTINEL: &[u8] = b"; AMDA_CONV_IGEMM_MODULE v2\0";
 
 /// Returns the cached `CUfunction` handle for `name` from the native CDNA3/4 MFMA implicit GEMM
 /// module on the current context, or `None` if unsupported, disabled via `AMDA_CUDNN_MFMA_IGEMM=0`,
