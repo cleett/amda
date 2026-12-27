@@ -2433,9 +2433,9 @@ fn map_nvidia_soname_to_amda(file_name: &str) -> Option<&'static str> {
         Some("libcublasLt.so.13")
     } else if file_name.starts_with("libcublasLt.so") {
         Some("libcublasLt.so.12")
-    } else if file_name.starts_with("libcublas.so.13") {
+    } else if file_name.starts_with("libcublas.so.13") || file_name.starts_with("libnvblas.so.13") {
         Some("libcublas.so.13")
-    } else if file_name.starts_with("libcublas.so") {
+    } else if file_name.starts_with("libcublas.so") || file_name.starts_with("libnvblas.so") {
         Some("libcublas.so.12")
     } else if file_name.starts_with("libnccl.so") {
         Some("libnccl.so.2")

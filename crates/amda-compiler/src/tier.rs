@@ -169,6 +169,9 @@ pub fn select_tier(
         TierPolicy::ForceTier0 => CompileTier::Tier0Fast,
         TierPolicy::ForceTier1 => CompileTier::Tier1Optimizing,
         TierPolicy::Auto => {
+            if ir.kernels.is_empty() {
+                return CompileTier::Tier0Fast;
+            }
             if in_fusion_graph
                 || launch_count >= promote_threshold
                 || matches!(

@@ -200,7 +200,8 @@ pub use hybrid_ops::{
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
-    is_wave64_warp_pack_eligible, is_wg256_companion_eligible, lower_ptx_to_ir, validate_llvm_ir,
+    is_wave64_warp_pack_eligible, is_wg256_companion_eligible, lower_ptx_to_ir,
+    lower_ptx_to_ir_partitioned, validate_llvm_ir,
     AddressSpace, AtomicOp, BinOp, CmpOp, Fp8x2CvtOp, FusionCandidate, IrInst, IrKernel, IrModule,
     IrOp, IrOperand, IrParam, IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg,
     UnaryMathOp, VoteMode, WaveMode, LOCAL_APERTURE_MIN, WARP_PACK64_SUFFIX, WG256_SUFFIX,

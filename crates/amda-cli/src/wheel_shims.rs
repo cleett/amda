@@ -141,7 +141,14 @@ fn is_flash_attn_pkg_so(name: &str) -> bool {
 }
 
 fn is_vllm_c_so(name: &str) -> bool {
-    (name.starts_with("_C") || name.starts_with("_moe_C")) && name.contains(".so")
+    (name.starts_with("_C")
+        || name.starts_with("_moe_C")
+        || name.starts_with("_deepselect_C")
+        || name.starts_with("_flashkda_C")
+        || name.starts_with("_flashmla_C")
+        || name.starts_with("_flashmla_extension_C")
+        || name.starts_with("_vllm_fa"))
+        && name.contains(".so")
 }
 
 fn is_sgl_kernel_so(name: &str) -> bool {
@@ -182,6 +189,14 @@ pub fn detect_wheel_extensions(
         is_vllm_c_so,
         &mut candidates,
     );
+    for vllm_sub in ["vllm_flash_attn", "third_party/deep_gemm"] {
+        collect_matching_files(
+            &site_packages_dir.join("vllm").join(vllm_sub),
+            WheelShimFamily::VllmC,
+            is_vllm_c_so,
+            &mut candidates,
+        );
+    }
 
     let sgl_dir = site_packages_dir.join("sgl_kernel");
     collect_matching_files(
@@ -462,6 +477,16 @@ AMDA_VER\n\
             &[
                 "libcublasLt.so.12",
                 "libcublasLt.so.13",
+                "libamda_cublas.so",
+                "libamda_cublas.dylib",
+            ],
+        ),
+        (
+            "libnvblas.so",
+            &[
+                "libnvblas.so.12",
+                "libnvblas.so.13",
+                "libcublas.so.12",
                 "libamda_cublas.so",
                 "libamda_cublas.dylib",
             ],
@@ -2196,10 +2221,10 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
         if fullname in ("flash_attn_2_cuda", "flash_attn_3_cuda") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_2_cuda
             fallback = True
-        elif fullname == "flash_attn_interface" and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        elif fullname in ("flash_attn_interface", "vllm.vllm_flash_attn", "vllm.vllm_flash_attn.flash_attn_interface") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_interface
             fallback = True
-        elif fullname in ("vllm._C", "vllm._moe_C") and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
+        elif fullname in ("vllm._C", "vllm._moe_C", "vllm.vllm_flash_attn._vllm_fa2_C", "vllm.vllm_flash_attn._vllm_fa3_C") and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
             hook = _install_vllm_torch_ops
             fallback = True
         elif fullname == "vllm._custom_ops" and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":

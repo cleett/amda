@@ -3,14 +3,14 @@
 #![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::types::{
-    CUcontext, CUdevice, CUdeviceptr, CUdevprop, CUevent, CUfunction, CUgraph, CUgraphExec,
-    CUgraphNode, CUipcEventHandle, CUipcMemHandle, CUkernel, CUlibrary, CUlinkState,
-    CUmemAccessDesc, CUmemAccess_flags, CUmemAllocationGranularity_flags,
-    CUmemAllocationHandleType, CUmemAllocationProp, CUmemAllocationType,
-    CUmemGenericAllocationHandle, CUmemLocation, CUmemLocationType, CUmemoryPool, CUmodule,
-    CUoccupancyB2DSize, CUresult, CUstream, CUuuid, CudaKernelNodeParams,
-    CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
-    CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+    CUcontext, CUdevResource, CUdevResourceDesc, CUdevResourceType, CUdevSmResource, CUdevice,
+    CUdeviceptr, CUdevprop, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUgreenCtx,
+    CUipcEventHandle, CUipcMemHandle, CUkernel, CUlibrary, CUlinkState, CUmemAccessDesc,
+    CUmemAccess_flags, CUmemAllocationGranularity_flags, CUmemAllocationHandleType,
+    CUmemAllocationProp, CUmemAllocationType, CUmemGenericAllocationHandle, CUmemLocation,
+    CUmemLocationType, CUmemoryPool, CUmodule, CUoccupancyB2DSize, CUresult, CUstream, CUuuid,
+    CudaKernelNodeParams, CU_DEV_RESOURCE_TYPE_SM, CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT,
+    CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
     CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, CU_DEVICE_ATTRIBUTE_COMPUTE_PREEMPTION_SUPPORTED,
@@ -172,10 +172,19 @@ struct StoredGraphExec {
     exec: Arc<ExecutableGraph>,
 }
 
+struct StoredGreenCtx {
+    #[allow(dead_code)]
+    dev: usize,
+    ctx_id: usize,
+    resource: CUdevResource,
+}
+
 struct GlobalState {
     runtime: Option<Arc<Runtime>>,
     next_handle: usize,
     contexts: HashMap<usize, Arc<Context>>,
+    green_contexts: HashMap<usize, StoredGreenCtx>,
+    dev_resource_descs: HashMap<usize, Vec<CUdevResource>>,
     modules: HashMap<usize, StoredModule>,
     functions: HashMap<usize, StoredFunction>,
     streams: HashMap<usize, StoredStream>,
@@ -200,6 +209,8 @@ impl GlobalState {
             runtime: None,
             next_handle: 0x1001,
             contexts: HashMap::new(),
+            green_contexts: HashMap::new(),
+            dev_resource_descs: HashMap::new(),
             modules: HashMap::new(),
             functions: HashMap::new(),
             streams: HashMap::new(),
@@ -5273,6 +5284,330 @@ pub extern "C" fn cuCtxCreate_v4(
     cuCtxCreate_v2(pctx, flags, dev)
 }
 
+fn build_sm_dev_resource(sm_count: c_uint) -> CUdevResource {
+    CUdevResource {
+        type_: CU_DEV_RESOURCE_TYPE_SM,
+        _internal_padding: [0u8; 92],
+        sm: CUdevSmResource {
+            smCount: sm_count.max(1),
+            smCoscheduledAlignment: 1,
+            minSmPartitionSize: 1,
+            flags: 0,
+            _reserved: [0u8; 32],
+        },
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetDevResource(
+    device: CUdevice,
+    resource: *mut CUdevResource,
+    type_: CUdevResourceType,
+) -> CUresult {
+    ffi_try(|| {
+        if resource.is_null() || device < 0 || type_ != CU_DEV_RESOURCE_TYPE_SM {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let info = get_device_info(device as usize)?;
+        let res = build_sm_dev_resource(info.features.compute_units);
+        unsafe {
+            *resource = res;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxGetDevResource(
+    hCtx: CUcontext,
+    resource: *mut CUdevResource,
+    type_: CUdevResourceType,
+) -> CUresult {
+    ffi_try(|| {
+        if resource.is_null() || type_ != CU_DEV_RESOURCE_TYPE_SM {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let (ctx_id, ctx) = if hCtx.is_null() {
+            current_context()?
+        } else {
+            let cid = hCtx as usize;
+            let g = global().lock().expect("global lock");
+            let c = g
+                .contexts
+                .get(&cid)
+                .cloned()
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (cid, c)
+        };
+        let found_green = {
+            let g = global().lock().expect("global lock");
+            g.green_contexts
+                .values()
+                .find(|gc| gc.ctx_id == ctx_id)
+                .map(|gc| gc.resource)
+        };
+        let res = if let Some(r) = found_green {
+            r
+        } else {
+            let info = get_device_info(ctx.device_index())?;
+            build_sm_dev_resource(info.features.compute_units)
+        };
+        unsafe {
+            *resource = res;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxGetDevResource(
+    hCtx: CUgreenCtx,
+    resource: *mut CUdevResource,
+    type_: CUdevResourceType,
+) -> CUresult {
+    ffi_try(|| {
+        if hCtx.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        if resource.is_null() || type_ != CU_DEV_RESOURCE_TYPE_SM {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let g = global().lock().expect("global lock");
+        let gc = g
+            .green_contexts
+            .get(&(hCtx as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let res = gc.resource;
+        unsafe {
+            *resource = res;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDevSmResourceSplitByCount(
+    result: *mut CUdevResource,
+    nbGroups: *mut c_uint,
+    input: *const CUdevResource,
+    remaining: *mut CUdevResource,
+    _useFlags: c_uint,
+    minCount: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if nbGroups.is_null() || input.is_null() || minCount == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let in_res = unsafe { *input };
+        if in_res.type_ != CU_DEV_RESOURCE_TYPE_SM {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let avail = in_res.sm.smCount;
+        let max_groups = avail / minCount;
+        if result.is_null() {
+            unsafe {
+                *nbGroups = max_groups;
+            }
+            return Ok(());
+        }
+        let requested = unsafe { *nbGroups };
+        if requested == 0 || max_groups == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let actual = requested.min(max_groups);
+        let part = build_sm_dev_resource(minCount);
+        for idx in 0..(actual as usize) {
+            unsafe {
+                *result.add(idx) = part;
+            }
+        }
+        unsafe {
+            *nbGroups = actual;
+        }
+        if !remaining.is_null() {
+            let rem_sms = avail.saturating_sub(actual * minCount);
+            let mut rem_res = build_sm_dev_resource(rem_sms.max(1));
+            rem_res.sm.smCount = rem_sms;
+            unsafe {
+                *remaining = rem_res;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuDevResourceGenerateDesc(
+    phDesc: *mut CUdevResourceDesc,
+    resources: *mut CUdevResource,
+    nbResources: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if phDesc.is_null() || resources.is_null() || nbResources == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let slice = unsafe { core::slice::from_raw_parts(resources, nbResources as usize) };
+        if slice.iter().any(|r| r.type_ != CU_DEV_RESOURCE_TYPE_SM) {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let mut g = global().lock().expect("global lock");
+        let desc_id = g.alloc_handle();
+        g.dev_resource_descs.insert(desc_id, slice.to_vec());
+        unsafe {
+            *phDesc = desc_id as CUdevResourceDesc;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxCreate(
+    phCtx: *mut CUgreenCtx,
+    desc: CUdevResourceDesc,
+    dev: CUdevice,
+    _flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if phCtx.is_null() || desc.is_null() || dev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rt = get_runtime()?;
+        let info = get_device_info(dev as usize)?;
+        let ctx = rt.create_context(dev as usize).map_err(map_runtime_err)?;
+        let mut g = global().lock().expect("global lock");
+        let total_sms: c_uint = g
+            .dev_resource_descs
+            .get(&(desc as usize))
+            .map(|list| list.iter().map(|r| r.sm.smCount).sum::<c_uint>())
+            .filter(|&s| s > 0)
+            .unwrap_or(info.features.compute_units);
+        let ctx_id = g.alloc_handle();
+        g.contexts.insert(ctx_id, ctx);
+        let green_id = g.alloc_handle();
+        g.green_contexts.insert(
+            green_id,
+            StoredGreenCtx {
+                dev: dev as usize,
+                ctx_id,
+                resource: build_sm_dev_resource(total_sms.min(info.features.compute_units)),
+            },
+        );
+        unsafe {
+            *phCtx = green_id as CUgreenCtx;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxDestroy(hCtx: CUgreenCtx) -> CUresult {
+    ffi_try(|| {
+        if hCtx.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let mut g = global().lock().expect("global lock");
+        let gc = g
+            .green_contexts
+            .remove(&(hCtx as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        g.contexts.remove(&gc.ctx_id);
+        remove_ctx_from_stack(gc.ctx_id);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxFromGreenCtx(pContext: *mut CUcontext, hCtx: CUgreenCtx) -> CUresult {
+    ffi_try(|| {
+        if pContext.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if hCtx.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let g = global().lock().expect("global lock");
+        let gc = g
+            .green_contexts
+            .get(&(hCtx as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        unsafe {
+            *pContext = gc.ctx_id as CUcontext;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxStreamCreate(
+    phStream: *mut CUstream,
+    greenCtx: CUgreenCtx,
+    flags: c_uint,
+    priority: c_int,
+) -> CUresult {
+    ffi_try(|| {
+        if phStream.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if greenCtx.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let (ctx_id, ctx) = {
+            let g = global().lock().expect("global lock");
+            let gc = g
+                .green_contexts
+                .get(&(greenCtx as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let ctx = g
+                .contexts
+                .get(&gc.ctx_id)
+                .cloned()
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (gc.ctx_id, ctx)
+        };
+        let stream = ctx.create_stream(flags).map_err(map_runtime_err)?;
+        let mut g = global().lock().expect("global lock");
+        let id = g.alloc_handle();
+        g.streams.insert(
+            id,
+            StoredStream {
+                ctx_id,
+                stream,
+                priority,
+                capture: None,
+            },
+        );
+        unsafe {
+            *phStream = id as CUstream;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamCreateFromGreenCtx(
+    phStream: *mut CUstream,
+    greenCtx: CUgreenCtx,
+    flags: c_uint,
+) -> CUresult {
+    cuGreenCtxStreamCreate(phStream, greenCtx, flags, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxRecordEvent(hCtx: CUgreenCtx, hEvent: CUevent) -> CUresult {
+    if hCtx.is_null() || hEvent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    cuEventRecord(hEvent, core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn cuGreenCtxWaitEvent(hCtx: CUgreenCtx, hEvent: CUevent) -> CUresult {
+    if hCtx.is_null() || hEvent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    cuStreamWaitEvent(core::ptr::null_mut(), hEvent, 0)
+}
+
 fn strip_driver_symbol_suffixes(symbol: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
     let mut cur = symbol;
@@ -5334,6 +5669,18 @@ fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
         "cuCtxCreate" | "cuCtxCreate_v2" => cuCtxCreate_v2 as *const c_void,
         "cuCtxCreate_v3" => cuCtxCreate_v3 as *const c_void,
         "cuCtxCreate_v4" => cuCtxCreate_v4 as *const c_void,
+        "cuDeviceGetDevResource" => cuDeviceGetDevResource as *const c_void,
+        "cuCtxGetDevResource" => cuCtxGetDevResource as *const c_void,
+        "cuGreenCtxGetDevResource" => cuGreenCtxGetDevResource as *const c_void,
+        "cuDevSmResourceSplitByCount" => cuDevSmResourceSplitByCount as *const c_void,
+        "cuDevResourceGenerateDesc" => cuDevResourceGenerateDesc as *const c_void,
+        "cuGreenCtxCreate" => cuGreenCtxCreate as *const c_void,
+        "cuGreenCtxDestroy" => cuGreenCtxDestroy as *const c_void,
+        "cuCtxFromGreenCtx" => cuCtxFromGreenCtx as *const c_void,
+        "cuGreenCtxStreamCreate" => cuGreenCtxStreamCreate as *const c_void,
+        "cuStreamCreateFromGreenCtx" => cuStreamCreateFromGreenCtx as *const c_void,
+        "cuGreenCtxRecordEvent" => cuGreenCtxRecordEvent as *const c_void,
+        "cuGreenCtxWaitEvent" => cuGreenCtxWaitEvent as *const c_void,
         "cuCtxDestroy" | "cuCtxDestroy_v2" => cuCtxDestroy_v2 as *const c_void,
         "cuCtxPushCurrent" | "cuCtxPushCurrent_v2" => cuCtxPushCurrent_v2 as *const c_void,
         "cuCtxPopCurrent" | "cuCtxPopCurrent_v2" => cuCtxPopCurrent_v2 as *const c_void,
@@ -6662,6 +7009,100 @@ mod tests {
             diag.contains("LD_PRELOAD=/opt/amda/lib/libcudart.so.12"),
             "{diag}"
         );
+    }
+
+    #[test]
+    fn issue230_green_ctx_sgl_kernel_workflow_and_abi_layout() {
+        use super::*;
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(core::mem::size_of::<CUdevResource>(), 144);
+        assert_eq!(core::mem::offset_of!(CUdevResource, sm), 96);
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+
+        let mut dev: CUdevice = -1;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+
+        let mut base_res = CUdevResource::default();
+        assert_eq!(
+            cuDeviceGetDevResource(dev, &mut base_res, CU_DEV_RESOURCE_TYPE_SM),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(base_res.type_, CU_DEV_RESOURCE_TYPE_SM);
+        assert!(base_res.sm.smCount >= 2);
+
+        let total_sms = base_res.sm.smCount;
+        let req_count = (total_sms / 2).max(1);
+        let mut groups = [CUdevResource::default(); 2];
+        let mut nb_groups: c_uint = 2;
+        let mut remaining = CUdevResource::default();
+        assert_eq!(
+            cuDevSmResourceSplitByCount(
+                groups.as_mut_ptr(),
+                &mut nb_groups,
+                &base_res,
+                &mut remaining,
+                0,
+                req_count,
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(nb_groups >= 1);
+        assert_eq!(groups[0].sm.smCount, req_count);
+
+        let mut desc: CUdevResourceDesc = core::ptr::null_mut();
+        assert_eq!(
+            cuDevResourceGenerateDesc(&mut desc, groups.as_mut_ptr(), 1),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!desc.is_null());
+
+        let mut gctx: CUgreenCtx = core::ptr::null_mut();
+        assert_eq!(
+            cuGreenCtxCreate(&mut gctx, desc, dev, crate::CU_GREEN_CTX_DEFAULT_STREAM),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!gctx.is_null());
+
+        let mut queried = CUdevResource::default();
+        assert_eq!(
+            cuGreenCtxGetDevResource(gctx, &mut queried, CU_DEV_RESOURCE_TYPE_SM),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(queried.sm.smCount, req_count);
+
+        let mut primary_like: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuCtxFromGreenCtx(&mut primary_like, gctx), CUresult::CUDA_SUCCESS);
+        assert!(!primary_like.is_null());
+
+        // sgl_kernel probes cuGreenCtxStreamCreate via cuGetProcAddress_v2
+        let sym = CString::new("cuGreenCtxStreamCreate").unwrap();
+        let mut pfn: *mut c_void = core::ptr::null_mut();
+        let mut sym_status: c_int = -1;
+        assert_eq!(
+            cuGetProcAddress_v2(sym.as_ptr(), &mut pfn, 12050, 0, &mut sym_status),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!pfn.is_null());
+        assert_eq!(sym_status, 0);
+        type GreenStreamCreateFn =
+            extern "C" fn(*mut CUstream, CUgreenCtx, c_uint, c_int) -> CUresult;
+        let create_stream_fn: GreenStreamCreateFn = unsafe { core::mem::transmute(pfn) };
+        let mut stream: CUstream = core::ptr::null_mut();
+        assert_eq!(
+            create_stream_fn(&mut stream, gctx, 1, 0),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!stream.is_null());
+
+        assert_eq!(cuCtxSetCurrent(primary_like), CUresult::CUDA_SUCCESS);
+        let mut ev: CUevent = core::ptr::null_mut();
+        assert_eq!(cuEventCreate(&mut ev, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGreenCtxRecordEvent(gctx, ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGreenCtxWaitEvent(gctx, ev), CUresult::CUDA_SUCCESS);
+
+        assert_eq!(cuEventDestroy_v2(ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamDestroy_v2(stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGreenCtxDestroy(gctx), CUresult::CUDA_SUCCESS);
     }
 }
 

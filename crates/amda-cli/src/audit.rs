@@ -5,7 +5,7 @@ use amda_compiler::{
     compile_tier0_native, emit_llvm_ir, extract_and_link_rdc_ptx_from_nv_fatbin_section,
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few_with_ir,
     fingerprint_ggml_mmvq, fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32,
-    isa_lds_bytes_per_cu, llvm_toolchain::read_external_llvm_env_lock, lower_ptx_to_ir, parse_ptx,
+    isa_lds_bytes_per_cu, llvm_toolchain::read_external_llvm_env_lock, parse_ptx,
     scan_fatbin_stream, select_tier, tier1_has_external_llvm, unpack_fatbin, validate_llvm_ir,
     CompileTier, Compiler, IrKernel, LlvmToolchain, TierPolicy,
 };
@@ -598,7 +598,8 @@ pub fn is_cuda_ecosystem_symbol(sym: &str) -> bool {
         || sym.starts_with("nvtx")
 }
 
-/// Classifies whether a SASS-only `.so` path belongs to one of AMDA's shimmed PyPI wheel families.
+/// Classifies whether a SASS-only `.so` path belongs to one of AMDA's shimmed PyPI wheel families
+/// (including `vllm`'s `sm_90`/`sm_100` capability-gated optional extensions that fall back to Triton on `sm_89`).
 pub fn classify_shimmed_sass_wheel_path(path: &Path) -> Option<&'static str> {
     let norm = path.to_string_lossy().replace('\\', "/");
     if norm.contains("flash_attn") {
@@ -607,6 +608,14 @@ pub fn classify_shimmed_sass_wheel_path(path: &Path) -> Option<&'static str> {
         Some("vllm/_C")
     } else if norm.contains("vllm/_moe_C") {
         Some("vllm/_moe_C")
+    } else if norm.contains("vllm/_deepselect_C")
+        || norm.contains("vllm/_flashkda_C")
+        || norm.contains("vllm/_flashmla_C")
+        || norm.contains("vllm/_flashmla_extension_C")
+        || norm.contains("vllm/vllm_flash_attn/")
+        || norm.contains("vllm/third_party/deep_gemm/")
+    {
+        Some("vllm")
     } else if norm.contains("sgl_kernel") {
         Some("sgl_kernel")
     } else if norm.contains("bitsandbytes") {
@@ -1279,8 +1288,8 @@ fn dry_compile_ptx_all_targets(
 
     for (t_idx, &target) in targets.iter().enumerate() {
         let lds_limit = isa_lds_bytes_per_cu(target);
-        let ir = match lower_ptx_to_ir(&ptx_mod, target) {
-            Ok(ir) => ir,
+        let (ir, _hw_gated) = match amda_compiler::lower_ptx_to_ir_partitioned(&ptx_mod, target) {
+            Ok(pair) => pair,
             Err(e) => {
                 results.push((
                     t_idx,
@@ -1296,6 +1305,17 @@ fn dry_compile_ptx_all_targets(
                 continue;
             }
         };
+
+        if ir.kernels.is_empty() {
+            results.push((
+                t_idx,
+                ModuleTargetCompileOutcome {
+                    passed: true,
+                    ..ModuleTargetCompileOutcome::default()
+                },
+            ));
+            continue;
+        }
 
         let mut fingerprints = Vec::new();
         if t_idx == 0 {
@@ -2755,6 +2775,112 @@ mod tests {
         assert!(report.passed(), "unexpected errors: {:?}", report.ptx_compile_errors);
         assert_eq!(report.fatbins.total, 10);
         assert_eq!(report.ptx_modules_unique, 10, "must not concatenate >8 non-relfatbin records");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue230_canary_symbols_vllm_optional_wheels_and_zero_entry_ptx_pass_audit() {
+        let builtins: HashSet<&str> = BUILTIN_AMDA_EXPORTS.iter().copied().collect();
+        for sym in [
+            "cuCtxFromGreenCtx",
+            "cuDevResourceGenerateDesc",
+            "cuDevSmResourceSplitByCount",
+            "cuDeviceGetDevResource",
+            "cuGreenCtxCreate",
+            "cuGreenCtxDestroy",
+            "cuGreenCtxGetDevResource",
+            "cuGreenCtxStreamCreate",
+            "cublasXtCreate",
+            "cublasXtDestroy",
+            "cublasXtDeviceSelect",
+            "cublasXtSetBlockDim",
+            "cublasXtSetCpuRoutine",
+            "cublasXtSetCpuRatio",
+            "cublasXtSetPinningMemMode",
+            "cublasXtSgemm",
+            "cublasXtDgemm",
+            "cublasXtCgemm",
+            "cublasXtZgemm",
+            "cublasXtSsymm",
+            "cublasXtDsyrk",
+            "cublasXtCherkx",
+            "cublasXtZtrsm",
+        ] {
+            assert!(
+                builtins.contains(sym),
+                "expected #230 symbol '{sym}' in BUILTIN_AMDA_EXPORTS"
+            );
+        }
+
+        for (rel, expected_wheel) in [
+            ("/venv/lib/python3.10/site-packages/vllm/_deepselect_C.abi3.so", "vllm"),
+            ("/venv/lib/python3.10/site-packages/vllm/_flashkda_C.abi3.so", "vllm"),
+            ("/venv/lib/python3.10/site-packages/vllm/_flashmla_C.abi3.so", "vllm"),
+            ("/venv/lib/python3.10/site-packages/vllm/_flashmla_extension_C.abi3.so", "vllm"),
+            ("/venv/lib/python3.10/site-packages/vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so", "flash_attn"),
+        ] {
+            assert_eq!(
+                classify_shimmed_sass_wheel_path(Path::new(rel)),
+                Some(expected_wheel),
+                "expected {rel} to classify as shimmed {expected_wheel}"
+            );
+        }
+
+        let tmp = env::temp_dir().join(format!("amda_audit_230_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let stub_ptx = ".version 9.0\n.target sm_120\n.address_size 64\n.visible .global .align 1 .b8 cpo[1];\n";
+        let mixed_ptx = ".version 9.0\n.target sm_120\n.address_size 64\n\
+            .visible .entry barrier_kernel(.param .u64 p) {\n\
+                .reg .u64 %rd<2>;\n\
+                .reg .u32 %r<2>;\n\
+                ld.param.u64 %rd0, [p];\n\
+                mov.u32 %r0, %cluster_ctarank;\n\
+                st.global.u32 [%rd0], %r0;\n\
+                ret;\n\
+            }\n\
+            .visible .entry multimem_barrier_kernel(.param .u64 p) {\n\
+                .reg .u64 %rd<2>;\n\
+                .reg .u32 %r<2>;\n\
+                ld.param.u64 %rd0, [p];\n\
+                multimem.ld_reduce.relaxed.sys.global.add.u32 %r0, [%rd0];\n\
+                ret;\n\
+            }\n";
+        let mut nv_fatbin = build_lz4_ptx_fatbin(stub_ptx);
+        while !nv_fatbin.len().is_multiple_of(8) {
+            nv_fatbin.push(0);
+        }
+        nv_fatbin.extend_from_slice(&build_lz4_ptx_fatbin(mixed_ptx));
+        let elf = build_test_host_elf64(
+            ET_DYN,
+            &[],
+            &[("cuGreenCtxCreate", 1), ("cublasXtSgemm", 1)],
+            &[],
+            Some(&nv_fatbin),
+        );
+        let so_path = tmp.join("libcanary230.so");
+        fs::write(&so_path, elf).unwrap();
+
+        let report = run_audit(&AuditOptions {
+            paths: vec![so_path],
+            targets: vec![
+                IsaTarget::Gfx942,
+                IsaTarget::Gfx950,
+                IsaTarget::Gfx1201,
+                IsaTarget::Gfx1100,
+                IsaTarget::Gfx1030,
+            ],
+            ..AuditOptions::default()
+        })
+        .expect("run_audit #230 canary check");
+
+        assert!(
+            report.passed(),
+            "expected #230 audit to pass across all 5 ISAs: missing={:?}, ptx_errs={:?}",
+            report.missing_symbols,
+            report.ptx_compile_errors
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

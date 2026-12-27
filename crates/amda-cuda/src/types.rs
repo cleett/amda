@@ -16,6 +16,13 @@ pub type CUgraphNode = *mut c_void;
 pub type CUgraphExec = *mut c_void;
 pub type CUmemoryPool = *mut c_void;
 pub type CUlinkState = *mut c_void;
+pub type CUgreenCtx = *mut c_void;
+pub type CUdevResourceDesc = *mut c_void;
+pub type CUdevResourceType = c_uint;
+pub const CU_DEV_RESOURCE_TYPE_INVALID: CUdevResourceType = 0;
+pub const CU_DEV_RESOURCE_TYPE_SM: CUdevResourceType = 1;
+pub const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 1;
+pub const CU_DEV_SM_RESOURCE_GROUP_BACKFILL: c_uint = 1;
 pub type CudaStreamT = *mut c_void;
 pub type CudaEventT = *mut c_void;
 pub type CudaGraphT = *mut c_void;
@@ -1127,4 +1134,51 @@ pub struct CudaMemcpy3DParms {
     pub extent: CudaExtent,
     pub kind: CudaMemcpyKind,
 }
+
+/// CUDA 12.4+ SM partition descriptor embedded inside [`CUdevResource`] at byte offset `96`.
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CUdevSmResource {
+    pub smCount: c_uint,
+    pub smCoscheduledAlignment: c_uint,
+    pub minSmPartitionSize: c_uint,
+    pub flags: c_uint,
+    pub _reserved: [u8; 32],
+}
+
+impl Default for CUdevSmResource {
+    fn default() -> Self {
+        Self {
+            smCount: 0,
+            smCoscheduledAlignment: 1,
+            minSmPartitionSize: 1,
+            flags: 0,
+            _reserved: [0u8; 32],
+        }
+    }
+}
+
+/// CUDA 12.4+ Green Context device resource descriptor (`144` bytes, `sm` at offset `96`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(8))]
+pub struct CUdevResource {
+    pub type_: CUdevResourceType,
+    pub _internal_padding: [u8; 92],
+    pub sm: CUdevSmResource,
+}
+
+impl Default for CUdevResource {
+    fn default() -> Self {
+        Self {
+            type_: CU_DEV_RESOURCE_TYPE_INVALID,
+            _internal_padding: [0u8; 92],
+            sm: CUdevSmResource::default(),
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<CUdevResource>() == 144);
+const _: () = assert!(core::mem::offset_of!(CUdevResource, sm) == 96);
 

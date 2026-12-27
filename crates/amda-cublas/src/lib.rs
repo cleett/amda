@@ -15874,6 +15874,89 @@ mod tests {
         }
         let _ = amda_cuda::cudaStreamDestroy(stream);
     }
+
+    #[test]
+    fn issue230_cublas_xt_lifecycle_and_staged_host_gemm() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        register_amda_cuda_for_tests();
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+        let mut max_boards: c_int = 0;
+        assert_eq!(
+            crate::aten_blas::cublasXtMaxBoards(&mut max_boards),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert!(max_boards >= 1);
+
+        let mut dev_ids = [0 as c_int];
+        let mut nb_boards: c_int = 0;
+        assert_eq!(
+            crate::aten_blas::cublasXtGetNumBoards(1, dev_ids.as_mut_ptr(), &mut nb_boards),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(nb_boards, 1);
+
+        let mut xt: crate::aten_blas::CublasXtHandleT = core::ptr::null_mut();
+        assert_eq!(
+            crate::aten_blas::cublasXtCreate(&mut xt),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert!(!xt.is_null());
+        assert_eq!(
+            crate::aten_blas::cublasXtDeviceSelect(xt, 1, dev_ids.as_mut_ptr()),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(
+            crate::aten_blas::cublasXtSetBlockDim(xt, 1024),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let mut got_bd: c_int = 0;
+        assert_eq!(
+            crate::aten_blas::cublasXtGetBlockDim(xt, &mut got_bd),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(got_bd, 1024);
+        assert_eq!(
+            crate::aten_blas::cublasXtSetPinningMemMode(xt, 1),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+
+        // Column-major 2x2 * 2x2 host matrices via cublasXtSgemm
+        let a = [1.0f32, 2.0, 3.0, 4.0]; // [[1,3],[2,4]]
+        let b = [5.0f32, 6.0, 7.0, 8.0]; // [[5,7],[6,8]]
+        let mut c = [10.0f32, 20.0, 30.0, 40.0];
+        let alpha = 1.0f32;
+        let beta = 0.5f32;
+        assert_eq!(
+            crate::aten_blas::cublasXtSgemm(
+                xt,
+                CublasOperationT::CUBLAS_OP_N,
+                CublasOperationT::CUBLAS_OP_N,
+                2,
+                2,
+                2,
+                &alpha,
+                a.as_ptr(),
+                2,
+                b.as_ptr(),
+                2,
+                &beta,
+                c.as_mut_ptr(),
+                2,
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        // A*B = [[23, 31], [34, 46]] -> col-major [23, 34, 31, 46] + 0.5 * [10, 20, 30, 40] = [28, 44, 46, 66]
+        let expected = [28.0f32, 44.0, 46.0, 66.0];
+        for (got, want) in c.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 1e-4, "cublasXtSgemm got {got}, want {want}");
+        }
+
+        assert_eq!(
+            crate::aten_blas::cublasXtDestroy(xt),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]

@@ -651,22 +651,31 @@ impl Parser {
                             self.advance();
                         }
                         let total_bytes = p.ty.byte_size() * p.count.max(1);
-                        let reg_ty = if p.count > 1 && p.ty.byte_size() == 1 {
-                            match total_bytes {
-                                8 => PtxType::B64,
-                                4 => PtxType::B32,
-                                2 => PtxType::B16,
-                                _ => p.ty,
-                            }
-                        } else {
-                            p.ty
-                        };
                         let mapped_param = self.bind_scoped_reg(&p.name, scope_id);
-                        decls.regs.push(PtxRegDecl {
-                            ty: reg_ty,
-                            prefix: mapped_param,
-                            count: None,
-                        });
+                        if p.count > 1 && total_bytes > 8 {
+                            decls.local_decls.push(PtxLocalDecl {
+                                name: mapped_param,
+                                ty: p.ty,
+                                count: p.count,
+                                align: p.align.unwrap_or(16).max(16),
+                            });
+                        } else {
+                            let reg_ty = if p.count > 1 && p.ty.byte_size() == 1 {
+                                match total_bytes {
+                                    8 => PtxType::B64,
+                                    4 => PtxType::B32,
+                                    2 => PtxType::B16,
+                                    _ => p.ty,
+                                }
+                            } else {
+                                p.ty
+                            };
+                            decls.regs.push(PtxRegDecl {
+                                ty: reg_ty,
+                                prefix: mapped_param,
+                                count: None,
+                            });
+                        }
                     }
                     ".loc" => {
                         self.advance();

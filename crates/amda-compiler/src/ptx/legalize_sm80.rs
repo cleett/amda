@@ -108,10 +108,27 @@ pub fn classify_hw_mma_sync(inst: &PtxInstruction) -> Option<HwMmaSyncShape> {
     }
 }
 
+/// Returns `true` when `err` diagnoses a Hopper/Blackwell (`sm_90+`/`sm_100+`) silicon feature
+/// (`wgmma`, `tcgen05`, TMA tensor-map, NVSwitch `multimem`, or multi-CTA distributed shared memory)
+/// that is gated off at runtime when AMDA reports `sm_89` / `CLUSTER_LAUNCH = 0` / `MULTICAST_SUPPORTED = 0`.
+pub fn is_sm90_plus_hardware_gated_error(err: &CompileError) -> bool {
+    match err {
+        CompileError::LoweringError(msg) => {
+            msg.starts_with("Hopper wgmma.* is not supported on AMDA")
+                || msg.starts_with("Blackwell tcgen05.* tensor-memory op is not supported on AMDA")
+                || msg.starts_with("TMA tensor-map cp.async.bulk.tensor.* is not supported on AMDA")
+                || msg.starts_with("TMA tensormap.* is not supported on AMDA")
+                || msg.starts_with("NVSwitch multimem.* is not supported on AMDA")
+                || msg.starts_with("multi-CTA ")
+        }
+        _ => false,
+    }
+}
+
 fn needs_legalization(inst: &PtxInstruction) -> bool {
     match inst.opcode.as_str() {
-        "cp" => inst.modifiers.first().is_some_and(|m| m == "async"),
-        "ldmatrix" | "mbarrier" | "mma" | "movmatrix" | "redux" | "wmma" => true,
+        "cp" => inst.modifiers.iter().any(|m| m == "async"),
+        "ldmatrix" | "stmatrix" | "mbarrier" | "mma" | "movmatrix" | "redux" | "wmma" => true,
         _ => false,
     }
 }
@@ -149,14 +166,44 @@ pub fn legalize_sm80_with_options(
     module: &PtxModule,
     keep_hw_mma_sync: bool,
 ) -> Result<PtxModule, CompileError> {
-    let mut out = module.clone();
-    for k in &mut out.kernels {
-        legalize_kernel(k, keep_hw_mma_sync)?;
-    }
-    for f in &mut out.funcs {
-        legalize_func(f, keep_hw_mma_sync)?;
+    let (out, gated) = legalize_sm80_partitioned(module, keep_hw_mma_sync)?;
+    if out.kernels.is_empty() && !gated.is_empty() {
+        return Err(CompileError::LoweringError(gated[0].1.clone()));
     }
     Ok(out)
+}
+
+/// Legalizes `module` per-entry, isolating `sm_90+`/`sm_100+` hardware-gated kernels into the
+/// returned `(kernel_name, reason)` list so runnable `sm_80`/`sm_89` kernels in the same PTX
+/// translation unit remain loadable.
+pub fn legalize_sm80_partitioned(
+    module: &PtxModule,
+    keep_hw_mma_sync: bool,
+) -> Result<(PtxModule, Vec<(String, String)>), CompileError> {
+    let mut out = module.clone();
+    for f in &mut out.funcs {
+        let orig = f.clone();
+        if let Err(e) = legalize_func(f, keep_hw_mma_sync) {
+            if is_sm90_plus_hardware_gated_error(&e) {
+                *f = orig;
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    let mut kept_kernels = Vec::with_capacity(out.kernels.len());
+    let mut gated_kernels = Vec::new();
+    for mut k in out.kernels {
+        match legalize_kernel(&mut k, keep_hw_mma_sync) {
+            Ok(()) => kept_kernels.push(k),
+            Err(e) if is_sm90_plus_hardware_gated_error(&e) => {
+                gated_kernels.push((k.name.clone(), e.to_string()));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    out.kernels = kept_kernels;
+    Ok((out, gated_kernels))
 }
 
 fn legalize_kernel(k: &mut PtxKernel, keep_hw_mma_sync: bool) -> Result<(), CompileError> {
@@ -389,13 +436,14 @@ impl<'a> Builder<'a> {
                     match inst.opcode.as_str() {
                         "cp" => self.expand_cp_async(&inst)?,
                         "ldmatrix" => self.expand_ldmatrix(&inst)?,
+                        "stmatrix" => self.expand_stmatrix(&inst)?,
                         "mbarrier" => self.expand_mbarrier(&inst)?,
                         "mma" => self.expand_mma(&inst)?,
                         "movmatrix" => self.expand_movmatrix(&inst)?,
                         "redux" => self.expand_redux(&inst)?,
                         "wmma" => self.expand_wmma(&inst)?,
                         _ => unreachable!(
-                            "needs_legalization covers only cp/ldmatrix/mbarrier/mma/movmatrix/redux/wmma"
+                            "needs_legalization covers only cp/ldmatrix/stmatrix/mbarrier/mma/movmatrix/redux/wmma"
                         ),
                     }
                     self.pred = None;
@@ -881,6 +929,9 @@ impl<'a> Builder<'a> {
         if mods.contains(&"commit_group") || mods.contains(&"wait_group") {
             self.emit("membar", &["cta"], Vec::new());
             return Ok(());
+        }
+        if mods.contains(&"reduce") {
+            return self.expand_cp_reduce_async_bulk(inst, &mods);
         }
 
         let first_space = mods
@@ -1642,6 +1693,247 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    fn expand_cp_reduce_async_bulk(
+        &mut self,
+        inst: &PtxInstruction,
+        mods: &[&str],
+    ) -> Result<(), CompileError> {
+        if mods.contains(&"shared::cluster") {
+            return Err(CompileError::LoweringError(
+                "multi-CTA multicast cp.async.bulk is not supported on AMDA targets".to_owned(),
+            ));
+        }
+        if !mods.contains(&"global")
+            || !mods.iter().any(|m| matches!(*m, "shared" | "shared::cta"))
+        {
+            return Err(err(format!(
+                "unsupported cp.reduce.async.bulk spaces: {}",
+                mods.join(".")
+            )));
+        }
+        let red_op = mods
+            .iter()
+            .copied()
+            .find(|m| matches!(*m, "add" | "min" | "max" | "inc" | "dec" | "and" | "or" | "xor"))
+            .ok_or_else(|| {
+                err(format!(
+                    "unsupported cp.reduce.async.bulk op: {}",
+                    mods.join(".")
+                ))
+            })?;
+        let (ptx_ty, ty_str, elem_bytes) = if mods.contains(&"f64") {
+            (PtxType::F64, "f64", 8i64)
+        } else if mods.contains(&"f32") {
+            (PtxType::F32, "f32", 4)
+        } else if mods.contains(&"f16") {
+            (PtxType::F16, "f16", 2)
+        } else if mods.contains(&"bf16") {
+            (PtxType::Bf16, "bf16", 2)
+        } else if mods.contains(&"u64") {
+            (PtxType::U64, "u64", 8)
+        } else if mods.contains(&"s64") {
+            (PtxType::S64, "s64", 8)
+        } else if mods.contains(&"b64") {
+            (PtxType::B64, "b64", 8)
+        } else if mods.contains(&"s32") {
+            (PtxType::S32, "s32", 4)
+        } else if mods.contains(&"b32") {
+            (PtxType::B32, "b32", 4)
+        } else {
+            (PtxType::U32, "u32", 4)
+        };
+
+        let (dst_base, dst_off) = match inst.operands.first() {
+            Some(PtxOperand::Mem { base, offset }) => (base.clone(), *offset),
+            _ => return Err(err("cp.reduce.async.bulk expects global [dst] operand")),
+        };
+        let (src_base, src_off) = match inst.operands.get(1) {
+            Some(PtxOperand::Mem { base, offset }) => (base.clone(), *offset),
+            _ => return Err(err("cp.reduce.async.bulk expects shared [src] operand")),
+        };
+        let size_op = inst
+            .operands
+            .get(2)
+            .cloned()
+            .ok_or_else(|| err("cp.reduce.async.bulk missing byte size operand"))?;
+        let has_mbar_tx = mods.iter().any(|m| m.starts_with("mbarrier::complete_tx"));
+        let mbar_mem = if has_mbar_tx {
+            match inst.operands.get(3) {
+                Some(PtxOperand::Mem { base, offset }) => Some((base.clone(), *offset)),
+                _ => return Err(err("cp.reduce.async.bulk expected [mbar] operand")),
+            }
+        } else {
+            None
+        };
+
+        self.with_predicated_region(|b| {
+            let total_sz = b.u32_operand(&size_op)?;
+            let rem = b.tmp(PtxType::U32);
+            b.emit("mov", &["u32"], vec![reg(&rem), reg(&total_sz)]);
+            let g_ptr = b.addr64(&dst_base, dst_off);
+            let s_ptr = b.addr32(&src_base, src_off);
+            let lbl_loop = b.label();
+            let lbl_done = b.label();
+            b.emit_label(&lbl_loop);
+            let p_lt = b.tmp(PtxType::Pred);
+            b.emit(
+                "setp",
+                &["lt", "u32"],
+                vec![reg(&p_lt), reg(&rem), imm(i128::from(elem_bytes))],
+            );
+            b.emit_guarded(
+                Some(PtxPredicate {
+                    reg: p_lt,
+                    negated: false,
+                }),
+                "bra",
+                &[],
+                vec![PtxOperand::Ident(lbl_done.clone())],
+            );
+            let val = b.tmp(ptx_ty);
+            let old = b.tmp(ptx_ty);
+            b.emit(
+                "ld",
+                &["shared", ty_str],
+                vec![
+                    reg(&val),
+                    PtxOperand::Mem {
+                        base: s_ptr.clone(),
+                        offset: 0,
+                    },
+                ],
+            );
+            b.emit(
+                "atom",
+                &["global", red_op, ty_str],
+                vec![
+                    reg(&old),
+                    PtxOperand::Mem {
+                        base: g_ptr.clone(),
+                        offset: 0,
+                    },
+                    reg(&val),
+                ],
+            );
+            b.emit(
+                "add",
+                &["s64"],
+                vec![reg(&g_ptr), reg(&g_ptr), imm(i128::from(elem_bytes))],
+            );
+            b.emit(
+                "add",
+                &["u32"],
+                vec![reg(&s_ptr), reg(&s_ptr), imm(i128::from(elem_bytes))],
+            );
+            b.emit(
+                "sub",
+                &["u32"],
+                vec![reg(&rem), reg(&rem), imm(i128::from(elem_bytes))],
+            );
+            b.emit("bra", &[], vec![PtxOperand::Ident(lbl_loop)]);
+            b.emit_label(&lbl_done);
+            if let Some((mb_base, mb_off)) = &mbar_mem {
+                let mb_addr = b.addr32(mb_base, *mb_off);
+                b.mbarrier_update_cas(&mb_addr, None, Some((&total_sz, true)), None);
+            }
+            Ok(())
+        })
+    }
+
+    fn expand_stmatrix(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        if inst.modifiers.iter().any(|m| m == "shared::cluster") {
+            return Err(CompileError::LoweringError(
+                "multi-CTA distributed shared memory stmatrix.shared::cluster is not supported on AMDA targets"
+                    .to_owned(),
+            ));
+        }
+        if !inst.modifiers.iter().any(|m| m == "m8n8")
+            || !inst.modifiers.iter().any(|m| m == "b16")
+        {
+            return Err(err(format!(
+                "unsupported stmatrix shape/type: stmatrix.{}",
+                inst.modifiers.join(".")
+            )));
+        }
+        let count = if inst.modifiers.iter().any(|m| m == "x4") {
+            4
+        } else if inst.modifiers.iter().any(|m| m == "x2") {
+            2
+        } else {
+            1
+        };
+        let trans = inst.modifiers.iter().any(|m| m == "trans");
+        let (base, off) = match inst.operands.first() {
+            Some(PtxOperand::Mem { base, offset }) => (base.clone(), *offset),
+            _ => return Err(err("stmatrix expects a [shared address] operand")),
+        };
+        let srcs: Vec<String> = match inst.operands.get(1) {
+            Some(PtxOperand::Tuple(items)) => items
+                .iter()
+                .map(|o| match o {
+                    PtxOperand::Reg(r) => Ok(r.clone()),
+                    _ => Err(err("stmatrix source must be registers")),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(PtxOperand::Reg(r)) => vec![r.clone()],
+            _ => return Err(err("stmatrix missing source tuple")),
+        };
+        if srcs.len() != count {
+            return Err(err("stmatrix source count does not match .x1/.x2/.x4"));
+        }
+        let addr = self.addr32(&base, off);
+        let (_lane, g, t) = self.lane_parts();
+        if !trans {
+            let toff = self.tmp(PtxType::U32);
+            self.emit("shl", &["b32"], vec![reg(&toff), reg(&t), imm(2)]);
+            for (i, s) in srcs.iter().enumerate() {
+                let src_lane = self.tmp(PtxType::U32);
+                let ra = self.tmp(PtxType::U32);
+                self.emit("add", &["u32"], vec![reg(&src_lane), reg(&g), imm(8 * i as i128)]);
+                self.shfl_idx(&ra, &addr, &src_lane);
+                self.emit("add", &["u32"], vec![reg(&ra), reg(&ra), reg(&toff)]);
+                self.emit(
+                    "st",
+                    &["shared", "b32"],
+                    vec![PtxOperand::Mem { base: ra, offset: 0 }, reg(s)],
+                );
+            }
+        } else {
+            let t2 = self.tmp(PtxType::U32);
+            let goff = self.tmp(PtxType::U32);
+            self.emit("shl", &["b32"], vec![reg(&t2), reg(&t), imm(1)]);
+            self.emit("shl", &["b32"], vec![reg(&goff), reg(&g), imm(1)]);
+            for (i, s) in srcs.iter().enumerate() {
+                for h in 0..2i128 {
+                    let src_lane = self.tmp(PtxType::U32);
+                    let ra = self.tmp(PtxType::U32);
+                    let shifted = if h == 0 {
+                        s.clone()
+                    } else {
+                        let sh = self.tmp(PtxType::U32);
+                        self.emit("shr", &["b32"], vec![reg(&sh), reg(s), imm(16)]);
+                        sh
+                    };
+                    let v16 = self.tmp(PtxType::B16);
+                    self.emit("cvt", &["u16", "u32"], vec![reg(&v16), reg(&shifted)]);
+                    self.emit(
+                        "add",
+                        &["u32"],
+                        vec![reg(&src_lane), reg(&t2), imm(8 * i as i128 + h)],
+                    );
+                    self.shfl_idx(&ra, &addr, &src_lane);
+                    self.emit("add", &["u32"], vec![reg(&ra), reg(&ra), reg(&goff)]);
+                    self.emit(
+                        "st",
+                        &["shared", "b16"],
+                        vec![PtxOperand::Mem { base: ra, offset: 0 }, reg(&v16)],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Expands `movmatrix.sync.aligned.m8n8.trans.b16 dst, src` via 32-lane warp shuffle transpose.
     fn expand_movmatrix(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
         let Some(PtxOperand::Reg(dst)) = inst.operands.first() else {
@@ -1731,6 +2023,32 @@ impl<'a> Builder<'a> {
 
     fn expand_mma(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
         let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+        let is_sp = mods.iter().any(|m| *m == "sp" || m.starts_with("sp::"));
+        let satfinite = mods.contains(&"satfinite");
+        let int_types: Vec<&str> = mods
+            .iter()
+            .copied()
+            .filter(|m| matches!(*m, "s32" | "s8" | "u8"))
+            .collect();
+        if is_sp {
+            if mods.contains(&"m16n8k64")
+                && mods.contains(&"row")
+                && mods.contains(&"col")
+                && int_types.len() == 4
+                && int_types[0] == "s32"
+                && int_types[3] == "s32"
+                && matches!(int_types[1], "s8" | "u8")
+                && matches!(int_types[2], "s8" | "u8")
+            {
+                return self.expand_mma_sp_int8_m16n8k64(
+                    inst,
+                    int_types[1] == "s8",
+                    int_types[2] == "s8",
+                    satfinite,
+                );
+            }
+            return Err(err(format!("unsupported mma shape/layout: {}", mods.join("."))));
+        }
         let m8n8k16 = mods.contains(&"m8n8k16");
         let k32 = mods.contains(&"m16n8k32");
         let k16 = mods.contains(&"m16n8k16");
@@ -1738,12 +2056,6 @@ impl<'a> Builder<'a> {
         if !(m8n8k16 || k32 || k16 || k8) || !mods.contains(&"row") || !mods.contains(&"col") {
             return Err(err(format!("unsupported mma shape/layout: {}", mods.join("."))));
         }
-        let satfinite = mods.contains(&"satfinite");
-        let int_types: Vec<&str> = mods
-            .iter()
-            .copied()
-            .filter(|m| matches!(*m, "s32" | "s8" | "u8"))
-            .collect();
         if int_types.len() == 4
             && int_types[0] == "s32"
             && int_types[3] == "s32"
@@ -1771,6 +2083,23 @@ impl<'a> Builder<'a> {
             return Err(err(format!("unsupported mma shape/types: {}", mods.join("."))));
         }
         if k32 {
+            let fp8_types: Vec<&str> = mods
+                .iter()
+                .copied()
+                .filter(|m| matches!(*m, "f32" | "e4m3" | "e5m2"))
+                .collect();
+            if fp8_types.len() == 4
+                && fp8_types[0] == "f32"
+                && fp8_types[3] == "f32"
+                && matches!(fp8_types[1], "e4m3" | "e5m2")
+                && matches!(fp8_types[2], "e4m3" | "e5m2")
+            {
+                return self.expand_mma_fp8_m16n8k32(
+                    inst,
+                    fp8_types[1] == "e5m2",
+                    fp8_types[2] == "e5m2",
+                );
+            }
             return Err(err(format!("unsupported mma shape/types: {}", mods.join("."))));
         }
         let tf32 = mods == [
@@ -2089,6 +2418,262 @@ impl<'a> Builder<'a> {
                 (&acc[1], &va, &vb1),
                 (&acc[2], &va8, &vb0),
                 (&acc[3], &va8, &vb1),
+            ] {
+                let accr = accr.clone();
+                self.emit("dp4a", &[ta, tb], vec![reg(&accr), reg(x), reg(y), reg(&accr)]);
+            }
+        }
+        if satfinite {
+            for ((dst, cin), dot) in d.iter().zip(&c_saved).zip(&acc) {
+                self.emit("add", &["sat", "s32"], vec![reg(dst), reg(cin), reg(dot)]);
+            }
+        } else {
+            for (dst, src) in d.iter().zip(&acc) {
+                self.emit("mov", &["b32"], vec![reg(dst), reg(src)]);
+            }
+        }
+        Ok(())
+    }
+
+    fn unpack_fp8x4_to_f32(&mut self, packed_b32: &str, is_e5m2: bool) -> [String; 4] {
+        let src_fmt = if is_e5m2 { "e5m2x2" } else { "e4m3x2" };
+        let lo16 = self.tmp(PtxType::B16);
+        let hi32 = self.tmp(PtxType::B32);
+        let hi16 = self.tmp(PtxType::B16);
+        let f16x2_lo = self.tmp(PtxType::B32);
+        let f16x2_hi = self.tmp(PtxType::B32);
+        self.emit("cvt", &["u16", "u32"], vec![reg(&lo16), reg(packed_b32)]);
+        self.emit("shr", &["b32"], vec![reg(&hi32), reg(packed_b32), imm(16)]);
+        self.emit("cvt", &["u16", "u32"], vec![reg(&hi16), reg(&hi32)]);
+        self.emit("cvt", &["rn", "f16x2", src_fmt], vec![reg(&f16x2_lo), reg(&lo16)]);
+        self.emit("cvt", &["rn", "f16x2", src_fmt], vec![reg(&f16x2_hi), reg(&hi16)]);
+        let (f0, f1) = self.unpack_pair(&f16x2_lo, false);
+        let (f2, f3) = self.unpack_pair(&f16x2_hi, false);
+        [f0, f1, f2, f3]
+    }
+
+    /// Software expansion of `mma.sync.aligned.m16n8k32.row.col.f32.{e4m3,e5m2}.{e4m3,e5m2}.f32`
+    /// for non-matrix-core or Tier-0 targets (e.g. `gfx1030` RDNA2).
+    fn expand_mma_fp8_m16n8k32(
+        &mut self,
+        inst: &PtxInstruction,
+        a_e5m2: bool,
+        b_e5m2: bool,
+    ) -> Result<(), CompileError> {
+        let regs_of = |op: Option<&PtxOperand>, n: usize, what: &str| -> Result<Vec<String>, CompileError> {
+            match op {
+                Some(PtxOperand::Tuple(items)) if items.len() == n => items
+                    .iter()
+                    .map(|o| match o {
+                        PtxOperand::Reg(r) => Ok(r.clone()),
+                        _ => Err(err(format!("mma {what} fragment must be registers"))),
+                    })
+                    .collect(),
+                _ => Err(err(format!("mma {what} fragment must have {n} registers"))),
+            }
+        };
+        let d = regs_of(inst.operands.first(), 4, "D")?;
+        let a = regs_of(inst.operands.get(1), 4, "A")?;
+        let b = regs_of(inst.operands.get(2), 2, "B")?;
+        let c = regs_of(inst.operands.get(3), 4, "C")?;
+
+        let acc: Vec<String> = (0..4).map(|_| self.tmp(PtxType::F32)).collect();
+        for (dst, src) in acc.iter().zip(&c) {
+            self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
+        }
+        let (lane, _g, t) = self.lane_parts();
+        let row_base = self.tmp(PtxType::U32);
+        self.emit("and", &["b32"], vec![reg(&row_base), reg(&lane), imm(!3i128 & 0xffff_ffff)]);
+        let col0 = self.tmp(PtxType::U32);
+        let col1 = self.tmp(PtxType::U32);
+        self.emit("shl", &["b32"], vec![reg(&col0), reg(&t), imm(3)]);
+        self.emit("add", &["u32"], vec![reg(&col1), reg(&col0), imm(4)]);
+
+        for kq in 0..8usize {
+            let sub = (kq & 3) as i128;
+            let hi_k = kq >= 4;
+            let (a_g, a_g8) = if hi_k { (&a[2], &a[3]) } else { (&a[0], &a[1]) };
+            let b_reg = if hi_k { &b[1] } else { &b[0] };
+            let la = self.tmp(PtxType::U32);
+            let lb0 = self.tmp(PtxType::U32);
+            let lb1 = self.tmp(PtxType::U32);
+            self.emit("or", &["b32"], vec![reg(&la), reg(&row_base), imm(sub)]);
+            self.emit("or", &["b32"], vec![reg(&lb0), reg(&col0), imm(sub)]);
+            self.emit("or", &["b32"], vec![reg(&lb1), reg(&col1), imm(sub)]);
+            let va = self.tmp(PtxType::B32);
+            let va8 = self.tmp(PtxType::B32);
+            let vb0 = self.tmp(PtxType::B32);
+            let vb1 = self.tmp(PtxType::B32);
+            self.shfl_idx(&va, a_g, &la);
+            self.shfl_idx(&va8, a_g8, &la);
+            self.shfl_idx(&vb0, b_reg, &lb0);
+            self.shfl_idx(&vb1, b_reg, &lb1);
+            let af = self.unpack_fp8x4_to_f32(&va, a_e5m2);
+            let af8 = self.unpack_fp8x4_to_f32(&va8, a_e5m2);
+            let bf0 = self.unpack_fp8x4_to_f32(&vb0, b_e5m2);
+            let bf1 = self.unpack_fp8x4_to_f32(&vb1, b_e5m2);
+            for s in 0..4usize {
+                self.emit("fma", MMA_FMA, vec![reg(&acc[0]), reg(&af[s]), reg(&bf0[s]), reg(&acc[0])]);
+                self.emit("fma", MMA_FMA, vec![reg(&acc[1]), reg(&af[s]), reg(&bf1[s]), reg(&acc[1])]);
+                self.emit("fma", MMA_FMA, vec![reg(&acc[2]), reg(&af8[s]), reg(&bf0[s]), reg(&acc[2])]);
+                self.emit("fma", MMA_FMA, vec![reg(&acc[3]), reg(&af8[s]), reg(&bf1[s]), reg(&acc[3])]);
+            }
+        }
+        for (dst, src) in d.iter().zip(&acc) {
+            self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
+        }
+        Ok(())
+    }
+
+    /// Expands 2:4 structured-sparse `mma.sp{::ordered_metadata}.sync.aligned.m16n8k64.row.col{.satfinite}.s32.{s8,u8}.{s8,u8}.s32`
+    /// using the 2-bit selector metadata `E` + threadgroup selector `F` and hardware `dp4a`.
+    fn expand_mma_sp_int8_m16n8k64(
+        &mut self,
+        inst: &PtxInstruction,
+        a_signed: bool,
+        b_signed: bool,
+        satfinite: bool,
+    ) -> Result<(), CompileError> {
+        let regs_of = |op: Option<&PtxOperand>, n: usize, what: &str| -> Result<Vec<String>, CompileError> {
+            match op {
+                Some(PtxOperand::Tuple(items)) if items.len() == n => items
+                    .iter()
+                    .map(|o| match o {
+                        PtxOperand::Reg(r) => Ok(r.clone()),
+                        _ => Err(err(format!("mma.sp {what} fragment must be registers"))),
+                    })
+                    .collect(),
+                _ => Err(err(format!("mma.sp {what} fragment must have {n} registers"))),
+            }
+        };
+        let d = regs_of(inst.operands.first(), 4, "D")?;
+        let a = regs_of(inst.operands.get(1), 4, "A")?;
+        let b = regs_of(inst.operands.get(2), 4, "B")?;
+        let c = regs_of(inst.operands.get(3), 4, "C")?;
+        let meta_op = inst
+            .operands
+            .get(4)
+            .cloned()
+            .ok_or_else(|| err("mma.sp missing metadata operand E"))?;
+        let sel_f: i128 = match inst.operands.get(5) {
+            Some(PtxOperand::ImmInt(v)) => (*v).clamp(0, 1),
+            _ => 0,
+        };
+        let meta_reg = self.u32_operand(&meta_op)?;
+
+        let (lane, _g, t) = self.lane_parts();
+        let c_saved: Vec<String> = if satfinite {
+            let v: Vec<String> = (0..4).map(|_| self.tmp(PtxType::S32)).collect();
+            for (dst, src) in v.iter().zip(&c) {
+                self.emit("mov", &["b32"], vec![reg(dst), reg(src)]);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let acc: Vec<String> = (0..4).map(|_| self.tmp(PtxType::S32)).collect();
+        for (dst, src) in acc.iter().zip(&c) {
+            if satfinite {
+                self.emit("mov", &["b32"], vec![reg(dst), imm(0)]);
+            } else {
+                self.emit("mov", &["b32"], vec![reg(dst), reg(src)]);
+            }
+        }
+        let row_base = self.tmp(PtxType::U32);
+        self.emit("and", &["b32"], vec![reg(&row_base), reg(&lane), imm(!3i128 & 0xffff_ffff)]);
+        let col0 = self.tmp(PtxType::U32);
+        let col1 = self.tmp(PtxType::U32);
+        self.emit("shl", &["b32"], vec![reg(&col0), reg(&t), imm(3)]);
+        self.emit("add", &["u32"], vec![reg(&col1), reg(&col0), imm(4)]);
+
+        let ta = if a_signed { "s32" } else { "u32" };
+        let tb = if b_signed { "s32" } else { "u32" };
+
+        // Helper closure selecting 2 bytes from a 4-byte dense B word using 4 bits of metadata
+        // (bits [1:0] = idx0, bits [3:2] = idx1) and packing two such pairs into one 32-bit word.
+        let select_b4 = |this: &mut Self, b_lo: &str, b_hi: &str, meta_byte: &str| -> String {
+            let packed = this.tmp(PtxType::U32);
+            this.emit("mov", &["b32"], vec![reg(&packed), imm(0)]);
+            for nz in 0..4usize {
+                let idx = this.tmp(PtxType::U32);
+                let bit_sh = this.tmp(PtxType::U32);
+                let src_b = if nz < 2 { b_lo } else { b_hi };
+                this.emit(
+                    "shr",
+                    &["u32"],
+                    vec![reg(&idx), reg(meta_byte), imm((nz * 2) as i128)],
+                );
+                this.emit("and", &["b32"], vec![reg(&idx), reg(&idx), imm(3)]);
+                this.emit("shl", &["b32"], vec![reg(&bit_sh), reg(&idx), imm(3)]);
+                let byte_val = this.tmp(PtxType::U32);
+                this.emit("shr", &["u32"], vec![reg(&byte_val), reg(src_b), reg(&bit_sh)]);
+                this.emit("and", &["b32"], vec![reg(&byte_val), reg(&byte_val), imm(0xff)]);
+                if nz > 0 {
+                    this.emit(
+                        "shl",
+                        &["b32"],
+                        vec![reg(&byte_val), reg(&byte_val), imm((nz * 8) as i128)],
+                    );
+                }
+                this.emit("or", &["b32"], vec![reg(&packed), reg(&packed), reg(&byte_val)]);
+            }
+            packed
+        };
+
+        // 8 compressed A quads (32 non-zeros/row) = 16 dense B quads (64 dense elements/col).
+        for kq in 0..8usize {
+            let sub_a = (kq & 3) as i128;
+            let hi_a = kq >= 4;
+            let (a_g, a_g8) = if hi_a { (&a[2], &a[3]) } else { (&a[0], &a[1]) };
+            let b_reg = &b[kq / 2];
+            let sub_b0 = ((2 * kq) & 3) as i128;
+            let sub_b1 = ((2 * kq + 1) & 3) as i128;
+            let meta_sub_g = ((kq / 4) as i128) + 2 * sel_f;
+            let meta_shift_g = ((kq & 3) * 8) as i128;
+
+            let la = self.tmp(PtxType::U32);
+            let lmeta_g = self.tmp(PtxType::U32);
+            let lb0_lo = self.tmp(PtxType::U32);
+            let lb0_hi = self.tmp(PtxType::U32);
+            let lb1_lo = self.tmp(PtxType::U32);
+            let lb1_hi = self.tmp(PtxType::U32);
+            self.emit("or", &["b32"], vec![reg(&la), reg(&row_base), imm(sub_a)]);
+            self.emit("or", &["b32"], vec![reg(&lmeta_g), reg(&row_base), imm(meta_sub_g)]);
+            self.emit("or", &["b32"], vec![reg(&lb0_lo), reg(&col0), imm(sub_b0)]);
+            self.emit("or", &["b32"], vec![reg(&lb0_hi), reg(&col0), imm(sub_b1)]);
+            self.emit("or", &["b32"], vec![reg(&lb1_lo), reg(&col1), imm(sub_b0)]);
+            self.emit("or", &["b32"], vec![reg(&lb1_hi), reg(&col1), imm(sub_b1)]);
+
+            let va = self.tmp(PtxType::B32);
+            let va8 = self.tmp(PtxType::B32);
+            let vb0_lo = self.tmp(PtxType::B32);
+            let vb0_hi = self.tmp(PtxType::B32);
+            let vb1_lo = self.tmp(PtxType::B32);
+            let vb1_hi = self.tmp(PtxType::B32);
+            let m_word = self.tmp(PtxType::U32);
+            self.shfl_idx(&va, a_g, &la);
+            self.shfl_idx(&va8, a_g8, &la);
+            self.shfl_idx(&vb0_lo, b_reg, &lb0_lo);
+            self.shfl_idx(&vb0_hi, b_reg, &lb0_hi);
+            self.shfl_idx(&vb1_lo, b_reg, &lb1_lo);
+            self.shfl_idx(&vb1_hi, b_reg, &lb1_hi);
+            self.shfl_idx(&m_word, &meta_reg, &lmeta_g);
+
+            let m_byte = if meta_shift_g == 0 {
+                m_word
+            } else {
+                let sh = self.tmp(PtxType::U32);
+                self.emit("shr", &["u32"], vec![reg(&sh), reg(&m_word), imm(meta_shift_g)]);
+                sh
+            };
+
+            let sb0 = select_b4(self, &vb0_lo, &vb0_hi, &m_byte);
+            let sb1 = select_b4(self, &vb1_lo, &vb1_hi, &m_byte);
+            for (accr, x, y) in [
+                (&acc[0], &va, &sb0),
+                (&acc[1], &va, &sb1),
+                (&acc[2], &va8, &sb0),
+                (&acc[3], &va8, &sb1),
             ] {
                 let accr = accr.clone();
                 self.emit("dp4a", &[ta, tb], vec![reg(&accr), reg(x), reg(y), reg(&accr)]);

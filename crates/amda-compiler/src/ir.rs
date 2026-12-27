@@ -1380,6 +1380,11 @@ pub(crate) enum LlvmCustomOp {
         offset: i64,
         srcs: Vec<IrOperand>,
     },
+    IsSpaceP {
+        dst: u32,
+        src: IrOperand,
+        space: AddressSpace,
+    },
 }
 
 /// Span `[start_pc..=end_pc]` in `IrKernel::insts` replaced with native LLVM IR during Tier 1 emission.
@@ -1495,28 +1500,49 @@ pub fn analyze_kernel_fusion(kernels: &[&IrKernel]) -> Vec<FusionCandidate> {
 /// Lowers a parsed [`PtxModule`] into an AMDA [`IrModule`] legalized for `target`.
 /// Lowers a parsed [`PtxModule`] into an AMDA [`IrModule`] legalized for `target`.
 pub fn lower_ptx_to_ir(module: &PtxModule, target: IsaTarget) -> Result<IrModule, CompileError> {
+    let (ir, gated) = lower_ptx_to_ir_partitioned(module, target)?;
+    if ir.kernels.is_empty() && !gated.is_empty() {
+        return Err(CompileError::LoweringError(
+            gated[0]
+                .1
+                .strip_prefix("IR lowering error: ")
+                .unwrap_or(&gated[0].1)
+                .to_owned(),
+        ));
+    }
+    Ok(ir)
+}
+
+/// Lowers `module` per-entry to AMDA IR, isolating `sm_90+`/`sm_100+` hardware-gated entries
+/// (`wgmma`, `tcgen05`, TMA tensor-map, NVSwitch `multimem`, multi-CTA DSMEM) into the returned
+/// `(kernel_name, reason)` list so sibling `sm_80`/`sm_89` kernels in the same module compile cleanly.
+pub fn lower_ptx_to_ir_partitioned(
+    module: &PtxModule,
+    target: IsaTarget,
+) -> Result<(IrModule, Vec<(String, String)>), CompileError> {
     let keep_hw_mma_sync = crate::cache::tier1_has_external_llvm()
         && crate::mmq::mmq_matrix_supported(target)
         && std::env::var("AMDA_DISABLE_HW_MMA_SYNC").as_deref() != Ok("1");
-    if crate::ptx::legalize_sm80::module_needs_sm80_legalization_with_options(
-        module,
-        keep_hw_mma_sync,
-    ) {
-        let legal = crate::ptx::legalize_sm80::legalize_sm80_with_options(
+    let (work_mod, mut gated) =
+        if crate::ptx::legalize_sm80::module_needs_sm80_legalization_with_options(
             module,
             keep_hw_mma_sync,
-        )?;
-        return lower_ptx_to_ir_legal(&legal, target);
+        ) {
+            crate::ptx::legalize_sm80::legalize_sm80_partitioned(module, keep_hw_mma_sync)?
+        } else {
+            (module.clone(), Vec::new())
+        };
+    let mut kernels = Vec::with_capacity(work_mod.kernels.len());
+    for ptx_k in &work_mod.kernels {
+        match lower_kernel(&work_mod, ptx_k, target) {
+            Ok(ir_k) => kernels.push(ir_k),
+            Err(e) if crate::ptx::legalize_sm80::is_sm90_plus_hardware_gated_error(&e) => {
+                gated.push((ptx_k.name.clone(), e.to_string()));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    lower_ptx_to_ir_legal(module, target)
-}
-
-fn lower_ptx_to_ir_legal(module: &PtxModule, target: IsaTarget) -> Result<IrModule, CompileError> {
-    let mut kernels = Vec::with_capacity(module.kernels.len());
-    for ptx_k in &module.kernels {
-        kernels.push(lower_kernel(module, ptx_k, target)?);
-    }
-    Ok(IrModule { target, kernels })
+    Ok((IrModule { target, kernels }, gated))
 }
 
 fn lower_kernel(
@@ -1832,11 +1858,16 @@ fn lower_kernel(
         private_bytes = align_up_u32(private_bytes, 16);
     }
 
+    let cluster_ctas = ptx_k
+        .cluster_dim
+        .map_or(1u64, |[cx, cy, cz]| u64::from(cx) * u64::from(cy) * u64::from(cz))
+        .max(1);
     let mut max_private_bytes = private_bytes;
     let mut inline_stack: Vec<String> = Vec::new();
     let mut called_recursive: Vec<String> = Vec::new();
     let mut inline_ctx = LowerCtx {
         target,
+        cluster_ctas,
         func_map: &func_map,
         recursive_funcs: &recursive_funcs,
         inline_stack: &mut inline_stack,
@@ -1972,6 +2003,7 @@ fn operand_mentions_warp_reg(op: &PtxOperand) -> bool {
 
 struct LowerCtx<'a> {
     target: IsaTarget,
+    cluster_ctas: u64,
     func_map: &'a HashMap<&'a str, &'a PtxFunc>,
     recursive_funcs: &'a HashSet<String>,
     inline_stack: &'a mut Vec<String>,
@@ -2136,6 +2168,7 @@ fn lower_recursive_func(
     {
         let mut ctx = LowerCtx {
             target,
+            cluster_ctas: 1,
             func_map,
             recursive_funcs,
             inline_stack: &mut inline_stack,
@@ -2484,7 +2517,9 @@ fn lower_instruction_body(
     };
 
     let inst_ty = infer_inst_type(&inst.modifiers).unwrap_or(IrType::U32);
-    let vec_len: usize = if inst.modifiers.iter().any(|m| m == "v4") {
+    let vec_len: usize = if inst.modifiers.iter().any(|m| m == "v8") {
+        8
+    } else if inst.modifiers.iter().any(|m| m == "v4") {
         4
     } else if inst.modifiers.iter().any(|m| m == "v2") {
         2
@@ -2497,13 +2532,52 @@ fn lower_instruction_body(
             return inline_ptx_call(inst, pred, ctx, out, inline_depth);
         }
         "ld" => {
+            if inst.modifiers.iter().any(|m| m == "shared::cluster") {
+                return Err(CompileError::LoweringError(
+                    "multi-CTA distributed shared memory ld.shared::cluster is not supported on AMDA targets"
+                        .to_owned(),
+                ));
+            }
             let (base_name, offset) = expect_mem_operand(&inst.operands, 1, "ld src")?;
             let is_param_space = inst.modifiers.iter().any(|m| m == "param");
             if is_param_space {
                 if let Some(&param_vreg) = local_in_params.get(base_name) {
+                    if vec_len > 1 {
+                        let dst_names =
+                            extract_reg_list(&inst.operands[0], vec_len, "ld.param inline vector dst")?;
+                        let elem_bits = inst_ty.byte_size() * 8;
+                        let base_bit_off = u32::try_from(offset.max(0)).unwrap_or(0) * 8;
+                        for (i, dname) in dst_names.iter().enumerate() {
+                            if *dname == "_" {
+                                continue;
+                            }
+                            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
+                            let shift = base_bit_off + (i as u32) * elem_bits;
+                            let src_ty = ctx.reg_types[param_vreg as usize];
+                            if shift == 0 {
+                                emit_reg_copy_or_widen(dst, param_vreg, inst_ty, pred, ctx, out);
+                            } else {
+                                let sh_reg = alloc_anon_reg(ctx, src_ty);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Shr,
+                                        dst: sh_reg,
+                                        ty: src_ty,
+                                        lhs: IrOperand::Reg(param_vreg),
+                                        rhs: IrOperand::ImmU64(u64::from(shift)),
+                                    },
+                                });
+                                emit_reg_copy_or_widen(dst, sh_reg, inst_ty, pred, ctx, out);
+                            }
+                        }
+                        return Ok(());
+                    }
                     let dst_name = expect_reg_operand(&inst.operands, 0, "ld.param inline dst")?;
-                    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-                    emit_reg_copy_or_widen(dst, param_vreg, inst_ty, pred, ctx, out);
+                    if dst_name != "_" {
+                        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+                        emit_reg_copy_or_widen(dst, param_vreg, inst_ty, pred, ctx, out);
+                    }
                     return Ok(());
                 }
                 if let Some(&param_idx) = ctx.param_map.get(base_name) {
@@ -2512,6 +2586,9 @@ fn lower_instruction_body(
                             extract_reg_list(&inst.operands[0], vec_len, "ld.param vector dst")?;
                         let stride = inst_ty.byte_size();
                         for (i, dname) in dst_names.iter().enumerate() {
+                            if *dname == "_" {
+                                continue;
+                            }
                             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
                             let off_u32 = u32::try_from(offset + (i as i64) * i64::from(stride))
                                 .map_err(|_| {
@@ -2525,13 +2602,15 @@ fn lower_instruction_body(
                         }
                     } else {
                         let dst_name = expect_reg_operand(&inst.operands, 0, "ld dst")?;
-                        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-                        let off_u32 = u32::try_from(offset).map_err(|_| {
-                            CompileError::LoweringError("negative ld.param offset".to_owned())
-                        })?;
-                        emit_load_param_maybe_widen(
-                            dst, inst_ty, param_idx, off_u32, pred, ctx, out,
-                        );
+                        if dst_name != "_" {
+                            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+                            let off_u32 = u32::try_from(offset).map_err(|_| {
+                                CompileError::LoweringError("negative ld.param offset".to_owned())
+                            })?;
+                            emit_load_param_maybe_widen(
+                                dst, inst_ty, param_idx, off_u32, pred, ctx, out,
+                            );
+                        }
                     }
                     return Ok(());
                 }
@@ -2539,13 +2618,61 @@ fn lower_instruction_body(
                     && ctx.reg_map.contains_key(base_name)
                 {
                     let call_vreg = ctx.reg_map[base_name];
+                    let src_ty = ctx.reg_types[call_vreg as usize];
+                    let base_bit_off = u32::try_from(offset.max(0)).unwrap_or(0) * 8;
+                    if vec_len > 1 {
+                        let dst_names =
+                            extract_reg_list(&inst.operands[0], vec_len, "ld.param retval dst")?;
+                        let elem_bits = inst_ty.byte_size() * 8;
+                        for (i, dname) in dst_names.iter().enumerate() {
+                            if *dname == "_" {
+                                continue;
+                            }
+                            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
+                            let shift = base_bit_off + (i as u32) * elem_bits;
+                            if shift == 0 {
+                                emit_reg_copy_or_widen(dst, call_vreg, inst_ty, pred, ctx, out);
+                            } else {
+                                let sh_reg = alloc_anon_reg(ctx, src_ty);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Shr,
+                                        dst: sh_reg,
+                                        ty: src_ty,
+                                        lhs: IrOperand::Reg(call_vreg),
+                                        rhs: IrOperand::ImmU64(u64::from(shift)),
+                                    },
+                                });
+                                emit_reg_copy_or_widen(dst, sh_reg, inst_ty, pred, ctx, out);
+                            }
+                        }
+                        return Ok(());
+                    }
                     let dst_name = expect_reg_operand(&inst.operands, 0, "ld.param retval dst")?;
-                    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
-                    emit_reg_copy_or_widen(dst, call_vreg, inst_ty, pred, ctx, out);
+                    if dst_name != "_" {
+                        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+                        if base_bit_off == 0 {
+                            emit_reg_copy_or_widen(dst, call_vreg, inst_ty, pred, ctx, out);
+                        } else {
+                            let sh_reg = alloc_anon_reg(ctx, src_ty);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Shr,
+                                    dst: sh_reg,
+                                    ty: src_ty,
+                                    lhs: IrOperand::Reg(call_vreg),
+                                    rhs: IrOperand::ImmU64(u64::from(base_bit_off)),
+                                },
+                            });
+                            emit_reg_copy_or_widen(dst, sh_reg, inst_ty, pred, ctx, out);
+                        }
+                    }
                     return Ok(());
                 }
-                // Otherwise `base_name` is a 64-bit register pointing into spilled `.param`
-                // private scratch (`AddressSpace::Private`); fall through below.
+                // Otherwise `base_name` is a `.local`-backed struct `.param` or 64-bit register
+                // pointing into spilled `.param` private scratch (`AddressSpace::Private`).
             }
 
             let explicit_space = if is_param_space {
@@ -2592,7 +2719,11 @@ fn lower_instruction_body(
                     let mut load_dsts = Vec::with_capacity(dst_names.len());
                     let mut widen_cvts = Vec::new();
                     for (i, dname) in dst_names.iter().enumerate() {
-                        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
+                        let dst = if *dname == "_" {
+                            alloc_anon_reg(ctx, inst_ty)
+                        } else {
+                            resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty)
+                        };
                         let dst_reg_ty = ctx.reg_types[dst as usize];
                         let load_dst = if let Some(target_ty) = widened_int_target(inst_ty, dst_reg_ty)
                         {
@@ -2640,6 +2771,9 @@ fn lower_instruction_body(
                 } else {
                     let start_pc = out.len() as u32;
                     for (i, dname) in dst_names.iter().enumerate() {
+                        if *dname == "_" {
+                            continue;
+                        }
                         let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
                         emit_load_maybe_widen(
                             dst,
@@ -2664,7 +2798,11 @@ fn lower_instruction_body(
                 }
             } else {
                 let dst_name = expect_reg_operand(&inst.operands, 0, "ld dst")?;
-                let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
+                let dst = if dst_name == "_" {
+                    alloc_anon_reg(ctx, inst_ty)
+                } else {
+                    resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty)
+                };
                 emit_load_maybe_widen(
                     dst, inst_ty, space, base_op, offset, is_volatile, pred, ctx, out,
                 );
@@ -2678,6 +2816,16 @@ fn lower_instruction_body(
             return Ok(());
         }
         "st" => {
+            if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "shared::cluster" || m == "async")
+            {
+                return Err(CompileError::LoweringError(
+                    "multi-CTA distributed shared memory st.async/shared::cluster is not supported on AMDA targets"
+                        .to_owned(),
+                ));
+            }
             let (base_name, offset) = expect_mem_operand(&inst.operands, 0, "st dst")?;
             if inst.modifiers.iter().any(|m| m == "param") {
                 if let Some(param_vreg) = local_ret_params
@@ -2691,11 +2839,55 @@ fn lower_instruction_body(
                         }
                     })
                 {
+                    let dst_ty = ctx.reg_types[param_vreg as usize];
+                    let base_bit_off = u32::try_from(offset.max(0)).unwrap_or(0) * 8;
                     if vec_len > 1 {
-                        // Call-site vector st.param (e.g. st.param.v2.b32 [param0+0], {%r1, %r2})
                         if let Some(PtxOperand::Tuple(items)) = inst.operands.get(1) {
-                            if let Some(first) = items.first() {
-                                let dst_ty = ctx.reg_types[param_vreg as usize];
+                            if dst_ty.byte_size() == 8 && vec_len == 2 && items.len() >= 2 && inst_ty.byte_size() == 4 {
+                                let lo_op = lower_op_ctx(&items[0], pred, ctx, out, IrType::U32)?;
+                                let hi_op = lower_op_ctx(&items[1], pred, ctx, out, IrType::U32)?;
+                                let lo64 = alloc_anon_reg(ctx, IrType::U64);
+                                let hi64 = alloc_anon_reg(ctx, IrType::U64);
+                                let hi_sh = alloc_anon_reg(ctx, IrType::U64);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Cvt {
+                                        dst: lo64,
+                                        dst_ty: IrType::U64,
+                                        src_ty: IrType::U32,
+                                        src: lo_op,
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Cvt {
+                                        dst: hi64,
+                                        dst_ty: IrType::U64,
+                                        src_ty: IrType::U32,
+                                        src: hi_op,
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Shl,
+                                        dst: hi_sh,
+                                        ty: IrType::U64,
+                                        lhs: IrOperand::Reg(hi64),
+                                        rhs: IrOperand::ImmU64(32),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Or,
+                                        dst: param_vreg,
+                                        ty: IrType::U64,
+                                        lhs: IrOperand::Reg(lo64),
+                                        rhs: IrOperand::Reg(hi_sh),
+                                    },
+                                });
+                            } else if let Some(first) = items.first() {
                                 let src = lower_op_ctx(first, pred, ctx, out, dst_ty)?;
                                 out.push(IrInst {
                                     pred,
@@ -2712,7 +2904,79 @@ fn lower_instruction_body(
                     let src_op = inst.operands.get(1).ok_or_else(|| {
                         CompileError::LoweringError("st.param missing src".to_owned())
                     })?;
-                    let dst_ty = ctx.reg_types[param_vreg as usize];
+                    if base_bit_off > 0 && dst_ty.byte_size() == 8 && inst_ty.byte_size() <= 4 {
+                        let elem_op = lower_op_ctx(src_op, pred, ctx, out, inst_ty)?;
+                        let elem_uint_ty = match inst_ty.byte_size() {
+                            1 => IrType::U8,
+                            2 => IrType::U16,
+                            8 => IrType::U64,
+                            _ => IrType::U32,
+                        };
+                        let elem_u32 = if matches!(inst_ty, IrType::F32 | IrType::F16 | IrType::Bf16) {
+                            let r = alloc_anon_reg(ctx, elem_uint_ty);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Mov {
+                                    dst: r,
+                                    ty: elem_uint_ty,
+                                    src: elem_op,
+                                },
+                            });
+                            IrOperand::Reg(r)
+                        } else {
+                            elem_op
+                        };
+                        let wide = alloc_anon_reg(ctx, IrType::U64);
+                        let shifted = alloc_anon_reg(ctx, IrType::U64);
+                        let mask_reg = alloc_anon_reg(ctx, IrType::U64);
+                        let elem_mask = if inst_ty.byte_size() == 4 {
+                            0xFFFF_FFFFu64
+                        } else if inst_ty.byte_size() == 2 {
+                            0xFFFFu64
+                        } else {
+                            0xFFu64
+                        };
+                        out.push(IrInst {
+                            pred,
+                            op: IrOp::Cvt {
+                                dst: wide,
+                                dst_ty: IrType::U64,
+                                src_ty: elem_uint_ty,
+                                src: elem_u32,
+                            },
+                        });
+                        out.push(IrInst {
+                            pred,
+                            op: IrOp::Bin {
+                                op: BinOp::Shl,
+                                dst: shifted,
+                                ty: IrType::U64,
+                                lhs: IrOperand::Reg(wide),
+                                rhs: IrOperand::ImmU64(u64::from(base_bit_off)),
+                            },
+                        });
+                        out.push(IrInst {
+                            pred,
+                            op: IrOp::Bin {
+                                op: BinOp::And,
+                                dst: mask_reg,
+                                ty: IrType::U64,
+                                lhs: IrOperand::Reg(param_vreg),
+                                rhs: IrOperand::ImmU64(!(elem_mask << base_bit_off)),
+                            },
+                        });
+                        out.push(IrInst {
+                            pred,
+                            op: IrOp::Bin {
+                                op: BinOp::Or,
+                                dst: param_vreg,
+                                ty: IrType::U64,
+                                lhs: IrOperand::Reg(mask_reg),
+                                rhs: IrOperand::Reg(shifted),
+                            },
+                        });
+                        return Ok(());
+                    }
                     let src = lower_op_ctx(src_op, pred, ctx, out, dst_ty)?;
                     out.push(IrInst {
                         pred,
@@ -3576,6 +3840,16 @@ fn lower_instruction_body(
             }
         }
         "atom" | "red" => {
+            if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "async" || m == "shared::cluster")
+            {
+                return Err(CompileError::LoweringError(
+                    "multi-CTA shared::cluster/async atomic or reduction is not supported on AMDA targets"
+                        .to_owned(),
+                ));
+            }
             let aop = inst
                 .modifiers
                 .iter()
@@ -3716,11 +3990,15 @@ fn lower_instruction_body(
         }
         "bar" | "barrier" => {
             if inst.modifiers.iter().any(|m| m == "cluster") {
-                return Err(CompileError::LoweringError(
-                    "multi-CTA barrier.cluster.* is not supported on AMDA targets".to_owned(),
-                ));
-            }
-            if inst.modifiers.iter().any(|m| m == "red") {
+                if ctx.cluster_ctas > 1 {
+                    return Err(CompileError::LoweringError(format!(
+                        "multi-CTA barrier.cluster.* (.cluster_dim = {} CTAs) is not supported on AMDA targets",
+                        ctx.cluster_ctas
+                    )));
+                }
+                // Single-CTA (`1x1x1`) cluster arrive/wait reduces to a workgroup barrier.
+                IrOp::Barrier
+            } else if inst.modifiers.iter().any(|m| m == "red") {
                 return lower_bar_red(inst, pred, ctx, out);
             } else if inst.modifiers.iter().any(|m| m == "warp") {
                 ctx.atomic_modes.push((
@@ -4231,11 +4509,210 @@ fn lower_instruction_body(
                 "Blackwell tcgen05.* tensor-memory op is not supported on AMDA targets".to_owned(),
             ));
         }
-        "clusterlaunchcontrol" | "mapa" => {
+        "tensormap" => {
+            return Err(CompileError::LoweringError(
+                "TMA tensormap.* is not supported on AMDA targets".to_owned(),
+            ));
+        }
+        "multimem" => {
+            return Err(CompileError::LoweringError(
+                "NVSwitch multimem.* is not supported on AMDA targets".to_owned(),
+            ));
+        }
+        "clusterlaunchcontrol" | "mapa" | "getctarank" => {
             return Err(CompileError::LoweringError(format!(
                 "multi-CTA cluster op '{}' is not supported on AMDA targets",
                 inst.opcode
             )));
+        }
+        "setmaxnreg" | "discard" | "pmevent" => {
+            return Ok(());
+        }
+        "dp2a" => {
+            if inst.operands.len() < 4 {
+                return Err(CompileError::LoweringError(
+                    "dp2a expects 4 operands (d, a, b, c)".to_owned(),
+                ));
+            }
+            let dst_name = expect_reg_operand(&inst.operands, 0, "dp2a dst")?;
+            let is_hi = inst.modifiers.iter().any(|m| m == "hi");
+            let type_mods: Vec<&str> = inst
+                .modifiers
+                .iter()
+                .map(String::as_str)
+                .filter(|m| matches!(*m, "u32" | "s32"))
+                .collect();
+            let a_signed = type_mods.first().copied() == Some("s32");
+            let b_signed = type_mods.get(1).copied().or(type_mods.first().copied()) == Some("s32");
+            let out_ty = if a_signed || b_signed {
+                IrType::I32
+            } else {
+                IrType::U32
+            };
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, out_ty);
+            let a_op = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U32)?;
+            let b_op = lower_op_ctx(&inst.operands[2], pred, ctx, out, IrType::U32)?;
+            let c_op = lower_op_ctx(&inst.operands[3], pred, ctx, out, out_ty)?;
+
+            let a0 = alloc_anon_reg(ctx, out_ty);
+            let a1 = alloc_anon_reg(ctx, out_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bfe {
+                    dst: a0,
+                    signed: a_signed,
+                    src: a_op.clone(),
+                    pos: IrOperand::ImmU64(0),
+                    len: IrOperand::ImmU64(16),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bfe {
+                    dst: a1,
+                    signed: a_signed,
+                    src: a_op,
+                    pos: IrOperand::ImmU64(16),
+                    len: IrOperand::ImmU64(16),
+                },
+            });
+            let b_base_pos = if is_hi { 16u64 } else { 0u64 };
+            let b0 = alloc_anon_reg(ctx, out_ty);
+            let b1 = alloc_anon_reg(ctx, out_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bfe {
+                    dst: b0,
+                    signed: b_signed,
+                    src: b_op.clone(),
+                    pos: IrOperand::ImmU64(b_base_pos),
+                    len: IrOperand::ImmU64(8),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bfe {
+                    dst: b1,
+                    signed: b_signed,
+                    src: b_op,
+                    pos: IrOperand::ImmU64(b_base_pos + 8),
+                    len: IrOperand::ImmU64(8),
+                },
+            });
+            let p0 = alloc_anon_reg(ctx, out_ty);
+            let p1 = alloc_anon_reg(ctx, out_ty);
+            let sum01 = alloc_anon_reg(ctx, out_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Mul,
+                    dst: p0,
+                    ty: out_ty,
+                    lhs: IrOperand::Reg(a0),
+                    rhs: IrOperand::Reg(b0),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Mul,
+                    dst: p1,
+                    ty: out_ty,
+                    lhs: IrOperand::Reg(a1),
+                    rhs: IrOperand::Reg(b1),
+                },
+            });
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Add,
+                    dst: sum01,
+                    ty: out_ty,
+                    lhs: IrOperand::Reg(p0),
+                    rhs: IrOperand::Reg(p1),
+                },
+            });
+            IrOp::Bin {
+                op: BinOp::Add,
+                dst,
+                ty: out_ty,
+                lhs: IrOperand::Reg(sum01),
+                rhs: c_op,
+            }
+        }
+        "isspacep" => {
+            if inst.modifiers.iter().any(|m| m == "shared::cluster") {
+                return Err(CompileError::LoweringError(
+                    "multi-CTA distributed shared memory isspacep.shared::cluster is not supported on AMDA targets"
+                        .to_owned(),
+                ));
+            }
+            if inst.operands.len() < 2 {
+                return Err(CompileError::LoweringError(
+                    "isspacep expects 2 operands (pred_dst, ptr_src)".to_owned(),
+                ));
+            }
+            let dst_name = expect_reg_operand(&inst.operands, 0, "isspacep dst")?;
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::Pred);
+            let target_space = if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "shared" || m == "shared::cta")
+            {
+                AddressSpace::Shared
+            } else if inst.modifiers.iter().any(|m| m == "local") {
+                AddressSpace::Private
+            } else if inst.modifiers.iter().any(|m| m == "const") {
+                AddressSpace::Constant
+            } else if inst.modifiers.iter().any(|m| m == "global") {
+                AddressSpace::Global
+            } else {
+                return Err(CompileError::LoweringError(format!(
+                    "unsupported isspacep modifier: {}",
+                    inst.modifiers.join(".")
+                )));
+            };
+            let src_op = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U64)?;
+            let known_space = match &src_op {
+                IrOperand::SharedOffset(_) => Some(AddressSpace::Shared),
+                IrOperand::LocalOffset(_) => Some(AddressSpace::Private),
+                IrOperand::GlobalSymbol(_) => Some(AddressSpace::Global),
+                IrOperand::Reg(r) => ctx
+                    .reg_spaces
+                    .get(r)
+                    .copied()
+                    .filter(|&sp| sp != AddressSpace::Generic),
+                _ => None,
+            };
+            if let Some(ksp) = known_space {
+                let is_match = ksp == target_space
+                    || (target_space == AddressSpace::Global && ksp == AddressSpace::Constant);
+                IrOp::Mov {
+                    dst,
+                    ty: IrType::Pred,
+                    src: IrOperand::ImmU64(u64::from(is_match)),
+                }
+            } else {
+                let pc = out.len() as u32;
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Mov {
+                        dst,
+                        ty: IrType::Pred,
+                        src: IrOperand::ImmU64(u64::from(target_space == AddressSpace::Global)),
+                    },
+                });
+                ctx.llvm_spans.push(LlvmSpan {
+                    start_pc: pc,
+                    end_pc: pc,
+                    op: LlvmCustomOp::IsSpaceP {
+                        dst,
+                        src: src_op,
+                        space: target_space,
+                    },
+                });
+                return Ok(());
+            }
         }
         "ret" | "exit" => {
             if let Some(lbl) = callee_ret_label {
@@ -4266,6 +4743,7 @@ fn extract_reg_list<'a>(
             for item in items.iter().take(expected) {
                 match item {
                     PtxOperand::Reg(r) => names.push(r.as_str()),
+                    PtxOperand::Ident(s) if s == "_" => names.push("_"),
                     _ => {
                         return Err(CompileError::LoweringError(format!(
                             "expected register in {ctx_msg}"
@@ -4323,7 +4801,14 @@ fn inline_ptx_call(
     let Some(&func) = ctx.func_map.get(func_name) else {
         if matches!(
             func_name,
-            "vprintf" | "__assertfail" | "malloc" | "free" | "__cuda_syscall"
+            "vprintf"
+                | "__assertfail"
+                | "malloc"
+                | "free"
+                | "__cuda_syscall"
+                | "cudaGraphSetConditional"
+                | "cudaTriggerProgrammaticLaunchCompletion"
+                | "cudaGridDependencySynchronize"
         ) {
             for caller_ret in &ret_ops {
                 if let PtxOperand::Reg(cname) = caller_ret {
@@ -4430,8 +4915,86 @@ fn inline_ptx_call(
         }
     }
 
-    // Bind input parameters into callee virtual registers
+    // Allocate callee `.local` scratch reusing sequential sibling call frames while tracking high-water mark.
+    let frame_base = *ctx.private_bytes;
+    let mut call_cursor = frame_base;
+    let mut callee_locals = ctx.local_offsets.clone();
+    for l in &func.local_decls {
+        let align = l.align.max(l.ty.byte_size()).max(1);
+        call_cursor = align_up_u32(call_cursor, align);
+        callee_locals.insert(l.name.clone(), call_cursor);
+        call_cursor += l.ty.byte_size() * l.count.max(1);
+    }
+
+    let caller_local_off = |op: &PtxOperand, locals: &HashMap<String, u32>| -> Option<u32> {
+        match op {
+            PtxOperand::Reg(name) | PtxOperand::Ident(name) => locals.get(name).copied(),
+            _ => None,
+        }
+    };
+
+    // Bind input parameters into callee virtual registers or `.local` byte-array frames
     for (p, caller_arg) in func.in_params.iter().zip(arg_ops.iter()) {
+        let p_bytes = p.ty.byte_size() * p.count.max(1);
+        if let Some(src_off) = caller_local_off(caller_arg, ctx.local_offsets) {
+            call_cursor = align_up_u32(call_cursor, p.align.unwrap_or(16).max(16));
+            let dst_off = call_cursor;
+            call_cursor += p_bytes;
+            let mut copied = 0u32;
+            while copied < p_bytes {
+                let rem = p_bytes - copied;
+                let (cty, step) = if rem >= 8 && (copied & 7) == 0 {
+                    (IrType::U64, 8)
+                } else if rem >= 4 && (copied & 3) == 0 {
+                    (IrType::U32, 4)
+                } else {
+                    (IrType::U8, 1)
+                };
+                let tmp = alloc_anon_reg(ctx, cty);
+                out.push(IrInst {
+                    pred: None,
+                    op: IrOp::Load {
+                        dst: tmp,
+                        ty: cty,
+                        space: AddressSpace::Private,
+                        base: IrOperand::LocalOffset(src_off),
+                        offset: i64::from(copied),
+                    },
+                });
+                out.push(IrInst {
+                    pred: None,
+                    op: IrOp::Store {
+                        ty: cty,
+                        space: AddressSpace::Private,
+                        base: IrOperand::LocalOffset(dst_off),
+                        offset: i64::from(copied),
+                        src: IrOperand::Reg(tmp),
+                    },
+                });
+                copied += step;
+            }
+            callee_locals.insert(p.name.clone(), dst_off);
+            continue;
+        }
+        if p.count > 1 && p_bytes > 8 {
+            let pty = IrType::from_ptx(p.ty);
+            let arg_val = lower_op_ctx(caller_arg, None, ctx, out, pty)?;
+            call_cursor = align_up_u32(call_cursor, p.align.unwrap_or(16).max(16));
+            let dst_off = call_cursor;
+            call_cursor += p_bytes;
+            out.push(IrInst {
+                pred: None,
+                op: IrOp::Store {
+                    ty: pty,
+                    space: AddressSpace::Private,
+                    base: IrOperand::LocalOffset(dst_off),
+                    offset: 0,
+                    src: arg_val,
+                },
+            });
+            callee_locals.insert(p.name.clone(), dst_off);
+            continue;
+        }
         let pty = IrType::from_ptx(p.ty);
         let arg_val = lower_op_ctx(caller_arg, None, ctx, out, pty)?;
         let arg_space = match &arg_val {
@@ -4459,9 +5022,26 @@ fn inline_ptx_call(
         }
     }
 
-    // Allocate callee return parameter registers
-    let mut ret_vregs = Vec::new();
-    for p in &func.ret_params {
+    // Allocate callee return parameter registers or direct `.local` return buffers
+    let mut ret_vregs: Vec<Option<(u32, IrType)>> = Vec::new();
+    for (idx, p) in func.ret_params.iter().enumerate() {
+        let p_bytes = p.ty.byte_size() * p.count.max(1);
+        if let Some(dst_off) = ret_ops
+            .get(idx)
+            .and_then(|op| caller_local_off(op, ctx.local_offsets))
+        {
+            callee_locals.insert(p.name.clone(), dst_off);
+            ret_vregs.push(None);
+            continue;
+        }
+        if p.count > 1 && p_bytes > 8 {
+            call_cursor = align_up_u32(call_cursor, p.align.unwrap_or(16).max(16));
+            let dst_off = call_cursor;
+            call_cursor += p_bytes;
+            callee_locals.insert(p.name.clone(), dst_off);
+            ret_vregs.push(None);
+            continue;
+        }
         let pty = IrType::from_ptx(p.ty);
         let rvreg = ctx.reg_types.len() as u32;
         ctx.reg_types.push(pty);
@@ -4469,18 +5049,7 @@ fn inline_ptx_call(
         if p.name.starts_with('%') {
             callee_reg_map.insert(p.name.clone(), rvreg);
         }
-        ret_vregs.push((rvreg, pty));
-    }
-
-    // Allocate callee `.local` scratch reusing sequential sibling call frames while tracking high-water mark.
-    let frame_base = *ctx.private_bytes;
-    let mut call_cursor = frame_base;
-    let mut callee_locals = ctx.local_offsets.clone();
-    for l in &func.local_decls {
-        let align = l.align.max(l.ty.byte_size()).max(1);
-        call_cursor = align_up_u32(call_cursor, align);
-        callee_locals.insert(l.name.clone(), call_cursor);
-        call_cursor += l.ty.byte_size() * l.count.max(1);
+        ret_vregs.push(Some((rvreg, pty)));
     }
     call_cursor = align_up_u32(call_cursor, 16);
     *ctx.max_private_bytes = (*ctx.max_private_bytes).max(call_cursor);
@@ -4490,6 +5059,7 @@ fn inline_ptx_call(
     ctx.inline_stack.push(func_name.to_owned());
     let mut sub_ctx = LowerCtx {
         target: ctx.target,
+        cluster_ctas: ctx.cluster_ctas,
         func_map: ctx.func_map,
         recursive_funcs: ctx.recursive_funcs,
         inline_stack: ctx.inline_stack,
@@ -4552,7 +5122,10 @@ fn inline_ptx_call(
     });
 
     // Copy return registers back into caller destinations
-    for (caller_ret, (rvreg, rty)) in ret_ops.iter().zip(ret_vregs.iter()) {
+    for (caller_ret, ret_slot) in ret_ops.iter().zip(ret_vregs.iter()) {
+        let Some((rvreg, rty)) = ret_slot else {
+            continue;
+        };
         if let PtxOperand::Reg(cname) = caller_ret {
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, cname, *rty);
             if let Some(&sp) = callee_spaces.get(rvreg) {
@@ -5035,22 +5608,36 @@ fn lower_op_ctx(
                 "%nsmid" | "%nwarpid" => Ok(IrOperand::ImmU64(32)),
                 "%smid" | "%gridid" => Ok(IrOperand::ImmU64(0)),
                 "%cluster_ctarank"
-                | "%cluster_nctarank"
                 | "%cluster_ctaid.x"
                 | "%cluster_ctaid.y"
-                | "%cluster_ctaid.z"
+                | "%cluster_ctaid.z" => {
+                    if ctx.cluster_ctas > 1 {
+                        return Err(CompileError::LoweringError(format!(
+                            "multi-CTA special register '{name}' (.cluster_dim = {} CTAs) is not supported on AMDA targets",
+                            ctx.cluster_ctas
+                        )));
+                    }
+                    Ok(IrOperand::ImmU64(0))
+                }
+                "%is_explicit_cluster" => Ok(IrOperand::ImmU64(0)),
+                "%cluster_nctarank"
                 | "%cluster_nctaid.x"
                 | "%cluster_nctaid.y"
-                | "%cluster_nctaid.z"
-                | "%clusterid.x"
-                | "%clusterid.y"
-                | "%clusterid.z"
-                | "%nclusterid.x"
-                | "%nclusterid.y"
-                | "%nclusterid.z"
-                | "%is_explicit_cluster" => Err(CompileError::LoweringError(format!(
-                    "multi-CTA cluster special register '{name}' is not supported on AMDA targets"
-                ))),
+                | "%cluster_nctaid.z" => {
+                    if ctx.cluster_ctas > 1 {
+                        return Err(CompileError::LoweringError(format!(
+                            "multi-CTA special register '{name}' (.cluster_dim = {} CTAs) is not supported on AMDA targets",
+                            ctx.cluster_ctas
+                        )));
+                    }
+                    Ok(IrOperand::ImmU64(1))
+                }
+                "%clusterid.x" => Ok(IrOperand::Special(SpecialReg::CtaIdX)),
+                "%clusterid.y" => Ok(IrOperand::Special(SpecialReg::CtaIdY)),
+                "%clusterid.z" => Ok(IrOperand::Special(SpecialReg::CtaIdZ)),
+                "%nclusterid.x" => Ok(IrOperand::Special(SpecialReg::NctaIdX)),
+                "%nclusterid.y" => Ok(IrOperand::Special(SpecialReg::NctaIdY)),
+                "%nclusterid.z" => Ok(IrOperand::Special(SpecialReg::NctaIdZ)),
                 _ => Ok(IrOperand::Reg(resolve_reg(
                     ctx.reg_map,
                     ctx.reg_types,
@@ -9470,13 +10057,15 @@ fn expect_reg_operand<'a>(
 ) -> Result<&'a str, CompileError> {
     match operands.get(idx) {
         Some(PtxOperand::Reg(r)) => Ok(r.as_str()),
+        Some(PtxOperand::Ident(s)) if s == "_" => Ok("_"),
         Some(PtxOperand::Tuple(items)) if items.len() == 1 => {
-            if let Some(PtxOperand::Reg(r)) = items.first() {
-                return Ok(r.as_str());
+            match items.first() {
+                Some(PtxOperand::Reg(r)) => Ok(r.as_str()),
+                Some(PtxOperand::Ident(s)) if s == "_" => Ok("_"),
+                _ => Err(CompileError::LoweringError(format!(
+                    "expected register operand for {ctx}"
+                ))),
             }
-            Err(CompileError::LoweringError(format!(
-                "expected register operand for {ctx}"
-            )))
         }
         _ => Err(CompileError::LoweringError(format!(
             "expected register operand for {ctx}"
@@ -9577,6 +10166,8 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare i32 @llvm.amdgcn.workgroup.id.y() #1");
     let _ = writeln!(out, "declare i32 @llvm.amdgcn.workgroup.id.z() #1");
     let _ = writeln!(out, "declare ptr addrspace(4) @llvm.amdgcn.dispatch.ptr() #1");
+    let _ = writeln!(out, "declare i1 @llvm.amdgcn.is.shared(ptr nocapture) #1");
+    let _ = writeln!(out, "declare i1 @llvm.amdgcn.is.private(ptr nocapture) #1");
     let _ = writeln!(out, "declare i32 @llvm.amdgcn.mbcnt.lo(i32, i32) #1");
     let _ = writeln!(out, "declare i32 @llvm.amdgcn.mbcnt.hi(i32, i32) #1");
     let _ = writeln!(out, "declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #1");
@@ -15483,6 +16074,51 @@ impl<'a> LlvmEmitter<'a> {
                     "  store volatile <{n} x {lt}> {vec_val}, {ptr_ty_str} {ptr_val}, align {align}"
                 );
             }
+            LlvmCustomOp::IsSpaceP { dst, src, space } => {
+                let s64 = self.eval_operand(src, IrType::U64);
+                let flat_ptr = self.next_tmp();
+                let _ = writeln!(self.out, "  {flat_ptr} = inttoptr i64 {s64} to ptr");
+                let res = match space {
+                    AddressSpace::Shared => {
+                        let r = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {r} = call i1 @llvm.amdgcn.is.shared(ptr {flat_ptr})"
+                        );
+                        r
+                    }
+                    AddressSpace::Private => {
+                        let r = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {r} = call i1 @llvm.amdgcn.is.private(ptr {flat_ptr})"
+                        );
+                        r
+                    }
+                    _ => {
+                        let is_sh = self.next_tmp();
+                        let is_pr = self.next_tmp();
+                        let sh_or_pr = self.next_tmp();
+                        let not_sp = self.next_tmp();
+                        let non_null = self.next_tmp();
+                        let r = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {is_sh} = call i1 @llvm.amdgcn.is.shared(ptr {flat_ptr})"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  {is_pr} = call i1 @llvm.amdgcn.is.private(ptr {flat_ptr})"
+                        );
+                        let _ = writeln!(self.out, "  {sh_or_pr} = or i1 {is_sh}, {is_pr}");
+                        let _ = writeln!(self.out, "  {not_sp} = xor i1 {sh_or_pr}, true");
+                        let _ = writeln!(self.out, "  {non_null} = icmp ne i64 {s64}, 0");
+                        let _ = writeln!(self.out, "  {r} = and i1 {not_sp}, {non_null}");
+                        r
+                    }
+                };
+                self.store_reg(*dst, &res, IrType::Pred);
+            }
         }
     }
 }
@@ -17637,6 +18273,12 @@ fn count_reg_reads_in_kernel(
                         }
                     }
                 }
+                LlvmCustomOp::IsSpaceP { dst, src, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    if let IrOperand::Reg(r) = src {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                }
             }
             pc = span_end + 1;
         } else {
@@ -17766,6 +18408,9 @@ fn custom_op_touches_any_reg(op: &LlvmCustomOp, regs: &[u32; 4]) -> bool {
         LlvmCustomOp::VolatileVecStore { base, srcs, .. } => {
             operand_reads_any_reg(base, regs) || srcs.iter().any(|x| operand_reads_any_reg(x, regs))
         }
+        LlvmCustomOp::IsSpaceP { dst, src, .. } => {
+            regs.contains(dst) || operand_reads_any_reg(src, regs)
+        }
     }
 }
 
@@ -17776,7 +18421,8 @@ fn custom_op_writes_reg(op: &LlvmCustomOp, reg: u32) -> bool {
         | LlvmCustomOp::CvtRound { dst, .. }
         | LlvmCustomOp::Clz { dst, .. }
         | LlvmCustomOp::Popc { dst, .. }
-        | LlvmCustomOp::Brev { dst, .. } => *dst == reg,
+        | LlvmCustomOp::Brev { dst, .. }
+        | LlvmCustomOp::IsSpaceP { dst, .. } => *dst == reg,
         LlvmCustomOp::VolatileVecLoad { dsts, .. } => dsts.contains(&reg),
         LlvmCustomOp::VolatileStore { .. } | LlvmCustomOp::VolatileVecStore { .. } => false,
         _ => true,
@@ -18467,6 +19113,12 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
                 write_operand(w, src);
             }
         }
+        LlvmCustomOp::IsSpaceP { dst, src, space } => {
+            w.u8(12);
+            w.u32(*dst);
+            write_operand(w, src);
+            w.u8(*space as u8);
+        }
     }
 }
 
@@ -18601,6 +19253,11 @@ fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
                 srcs,
             })
         }
+        12 => Ok(LlvmCustomOp::IsSpaceP {
+            dst: r.u32()?,
+            src: read_operand(r)?,
+            space: AddressSpace::from_tag(r.u8()?)?,
+        }),
         t => Err(CompileError::InvalidIrPayload(format!(
             "unknown LlvmCustomOp tag {t}"
         ))),
@@ -20126,5 +20783,147 @@ O_ZERO:
             "expected __amda_wg256 companion kernel:\n{llvm}"
         );
         validate_llvm_ir(&llvm).expect("FP64 __amda_wg256 LLVM IR must validate");
+    }
+
+    #[test]
+    fn issue230_ptx90_v8_struct_retval_fp8_sp_dp2a_isspacep_and_entry_isolation() {
+        let ptx = r#"
+.version 9.0
+.target sm_120
+.address_size 64
+.extern .func cudaGraphSetConditional (.param .b64 h, .param .b32 v);
+
+.func (.param .align 16 .b8 func_retval0[64]) make_tile(.param .align 16 .b8 arg0[32]) {
+    .reg .f32 %f<5>;
+    .reg .b64 %rd<3>;
+    ld.param.v2.b64 {%rd1, %rd2}, [arg0+0];
+    mov.f32 %f1, 0f3F800000;
+    mov.f32 %f2, 0f40000000;
+    mov.f32 %f3, 0f40400000;
+    mov.f32 %f4, 0f40800000;
+    st.param.v2.b64 [func_retval0+0], {%rd1, %rd2};
+    st.param.v4.f32 [func_retval0+16], {%f1, %f2, %f3, %f4};
+    ret;
+}
+
+.visible .entry canary_portable_ops(.param .u64 p_in, .param .u64 p_out) {
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<10>;
+    .local .align 16 .b8 lbuf[32];
+    .shared .align 16 .b8 sbuf[128];
+
+    setmaxnreg.inc.sync.aligned.u32 128;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+
+    // Vectorized v8 global load + store (CUDA 13 ATen vectorized_elementwise_kernel<8>)
+    ld.global.v8.u32 {%r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7}, [%rd1];
+    st.global.v8.u32 [%rd2], {%r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7};
+
+    // Struct .param argument & 64-byte struct retval vector access
+    {
+        .param .align 16 .b8 call_arg[32];
+        .param .align 16 .b8 retval0[64];
+        st.param.v2.b64 [call_arg+0], {%rd1, %rd2};
+        call.uni (retval0), make_tile, (call_arg);
+        ld.param.v4.f32 {%f0, %f1, %f2, %f3}, [retval0+16];
+        ld.param.v2.b64 {%rd3, _}, [retval0+0];
+    }
+
+    // cudaGraphSetConditional extern runtime hook
+    {
+        .param .b64 gh;
+        .param .b32 gv;
+        st.param.b64 [gh], %rd3;
+        st.param.b32 [gv], %r0;
+        call.uni cudaGraphSetConditional, (gh, gv);
+    }
+
+    // isspacep, dp2a, stmatrix, cp.reduce.async.bulk, 1-CTA cluster rank & barrier
+    mov.u64 %rd4, lbuf;
+    isspacep.local %p1, %rd4;
+    isspacep.global %p2, %rd2;
+    dp2a.lo.u32.u32 %r8, %r0, %r1, %r2;
+    dp2a.hi.s32.u32 %r9, %r3, %r4, %r8;
+    mov.u32 %r10, sbuf;
+    stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%r10], {%r0, %r1, %r2, %r3};
+    cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%rd2], [%r10], 16;
+    mov.u32 %r11, %cluster_ctarank;
+    mov.u32 %r12, %cluster_nctarank;
+    barrier.cluster.arrive.aligned;
+    barrier.cluster.wait.aligned;
+
+    // FP8 m16n8k32 + 2:4 sparse INT8 m16n8k64
+    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
+        {%f4, %f5, %f6, %f7},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5},
+        {%f0, %f1, %f2, %f3};
+    mma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.satfinite.s32.s8.s8.s32
+        {%r16, %r17, %r18, %r19},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5, %r6, %r7},
+        {%r8, %r9, %r11, %r12},
+        %r1, 0x0;
+
+    @%p1 st.global.s32 [%rd2+32], %r16;
+    @%p2 st.global.f32 [%rd2+36], %f4;
+    ret;
+}
+
+.visible .entry hw_gated_multimem(.param .u64 mc_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [mc_ptr];
+    multimem.ld_reduce.relaxed.sys.global.add.u32 %r0, [%rd0];
+    ret;
+}
+
+.visible .entry hw_gated_two_cta_cluster(.param .u64 out_ptr)
+.cluster_dim 2, 1, 1
+{
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %cluster_ctarank;
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"#;
+        let parsed = crate::parse_ptx(ptx).expect("parse PTX 9.0 mixed module");
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1201,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1030,
+        ] {
+            let (ir, gated) = lower_ptx_to_ir_partitioned(&parsed, target)
+                .unwrap_or_else(|e| panic!("lower failed on {target:?}: {e}"));
+            assert_eq!(ir.kernels.len(), 1, "expected 1 runnable kernel on {target:?}");
+            assert_eq!(ir.kernels[0].name, "canary_portable_ops");
+            assert_eq!(
+                gated.len(),
+                2,
+                "expected 2 SM90+/multi-CTA gated entries on {target:?}: {gated:?}"
+            );
+            let llvm = emit_llvm_ir(&ir, target);
+            validate_llvm_ir(&llvm)
+                .unwrap_or_else(|e| panic!("LLVM IR validation failed on {target:?}: {e}\n{llvm}"));
+        }
+
+        // Zero-entry C++20 global stub module selects Tier0Fast even on RDNA2/RDNA4.
+        let stub_ptx = ".version 9.0\n.target sm_120\n.address_size 64\n.visible .global .align 1 .b8 cpo_stub[1];\n";
+        let stub_mod = crate::parse_ptx(stub_ptx).expect("parse 0-entry stub");
+        for target in [IsaTarget::Gfx1030, IsaTarget::Gfx1201] {
+            let ir = lower_ptx_to_ir(&stub_mod, target).expect("lower 0-entry stub");
+            assert!(ir.kernels.is_empty());
+            assert_eq!(
+                crate::select_tier(&ir, crate::TierPolicy::Auto, 1, false, 1),
+                crate::CompileTier::Tier0Fast
+            );
+        }
     }
 }

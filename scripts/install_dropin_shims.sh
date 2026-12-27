@@ -59,6 +59,10 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
         link_shim "${CUBLAS_LIB}" "libcublasLt.11.dylib"
         link_shim "${CUBLAS_LIB}" "libcublasLt.12.dylib"
         link_shim "${CUBLAS_LIB}" "libcublasLt.13.dylib"
+        link_shim "${CUBLAS_LIB}" "libnvblas.dylib"
+        link_shim "${CUBLAS_LIB}" "libnvblas.11.dylib"
+        link_shim "${CUBLAS_LIB}" "libnvblas.12.dylib"
+        link_shim "${CUBLAS_LIB}" "libnvblas.13.dylib"
     fi
     if [[ -f "${NCCL_LIB}" ]]; then
         link_shim "${NCCL_LIB}" "libamda_nccl.dylib"
@@ -126,6 +130,10 @@ else
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.11"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.12"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.13"
+        link_shim "${CUBLAS_LIB}" "libnvblas.so"
+        link_shim "${CUBLAS_LIB}" "libnvblas.so.11"
+        link_shim "${CUBLAS_LIB}" "libnvblas.so.12"
+        link_shim "${CUBLAS_LIB}" "libnvblas.so.13"
     fi
     if [[ -f "${NCCL_LIB}" ]]; then
         link_shim "${NCCL_LIB}" "libamda_nccl.so"

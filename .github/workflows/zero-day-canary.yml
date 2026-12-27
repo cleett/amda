@@ -381,6 +381,24 @@ jobs:
           printf '%s\n' "${SUMMARY_MD}"
           if [[ "${FAILED}" -eq 0 ]]; then
             echo "All zero-day canary audit jobs passed."
+            EXISTING_OPEN="$(gh issue list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --state open \
+              --label "0-day-radar" \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // empty' || true)"
+            if [[ -n "${EXISTING_OPEN}" ]]; then
+              PASS_BODY="$(mktemp)"
+              printf '%s\n' "${SUMMARY_MD}" > "${PASS_BODY}"
+              gh issue comment "${EXISTING_OPEN}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --body-file "${PASS_BODY}" || true
+              gh issue close "${EXISTING_OPEN}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --reason "completed" || true
+              rm -f "${PASS_BODY}"
+            fi
             exit 0
           fi
 

@@ -9,7 +9,7 @@ use crate::{
     CublasHandleT, CublasLtMatmulAlgoT, CublasLtMatmulDescT, CublasLtMatrixLayoutT,
     CublasOperationT, CublasStatusT, ScalarContext, CUDA_SUCCESS,
 };
-use core::ffi::{c_double, c_float, c_int, c_longlong, c_void};
+use core::ffi::{c_double, c_float, c_int, c_longlong, c_uint, c_void};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -3905,7 +3905,540 @@ pub extern "C" fn cublasGetMatrixAsync(
     CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED
 }
 
-// Remaining audited complex / double / solver / legacy BLAS exports (ELF closure)
+// ============================================================================
+// Clean-room `cublasXt` multi-GPU / host-staging C-ABI (`libcublas` & `libnvblas`)
+// ============================================================================
+
+pub type CublasXtHandleT = *mut c_void;
+
+struct CublasXtState {
+    inner_handle: usize,
+    devices: Vec<c_int>,
+    block_dim: c_int,
+    cpu_ratio: f32,
+    pinning_mode: c_uint,
+}
+
+static XT_HANDLES: OnceLock<Mutex<(usize, HashMap<usize, CublasXtState>)>> = OnceLock::new();
+
+fn xt_registry() -> &'static Mutex<(usize, HashMap<usize, CublasXtState>)> {
+    XT_HANDLES.get_or_init(|| Mutex::new((0x7001, HashMap::new())))
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtCreate(handle: *mut CublasXtHandleT) -> CublasStatusT {
+    blas_try(|| {
+        if handle.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let mut inner: CublasHandleT = core::ptr::null_mut();
+        let st = crate::cublasCreate_v2(&mut inner);
+        if st != CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            return Err(st);
+        }
+        let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let id = reg.0;
+        reg.0 = reg.0.wrapping_add(1).max(0x7001);
+        reg.1.insert(
+            id,
+            CublasXtState {
+                inner_handle: inner as usize,
+                devices: vec![0],
+                block_dim: 2048,
+                cpu_ratio: 0.0,
+                pinning_mode: 0,
+            },
+        );
+        unsafe {
+            *handle = id as CublasXtHandleT;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtDestroy(handle: CublasXtHandleT) -> CublasStatusT {
+    blas_try(|| {
+        if handle.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        let state = {
+            let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.1.remove(&(handle as usize))
+        };
+        let Some(st) = state else {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        };
+        let _ = crate::cublasDestroy_v2(st.inner_handle as CublasHandleT);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtMaxBoards(nbGpuBoards: *mut c_int) -> CublasStatusT {
+    if nbGpuBoards.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    unsafe {
+        *nbGpuBoards = 8;
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtGetNumBoards(
+    nbDevices: c_int,
+    deviceId: *mut c_int,
+    nbBoards: *mut c_int,
+) -> CublasStatusT {
+    if nbDevices <= 0 || deviceId.is_null() || nbBoards.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    unsafe {
+        *nbBoards = nbDevices;
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtDeviceSelect(
+    handle: CublasXtHandleT,
+    nbDevices: c_int,
+    deviceId: *mut c_int,
+) -> CublasStatusT {
+    blas_try(|| {
+        if handle.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        if nbDevices <= 0 || deviceId.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let devs = unsafe { core::slice::from_raw_parts(deviceId, nbDevices as usize) }.to_vec();
+        if devs.iter().any(|&d| d < 0) {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = reg.1.get_mut(&(handle as usize)) else {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
+        };
+        st.devices = devs;
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtSetBlockDim(handle: CublasXtHandleT, blockDim: c_int) -> CublasStatusT {
+    if handle.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if blockDim <= 0 {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = reg.1.get_mut(&(handle as usize)) else {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    };
+    st.block_dim = blockDim;
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtGetBlockDim(
+    handle: CublasXtHandleT,
+    blockDim: *mut c_int,
+) -> CublasStatusT {
+    if handle.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if blockDim.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    let reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = reg.1.get(&(handle as usize)) else {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    };
+    unsafe {
+        *blockDim = st.block_dim;
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtSetCpuRoutine(
+    handle: CublasXtHandleT,
+    _blasOp: c_int,
+    _type_: c_int,
+    _blasFun: *mut c_void,
+) -> CublasStatusT {
+    if handle.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    let reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if !reg.1.contains_key(&(handle as usize)) {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtSetCpuRatio(
+    handle: CublasXtHandleT,
+    _blasOp: c_int,
+    _type_: c_int,
+    ratio: f32,
+) -> CublasStatusT {
+    if handle.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if !(0.0..=1.0).contains(&ratio) {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = reg.1.get_mut(&(handle as usize)) else {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    };
+    st.cpu_ratio = ratio;
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cublasXtSetPinningMemMode(
+    handle: CublasXtHandleT,
+    mode: c_uint,
+) -> CublasStatusT {
+    if handle.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    let mut reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = reg.1.get_mut(&(handle as usize)) else {
+        return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+    };
+    st.pinning_mode = mode;
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_xt_gemm_staged<T: Copy>(
+    handle: CublasXtHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: *const T,
+    a_host: *const T,
+    lda: usize,
+    b_host: *const T,
+    ldb: usize,
+    beta: *const T,
+    c_host: *mut T,
+    ldc: usize,
+    gemm_fn: extern "C" fn(
+        CublasHandleT,
+        CublasOperationT,
+        CublasOperationT,
+        c_int,
+        c_int,
+        c_int,
+        *const T,
+        *const T,
+        c_int,
+        *const T,
+        c_int,
+        *const T,
+        *mut T,
+        c_int,
+    ) -> CublasStatusT,
+) -> CublasStatusT {
+    let (inner, dev) = {
+        let reg = xt_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = reg.1.get(&(handle as usize)) else {
+            return CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (
+            st.inner_handle as CublasHandleT,
+            st.devices.first().copied().unwrap_or(0),
+        )
+    };
+    if alpha.is_null() || beta.is_null() || a_host.is_null() || b_host.is_null() || c_host.is_null()
+    {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if m == 0 || n == 0 {
+        return CublasStatusT::CUBLAS_STATUS_SUCCESS;
+    }
+    let Ok(m_i) = c_int::try_from(m) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    let Ok(n_i) = c_int::try_from(n) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    let Ok(k_i) = c_int::try_from(k) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    let Ok(lda_i) = c_int::try_from(lda) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    let Ok(ldb_i) = c_int::try_from(ldb) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    let Ok(ldc_i) = c_int::try_from(ldc) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    if let Ok(cuda) = resolve_cuda_api() {
+        let _ = (cuda.cuda_set_device)(dev);
+    }
+    let ext = resolve_extended_cuda_api();
+    let (Some(alloc), Some(free), Some(htod), Some(dtoh)) = (
+        ext.cu_mem_alloc,
+        ext.cu_mem_free,
+        ext.cu_memcpy_htod,
+        ext.cu_memcpy_dtoh,
+    ) else {
+        return gemm_fn(
+            inner, transa, transb, m_i, n_i, k_i, alpha, a_host, lda_i, b_host, ldb_i, beta,
+            c_host, ldc_i,
+        );
+    };
+    let cols_a = if transa == CublasOperationT::CUBLAS_OP_N { k } else { m };
+    let cols_b = if transb == CublasOperationT::CUBLAS_OP_N { n } else { k };
+    let elem = core::mem::size_of::<T>();
+    let bytes_a = lda.saturating_mul(cols_a.max(1)).saturating_mul(elem).max(elem);
+    let bytes_b = ldb.saturating_mul(cols_b.max(1)).saturating_mul(elem).max(elem);
+    let bytes_c = ldc.saturating_mul(n.max(1)).saturating_mul(elem).max(elem);
+    let (mut d_a, mut d_b, mut d_c) = (0u64, 0u64, 0u64);
+    if alloc(&mut d_a, bytes_a) != CUDA_SUCCESS {
+        return CublasStatusT::CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    if alloc(&mut d_b, bytes_b) != CUDA_SUCCESS {
+        let _ = free(d_a);
+        return CublasStatusT::CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    if alloc(&mut d_c, bytes_c) != CUDA_SUCCESS {
+        let _ = free(d_b);
+        let _ = free(d_a);
+        return CublasStatusT::CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    let copy_in_ok = (k == 0
+        || (htod(d_a, a_host.cast(), bytes_a) == CUDA_SUCCESS
+            && htod(d_b, b_host.cast(), bytes_b) == CUDA_SUCCESS))
+        && htod(d_c, c_host.cast(), bytes_c) == CUDA_SUCCESS;
+    let status = if copy_in_ok {
+        let st = gemm_fn(
+            inner,
+            transa,
+            transb,
+            m_i,
+            n_i,
+            k_i,
+            alpha,
+            d_a as *const T,
+            lda_i,
+            d_b as *const T,
+            ldb_i,
+            beta,
+            d_c as *mut T,
+            ldc_i,
+        );
+        if st == CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            if dtoh(c_host.cast(), d_c, bytes_c) == CUDA_SUCCESS {
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            } else {
+                CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED
+            }
+        } else {
+            st
+        }
+    } else {
+        // Fallback if caller passed device pointers directly to cublasXt*gemm.
+        gemm_fn(
+            inner, transa, transb, m_i, n_i, k_i, alpha, a_host, lda_i, b_host, ldb_i, beta,
+            c_host, ldc_i,
+        )
+    };
+    let _ = free(d_c);
+    let _ = free(d_b);
+    let _ = free(d_a);
+    status
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasXtSgemm(
+    handle: CublasXtHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: *const c_float,
+    A: *const c_float,
+    lda: usize,
+    B: *const c_float,
+    ldb: usize,
+    beta: *const c_float,
+    C: *mut c_float,
+    ldc: usize,
+) -> CublasStatusT {
+    blas_try(|| {
+        let st = run_xt_gemm_staged(
+            handle,
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            alpha,
+            A,
+            lda,
+            B,
+            ldb,
+            beta,
+            C,
+            ldc,
+            crate::cublasSgemm_v2,
+        );
+        if st == CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasXtDgemm(
+    handle: CublasXtHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: *const c_double,
+    A: *const c_double,
+    lda: usize,
+    B: *const c_double,
+    ldb: usize,
+    beta: *const c_double,
+    C: *mut c_double,
+    ldc: usize,
+) -> CublasStatusT {
+    blas_try(|| {
+        let st = run_xt_gemm_staged(
+            handle,
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            alpha,
+            A,
+            lda,
+            B,
+            ldb,
+            beta,
+            C,
+            ldc,
+            cublasDgemm_v2,
+        );
+        if st == CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasXtCgemm(
+    handle: CublasXtHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: *const CuComplex,
+    A: *const CuComplex,
+    lda: usize,
+    B: *const CuComplex,
+    ldb: usize,
+    beta: *const CuComplex,
+    C: *mut CuComplex,
+    ldc: usize,
+) -> CublasStatusT {
+    blas_try(|| {
+        let st = run_xt_gemm_staged(
+            handle,
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            alpha,
+            A,
+            lda,
+            B,
+            ldb,
+            beta,
+            C,
+            ldc,
+            cublasCgemm_v2,
+        );
+        if st == CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasXtZgemm(
+    handle: CublasXtHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: *const CuDoubleComplex,
+    A: *const CuDoubleComplex,
+    lda: usize,
+    B: *const CuDoubleComplex,
+    ldb: usize,
+    beta: *const CuDoubleComplex,
+    C: *mut CuDoubleComplex,
+    ldc: usize,
+) -> CublasStatusT {
+    blas_try(|| {
+        let st = run_xt_gemm_staged(
+            handle,
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            alpha,
+            A,
+            lda,
+            B,
+            ldb,
+            beta,
+            C,
+            ldc,
+            cublasZgemm_v2,
+        );
+        if st == CublasStatusT::CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
+}
+
+// Remaining audited complex / double / solver / legacy / cublasXt BLAS exports (ELF closure)
 macro_rules! cublas_not_supported {
     ($($name:ident),* $(,)?) => {
         $(
@@ -4046,4 +4579,36 @@ cublas_not_supported!(
     cublasZtrsmBatched,
     cublasZtrsm_v2,
     cublasZtrsv_v2,
+    cublasXtChemm,
+    cublasXtCher2k,
+    cublasXtCherk,
+    cublasXtCherkx,
+    cublasXtCsymm,
+    cublasXtCsyr2k,
+    cublasXtCsyrk,
+    cublasXtCsyrkx,
+    cublasXtCtrmm,
+    cublasXtCtrsm,
+    cublasXtDsymm,
+    cublasXtDsyr2k,
+    cublasXtDsyrk,
+    cublasXtDsyrkx,
+    cublasXtDtrmm,
+    cublasXtDtrsm,
+    cublasXtSsymm,
+    cublasXtSsyr2k,
+    cublasXtSsyrk,
+    cublasXtSsyrkx,
+    cublasXtStrmm,
+    cublasXtStrsm,
+    cublasXtZhemm,
+    cublasXtZher2k,
+    cublasXtZherk,
+    cublasXtZherkx,
+    cublasXtZsymm,
+    cublasXtZsyr2k,
+    cublasXtZsyrk,
+    cublasXtZsyrkx,
+    cublasXtZtrmm,
+    cublasXtZtrsm,
 );
