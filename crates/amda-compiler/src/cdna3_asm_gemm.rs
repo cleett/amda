@@ -13,9 +13,13 @@
 //! * `amda_asm_gemm_128x128_{f16,bf16,e4m3_e4m3,e4m3_e5m2,e5m2_e4m3,e5m2_e5m2}`:
 //!   8-wave (`512`), `16x16` MFMA, `BK=128B` SB `32 KiB` LDS (`2 WGs/CU`), `108` regs.
 //! * `amda_asm_gemm_128x64_{f16,bf16}`:
-//!   8-wave (`512`), `16x16` MFMA, `BK=256B` SB `48 KiB` LDS (`1 WG/CU`), `92` regs.
+//!   4-wave (`256`), `16x16` MFMA, `BK=128B` SB `24 KiB` LDS (`2 WGs/CU`), `120` regs.
 //! * `amda_asm_gemm_64x64_{f16,bf16}`:
 //!   8-wave (`512`), `16x16` MFMA, `BK=256B` SB `32 KiB` LDS (`2 WGs/CU`), `72` regs.
+//! * `amda_asm_gemm_{shape}_{f16,bf16}_nn` (`12` kernels):
+//!   Native `ta=0, tb=0` fused load-transpose (`A` M-contiguous `[K, M]` loaded coalesced via
+//!   `buffer_load_dwordx4`, transposed in-register with `v_perm_b32`, written with 0-way bank
+//!   conflict XOR swizzle `chunk16 ^ (m_row & 7) ^ ((m_row >> 3) & 7)`).
 
 use amda_elf::{KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
@@ -125,7 +129,10 @@ impl AsmGemmShape {
     }
 
     const fn wave_m(self) -> u32 {
-        4
+        match self {
+            Self::Tile128x64 => 2,
+            _ => 4,
+        }
     }
 
     const fn wave_n(self) -> u32 {
@@ -146,8 +153,12 @@ impl AsmGemmShape {
 
     pub const fn bk_bytes(self) -> u32 {
         match self {
-            Self::Tile128x64 | Self::Tile64x64 => 256,
-            Self::Tile256x256 | Self::Tile256x224 | Self::Tile256x128 | Self::Tile128x128 => 128,
+            Self::Tile64x64 => 256,
+            Self::Tile256x256
+            | Self::Tile256x224
+            | Self::Tile256x128
+            | Self::Tile128x128
+            | Self::Tile128x64 => 128,
         }
     }
 
@@ -219,13 +230,14 @@ impl AsmGemmShape {
         }
     }
 
-    const fn accum_offset(self) -> u32 {
+    const fn accum_offset_for(self, is_nn: bool) -> u32 {
         let chunks_per_row = self.bk_bytes() / 16;
         let step_rows = self.threads() / chunks_per_row;
         let a_chunks = self.bm() / step_rows;
         let b_chunks = self.bn().div_ceil(step_rows);
         let k_pairs = self.k_pairs();
-        let gld_a_base = (3 + a_chunks + b_chunks + 2 * k_pairs).next_multiple_of(4);
+        let extra = if is_nn { 4 } else { 3 };
+        let gld_a_base = (extra + a_chunks + b_chunks + 2 * k_pairs).next_multiple_of(4);
         let op_base = gld_a_base + self.gld_slots() * (a_chunks + b_chunks) * 4;
         let pair_stride = (self.m_subtiles() + self.n_subtiles()) * 4;
         let cand = (op_base + 2 * pair_stride).next_multiple_of(4);
@@ -242,7 +254,12 @@ pub fn cdna3_asm_gemm_kernel_name(shape: AsmGemmShape, dtype: AsmGemmDtype) -> S
     format!("amda_asm_gemm_{}_{}", shape.tag(), dtype.suffix())
 }
 
-/// Canonical `(shape, dtype)` variants emitted for `gfx942` (24 kernels).
+/// Returns the canonical native NN (`ta=0, tb=0`) symbol name for `(shape, dtype)`.
+pub fn cdna3_asm_gemm_nn_kernel_name(shape: AsmGemmShape, dtype: AsmGemmDtype) -> String {
+    format!("amda_asm_gemm_{}_{}_nn", shape.tag(), dtype.suffix())
+}
+
+/// Canonical `(shape, dtype)` TN variants emitted for `gfx942` (24 kernels).
 pub const CDNA3_ASM_GEMM_VARIANTS: [(AsmGemmShape, AsmGemmDtype); 24] = [
     (AsmGemmShape::Tile256x256, AsmGemmDtype::F16),
     (AsmGemmShape::Tile256x256, AsmGemmDtype::Bf16),
@@ -264,6 +281,22 @@ pub const CDNA3_ASM_GEMM_VARIANTS: [(AsmGemmShape, AsmGemmDtype); 24] = [
     (AsmGemmShape::Tile128x128, AsmGemmDtype::E4m3E5m2),
     (AsmGemmShape::Tile128x128, AsmGemmDtype::E5m2E4m3),
     (AsmGemmShape::Tile128x128, AsmGemmDtype::E5m2E5m2),
+    (AsmGemmShape::Tile128x64, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile128x64, AsmGemmDtype::Bf16),
+    (AsmGemmShape::Tile64x64, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile64x64, AsmGemmDtype::Bf16),
+];
+
+/// Native NN (`ta=0, tb=0`) `(shape, dtype)` variants emitted for `gfx942` (12 kernels).
+pub const CDNA3_ASM_GEMM_NN_VARIANTS: [(AsmGemmShape, AsmGemmDtype); 12] = [
+    (AsmGemmShape::Tile256x256, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile256x256, AsmGemmDtype::Bf16),
+    (AsmGemmShape::Tile256x224, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile256x224, AsmGemmDtype::Bf16),
+    (AsmGemmShape::Tile256x128, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile256x128, AsmGemmDtype::Bf16),
+    (AsmGemmShape::Tile128x128, AsmGemmDtype::F16),
+    (AsmGemmShape::Tile128x128, AsmGemmDtype::Bf16),
     (AsmGemmShape::Tile128x64, AsmGemmDtype::F16),
     (AsmGemmShape::Tile128x64, AsmGemmDtype::Bf16),
     (AsmGemmShape::Tile64x64, AsmGemmDtype::F16),
@@ -308,33 +341,51 @@ pub fn amda_asm_gemm_kernel_args() -> Vec<KernelArgMetadata> {
         .collect()
 }
 
-/// Returns [`KernelMetadata`] entries for all `gfx942` `.s` GEMM microkernels.
+/// Returns [`KernelMetadata`] entries for all `gfx942` `.s` GEMM microkernels (24 TN + 12 NN).
 pub fn cdna3_asm_gemm_kernel_metadata_list() -> Vec<KernelMetadata> {
     let args = amda_asm_gemm_kernel_args();
-    CDNA3_ASM_GEMM_VARIANTS
-        .iter()
-        .map(|&(shape, dtype)| {
-            let name = cdna3_asm_gemm_kernel_name(shape, dtype);
-            KernelMetadata {
-                symbol: format!("{name}.kd"),
-                name,
-                kernarg_segment_size: AMDA_ASM_GEMM_KERNARG_BYTES,
-                group_segment_fixed_size: shape.lds_bytes(),
-                private_segment_fixed_size: 0,
-                wavefront_size: 64,
-                max_flat_workgroup_size: shape.threads(),
-                args: args.clone(),
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(CDNA3_ASM_GEMM_VARIANTS.len() + CDNA3_ASM_GEMM_NN_VARIANTS.len());
+    for &(shape, dtype) in &CDNA3_ASM_GEMM_VARIANTS {
+        let name = cdna3_asm_gemm_kernel_name(shape, dtype);
+        out.push(KernelMetadata {
+            symbol: format!("{name}.kd"),
+            name,
+            kernarg_segment_size: AMDA_ASM_GEMM_KERNARG_BYTES,
+            group_segment_fixed_size: shape.lds_bytes(),
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: shape.threads(),
+            args: args.clone(),
+        });
+    }
+    for &(shape, dtype) in &CDNA3_ASM_GEMM_NN_VARIANTS {
+        let name = cdna3_asm_gemm_nn_kernel_name(shape, dtype);
+        out.push(KernelMetadata {
+            symbol: format!("{name}.kd"),
+            name,
+            kernarg_segment_size: AMDA_ASM_GEMM_KERNARG_BYTES,
+            group_segment_fixed_size: shape.lds_bytes(),
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: shape.threads(),
+            args: args.clone(),
+        });
+    }
+    out
 }
 
-/// Emits complete `gfx942` AMDGPU assembly for all [`CDNA3_ASM_GEMM_VARIANTS`].
+/// Emits complete `gfx942` AMDGPU assembly for all [`CDNA3_ASM_GEMM_VARIANTS`] and [`CDNA3_ASM_GEMM_NN_VARIANTS`].
 pub fn emit_cdna3_asm_gemm_module() -> String {
-    let mut out = String::with_capacity(640 * 1024);
+    let mut out = String::with_capacity(1024 * 1024);
     out.push_str(".amdgcn_target \"amdgcn-amd-amdhsa--gfx942\"\n");
-    for (idx, &(shape, dtype)) in CDNA3_ASM_GEMM_VARIANTS.iter().enumerate() {
-        emit_single_kernel(&mut out, idx, shape, dtype);
+    let mut idx = 0usize;
+    for &(shape, dtype) in &CDNA3_ASM_GEMM_VARIANTS {
+        emit_single_kernel(&mut out, idx, shape, dtype, false);
+        idx += 1;
+    }
+    for &(shape, dtype) in &CDNA3_ASM_GEMM_NN_VARIANTS {
+        emit_single_kernel(&mut out, idx, shape, dtype, true);
+        idx += 1;
     }
     // Emit standard CDNA3 `s_nop 0` (`0xbf800000`) trailing prefetch cushion after `.text`.
     out.push_str("  .text\n  .p2alignl 6, 0xbf800000\n  .fill 256, 4, 0xbf800000\n");
@@ -391,7 +442,8 @@ fn interleave_ops(out: &mut String, mfmas: &[String], mems: &[String]) {
         }
         return;
     }
-    let span = ((mfmas.len() * 4) / 5).max(1);
+    // Front-load memory ops (dsw/dsr/gld) into the first half of the MFMA block to maximize latency hiding.
+    let span = (mfmas.len() / 2).max(1);
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); mfmas.len()];
     for j in 0..mems.len() {
         let pos = ((j * span) / mems.len()).min(mfmas.len() - 1);
@@ -415,8 +467,18 @@ fn emit_fp8_swar_reg(out: &mut String, vr: u32, swar_vt0: u32) {
     );
 }
 
-fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: AsmGemmDtype) {
-    let name = cdna3_asm_gemm_kernel_name(shape, dtype);
+fn emit_single_kernel(
+    out: &mut String,
+    kid: usize,
+    shape: AsmGemmShape,
+    dtype: AsmGemmDtype,
+    is_nn: bool,
+) {
+    let name = if is_nn {
+        cdna3_asm_gemm_nn_kernel_name(shape, dtype)
+    } else {
+        cdna3_asm_gemm_kernel_name(shape, dtype)
+    };
     let lpfx = format!(".Lk{kid}");
     let bm = shape.bm();
     let bn = shape.bn();
@@ -440,19 +502,22 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let wave_m_shift = shape.wave_m().trailing_zeros();
     let acc_per_slot = shape.acc_per_slot();
     let acc_regs = shape.acc_regs();
-    let accum_off = shape.accum_offset();
+    let accum_off = shape.accum_offset_for(is_nn);
     let total_vregs = accum_off + acc_regs;
     let sb_off = bm * bk_bytes;
     let is_32 = shape.is_32x32();
 
     assert!(a_chunks <= 4 && b_chunks <= 4 && k_pairs <= 4);
+    assert!(!is_nn || (!dtype.is_fp8() && (a_chunks == 4 || a_chunks == 2)));
     let gld_a_voff_base = 2u32;
     let gld_b_voff_base = gld_a_voff_base + a_chunks;
     let rd_lds_a_base = gld_b_voff_base + b_chunks;
     let rd_lds_b_base = rd_lds_a_base + k_pairs;
     let swar_vt0 = rd_lds_b_base + k_pairs;
+    let ds_a_base = swar_vt0;
+    let ds_a_kxor = swar_vt0 + 1;
 
-    let gld0_base = (swar_vt0 + 1).next_multiple_of(4);
+    let gld0_base = (if is_nn { ds_a_kxor + 1 } else { swar_vt0 + 1 }).next_multiple_of(4);
     let gld_slot_regs = total_gld * 4;
     let op_base = gld0_base + shape.gld_slots() * gld_slot_regs;
     let pair_a_regs = m_sub * 4;
@@ -626,13 +691,25 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 s_cbranch_scc1 {lpfx}_exit\n\
          \x20 s_mov_b32 s44, 0\n\
          \x20 s_mov_b32 s55, 0\n\
-         \x20 s_mov_b32 s56, s71\n\
-         \x20 s_cmp_le_u32 s36, 1\n\
+         \x20 s_mov_b32 s56, s71\n",
+        bk_elems - 1,
+    );
+    if is_nn {
+        let _ = write!(
+            out,
+            "  s_mov_b32 s54, 0\n\
+             \x20 s_lshl_b32 s59, s31, {bk_elems_shift}\n\
+             \x20 s_mov_b32 s86, 0x05040100\n\
+             \x20 s_mov_b32 s87, 0x07060302\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  s_cmp_le_u32 s36, 1\n\
          \x20 s_cbranch_scc1 {lpfx}_sk_done\n\
          \x20 s_mov_b32 s44, s3\n\
          \x20 v_mov_b32_e32 v14, s71\n\
-         \x20 v_mov_b32_e32 v15, s36\n",
-        bk_elems - 1,
+         \x20 v_mov_b32_e32 v15, s36\n"
     );
     emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
     let _ = write!(
@@ -649,14 +726,23 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 s_cmp_ge_u32 s75, s78\n\
          \x20 s_cbranch_scc1 {lpfx}_epi\n\
          \x20 s_sub_u32 s56, s78, s75\n\
-         \x20 s_lshl_b32 s55, s75, {bk_shift}\n\
-         {lpfx}_sk_done:\n"
+         \x20 s_lshl_b32 s55, s75, {bk_shift}\n"
     );
+    if is_nn {
+        let _ = write!(
+            out,
+            "  s_lshl_b32 s79, s75, {bk_elems_shift}\n\
+             \x20 s_mul_i32 s54, s79, s31\n"
+        );
+    }
+    let _ = writeln!(out, "{lpfx}_sk_done:");
 
-    out.push_str(
+    let a_srd_dim = if is_nn { "s30" } else { "s28" };
+    let _ = write!(
+        out,
         "  s_and_b32 s60, s16, -1\n\
          \x20 s_and_b32 s61, s17, 0xffff\n\
-         \x20 s_mul_i32 s62, s28, s31\n\
+         \x20 s_mul_i32 s62, {a_srd_dim}, s31\n\
          \x20 s_mov_b32 s63, 0x20000\n\
          \x20 s_and_b32 s64, s18, -1\n\
          \x20 s_and_b32 s65, s19, 0xffff\n\
@@ -664,7 +750,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 s_mov_b32 s67, 0x20000\n\
          \x20 s_mov_b32 s52, 0xffff0000\n\
          \x20 s_mov_b32 s53, 0x7f7f7f7f\n\
-         \x20 s_mov_b32 s58, 0x7fc00000\n",
+         \x20 s_mov_b32 s58, 0x7fc00000\n"
     );
 
     let t0 = gld0_base;
@@ -698,16 +784,84 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     }
 
     let _ = writeln!(out, "  v_lshlrev_b32_e32 v{t1}, 4, v{t1}");
-    for c in 0..a_chunks {
-        let roff = c * step_rows;
+    let t4 = gld0_base + 4;
+    let t5 = gld0_base + 5;
+    let t6 = gld0_base + 6;
+    if is_nn {
+        // Native NN (`ta=0`): A is M-contiguous `[K, M]` with stride `lda_bytes` (`s31`).
+        // Lane mapping groups 8 consecutive `m_grp_lo` x `k_grp_lo` so global loads are
+        // 128B cache-line coalesced along M AND `ds_write_b64`/`ds_write_b32` with XOR
+        // swizzle `chunk16 ^ (m_row & 7) ^ ((m_row >> 3) & 7)` is 0-way bank-conflict free.
+        let k_lo_bits = if a_chunks == 4 { 1u32 } else { 2u32 };
+        let k_lo_mask = (1u32 << k_lo_bits) - 1;
+        let m_hi_shift = 3 + k_lo_bits;
+        let m_hi_count = bm / 64;
+        let m_hi_bits = m_hi_count.trailing_zeros();
+        let m_hi_mask = m_hi_count - 1;
+        let k_hi_shift = m_hi_shift + m_hi_bits;
+        let sub_shift = if a_chunks == 4 { 3u32 } else { 2u32 };
+        let k_shift = a_chunks.trailing_zeros();
+        // `t2` = m_grp_lo, `t3` = k_grp_lo, `t4` = m_grp, `t5` = k_grp_hi, `t6` = k_grp.
         let _ = write!(
             out,
-            "  v_add_u32_e32 v{t2}, s45, v{t0}\n\
-             \x20 v_add_u32_e32 v{t2}, {roff}, v{t2}\n\
-             \x20 v_mul_lo_u32 v{t2}, v{t2}, s31\n\
-             \x20 v_add_u32_e32 v{}, v{t2}, v{t1}\n",
-            gld_a_voff_base + c
+            "  v_and_b32_e32 v{t2}, 7, v0\n\
+             \x20 v_lshrrev_b32_e32 v{t3}, 3, v0\n\
+             \x20 v_and_b32_e32 v{t3}, {k_lo_mask}, v{t3}\n"
         );
+        if m_hi_bits > 0 {
+            let _ = write!(
+                out,
+                "  v_lshrrev_b32_e32 v{t4}, {m_hi_shift}, v0\n\
+                 \x20 v_and_b32_e32 v{t4}, {m_hi_mask}, v{t4}\n\
+                 \x20 v_lshlrev_b32_e32 v{t4}, 3, v{t4}\n\
+                 \x20 v_or_b32_e32 v{t4}, v{t4}, v{t2}\n"
+            );
+        } else {
+            let _ = writeln!(out, "  v_mov_b32_e32 v{t4}, v{t2}");
+        }
+        let _ = write!(
+            out,
+            "  v_lshrrev_b32_e32 v{t5}, {k_hi_shift}, v0\n\
+             \x20 v_lshlrev_b32_e32 v{t6}, {k_lo_bits}, v{t5}\n\
+             \x20 v_or_b32_e32 v{t6}, v{t6}, v{t3}\n\
+             \x20 v_lshlrev_b32_e32 v{t6}, {k_shift}, v{t6}\n\
+             \x20 v_xor_b32_e32 v{ds_a_kxor}, v{t5}, v{t2}\n\
+             \x20 v_lshlrev_b32_e32 v{t5}, {}, v{t4}\n\
+             \x20 v_lshlrev_b32_e32 v{t3}, {sub_shift}, v{t3}\n\
+             \x20 v_or_b32_e32 v{ds_a_base}, v{t5}, v{t3}\n\
+             \x20 v_lshlrev_b32_e32 v{t4}, 3, v{t4}\n\
+             \x20 v_add_u32_e32 v{t4}, s45, v{t4}\n\
+             \x20 v_cmp_lt_u32_e64 s[50:51], v{t4}, s28\n\
+             \x20 v_lshlrev_b32_e32 v{t4}, 1, v{t4}\n\
+             \x20 v_mul_lo_u32 v{t5}, v{t6}, s31\n\
+             \x20 v_add_u32_e32 v{t5}, v{t5}, v{t4}\n\
+             \x20 v_mov_b32_e32 v{t6}, s62\n",
+            bk_shift + 3,
+        );
+        for c in 0..a_chunks {
+            let vdst = gld_a_voff_base + c;
+            if c == 0 {
+                let _ = writeln!(out, "  v_cndmask_b32_e64 v{vdst}, v{t6}, v{t5}, s[50:51]");
+            } else {
+                let _ = write!(
+                    out,
+                    "  v_add_u32_e32 v{t5}, s31, v{t5}\n\
+                     \x20 v_cndmask_b32_e64 v{vdst}, v{t6}, v{t5}, s[50:51]\n"
+                );
+            }
+        }
+    } else {
+        for c in 0..a_chunks {
+            let roff = c * step_rows;
+            let _ = write!(
+                out,
+                "  v_add_u32_e32 v{t2}, s45, v{t0}\n\
+                 \x20 v_add_u32_e32 v{t2}, {roff}, v{t2}\n\
+                 \x20 v_mul_lo_u32 v{t2}, v{t2}, s31\n\
+                 \x20 v_add_u32_e32 v{}, v{t2}, v{t1}\n",
+                gld_a_voff_base + c
+            );
+        }
     }
     for c in 0..b_chunks {
         let roff = c * step_rows;
@@ -734,9 +888,6 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     // LDS read coordinates for 16x16 (`l16, lg`) or 32x32 (`l32, lg`)
     let wtm = shape.wave_tile_m();
     let wtn = shape.wave_tile_n();
-    let t4 = gld0_base + 4;
-    let t5 = gld0_base + 5;
-    let t6 = gld0_base + 6;
     let lane_mask = if is_32 { 31 } else { 15 };
     let lane_shift = if is_32 { 5 } else { 4 };
     let pair_mul = if is_32 { 2 } else { 4 };
@@ -753,8 +904,18 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 v_mul_lo_u32 v{t0}, s78, v{t0}\n\
          \x20 v_mul_lo_u32 v{t1}, s79, v{t1}\n\
          \x20 v_add_u32_e32 v{t0}, v{t0}, v{t6}\n\
-         \x20 v_add_u32_e32 v{t1}, v{t1}, v{t6}\n\
-         \x20 v_lshlrev_b32_e32 v{t0}, {bk_shift}, v{t0}\n\
+         \x20 v_add_u32_e32 v{t1}, v{t1}, v{t6}\n"
+    );
+    if is_nn {
+        let _ = write!(
+            out,
+            "  v_lshrrev_b32_e32 v{t4}, 3, v{t0}\n\
+             \x20 v_and_b32_e32 v{t4}, 7, v{t4}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  v_lshlrev_b32_e32 v{t0}, {bk_shift}, v{t0}\n\
          \x20 v_lshlrev_b32_e32 v{t1}, {bk_shift}, v{t1}\n"
     );
     if bk_bytes == 64 {
@@ -766,27 +927,47 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     } else {
         let _ = writeln!(out, "  v_and_b32_e32 v{t2}, 7, v{t6}");
     }
+    if is_nn {
+        let _ = writeln!(out, "  v_xor_b32_e32 v{t4}, v{t2}, v{t4}");
+    }
+    let swz_a = if is_nn { t4 } else { t2 };
     for pair in 0..k_pairs {
         let p_off = pair * pair_mul;
-        let _ = write!(
-            out,
-            "  v_add_u32_e32 v{t3}, {p_off}, v{t5}\n\
-             \x20 v_xor_b32_e32 v{t3}, v{t3}, v{t2}\n\
-             \x20 v_lshlrev_b32_e32 v{t3}, 4, v{t3}\n\
-             \x20 v_add_u32_e32 v{}, v{t0}, v{t3}\n\
-             \x20 v_add_u32_e32 v{}, v{t1}, v{t3}\n",
-            rd_lds_a_base + pair,
-            rd_lds_b_base + pair
-        );
+        if is_nn {
+            let _ = write!(
+                out,
+                "  v_add_u32_e32 v{t3}, {p_off}, v{t5}\n\
+                 \x20 v_xor_b32_e32 v{t6}, v{t3}, v{swz_a}\n\
+                 \x20 v_lshlrev_b32_e32 v{t6}, 4, v{t6}\n\
+                 \x20 v_add_u32_e32 v{}, v{t0}, v{t6}\n\
+                 \x20 v_xor_b32_e32 v{t3}, v{t3}, v{t2}\n\
+                 \x20 v_lshlrev_b32_e32 v{t3}, 4, v{t3}\n\
+                 \x20 v_add_u32_e32 v{}, v{t1}, v{t3}\n",
+                rd_lds_a_base + pair,
+                rd_lds_b_base + pair
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  v_add_u32_e32 v{t3}, {p_off}, v{t5}\n\
+                 \x20 v_xor_b32_e32 v{t3}, v{t3}, v{t2}\n\
+                 \x20 v_lshlrev_b32_e32 v{t3}, 4, v{t3}\n\
+                 \x20 v_add_u32_e32 v{}, v{t0}, v{t3}\n\
+                 \x20 v_add_u32_e32 v{}, v{t1}, v{t3}\n",
+                rd_lds_a_base + pair,
+                rd_lds_b_base + pair
+            );
+        }
     }
 
+    let a_soff = if is_nn { "s54" } else { "s55" };
     let gld_slot_ops = |gslot: u32| -> Vec<String> {
         let base = gld0_base + gslot * gld_slot_regs;
         let mut ops = Vec::with_capacity(total_gld as usize);
         for c in 0..a_chunks {
             let vdst = base + c * 4;
             ops.push(format!(
-                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], s55 offen\n",
+                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], {a_soff} offen\n",
                 vdst + 3,
                 gld_a_voff_base + c
             ));
@@ -805,6 +986,79 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let dsw_slot_ops = |gslot: u32, lds_base: u32, do_san: bool| -> Vec<String> {
         let base = gld0_base + gslot * gld_slot_regs;
         let mut ops = Vec::with_capacity(total_gld as usize);
+        if is_nn {
+            // Emit B `ds_write_b128` first (no transpose dependency), then A's
+            // in-register `v_perm_b32` + XOR-swizzled `ds_write_b64`/`ds_write_b32`
+            // using the dead pair-0 operand registers (`op_base + 0..5`).
+            for c in 0..b_chunks {
+                let vsrc = base + a_chunks * 4 + c * 4;
+                let off = lds_base + sb_off + c * step_rows * bk_bytes;
+                ops.push(format!(
+                    "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}\n",
+                    vsrc + 3
+                ));
+            }
+            let pt0 = op_base;
+            let pt1 = op_base + 1;
+            let pt2 = op_base + 2;
+            let pt3 = op_base + 3;
+            let paddr = op_base + 4;
+            let ptmp = op_base + 5;
+            if a_chunks == 4 {
+                for p in 0..4u32 {
+                    let g0 = base + p;
+                    let g1 = base + 4 + p;
+                    let g2 = base + 8 + p;
+                    let g3 = base + 12 + p;
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    let off0 = lds_base + r0 * bk_bytes;
+                    let off1 = lds_base + r1 * bk_bytes;
+                    let mut blk = String::new();
+                    let _ = write!(
+                        blk,
+                        "  v_perm_b32 v{pt0}, v{g1}, v{g0}, s86\n\
+                         \x20 v_perm_b32 v{pt1}, v{g3}, v{g2}, s86\n\
+                         \x20 v_perm_b32 v{pt2}, v{g1}, v{g0}, s87\n\
+                         \x20 v_perm_b32 v{pt3}, v{g3}, v{g2}, s87\n\
+                         \x20 v_xor_b32_e32 v{ptmp}, {r0}, v{ds_a_kxor}\n\
+                         \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
+                         \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
+                         \x20 ds_write_b64 v{paddr}, v[{pt0}:{pt1}] offset:{off0}\n\
+                         \x20 v_xor_b32_e32 v{ptmp}, {r1}, v{ds_a_kxor}\n\
+                         \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
+                         \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
+                         \x20 ds_write_b64 v{paddr}, v[{pt2}:{pt3}] offset:{off1}\n"
+                    );
+                    ops.push(blk);
+                }
+            } else {
+                for p in 0..4u32 {
+                    let g0 = base + p;
+                    let g1 = base + 4 + p;
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    let off0 = lds_base + r0 * bk_bytes;
+                    let off1 = lds_base + r1 * bk_bytes;
+                    let mut blk = String::new();
+                    let _ = write!(
+                        blk,
+                        "  v_perm_b32 v{pt0}, v{g1}, v{g0}, s86\n\
+                         \x20 v_perm_b32 v{pt1}, v{g1}, v{g0}, s87\n\
+                         \x20 v_xor_b32_e32 v{ptmp}, {r0}, v{ds_a_kxor}\n\
+                         \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
+                         \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
+                         \x20 ds_write_b32 v{paddr}, v{pt0} offset:{off0}\n\
+                         \x20 v_xor_b32_e32 v{ptmp}, {r1}, v{ds_a_kxor}\n\
+                         \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
+                         \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
+                         \x20 ds_write_b32 v{paddr}, v{pt1} offset:{off1}\n"
+                    );
+                    ops.push(blk);
+                }
+            }
+            return ops;
+        }
         for c in 0..a_chunks {
             let vsrc = base + c * 4;
             let off = lds_base + c * step_rows * bk_bytes;
@@ -839,11 +1093,21 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         for mi in 0..m_sub {
             let vdst = p_reg + mi * 4;
             let off = lds_base + mi * sub_stride;
-            ops.push(format!(
-                "  ds_read_b128 v[{vdst}:{}], v{} offset:{off}\n",
-                vdst + 3,
-                rd_lds_a_base + pair
-            ));
+            if is_nn && mi > 0 {
+                // `m_row` advances by `mi * mfma_mn`; update the `(m_row >> 3) & 7` XOR chunk16 swizzle.
+                let xor_mask = (mi * (shape.mfma_mn() / 8)) << 4;
+                ops.push(format!(
+                    "  v_xor_b32_e32 v{vdst}, {xor_mask}, v{}\n  ds_read_b128 v[{vdst}:{}], v{vdst} offset:{off}\n",
+                    rd_lds_a_base + pair,
+                    vdst + 3,
+                ));
+            } else {
+                ops.push(format!(
+                    "  ds_read_b128 v[{vdst}:{}], v{} offset:{off}\n",
+                    vdst + 3,
+                    rd_lds_a_base + pair
+                ));
+            }
         }
         for ni in 0..n_sub {
             let vdst = p_reg + pair_a_regs + ni * 4;
@@ -891,6 +1155,9 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             out.push_str(&op);
         }
         let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
+        if is_nn {
+            out.push_str("  s_add_u32 s54, s54, s59\n");
+        }
         out.push_str("  s_waitcnt vmcnt(0)\n");
         if do_san {
             for r in 0..gld_slot_regs {
@@ -934,18 +1201,16 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             mf_p0.extend(mfma_half_ops(0, 1));
             let r1 = dsr_stage_ops(1, 1, 0);
             let g2 = gld_slot_ops(0);
-            let mut comb_p0 = Vec::with_capacity(r1.len() + g2.len());
-            for i in 0..r1.len().max(g2.len()) {
-                if i < r1.len() {
-                    comb_p0.push(r1[i].clone());
-                }
-                if i < g2.len() {
-                    comb_p0.push(g2[i].clone());
-                }
-            }
+            // Front-load long-latency global loads ahead of LDS reads.
+            let mut comb_p0 = Vec::with_capacity(g2.len() + r1.len());
+            comb_p0.extend(g2);
+            comb_p0.extend(r1);
             interleave_ops(out, &mf_p0, &comb_p0);
             out.push_str("  s_setprio 0\n");
             let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
+            if is_nn {
+                out.push_str("  s_add_u32 s54, s54, s59\n");
+            }
 
             for pair in 1..(k_pairs - 1) {
                 let cur = pair & 1;
@@ -970,10 +1235,13 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             for op in gld_slot_ops(0) {
                 out.push_str(&op);
             }
+            let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
+            if is_nn {
+                out.push_str("  s_add_u32 s54, s54, s59\n");
+            }
             let _ = write!(
                 out,
-                "  s_add_u32 s55, s55, {bk_bytes}\n\
-                 \x20 s_sub_u32 s56, s56, 1\n\
+                "  s_sub_u32 s56, s56, 1\n\
                  \x20 s_cmp_eq_u32 s56, 1\n\
                  \x20 s_cbranch_scc1 {lpfx}_{tag}_penult\n\
                  \x20 s_sub_u32 s56, s56, 1\n"
@@ -993,24 +1261,22 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
                 let last_cur = (k_pairs - 1) & 1;
                 let r0 = dsr_stage_ops(0, 0, 0);
                 let g2 = if do_gld { gld_slot_ops(0) } else { Vec::new() };
-                let mut comb = Vec::with_capacity(r0.len() + g2.len());
-                for i in 0..r0.len().max(g2.len()) {
-                    if i < r0.len() {
-                        comb.push(r0[i].clone());
-                    }
-                    if i < g2.len() {
-                        comb.push(g2[i].clone());
-                    }
-                }
+                // Front-load global loads ahead of `r0` LDS reads in `mf1`.
+                let mut comb = Vec::with_capacity(g2.len() + r0.len());
+                comb.extend(g2);
+                comb.extend(r0);
                 emit_dsw_and_mf1(out, last_cur, &comb);
             };
 
             let _ = writeln!(out, "{lpfx}_{tag}_loop:");
             emit_body_tail(out, true);
+            let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
+            if is_nn {
+                out.push_str("  s_add_u32 s54, s54, s59\n");
+            }
             let _ = write!(
                 out,
-                "  s_add_u32 s55, s55, {bk_bytes}\n\
-                 \x20 s_sub_u32 s56, s56, 1\n\
+                "  s_sub_u32 s56, s56, 1\n\
                  \x20 s_cmp_gt_u32 s56, 0\n\
                  \x20 s_cbranch_scc1 {lpfx}_{tag}_loop\n"
             );
@@ -1176,8 +1442,46 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 s_mov_b32 s74, {}\n",
         tile_elems * 4
     );
-    for q in (0..total_quads).step_by(4) {
-        let batch = 4u32.min(total_quads - q);
+    // Double-buffer `global_load_dwordx4` across slices in single-pass Split-K reduction.
+    // Use batch=4 (buf0=v[48:63], buf1=v[64:79]) when `accum_off >= 80`, else batch=2 (v[48:55]/v[56:63]).
+    let red_step = if accum_off >= 80 { 4u32 } else { 2u32 };
+    let buf1_base = if red_step == 4 { 64u32 } else { 56u32 };
+    let emit_red_loads = |out: &mut String, batch: u32, reg_base: u32| {
+        for j in 0..batch {
+            let ld0 = reg_base + j * 4;
+            let off = j * 1024;
+            let _ = writeln!(
+                out,
+                "  global_load_dwordx4 v[{ld0}:{}], v[26:27], off offset:{off} sc0 sc1",
+                ld0 + 3
+            );
+        }
+    };
+    let emit_red_accum = |out: &mut String, batch: u32, reg_base: u32| {
+        for j in 0..batch {
+            let v0 = 32 + j * 4;
+            let ld0 = reg_base + j * 4;
+            for e in 0..4u32 {
+                let _ = writeln!(out, "  v_add_f32_e32 v{}, v{}, v{}", v0 + e, v0 + e, ld0 + e);
+            }
+        }
+    };
+    let emit_red_advance = |out: &mut String, tag: &str| {
+        let _ = write!(
+            out,
+            "  v_add_co_u32 v26, vcc, s74, v26\n\
+             \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
+             \x20 s_add_u32 s75, s75, 1\n\
+             \x20 s_cmp_eq_u32 s75, s44\n\
+             \x20 s_cbranch_scc0 {tag}\n\
+             \x20 v_add_co_u32 v26, vcc, s74, v26\n\
+             \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
+             \x20 s_add_u32 s75, s75, 1\n\
+             {tag}:\n"
+        );
+    };
+    for q in (0..total_quads).step_by(red_step as usize) {
+        let batch = red_step.min(total_quads - q);
         for j in 0..batch {
             let a0 = (q + j) * 4;
             let v0 = 32 + j * 4;
@@ -1190,36 +1494,50 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             "  v_mov_b32_e32 v26, v24\n\
              \x20 v_mov_b32_e32 v27, v25\n\
              \x20 s_mov_b32 s75, 0\n\
-             {lpfx}_red_s{q}:\n\
              \x20 s_cmp_eq_u32 s75, s44\n\
-             \x20 s_cbranch_scc1 {lpfx}_red_skip{q}\n"
-        );
-        for j in 0..batch {
-            let ld0 = 48 + j * 4;
-            let off = j * 1024;
-            let _ = writeln!(
-                out,
-                "  global_load_dwordx4 v[{ld0}:{}], v[26:27], off offset:{off} sc0 sc1",
-                ld0 + 3
-            );
-        }
-        out.push_str("  s_waitcnt vmcnt(0)\n");
-        for j in 0..batch {
-            let v0 = 32 + j * 4;
-            let ld0 = 48 + j * 4;
-            for e in 0..4u32 {
-                let _ = writeln!(out, "  v_add_f32_e32 v{}, v{}, v{}", v0 + e, v0 + e, ld0 + e);
-            }
-        }
-        let _ = write!(
-            out,
-            "{lpfx}_red_skip{q}:\n\
+             \x20 s_cbranch_scc0 {lpfx}_red_p0_{q}\n\
              \x20 v_add_co_u32 v26, vcc, s74, v26\n\
              \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
              \x20 s_add_u32 s75, s75, 1\n\
-             \x20 s_cmp_lt_u32 s75, s36\n\
-             \x20 s_cbranch_scc1 {lpfx}_red_s{q}\n"
+             {lpfx}_red_p0_{q}:\n"
         );
+        emit_red_loads(out, batch, 48);
+        emit_red_advance(out, &format!("{lpfx}_red_a0_{q}"));
+        let _ = write!(
+            out,
+            "  s_cmp_ge_u32 s75, s36\n\
+             \x20 s_cbranch_scc1 {lpfx}_red_d0_{q}\n\
+             {lpfx}_red_loop_{q}:\n"
+        );
+        emit_red_loads(out, batch, buf1_base);
+        let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
+        emit_red_accum(out, batch, 48);
+        emit_red_advance(out, &format!("{lpfx}_red_a1_{q}"));
+        let _ = write!(
+            out,
+            "  s_cmp_ge_u32 s75, s36\n\
+             \x20 s_cbranch_scc1 {lpfx}_red_d1_{q}\n"
+        );
+        emit_red_loads(out, batch, 48);
+        let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
+        emit_red_accum(out, batch, buf1_base);
+        emit_red_advance(out, &format!("{lpfx}_red_a2_{q}"));
+        let _ = write!(
+            out,
+            "  s_cmp_lt_u32 s75, s36\n\
+             \x20 s_cbranch_scc1 {lpfx}_red_loop_{q}\n\
+             {lpfx}_red_d0_{q}:\n\
+             \x20 s_waitcnt vmcnt(0)\n"
+        );
+        emit_red_accum(out, batch, 48);
+        let _ = write!(
+            out,
+            "  s_branch {lpfx}_red_done_{q}\n\
+             {lpfx}_red_d1_{q}:\n\
+             \x20 s_waitcnt vmcnt(0)\n"
+        );
+        emit_red_accum(out, batch, buf1_base);
+        let _ = writeln!(out, "{lpfx}_red_done_{q}:");
         for j in 0..batch {
             let a0 = (q + j) * 4;
             let v0 = 32 + j * 4;
@@ -1228,9 +1546,11 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             }
         }
         if q + batch < total_quads {
-            out.push_str(
-                "  v_add_co_u32 v24, vcc, 4096, v24\n\
+            let _ = write!(
+                out,
+                "  v_add_co_u32 v24, vcc, {}, v24\n\
                  \x20 v_addc_co_u32 v25, vcc, 0, v25, vcc\n",
+                red_step * 1024
             );
         }
     }
@@ -1266,8 +1586,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 v_mul_f32_e32 v14, v14, v15\n\
          \x20 s_nop 0\n\
          \x20 v_readfirstlane_b32 s70, v14\n\
-         {lpfx}_skip_scales:\n\
-         \x20 s_nop 15\n"
+         {lpfx}_skip_scales:\n"
     );
 
     let _ = write!(
@@ -1330,13 +1649,12 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         let is_splitk = mode == "splitk";
         if mode == "f16" || mode == "bf16" {
             let edge_lbl = format!("{lbl}_edge");
+            // Keep the coalesced LDS `global_store_dwordx4` epilogue whenever `s45 + bm <= M`,
+            // predicating only `col < N` via `s_and_saveexec` so right-edge WGs stay coalesced.
             let _ = write!(
                 out,
                 "  s_add_u32 s72, s45, {bm}\n\
                  \x20 s_cmp_le_u32 s72, s28\n\
-                 \x20 s_cbranch_scc0 {edge_lbl}\n\
-                 \x20 s_add_u32 s72, s46, {bn}\n\
-                 \x20 s_cmp_le_u32 s72, s29\n\
                  \x20 s_cbranch_scc0 {edge_lbl}\n\
                  \x20 s_barrier\n"
             );
@@ -1377,6 +1695,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
                  \x20 v_mul_lo_u32 v27, s72, v27\n\
                  \x20 v_add_u32_e32 v27, s46, v27\n\
                  \x20 v_add_u32_e32 v27, v27, v21\n\
+                 \x20 v_mov_b32_e32 v18, v27\n\
                  \x20 v_mul_lo_u32 v24, v27, s33\n\
                  \x20 v_mov_b32_e32 v28, s33\n\
                  \x20 v_mul_hi_u32 v25, v27, v28\n\
@@ -1427,21 +1746,29 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
                             out,
                             "  ds_read_b128 v[32:35], v20 offset:{rd_off}\n\
                              \x20 s_waitcnt lgkmcnt(0)\n\
-                             \x20 global_store_dwordx4 v[24:25], v[32:35], off\n"
+                             \x20 v_cmp_lt_u32_e64 s[78:79], v18, s29\n\
+                             \x20 s_and_saveexec_b64 s[80:81], s[78:79]\n\
+                             \x20 global_store_dwordx4 v[24:25], v[32:35], off\n\
+                             \x20 s_mov_b64 exec, s[48:49]\n"
                         );
                     } else {
                         let _ = write!(
                             out,
                             "  ds_read_b64 v[32:33], v20 offset:{rd_off}\n\
                              \x20 s_waitcnt lgkmcnt(0)\n\
-                             \x20 global_store_dwordx2 v[24:25], v[32:33], off\n"
+                             \x20 v_cmp_lt_u32_e64 s[78:79], v18, s29\n\
+                             \x20 s_and_saveexec_b64 s[80:81], s[78:79]\n\
+                             \x20 global_store_dwordx2 v[24:25], v[32:33], off\n\
+                             \x20 s_mov_b64 exec, s[48:49]\n"
                         );
                     }
                     if !(ni + 1 == n_sub && p + 1 == passes) {
-                        out.push_str(
-                            "  v_add_co_u32 v24, vcc, s72, v24\n\
+                        let _ = write!(
+                            out,
+                            "  v_add_u32_e32 v18, {cols_per_pass}, v18\n\
+                             \x20 v_add_co_u32 v24, vcc, s72, v24\n\
                              \x20 v_mov_b32_e32 v26, s73\n\
-                             \x20 v_addc_co_u32 v25, vcc, v26, v25, vcc\n",
+                             \x20 v_addc_co_u32 v25, vcc, v26, v25, vcc\n"
                         );
                     }
                 }
@@ -1623,11 +1950,28 @@ mod tests {
             .expect("append .note.amda");
         let parsed = amda_elf::parse_hsaco(&hsaco).expect("parse HSACO");
         assert_eq!(parsed.isa, IsaTarget::Gfx942);
-        assert_eq!(parsed.kernels.len(), 1 + CDNA3_ASM_GEMM_VARIANTS.len());
+        assert_eq!(
+            parsed.kernels.len(),
+            1 + CDNA3_ASM_GEMM_VARIANTS.len() + CDNA3_ASM_GEMM_NN_VARIANTS.len()
+        );
         for kd in &parsed.kernel_descriptors {
             assert_eq!(
                 kd.private_segment_fixed_size, 0,
                 "CDNA3 .s kernel descriptor spilled to scratch!"
+            );
+        }
+        let s128x64 = parsed
+            .kernels
+            .iter()
+            .find(|k| k.name == "amda_asm_gemm_128x64_f16")
+            .expect("128x64_f16 kernel");
+        assert_eq!(s128x64.group_segment_fixed_size, 24_576);
+        assert_eq!(s128x64.max_flat_workgroup_size, 256);
+        for &(shape, dtype) in &CDNA3_ASM_GEMM_NN_VARIANTS {
+            let nn = cdna3_asm_gemm_nn_kernel_name(shape, dtype);
+            assert!(
+                parsed.kernels.iter().any(|k| k.name == nn),
+                "missing NN kernel {nn}"
             );
         }
         let dis = disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
@@ -1642,8 +1986,176 @@ mod tests {
         assert!(dis.contains("v_mfma_f32_16x16x16_f16"), "missing 16x16 f16");
         assert!(dis.contains("buffer_load_dwordx4"), "missing buffer_load_dwordx4");
         assert!(dis.contains("ds_write_b128"), "missing ds_write_b128");
+        assert!(dis.contains("ds_write_b64"), "missing ds_write_b64");
+        assert!(dis.contains("ds_write_b32"), "missing ds_write_b32");
+        assert!(dis.contains("v_perm_b32"), "missing v_perm_b32");
         assert!(dis.contains("ds_read_b128"), "missing ds_read_b128");
         assert!(dis.contains("s_setprio 1"), "missing s_setprio 1");
         assert!(dis.contains("global_atomic_add"), "missing single-pass split-k atomic");
+    }
+
+    #[test]
+    fn nn_load_transpose_and_dsr_swizzle_exact_all_shapes() {
+        let v_perm_b32 = |hi: u32, lo: u32, sel: u32| -> u32 {
+            let mut src = [0u8; 8];
+            src[..4].copy_from_slice(&lo.to_le_bytes());
+            src[4..].copy_from_slice(&hi.to_le_bytes());
+            let mut out = [0u8; 4];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = src[((sel >> (8 * i)) & 0xFF) as usize];
+            }
+            u32::from_le_bytes(out)
+        };
+        let s86 = 0x0504_0100u32;
+        let s87 = 0x0706_0302u32;
+        let asm = emit_cdna3_asm_gemm_module();
+
+        for &(shape, _) in &[
+            (AsmGemmShape::Tile256x256, AsmGemmDtype::F16),
+            (AsmGemmShape::Tile256x224, AsmGemmDtype::F16),
+            (AsmGemmShape::Tile256x128, AsmGemmDtype::F16),
+            (AsmGemmShape::Tile128x128, AsmGemmDtype::F16),
+            (AsmGemmShape::Tile128x64, AsmGemmDtype::F16),
+            (AsmGemmShape::Tile64x64, AsmGemmDtype::F16),
+        ] {
+            let bm = shape.bm();
+            let bk_bytes = shape.bk_bytes();
+            let bk_elems = bk_bytes / 2;
+            let threads = shape.threads();
+            let chunks_per_row = bk_bytes / 16;
+            let step_rows = threads / chunks_per_row;
+            let a_chunks = bm / step_rows;
+            let bk_shift = bk_bytes.trailing_zeros();
+            let k_lo_bits = if a_chunks == 4 { 1u32 } else { 2u32 };
+            let k_lo_mask = (1u32 << k_lo_bits) - 1;
+            let m_hi_shift = 3 + k_lo_bits;
+            let m_hi_count = bm / 64;
+            let m_hi_bits = m_hi_count.trailing_zeros();
+            let m_hi_mask = m_hi_count - 1;
+            let k_hi_shift = m_hi_shift + m_hi_bits;
+            let sub_shift = if a_chunks == 4 { 3u32 } else { 2u32 };
+            let k_shift = a_chunks.trailing_zeros();
+            let mfma_mn = shape.mfma_mn();
+            let wtm = shape.wave_tile_m();
+            let m_sub = shape.m_subtiles();
+            let is_32 = shape.is_32x32();
+            let k_pairs = shape.k_pairs();
+            let pair_mul = if is_32 { 2u32 } else { 4u32 };
+
+            let nn_name = cdna3_asm_gemm_nn_kernel_name(shape, AsmGemmDtype::F16);
+            let k_start = asm
+                .find(&format!(".globl {nn_name}\n"))
+                .unwrap_or_else(|| panic!("missing {nn_name}"));
+            let k_end = asm[k_start + 1..]
+                .find(".globl ")
+                .map_or(asm.len(), |rel| k_start + 1 + rel);
+            let k_asm = &asm[k_start..k_end];
+            if m_sub > 1 {
+                for mi in 1..m_sub {
+                    let xor_mask = (mi * (mfma_mn / 8)) << 4;
+                    assert!(
+                        k_asm.contains(&format!(", {xor_mask}, v")),
+                        "{nn_name} missing mi={mi} xor_mask={xor_mask}"
+                    );
+                }
+            }
+
+            let mut lds = vec![0xDEADu16; (bm * bk_elems) as usize];
+            let encode = |m: u32, k: u32| -> u16 { (((m & 0xFF) << 8) | (k & 0xFF)) as u16 };
+
+            for tid in 0..threads {
+                let t2 = tid & 7;
+                let t3 = (tid >> 3) & k_lo_mask;
+                let t4 = if m_hi_bits > 0 {
+                    (((tid >> m_hi_shift) & m_hi_mask) << 3) | t2
+                } else {
+                    t2
+                };
+                let t5 = tid >> k_hi_shift;
+                let t6 = ((t5 << k_lo_bits) | t3) << k_shift;
+                let ds_a_kxor = t5 ^ t2;
+                let ds_a_base = (t4 << (bk_shift + 3)) | (t3 << sub_shift);
+                let m_base = t4 << 3;
+
+                let mut gld = Vec::with_capacity((a_chunks * 4) as usize);
+                for c in 0..a_chunks {
+                    let k_row = t6 + c;
+                    assert!(k_row < bk_elems, "{nn_name} OOB k_row={k_row} >= {bk_elems}");
+                    for j in (0..8u32).step_by(2) {
+                        let lo = encode(m_base + j, k_row) as u32;
+                        let hi = encode(m_base + j + 1, k_row) as u32;
+                        gld.push(lo | (hi << 16));
+                    }
+                }
+                for p in 0..4u32 {
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    let off0 = r0 * bk_bytes;
+                    let off1 = r1 * bk_bytes;
+                    let a0 = ((ds_a_base | ((r0 ^ ds_a_kxor) << 4)) + off0) as usize / 2;
+                    let a1 = ((ds_a_base | ((r1 ^ ds_a_kxor) << 4)) + off1) as usize / 2;
+                    if a_chunks == 4 {
+                        let g0 = gld[p as usize];
+                        let g1 = gld[(4 + p) as usize];
+                        let g2 = gld[(8 + p) as usize];
+                        let g3 = gld[(12 + p) as usize];
+                        for (i, w) in [v_perm_b32(g1, g0, s86), v_perm_b32(g3, g2, s86)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            lds[a0 + 2 * i] = (w & 0xFFFF) as u16;
+                            lds[a0 + 2 * i + 1] = (w >> 16) as u16;
+                        }
+                        for (i, w) in [v_perm_b32(g1, g0, s87), v_perm_b32(g3, g2, s87)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            lds[a1 + 2 * i] = (w & 0xFFFF) as u16;
+                            lds[a1 + 2 * i + 1] = (w >> 16) as u16;
+                        }
+                    } else {
+                        let g0 = gld[p as usize];
+                        let g1 = gld[(4 + p) as usize];
+                        let pt0 = v_perm_b32(g1, g0, s86);
+                        let pt1 = v_perm_b32(g1, g0, s87);
+                        lds[a0] = (pt0 & 0xFFFF) as u16;
+                        lds[a0 + 1] = (pt0 >> 16) as u16;
+                        lds[a1] = (pt1 & 0xFFFF) as u16;
+                        lds[a1 + 1] = (pt1 >> 16) as u16;
+                    }
+                }
+            }
+
+            let mut mismatches = 0usize;
+            for wm in 0..shape.wave_m() {
+                for lane in 0..64u32 {
+                    let l_mn = lane & (mfma_mn - 1);
+                    let lg = lane >> if is_32 { 5 } else { 4 };
+                    let m_row0 = wm * wtm + l_mn;
+                    let swz0 = (l_mn & 7) ^ ((m_row0 >> 3) & 7);
+                    for pair in 0..k_pairs {
+                        let chunk16 = pair * pair_mul + lg;
+                        let rd_lds_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
+                        for mi in 0..m_sub {
+                            let off = mi * mfma_mn * bk_bytes;
+                            let xor_mask = if mi > 0 {
+                                (mi * (mfma_mn / 8)) << 4
+                            } else {
+                                0
+                            };
+                            let addr = ((rd_lds_a ^ xor_mask) + off) as usize / 2;
+                            let m_row = m_row0 + mi * mfma_mn;
+                            for j in 0..8u32 {
+                                let exp = encode(m_row, chunk16 * 8 + j);
+                                if lds[addr + j as usize] != exp {
+                                    mismatches += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(mismatches, 0, "{nn_name} had {mismatches} NN LDS mismatches");
+        }
     }
 }

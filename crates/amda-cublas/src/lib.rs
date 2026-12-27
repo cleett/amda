@@ -741,6 +741,7 @@ struct FastKernels {
     splitk_reduce_flat: usize,
     transpose_u16: usize,
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
+    asm_nn_handles: [[usize; 2]; NUM_ASM_SHAPES],
     lt_sets: [LtKernelSet; 7],
     tile_gemv_tn_f16: usize,
     tile_gemv_tn_bf16: usize,
@@ -985,20 +986,29 @@ impl AsmShapeIdx {
         }
     }
 
-    const fn bk_bytes(self) -> u32 {
+    const fn bk_bytes(self, is_cdna3: bool) -> u32 {
         match self {
-            Self::S128x64 | Self::S64x64 => 256,
-            Self::S256x256 | Self::S256x224 | Self::S256x128 | Self::S128x128 => 128,
+            Self::S64x64 => 256,
+            Self::S128x64 if !is_cdna3 => 256,
+            Self::S256x256
+            | Self::S256x224
+            | Self::S256x128
+            | Self::S128x128
+            | Self::S128x64 => 128,
         }
     }
 
-    const fn threads(self) -> u32 {
-        512
+    const fn threads(self, is_cdna3: bool) -> u32 {
+        match self {
+            Self::S128x64 if is_cdna3 => 256,
+            _ => 512,
+        }
     }
 
-    const fn wgs_per_cu(self) -> u32 {
+    const fn wgs_per_cu(self, is_cdna3: bool) -> u32 {
         match self {
             Self::S128x128 | Self::S64x64 => 2,
+            Self::S128x64 if is_cdna3 => 2,
             Self::S256x256 | Self::S256x224 | Self::S256x128 | Self::S128x64 => 1,
         }
     }
@@ -1053,6 +1063,7 @@ impl AsmDtypeIdx {
 fn compute_asm_split_k(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_cdna3: bool,
     m: u32,
     n: u32,
     k: u32,
@@ -1091,9 +1102,9 @@ fn compute_asm_split_k(
     } else {
         return (n_tiles, 1, false);
     };
-    let bk = shape.bk_bytes() / dtype.elem_bytes();
+    let bk = shape.bk_bytes(is_cdna3) / dtype.elem_bytes();
     let k_iters = (k / bk.max(1)).max(1);
-    let max_by_k = (k_iters / 4).max(1);
+    let max_by_k = (k_iters / 8).max(1);
     let max_sk = max_by_ws.min(max_by_k);
     if max_sk <= 1 {
         return (n_tiles, 1, use_sp);
@@ -1111,7 +1122,7 @@ fn compute_asm_split_k(
             return (n_tiles, sk, use_sp);
         }
     }
-    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu());
+    let slots = cu_count.max(1).saturating_mul(shape.wgs_per_cu(is_cdna3));
     let work = u64::from(m).saturating_mul(u64::from(n)).saturating_mul(u64::from(k));
     if (work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2) || n_tiles >= (slots * 2) / 3 {
         return (n_tiles, 1, use_sp);
@@ -1128,6 +1139,7 @@ fn compute_asm_split_k(
 fn asm_eligible_for_shape(
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_cdna3: bool,
     d_a: u64,
     d_b: u64,
     d_c: u64,
@@ -1149,8 +1161,9 @@ fn asm_eligible_for_shape(
     if std::env::var("AMDA_CUBLAS_ASM").as_deref() == Ok("0") {
         return false;
     }
-    if ta != 1
-        || tb != 0
+    let is_tn = ta == 1 && tb == 0;
+    let is_nn = ta == 0 && tb == 0 && !dtype.is_fp8();
+    if (!is_tn && !is_nn)
         || beta != 0.0
         || bias_ptr != 0
         || (flags & 0xFF) != 0
@@ -1174,12 +1187,17 @@ fn asm_eligible_for_shape(
     if batch > 1 && (!(sa * eb).is_multiple_of(16) || !(sb * eb).is_multiple_of(16)) {
         return false;
     }
-    let a_bytes = u64::from(m).saturating_mul(lda_bytes);
+    let a_bytes = if is_nn {
+        u64::from(k).saturating_mul(lda_bytes)
+    } else {
+        u64::from(m).saturating_mul(lda_bytes)
+    };
     let b_bytes = u64::from(n).saturating_mul(ldb_bytes);
-    if a_bytes >= 0xF000_0000 || b_bytes >= 0xF000_0000 {
+    let a_limit = if is_nn { 0x7800_0000 } else { 0xF000_0000 };
+    if a_bytes >= a_limit || b_bytes >= 0xF000_0000 {
         return false;
     }
-    let bk = shape.bk_bytes() / dtype.elem_bytes();
+    let bk = shape.bk_bytes(is_cdna3) / dtype.elem_bytes();
     k >= bk && k.is_multiple_of(bk)
 }
 
@@ -1240,6 +1258,7 @@ fn launch_asm_gemm_kernel(
     let (n_tiles, mut split_k, use_sp) = compute_asm_split_k(
         shape,
         dtype,
+        is_fnuz_fp8,
         m,
         n,
         k,
@@ -1279,7 +1298,7 @@ fn launch_asm_gemm_kernel(
         n_tiles,
         split_k,
         batch,
-        shape.threads(),
+        shape.threads(is_fnuz_fp8),
         1,
         1,
         0,
@@ -1384,36 +1403,49 @@ fn select_gemm_strategy(
         let t64 = u64::from(m.div_ceil(64))
             .saturating_mul(u64::from(n.div_ceil(64)))
             .saturating_mul(u64::from(batch.max(1)));
-        if caps.has_asm_128x64 && n <= 512 && (2048..=8192).contains(&m) {
+        let skinny_mid = (n <= 512 && (2048..=8192).contains(&m))
+            || (m <= 512 && (2048..=8192).contains(&n));
+        let skinny_small = (n <= 512 && (256..=8192).contains(&m))
+            || (m <= 512 && (256..=8192).contains(&n));
+        let skinny_tiny = (n <= 512 && m <= 8192) || (m <= 512 && n <= 8192);
+        let skinny_large = (n <= 512 && m > 8192) || (m <= 512 && n > 8192);
+        if caps.has_asm_128x64 && skinny_mid {
             return GemmStrategy::Asm128x64;
         }
-        if caps.has_asm_64x64 && n <= 512 && (256..=8192).contains(&m) {
+        if caps.has_asm_64x64 && skinny_small {
             return GemmStrategy::Asm64x64;
         }
-        if caps.has_asm_128x64 && n <= 512 && m <= 8192 {
+        if caps.has_asm_128x64 && skinny_tiny {
             return GemmStrategy::Asm128x64;
         }
-        if caps.has_asm_256x128 && n <= 512 && m > 8192 {
-            // On 256 CUs (MI355X), e.g. 18944x512 gives 74x4 = 296 WGs (1.16 waves) with 256x128
-            // vs 74x3 = 222 WGs (1.00 wave, 87% fill, +26% measured) with 256x224.
-            if cu_count == 256 && t_256x128 > cu {
-                let t_256x224 = u64::from(m.div_ceil(256))
-                    .saturating_mul(u64::from(n.div_ceil(224)))
-                    .saturating_mul(u64::from(batch.max(1)));
-                if caps.has_asm_256 && t_256x224 <= cu {
-                    return GemmStrategy::Asm256x224;
-                }
-                let t_256x256 = u64::from(m.div_ceil(256))
-                    .saturating_mul(u64::from(n.div_ceil(256)))
-                    .saturating_mul(u64::from(batch.max(1)));
-                if caps.has_asm_256x256 && t_256x256 <= cu {
-                    return GemmStrategy::Asm256x256;
-                }
+        if skinny_large {
+            // On 304 CUs (MI300X), e.g. 18944x512 gives 148x4 = 592 WGs (2 WGs/CU -> 592/608 slots)
+            // with Asm128x128 vs 74x4 = 296 WGs (1 WG/CU) with Asm256x128.
+            if cu_count == 304 && caps.has_asm_128 && t128 > cu && t128 <= cu * 2 {
+                return GemmStrategy::Asm128x128;
             }
-            return GemmStrategy::Asm256x128;
-        }
-        if caps.has_asm_128 && n <= 512 && m > 8192 {
-            return GemmStrategy::Asm128x128;
+            if caps.has_asm_256x128 {
+                // On 256 CUs (MI355X), e.g. 18944x512 gives 74x4 = 296 WGs (1.16 waves) with 256x128
+                // vs 74x3 = 222 WGs (1.00 wave, 87% fill, +26% measured) with 256x224.
+                if cu_count == 256 && n <= 512 && m > 8192 && t_256x128 > cu {
+                    let t_256x224 = u64::from(m.div_ceil(256))
+                        .saturating_mul(u64::from(n.div_ceil(224)))
+                        .saturating_mul(u64::from(batch.max(1)));
+                    if caps.has_asm_256 && t_256x224 <= cu {
+                        return GemmStrategy::Asm256x224;
+                    }
+                    let t_256x256 = u64::from(m.div_ceil(256))
+                        .saturating_mul(u64::from(n.div_ceil(256)))
+                        .saturating_mul(u64::from(batch.max(1)));
+                    if caps.has_asm_256x256 && t_256x256 <= cu {
+                        return GemmStrategy::Asm256x256;
+                    }
+                }
+                return GemmStrategy::Asm256x128;
+            }
+            if caps.has_asm_128 {
+                return GemmStrategy::Asm128x128;
+            }
         }
         if caps.has_asm_256x128
             && (n <= 1024 && n.is_multiple_of(128) && m >= 4096 && m / n >= 8 && t_256x128 >= (cu * 3) / 4)
@@ -1694,6 +1726,7 @@ struct LoadedTileKernels {
     splitk_reduce_flat: usize,
     transpose_u16: usize,
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
+    asm_nn_handles: [[usize; 2]; NUM_ASM_SHAPES],
     gemv_f16: usize,
     gemv_bf16: usize,
     f16_batched_indirect: usize,
@@ -1831,6 +1864,7 @@ impl FastKernels {
                     splitk_reduce_flat: tk.splitk_reduce_flat,
                     transpose_u16: tk.transpose_u16,
                     asm_handles: tk.asm_handles,
+                    asm_nn_handles: tk.asm_nn_handles,
                     lt_sets,
                     tile_gemv_tn_f16: tk.gemv_f16,
                     tile_gemv_tn_bf16: tk.gemv_bf16,
@@ -1892,6 +1926,7 @@ impl FastKernels {
             return LoadedTileKernels::default();
         }
         let mut asm_handles = [[0usize; 6]; NUM_ASM_SHAPES];
+        let mut asm_nn_handles = [[0usize; 2]; NUM_ASM_SHAPES];
         for shape in [
             AsmShapeIdx::S256x256,
             AsmShapeIdx::S256x224,
@@ -1915,6 +1950,12 @@ impl FastKernels {
                 let kname = format!("amda_asm_gemm_{}_{}", shape.tag(), dtype.suffix());
                 if let Ok(cname) = CString::new(kname) {
                     asm_handles[shape as usize][dtype as usize] = get(&cname);
+                }
+            }
+            for dtype in [AsmDtypeIdx::F16, AsmDtypeIdx::Bf16] {
+                let kname = format!("amda_asm_gemm_{}_{}_nn", shape.tag(), dtype.suffix());
+                if let Ok(cname) = CString::new(kname) {
+                    asm_nn_handles[shape as usize][dtype as usize] = get(&cname);
                 }
             }
         }
@@ -1941,6 +1982,7 @@ impl FastKernels {
             splitk_reduce_flat: get(c"amda_tile_splitk_reduce_flat"),
             transpose_u16: get(c"amda_tile_transpose_u16"),
             asm_handles,
+            asm_nn_handles,
             gemv_f16: get(c"amda_tile_gemv_tn_f16"),
             gemv_bf16: get(c"amda_tile_gemv_tn_bf16"),
             f16_batched_indirect: get(c"amda_tile_gemm_f16_batched_indirect"),
@@ -2685,8 +2727,8 @@ fn launch_transpose_u16(
     ];
     let rc = (api.cu_launch_kernel)(
         fn_handle as CUfunction,
-        rows.div_ceil(32),
-        cols.div_ceil(32),
+        rows.div_ceil(64),
+        cols.div_ceil(64),
         1,
         256,
         1,
@@ -3661,53 +3703,100 @@ fn dispatch_gemm(
     };
     if let Some((dt, _)) = asm_prec {
         let has_any_asm_dt = (0..NUM_ASM_SHAPES).any(|s| fast.asm_handles[s][dt as usize] != 0);
-        if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
-            fast.transpose_u16 != 0,
-            has_any_asm_dt,
-            ta_flag,
-            tb_flag,
-            arg_m,
-            arg_n,
-            arg_k,
-            arg_ldc,
-            d_c as u64,
-            gz,
-            beta,
-            0,
-            0,
-        ) {
-            if let Some(ws_base) = ensure_transpose_workspace(ctx.handle_id, ext, a_bytes + b_bytes)
-            {
-                if ta_flag == 0 {
-                    launch_transpose_u16(
-                        api,
-                        stream as CUstream,
-                        fast.transpose_u16,
+        let skip_transpose_nn = ta_flag == 0
+            && tb_flag == 0
+            && (0..NUM_ASM_SHAPES).any(|s| {
+                fast.asm_nn_handles[s][dt as usize] != 0
+                    && asm_eligible_for_shape(
+                        match s {
+                            0 => AsmShapeIdx::S256x256,
+                            1 => AsmShapeIdx::S256x224,
+                            2 => AsmShapeIdx::S256x128,
+                            3 => AsmShapeIdx::S128x128,
+                            4 => AsmShapeIdx::S128x64,
+                            _ => AsmShapeIdx::S64x64,
+                        },
+                        dt,
+                        kernels.is_fnuz_fp8,
                         d_a as u64,
-                        ws_base,
-                        arg_m,
-                        arg_k,
-                        arg_lda,
-                    )?;
-                    d_a = ws_base as CUdeviceptr;
-                    arg_lda = arg_k;
-                    ta_flag = 1;
-                }
-                if tb_flag == 1 {
-                    let ws_b = ws_base + a_bytes as u64;
-                    launch_transpose_u16(
-                        api,
-                        stream as CUstream,
-                        fast.transpose_u16,
                         d_b as u64,
-                        ws_b,
+                        d_c as u64,
+                        arg_m,
                         arg_n,
                         arg_k,
+                        arg_lda,
                         arg_ldb,
-                    )?;
-                    d_b = ws_b as CUdeviceptr;
-                    arg_ldb = arg_k;
-                    tb_flag = 0;
+                        arg_ldc,
+                        arg_sa,
+                        arg_sb,
+                        ta_flag,
+                        tb_flag,
+                        beta,
+                        0,
+                        0,
+                        gz,
+                    )
+            });
+        if !skip_transpose_nn {
+            if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
+                fast.transpose_u16 != 0,
+                has_any_asm_dt,
+                ta_flag,
+                tb_flag,
+                arg_m,
+                arg_n,
+                arg_k,
+                arg_ldc,
+                d_c as u64,
+                gz,
+                beta,
+                0,
+                0,
+            ) {
+                if let Some(ws_base) =
+                    ensure_transpose_workspace(ctx.handle_id, ext, a_bytes + b_bytes)
+                {
+                    if ta_flag == 0 {
+                        launch_transpose_u16(
+                            api,
+                            stream as CUstream,
+                            fast.transpose_u16,
+                            d_a as u64,
+                            ws_base,
+                            arg_m,
+                            arg_k,
+                            arg_lda,
+                        )?;
+                        d_a = ws_base as CUdeviceptr;
+                        arg_lda = arg_k;
+                        ta_flag = 1;
+                        // Read through `params_16`/`params_17` raw pointers on fallback launches.
+                        #[allow(unused_assignments)]
+                        {
+                            arg_ta = 1;
+                        }
+                    }
+                    if tb_flag == 1 {
+                        let ws_b = ws_base + a_bytes as u64;
+                        launch_transpose_u16(
+                            api,
+                            stream as CUstream,
+                            fast.transpose_u16,
+                            d_b as u64,
+                            ws_b,
+                            arg_n,
+                            arg_k,
+                            arg_ldb,
+                        )?;
+                        d_b = ws_b as CUdeviceptr;
+                        arg_ldb = arg_k;
+                        tb_flag = 0;
+                        // Read through `params_16`/`params_17` raw pointers on fallback launches.
+                        #[allow(unused_assignments)]
+                        {
+                            arg_tb = 0;
+                        }
+                    }
                 }
             }
         }
@@ -3718,10 +3807,15 @@ fn dispatch_gemm(
      -> Result<(), CublasStatusT> {
         if let Some(shape) = strat.as_asm_shape() {
             let (dt, out_kind) = asm_prec.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+            let fn_handle = if ta_flag == 0 && tb_flag == 0 {
+                fast.asm_nn_handles[shape as usize][dt as usize]
+            } else {
+                fast.asm_handles[shape as usize][dt as usize]
+            };
             return launch_asm_gemm_kernel(
                 api,
                 stream as CUstream,
-                fast.asm_handles[shape as usize][dt as usize],
+                fn_handle,
                 fast.splitk_reduce_flat,
                 shape,
                 dt,
@@ -4285,10 +4379,16 @@ fn dispatch_gemm(
         let Some((dt, _)) = asm_prec else {
             return false;
         };
-        fast.asm_handles[shape as usize][dt as usize] != 0
+        let fn_handle = if ta_flag == 0 && tb_flag == 0 {
+            fast.asm_nn_handles[shape as usize][dt as usize]
+        } else {
+            fast.asm_handles[shape as usize][dt as usize]
+        };
+        fn_handle != 0
             && asm_eligible_for_shape(
                 shape,
                 dt,
+                kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7499,54 +7599,90 @@ fn dispatch_gemm_lt(
         if let Some(dt) = asm_dt {
             let has_any_asm_dt =
                 (0..NUM_ASM_SHAPES).any(|s| kernels.fast.asm_handles[s][dt as usize] != 0);
-            if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
-                kernels.fast.transpose_u16 != 0,
-                has_any_asm_dt,
-                ta,
-                tb,
-                m,
-                n,
-                k,
-                ldc,
-                d_c as u64,
-                args.batch_count as u32,
-                beta,
-                bias,
-                flags,
-            ) {
-                if let Some(ws_base) =
-                    ensure_transpose_workspace(handle as usize, ext, a_bytes + b_bytes)
-                {
-                    if ta == 0 {
-                        launch_transpose_u16(
-                            api,
-                            stream as CUstream,
-                            kernels.fast.transpose_u16,
+            let skip_transpose_nn = ta == 0
+                && tb == 0
+                && (0..NUM_ASM_SHAPES).any(|s| {
+                    kernels.fast.asm_nn_handles[s][dt as usize] != 0
+                        && asm_eligible_for_shape(
+                            match s {
+                                0 => AsmShapeIdx::S256x256,
+                                1 => AsmShapeIdx::S256x224,
+                                2 => AsmShapeIdx::S256x128,
+                                3 => AsmShapeIdx::S128x128,
+                                4 => AsmShapeIdx::S128x64,
+                                _ => AsmShapeIdx::S64x64,
+                            },
+                            dt,
+                            kernels.is_fnuz_fp8,
                             d_a as u64,
-                            ws_base,
-                            m,
-                            k,
-                            lda,
-                        )?;
-                        d_a = ws_base as CUdeviceptr;
-                        lda = k;
-                        ta = 1;
-                    }
-                    if tb == 1 {
-                        let ws_b = ws_base + a_bytes as u64;
-                        launch_transpose_u16(
-                            api,
-                            stream as CUstream,
-                            kernels.fast.transpose_u16,
                             d_b as u64,
-                            ws_b,
+                            d_c as u64,
+                            m,
                             n,
                             k,
+                            lda,
                             ldb,
-                        )?;
-                        d_b = ws_b as CUdeviceptr;
-                        ldb = k;
-                        tb = 0;
+                            ldc,
+                            sa,
+                            sb,
+                            ta,
+                            tb,
+                            beta,
+                            bias,
+                            flags,
+                            args.batch_count as u32,
+                        )
+                });
+            if !skip_transpose_nn {
+                if let Some((a_bytes, b_bytes)) = can_transpose_to_asm_tn(
+                    kernels.fast.transpose_u16 != 0,
+                    has_any_asm_dt,
+                    ta,
+                    tb,
+                    m,
+                    n,
+                    k,
+                    ldc,
+                    d_c as u64,
+                    args.batch_count as u32,
+                    beta,
+                    bias,
+                    flags,
+                ) {
+                    if let Some(ws_base) =
+                        ensure_transpose_workspace(handle as usize, ext, a_bytes + b_bytes)
+                    {
+                        if ta == 0 {
+                            launch_transpose_u16(
+                                api,
+                                stream as CUstream,
+                                kernels.fast.transpose_u16,
+                                d_a as u64,
+                                ws_base,
+                                m,
+                                k,
+                                lda,
+                            )?;
+                            d_a = ws_base as CUdeviceptr;
+                            lda = k;
+                            ta = 1;
+                        }
+                        if tb == 1 {
+                            let ws_b = ws_base + a_bytes as u64;
+                            launch_transpose_u16(
+                                api,
+                                stream as CUstream,
+                                kernels.fast.transpose_u16,
+                                d_b as u64,
+                                ws_b,
+                                n,
+                                k,
+                                ldb,
+                            )?;
+                            d_b = ws_b as CUdeviceptr;
+                            ldb = k;
+                            tb = 0;
+                        }
                     }
                 }
             }
@@ -7559,10 +7695,20 @@ fn dispatch_gemm_lt(
         let Some(dt) = asm_dt else {
             return false;
         };
-        kernels.fast.asm_handles[shape as usize][dt as usize] != 0
+        let fn_handle = if ta == 0 && tb == 0 {
+            if matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
+                kernels.fast.asm_nn_handles[shape as usize][dt as usize]
+            } else {
+                0
+            }
+        } else {
+            kernels.fast.asm_handles[shape as usize][dt as usize]
+        };
+        fn_handle != 0
             && asm_eligible_for_shape(
                 shape,
                 dt,
+                kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -7653,10 +7799,19 @@ fn dispatch_gemm_lt(
     let mut launch_lt = |strat: GemmStrategy| -> Result<(), CublasStatusT> {
         if let Some(shape) = strat.as_asm_shape() {
             let dt = asm_dt.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+            let fn_handle = if ta == 0 && tb == 0 {
+                if matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
+                    kernels.fast.asm_nn_handles[shape as usize][dt as usize]
+                } else {
+                    0
+                }
+            } else {
+                kernels.fast.asm_handles[shape as usize][dt as usize]
+            };
             return launch_asm_gemm_kernel(
                 api,
                 stream as CUstream,
-                kernels.fast.asm_handles[shape as usize][dt as usize],
+                fn_handle,
                 kernels.fast.splitk_reduce_flat,
                 shape,
                 dt,
@@ -11786,8 +11941,12 @@ mod tests {
         assert_eq!(select_gemm_strategy(4096, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x256);
         assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
-        assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(select_gemm_strategy(256, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm128x128);
+        assert_eq!(select_gemm_strategy(512, 18944, 3584, 1, 304, asm_caps), GemmStrategy::Asm128x128);
+        assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 256, asm_caps), GemmStrategy::Asm256x224);
         // Transpose-to-ASM TN eligibility for NN, NT, and TT (and TN skipped).
         assert_eq!(
             can_transpose_to_asm_tn(true, true, 0, 0, 2048, 2048, 2048, 2048, 0x1000, 1, 0.0, 0, 0),
@@ -12163,14 +12322,15 @@ mod tests {
             select_gemm_strategy(3200, 3200, 4096, 1, 256, caps),
             GemmStrategy::Asm256x224
         );
-        // Tall-skinny 18944x512x3584: avoid 296-WG (1.16-wave) tail on 256 CUs; keep 304 CUs untouched.
+        // Tall-skinny 18944x512x3584: avoid 296-WG (1.16-wave) tail on 256 CUs;
+        // on 304 CUs (MI300X) use 2 WGs/CU Asm128x128 (592/608 slots).
         assert_eq!(
             select_gemm_strategy(18944, 512, 3584, 1, 256, caps),
             GemmStrategy::Asm256x224
         );
         assert_eq!(
             select_gemm_strategy(18944, 512, 3584, 1, 304, caps),
-            GemmStrategy::Asm256x128
+            GemmStrategy::Asm128x128
         );
     }
 

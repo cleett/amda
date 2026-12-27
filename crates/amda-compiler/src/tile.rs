@@ -36,10 +36,10 @@ pub const TILE_GEMM_AOT_TAG: &[u8] = b"; AMDA_TILE_GEMM_MODULE v25";
 
 /// Preserve existing AOT entries on targets whose generated module did not change.
 pub fn tile_gemm_aot_tag(target: IsaTarget) -> &'static [u8] {
-    if target == IsaTarget::Gfx1201 {
-        b"; AMDA_TILE_GEMM_MODULE v26"
-    } else {
-        TILE_GEMM_AOT_TAG
+    match target {
+        IsaTarget::Gfx942 => b"; AMDA_TILE_GEMM_MODULE v27",
+        IsaTarget::Gfx1201 => b"; AMDA_TILE_GEMM_MODULE v26",
+        _ => TILE_GEMM_AOT_TAG,
     }
 }
 

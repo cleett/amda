@@ -711,15 +711,23 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert!(names.contains(&amda_compiler::TILE_GEMV_TN_F16), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile128_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
+    for &(shape, dtype) in &amda_compiler::CDNA3_ASM_GEMM_NN_VARIANTS {
+        let nn_name = amda_compiler::cdna3_asm_gemm_nn_kernel_name(shape, dtype);
+        assert!(
+            names.contains(&nn_name.as_str()),
+            "missing NN kernel {nn_name} in gfx942 tile module: {names:?}"
+        );
+    }
+    assert_eq!(image.kernels.len(), 104, "expected 104 kernels on gfx942 (68 tile + 24 TN + 12 NN)");
     for meta in &image.kernels {
         let expected_lds = if meta.name.starts_with("amda_asm_gemm_256x256_")
             || meta.name.starts_with("amda_asm_gemm_256x224_")
         {
             65_536
-        } else if meta.name.starts_with("amda_asm_gemm_256x128_")
-            || meta.name.starts_with("amda_asm_gemm_128x64_")
-        {
+        } else if meta.name.starts_with("amda_asm_gemm_256x128_") {
             49_152
+        } else if meta.name.starts_with("amda_asm_gemm_128x64_") {
+            24_576
         } else if meta.name.starts_with("amda_asm_gemm_128x128_")
             || meta.name.starts_with("amda_asm_gemm_64x64_")
         {

@@ -43,10 +43,10 @@ pub const TILE_SPLITK_REDUCE_LT: &str = "amda_tile_splitk_reduce_lt";
 pub const TILE_SPLITK_REDUCE_FLAT: &str = "amda_tile_splitk_reduce_flat";
 /// Kernarg bytes for 10-arg flat Pass-2 Split-K reduce kernel (`56 B`).
 pub const TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES: u32 = 56;
-/// Bank-conflict-free `32x32` tiled `u16` matrix transpose (`2112 B` LDS, `256` threads/WG).
+/// Bank-conflict-free `64x64` `<4 x i16>` vectorized tiled `u16` matrix transpose (`8320 B` LDS, `256` threads/WG).
 pub const TILE_TRANSPOSE_U16: &str = "amda_tile_transpose_u16";
-/// LDS bytes for [`TILE_TRANSPOSE_U16`] (`32 * 33 * 2 = 2112 B`, padded to eliminate bank conflicts).
-pub const TILE_TRANSPOSE_U16_LDS_BYTES: u32 = 32 * 33 * 2;
+/// LDS bytes for [`TILE_TRANSPOSE_U16`] (`64 * 65 * 2 = 8320 B`, padded to eliminate bank conflicts).
+pub const TILE_TRANSPOSE_U16_LDS_BYTES: u32 = 64 * 65 * 2;
 /// Kernarg bytes for 5-arg [`TILE_TRANSPOSE_U16`] (`src, dst, rows, cols, ld_src` = `28 -> 32 B`).
 pub const TILE_TRANSPOSE_U16_KERNARG_BYTES: u32 = 32;
 /// Fused `64x64x64` direct `Q4_0 x F32/F16 -> F32/F16` MFMA GEMM kernel name.
@@ -2930,77 +2930,190 @@ fn emit_splitk_reduce_kernel(out: &mut String, name: &str, is_lt: bool) {
     out.push_str("epi_exit:\n  ret void\n}\n\n");
 }
 
-/// Bank-conflict-free `32x32` tiled `u16` matrix transpose (`2112 B` LDS, `256` threads/WG):
+/// Bank-conflict-free `64x64` `<4 x i16>` vectorized tiled `u16` matrix transpose with diagonal
+/// tile swizzle (`8320 B` LDS, `256` threads/WG):
 /// Transposes column-major `(rows, cols)` with leading dimension `ld_src` into contiguous
 /// column-major `(cols, rows)` with leading dimension `cols` (`dst[r * cols + c] = src[c * ld_src + r]`).
+/// Fast path uses coalesced 128B `<4 x i16>` loads/stores on interior aligned `64x64` tiles;
+/// boundary or unaligned tiles fall back to predicated scalar `i16` loads/stores.
 fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str) {
     let lds_sym = format!("@{name}_lds");
     let _ = write!(
         out,
-        "{lds_sym} = internal addrspace(3) global [32 x [33 x i16]] undef, align 16\n\
+        "{lds_sym} = internal addrspace(3) global [64 x [65 x i16]] undef, align 16\n\
          define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %src, \
          ptr addrspace(1) noalias writeonly %dst, i32 %rows, i32 %cols, i32 %ld_src) #0 {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
-         \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %by = call i32 @llvm.amdgcn.workgroup.id.y()\n\
-         \x20 %tx = and i32 %tid, 31\n\
-         \x20 %ty = lshr i32 %tid, 5\n\
-         \x20 %bx32 = shl i32 %bx, 5\n\
-         \x20 %by32 = shl i32 %by, 5\n\
-         \x20 %r = add i32 %bx32, %tx\n\
-         \x20 %r_ok = icmp ult i32 %r, %rows\n\
+         \x20 %gx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %gy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %rm63 = add i32 %rows, 63\n\
+         \x20 %num_gx = lshr i32 %rm63, 6\n\
+         \x20 %cm63 = add i32 %cols, 63\n\
+         \x20 %num_gy = lshr i32 %cm63, 6\n\
+         \x20 %sum_g = add i32 %gx, %gy\n\
+         \x20 %ge_grid = icmp uge i32 %num_gx, %num_gy\n\
+         \x20 %mod_x_ov = icmp uge i32 %sum_g, %num_gx\n\
+         \x20 %mod_x_sub = sub i32 %sum_g, %num_gx\n\
+         \x20 %mod_x = select i1 %mod_x_ov, i32 %mod_x_sub, i32 %sum_g\n\
+         \x20 %mod_y_ov = icmp uge i32 %sum_g, %num_gy\n\
+         \x20 %mod_y_sub = sub i32 %sum_g, %num_gy\n\
+         \x20 %mod_y = select i1 %mod_y_ov, i32 %mod_y_sub, i32 %sum_g\n\
+         \x20 %bx = select i1 %ge_grid, i32 %mod_x, i32 %gx\n\
+         \x20 %by = select i1 %ge_grid, i32 %gy, i32 %mod_y\n\
+         \x20 %bx64 = shl i32 %bx, 6\n\
+         \x20 %by64 = shl i32 %by, 6\n\
          \x20 %ld64 = zext i32 %ld_src to i64\n\
-         \x20 %r64 = zext i32 %r to i64\n\
-         \x20 %cols64 = zext i32 %cols to i64\n"
+         \x20 %cols64 = zext i32 %cols to i64\n\
+         \x20 %bx_end = add i32 %bx64, 64\n\
+         \x20 %by_end = add i32 %by64, 64\n\
+         \x20 %full_r = icmp ule i32 %bx_end, %rows\n\
+         \x20 %full_c = icmp ule i32 %by_end, %cols\n\
+         \x20 %full_tile = and i1 %full_r, %full_c\n\
+         \x20 %dim_or0 = or i32 %ld_src, %cols\n\
+         \x20 %dim_or = or i32 %dim_or0, %rows\n\
+         \x20 %dim_al = and i32 %dim_or, 3\n\
+         \x20 %dim_ok = icmp eq i32 %dim_al, 0\n\
+         \x20 %sp_int = ptrtoint ptr addrspace(1) %src to i64\n\
+         \x20 %dp_int = ptrtoint ptr addrspace(1) %dst to i64\n\
+         \x20 %ptr_or = or i64 %sp_int, %dp_int\n\
+         \x20 %ptr_al = and i64 %ptr_or, 7\n\
+         \x20 %ptr_ok = icmp eq i64 %ptr_al, 0\n\
+         \x20 %al_ok = and i1 %dim_ok, %ptr_ok\n\
+         \x20 %fast_ok = and i1 %full_tile, %al_ok\n\
+         \x20 br i1 %fast_ok, label %fast_ld, label %slow_ld\n\
+         fast_ld:\n\
+         \x20 %tx16 = and i32 %tid, 15\n\
+         \x20 %ty16 = lshr i32 %tid, 4\n\
+         \x20 %tx4 = shl i32 %tx16, 2\n\
+         \x20 %fr = add i32 %bx64, %tx4\n\
+         \x20 %fr64 = zext i32 %fr to i64\n"
     );
     for s in 0..4u32 {
-        let off = s * 8;
+        let off = s * 16;
         let _ = write!(
             out,
-            "  %ly_{s} = add i32 %ty, {off}\n\
-             \x20 %c_{s} = add i32 %by32, %ly_{s}\n\
-             \x20 %c_ok_{s} = icmp ult i32 %c_{s}, %cols\n\
-             \x20 %ld_ok_{s} = and i1 %r_ok, %c_ok_{s}\n\
-             \x20 br i1 %ld_ok_{s}, label %ld_b_{s}, label %ld_a_{s}\n\
-             ld_b_{s}:\n\
-             \x20 %c64_{s} = zext i32 %c_{s} to i64\n\
-             \x20 %cm_{s} = mul i64 %c64_{s}, %ld64\n\
-             \x20 %si_{s} = add i64 %cm_{s}, %r64\n\
-             \x20 %sp_{s} = getelementptr inbounds i16, ptr addrspace(1) %src, i64 %si_{s}\n\
-             \x20 %sv_{s} = load i16, ptr addrspace(1) %sp_{s}, align 2\n\
-             \x20 %lp_{s} = getelementptr inbounds [32 x [33 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %ly_{s}, i32 %tx\n\
-             \x20 store i16 %sv_{s}, ptr addrspace(3) %lp_{s}, align 2\n\
-             \x20 br label %ld_a_{s}\n\
-             ld_a_{s}:\n"
+            "  %fly_{s} = add i32 %ty16, {off}\n\
+             \x20 %fc_{s} = add i32 %by64, %fly_{s}\n\
+             \x20 %fc64_{s} = zext i32 %fc_{s} to i64\n\
+             \x20 %fcm_{s} = mul i64 %fc64_{s}, %ld64\n\
+             \x20 %fsi_{s} = add i64 %fcm_{s}, %fr64\n\
+             \x20 %fsp_{s} = getelementptr inbounds i16, ptr addrspace(1) %src, i64 %fsi_{s}\n\
+             \x20 %fsv_{s} = load <4 x i16>, ptr addrspace(1) %fsp_{s}, align 8\n"
         );
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %fe_{s}_{e} = extractelement <4 x i16> %fsv_{s}, i32 {e}\n\
+                 \x20 %fx_{s}_{e} = add i32 %tx4, {e}\n\
+                 \x20 %flp_{s}_{e} = getelementptr inbounds [64 x [65 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %fly_{s}, i32 %fx_{s}_{e}\n\
+                 \x20 store i16 %fe_{s}_{e}, ptr addrspace(3) %flp_{s}_{e}, align 2\n"
+            );
+        }
     }
     out.push_str(
         "  fence syncscope(\"workgroup\") release\n\
          \x20 call void @llvm.amdgcn.s.barrier()\n\
          \x20 fence syncscope(\"workgroup\") acquire\n\
-         \x20 %c2 = add i32 %by32, %tx\n\
-         \x20 %c2_ok = icmp ult i32 %c2, %cols\n\
-         \x20 %c2_64 = zext i32 %c2 to i64\n",
+         \x20 %fc2 = add i32 %by64, %tx4\n\
+         \x20 %fc2_64 = zext i32 %fc2 to i64\n",
     );
     for s in 0..4u32 {
         let _ = write!(
             out,
-            "  %r2_{s} = add i32 %bx32, %ly_{s}\n\
-             \x20 %r2_ok_{s} = icmp ult i32 %r2_{s}, %rows\n\
-             \x20 %st_ok_{s} = and i1 %c2_ok, %r2_ok_{s}\n\
-             \x20 br i1 %st_ok_{s}, label %st_b_{s}, label %st_a_{s}\n\
-             st_b_{s}:\n\
-             \x20 %rlp_{s} = getelementptr inbounds [32 x [33 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %tx, i32 %ly_{s}\n\
-             \x20 %lv_{s} = load i16, ptr addrspace(3) %rlp_{s}, align 2\n\
-             \x20 %r2_64_{s} = zext i32 %r2_{s} to i64\n\
-             \x20 %rm_{s} = mul i64 %r2_64_{s}, %cols64\n\
-             \x20 %di_{s} = add i64 %rm_{s}, %c2_64\n\
-             \x20 %dp_{s} = getelementptr inbounds i16, ptr addrspace(1) %dst, i64 %di_{s}\n\
-             \x20 store i16 %lv_{s}, ptr addrspace(1) %dp_{s}, align 2\n\
-             \x20 br label %st_a_{s}\n\
-             st_a_{s}:\n"
+            "  %fr2_{s} = add i32 %bx64, %fly_{s}\n\
+             \x20 %fr2_64_{s} = zext i32 %fr2_{s} to i64\n\
+             \x20 %frm_{s} = mul i64 %fr2_64_{s}, %cols64\n\
+             \x20 %fdi_{s} = add i64 %frm_{s}, %fc2_64\n\
+             \x20 %fdp_{s} = getelementptr inbounds i16, ptr addrspace(1) %dst, i64 %fdi_{s}\n"
         );
+        for e in 0..4u32 {
+            let prev = if e == 0 {
+                "undef".to_owned()
+            } else {
+                format!("%fv_{s}_{}", e - 1)
+            };
+            let _ = write!(
+                out,
+                "  %flx_{s}_{e} = add i32 %tx4, {e}\n\
+                 \x20 %frlp_{s}_{e} = getelementptr inbounds [64 x [65 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %flx_{s}_{e}, i32 %fly_{s}\n\
+                 \x20 %flv_{s}_{e} = load i16, ptr addrspace(3) %frlp_{s}_{e}, align 2\n\
+                 \x20 %fv_{s}_{e} = insertelement <4 x i16> {prev}, i16 %flv_{s}_{e}, i32 {e}\n"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  store <4 x i16> %fv_{s}_3, ptr addrspace(1) %fdp_{s}, align 8"
+        );
+    }
+    out.push_str(
+        "  ret void\n\
+         slow_ld:\n\
+         \x20 %stx = and i32 %tid, 31\n\
+         \x20 %sty = lshr i32 %tid, 5\n",
+    );
+    for sm in 0..2u32 {
+        let m_off = sm * 32;
+        let _ = write!(
+            out,
+            "  %slx_{sm} = add i32 %stx, {m_off}\n\
+             \x20 %sr_{sm} = add i32 %bx64, %slx_{sm}\n\
+             \x20 %sr_ok_{sm} = icmp ult i32 %sr_{sm}, %rows\n\
+             \x20 %sr64_{sm} = zext i32 %sr_{sm} to i64\n"
+        );
+        for sk in 0..8u32 {
+            let k_off = sk * 8;
+            let _ = write!(
+                out,
+                "  %sly_{sm}_{sk} = add i32 %sty, {k_off}\n\
+                 \x20 %sc_{sm}_{sk} = add i32 %by64, %sly_{sm}_{sk}\n\
+                 \x20 %sc_ok_{sm}_{sk} = icmp ult i32 %sc_{sm}_{sk}, %cols\n\
+                 \x20 %sld_ok_{sm}_{sk} = and i1 %sr_ok_{sm}, %sc_ok_{sm}_{sk}\n\
+                 \x20 br i1 %sld_ok_{sm}_{sk}, label %sld_b_{sm}_{sk}, label %sld_a_{sm}_{sk}\n\
+                 sld_b_{sm}_{sk}:\n\
+                 \x20 %sc64_{sm}_{sk} = zext i32 %sc_{sm}_{sk} to i64\n\
+                 \x20 %scm_{sm}_{sk} = mul i64 %sc64_{sm}_{sk}, %ld64\n\
+                 \x20 %ssi_{sm}_{sk} = add i64 %scm_{sm}_{sk}, %sr64_{sm}\n\
+                 \x20 %ssp_{sm}_{sk} = getelementptr inbounds i16, ptr addrspace(1) %src, i64 %ssi_{sm}_{sk}\n\
+                 \x20 %ssv_{sm}_{sk} = load i16, ptr addrspace(1) %ssp_{sm}_{sk}, align 2\n\
+                 \x20 %slp_{sm}_{sk} = getelementptr inbounds [64 x [65 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %sly_{sm}_{sk}, i32 %slx_{sm}\n\
+                 \x20 store i16 %ssv_{sm}_{sk}, ptr addrspace(3) %slp_{sm}_{sk}, align 2\n\
+                 \x20 br label %sld_a_{sm}_{sk}\n\
+                 sld_a_{sm}_{sk}:\n"
+            );
+        }
+    }
+    out.push_str(
+        "  fence syncscope(\"workgroup\") release\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 fence syncscope(\"workgroup\") acquire\n",
+    );
+    for sm in 0..2u32 {
+        let _ = write!(
+            out,
+            "  %sc2_{sm} = add i32 %by64, %slx_{sm}\n\
+             \x20 %sc2_ok_{sm} = icmp ult i32 %sc2_{sm}, %cols\n\
+             \x20 %sc2_64_{sm} = zext i32 %sc2_{sm} to i64\n"
+        );
+        for sk in 0..8u32 {
+            let _ = write!(
+                out,
+                "  %sr2_{sm}_{sk} = add i32 %bx64, %sly_{sm}_{sk}\n\
+                 \x20 %sr2_ok_{sm}_{sk} = icmp ult i32 %sr2_{sm}_{sk}, %rows\n\
+                 \x20 %sst_ok_{sm}_{sk} = and i1 %sc2_ok_{sm}, %sr2_ok_{sm}_{sk}\n\
+                 \x20 br i1 %sst_ok_{sm}_{sk}, label %sst_b_{sm}_{sk}, label %sst_a_{sm}_{sk}\n\
+                 sst_b_{sm}_{sk}:\n\
+                 \x20 %srlp_{sm}_{sk} = getelementptr inbounds [64 x [65 x i16]], ptr addrspace(3) {lds_sym}, i32 0, i32 %slx_{sm}, i32 %sly_{sm}_{sk}\n\
+                 \x20 %slv_{sm}_{sk} = load i16, ptr addrspace(3) %srlp_{sm}_{sk}, align 2\n\
+                 \x20 %sr2_64_{sm}_{sk} = zext i32 %sr2_{sm}_{sk} to i64\n\
+                 \x20 %srm_{sm}_{sk} = mul i64 %sr2_64_{sm}_{sk}, %cols64\n\
+                 \x20 %sdi_{sm}_{sk} = add i64 %srm_{sm}_{sk}, %sc2_64_{sm}\n\
+                 \x20 %sdp_{sm}_{sk} = getelementptr inbounds i16, ptr addrspace(1) %dst, i64 %sdi_{sm}_{sk}\n\
+                 \x20 store i16 %slv_{sm}_{sk}, ptr addrspace(1) %sdp_{sm}_{sk}, align 2\n\
+                 \x20 br label %sst_a_{sm}_{sk}\n\
+                 sst_a_{sm}_{sk}:\n"
+            );
+        }
     }
     out.push_str("  ret void\n}\n\n");
 }

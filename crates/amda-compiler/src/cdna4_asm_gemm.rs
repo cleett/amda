@@ -30,10 +30,26 @@ pub const fn cdna4_is_double_buffered(shape: AsmGemmShape) -> bool {
     !matches!(shape, AsmGemmShape::Tile128x64)
 }
 
+/// CDNA4 (`gfx950`) keeps 8-wave (`512` threads) across all 6 shapes.
+const fn cdna4_threads(_shape: AsmGemmShape) -> u32 {
+    512
+}
+
+/// CDNA4 (`gfx950`) keeps `BK=256B` for `Tile128x64` and `Tile64x64`, `BK=128B` for others.
+const fn cdna4_bk_bytes(shape: AsmGemmShape) -> u32 {
+    match shape {
+        AsmGemmShape::Tile128x64 | AsmGemmShape::Tile64x64 => 256,
+        _ => 128,
+    }
+}
+
 /// Total LDS bytes reserved per workgroup for `shape` on CDNA4 (`gfx950`).
 pub const fn cdna4_lds_bytes(shape: AsmGemmShape) -> u32 {
+    let bk = cdna4_bk_bytes(shape);
+    let step_rows = cdna4_threads(shape) / (bk / 16);
+    let stage = (shape.bm() + shape.bn().next_multiple_of(step_rows)) * bk;
     let stages = if cdna4_is_double_buffered(shape) { 2 } else { 1 };
-    shape.lds_stage_bytes() * stages
+    stage * stages
 }
 
 /// Returns the canonical symbol name for `(shape, dtype)`.
@@ -55,7 +71,7 @@ pub fn cdna4_asm_gemm_kernel_metadata_list() -> Vec<KernelMetadata> {
                 group_segment_fixed_size: cdna4_lds_bytes(shape),
                 private_segment_fixed_size: 0,
                 wavefront_size: 64,
-                max_flat_workgroup_size: shape.threads(),
+                max_flat_workgroup_size: cdna4_threads(shape),
                 args: args.clone(),
             }
         })
@@ -165,12 +181,12 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let lpfx = format!(".Lk{kid}");
     let bm = shape.bm();
     let bn = shape.bn();
-    let bk_bytes = shape.bk_bytes();
+    let bk_bytes = cdna4_bk_bytes(shape);
     let bk_shift = bk_bytes.trailing_zeros();
-    let bk_elems = shape.bk_elems(dtype);
+    let bk_elems = bk_bytes / dtype.elem_bytes();
     let bk_elems_shift = bk_elems.trailing_zeros();
     let bm_shift = bm.trailing_zeros();
-    let threads = shape.threads();
+    let threads = cdna4_threads(shape);
     let chunks_per_row = bk_bytes / 16;
     let chunks_shift = chunks_per_row.trailing_zeros();
     let step_rows = threads / chunks_per_row;

@@ -696,7 +696,9 @@ mod tests {
             assert!(tile_art.cache_hit);
             let parsed_tile = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile HSACO");
             assert_eq!(parsed_tile.isa, target);
-            let expected_tile_kernels = if matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+            let expected_tile_kernels = if target == IsaTarget::Gfx942 {
+                104
+            } else if target == IsaTarget::Gfx950 {
                 92
             } else if crate::tile_m8::tile_pingpong_supported(target) {
                 68

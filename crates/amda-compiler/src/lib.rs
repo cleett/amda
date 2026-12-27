@@ -79,8 +79,8 @@ pub use cache::{
 };
 pub use cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
-    emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape, AMDA_ASM_GEMM_KERNARG_BYTES,
-    CDNA3_ASM_GEMM_VARIANTS,
+    cdna3_asm_gemm_nn_kernel_name, emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape,
+    AMDA_ASM_GEMM_KERNARG_BYTES, CDNA3_ASM_GEMM_NN_VARIANTS, CDNA3_ASM_GEMM_VARIANTS,
 };
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
