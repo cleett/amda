@@ -537,7 +537,15 @@ impl LlvmEmitter<'_> {
         self.ftz = Some(ty);
         // In flush mode the hardware treats subnormal inputs of these as zero.
         // LLVM may still fold x * 1.0 to x. See `deferred_flushes`.
-        self.ftz_inputs = !(self.f32_flush == F32Flush::Kernel
+        // exp2 is 1 throughout the subnormal range, so flushing its input is redundant.
+        self.ftz_inputs = !(matches!(
+            op,
+            IrOp::UnaryMath {
+                op: UnaryMathOp::Ex2,
+                ty: IrType::F32,
+                ..
+            }
+        ) || (self.f32_flush == F32Flush::Kernel
             && ty == IrType::F32
             && !propagate_nan
             && matches!(
@@ -548,7 +556,7 @@ impl LlvmEmitter<'_> {
                         op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max,
                         ..
                     }
-            ));
+            )));
     }
 
     fn instruction(&mut self, rhs: String) -> String {

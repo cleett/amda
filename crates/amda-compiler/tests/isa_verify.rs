@@ -2316,3 +2316,202 @@ fn conv_igemm_mfma_module_compiles_zero_spill_on_cdna34() {
         }
     }
 }
+
+#[test]
+fn triton_fa2_sm89_ir_and_isa_optimizations() {
+    let fa2_ptx = r#"
+.version 8.0
+.target sm_89
+.address_size 64
+
+.extern .shared .align 16 .b8 global_smem[];
+
+.visible .entry triton_fa2_rep(
+    .param .u64 q_ptr,
+    .param .u64 k_ptr,
+    .param .u64 o_ptr,
+    .param .u32 n_iters,
+    .param .u32 src_sz
+) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<16>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd0, [q_ptr];
+    ld.param.u64 %rd1, [k_ptr];
+    ld.param.u64 %rd2, [o_ptr];
+    ld.param.u32 %r0, [n_iters];
+    ld.param.u32 %r1, [src_sz];
+
+    mov.u32 %r2, %tid.x;
+    shl.b32 %r3, %r2, 4;
+    mov.u32 %r4, global_smem;
+    add.u32 %r5, %r4, %r3;
+    mul.wide.u32 %rd3, %r2, 16;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r6, 0;
+
+$L_FA2_LOOP:
+    cp.async.cg.shared.global [%r5], [%rd4], 16, %r1;
+    cp.async.cg.shared.global [%r5 + 2048], [%rd5], 16, %r1;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r5];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r5 + 2048];
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%f0, %f1, %f2, %f3};
+
+    ex2.approx.ftz.f32 %f4, %f0;
+    add.f32 %f0, %f0, %f4;
+
+    add.u64 %rd4, %rd4, 4096;
+    add.u64 %rd5, %rd5, 4096;
+    add.u32 %r6, %r6, 1;
+    setp.lt.u32 %p0, %r6, %r0;
+    @%p0 bra $L_FA2_LOOP;
+
+    // Post-loop epilogue store: must NOT force workgroup release/acquire fence on inner s_barrier.
+    mul.wide.u32 %rd6, %r2, 16;
+    add.u64 %rd7, %rd2, %rd6;
+    st.global.v4.f32 [%rd7], {%f0, %f1, %f2, %f3};
+    ret;
+}
+"#;
+    let parsed = parse_ptx(fa2_ptx).expect("parse triton_fa2_rep");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower triton_fa2_rep");
+    let k = &ir.kernels[0];
+    assert!(
+        !amda_compiler::is_wave64_warp_pack_eligible(k, IsaTarget::Gfx942),
+        "MmaSync / .extern .shared kernel must not emit __amda_wp64 companion"
+    );
+    assert!(
+        !amda_compiler::is_wg256_companion_eligible(k, IsaTarget::Gfx942),
+        "MmaSync / .extern .shared kernel must not emit __amda_wg256 companion"
+    );
+
+    let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
+    validate_llvm_ir(&llvm).expect("triton_fa2_rep LLVM IR must validate");
+    assert!(
+        llvm.len() < 2 * 1024 * 1024,
+        "IR must be < 2 MiB, got {} bytes",
+        llvm.len()
+    );
+    assert!(
+        !llvm.contains("__amda_wp64") && !llvm.contains("__amda_wg256"),
+        "must not emit unused companion kernels"
+    );
+    assert_eq!(
+        llvm.matches(
+            "define internal fastcc { float, float, float, float } @__amda_mma_fb_f32_f16_m16n8k16("
+        )
+        .count(),
+        1,
+        "outlined @__amda_mma_fb_ helper must be emitted once"
+    );
+    assert!(
+        llvm.contains("call void @llvm.amdgcn.s.barrier()"),
+        "expected s.barrier in inner loop"
+    );
+    assert!(
+        !llvm.contains("fence syncscope(\"workgroup\") release"),
+        "epilogue-only global store must not force workgroup fence on inner s_barrier"
+    );
+
+    let fn_start = llvm
+        .find("define amdgpu_kernel void @triton_fa2_rep(")
+        .expect("kernel definition");
+    let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
+    let kernel_ir = &llvm[fn_start..fn_end];
+    let ir_bperm_count = kernel_ir.matches("@llvm.amdgcn.ds.bpermute").count();
+    let mma_scatter_count = kernel_ir.matches("mma_scatter_hw_").count();
+    // 4 chained mma.sync ops should scatter ONCE (16 bpermutes) instead of 4x (64 bpermutes).
+    assert_eq!(
+        mma_scatter_count, 2, // branch target + label definition for the single scatter block
+        "expected exactly one K-chain scatter block for 4 chained mma.sync ops:\n{kernel_ir}"
+    );
+    // 2 ldmatrix.x4 (8 + 8 = 16 bpermutes) + 4 chained mma (4 * 20 + 16 = 96 bpermutes) = 112.
+    // Unchained pre-optimization would emit 16 + 4 * 40 = 176 bpermutes.
+    assert!(
+        ir_bperm_count < 140,
+        "expected chained mma.sync + merged B-bpermutes (< 140 ds.bpermute in kernel IR), got {ir_bperm_count}"
+    );
+
+    let tools = LlvmToolchain::discover();
+    if !(tools.has_codegen_tools() && tools.objdump.is_some()) {
+        eprintln!(
+            "skipping gfx942 ISA assertions (LLVM tools unavailable); IR bytes={}, kernel ds.bpermute={}",
+            llvm.len(),
+            ir_bperm_count
+        );
+        return;
+    }
+
+    let hsaco = compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942)
+        .expect("compile triton_fa2_rep to gfx942 HSACO");
+    let parsed_elf = amda_elf::parse_hsaco(&hsaco).expect("parse triton_fa2_rep HSACO");
+    let meta = parsed_elf
+        .kernels
+        .iter()
+        .find(|m| m.name == "triton_fa2_rep")
+        .expect("triton_fa2_rep metadata");
+    assert_eq!(
+        meta.private_segment_fixed_size, 0,
+        "expected 0 spills (private_segment_fixed_size == 0), got {}",
+        meta.private_segment_fixed_size
+    );
+
+    let disasm = disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
+        .expect("disassemble triton_fa2_rep")
+        .expect("objdump output");
+    let k_asm_start = disasm
+        .find("<triton_fa2_rep>:")
+        .expect("triton_fa2_rep symbol in disasm");
+    let k_asm = &disasm[k_asm_start..];
+    let k_asm_end = k_asm[1..]
+        .find("\n\n")
+        .map(|off| off + 1)
+        .unwrap_or(k_asm.len());
+    let k_asm = &k_asm[..k_asm_end];
+
+    assert!(
+        k_asm.contains("global_load_dwordx4"),
+        "expected global_load_dwordx4 for vectorized cp.async:\n{k_asm}"
+    );
+    assert!(
+        !k_asm.contains("buffer_wbl2") && !k_asm.contains("buffer_inv"),
+        "unexpected cache invalidation fence on inner s_barrier:\n{k_asm}"
+    );
+    let isa_bperm = k_asm.matches("ds_bpermute_b32").count();
+    let isa_mfma = k_asm.matches("v_mfma_f32_16x16x16").count();
+    assert!(
+        isa_mfma >= 8,
+        "expected >= 8 v_mfma_f32_16x16x16 instructions for 4 Wave64 mma.sync ops, got {isa_mfma}"
+    );
+    assert!(
+        isa_bperm < 140,
+        "expected reduced ds_bpermute_b32 count (< 140), got {isa_bperm}"
+    );
+    eprintln!(
+        "triton_fa2_rep gfx942: ir_bytes={}, spills={}, group_bytes={}, mfma={}, ir_bperm={}, isa_bperm={}",
+        llvm.len(),
+        meta.private_segment_fixed_size,
+        meta.group_segment_fixed_size,
+        isa_mfma,
+        ir_bperm_count,
+        isa_bperm
+    );
+}

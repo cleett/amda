@@ -215,6 +215,20 @@ fn assemble_amdgpu_asm_with_tool(
     Ok(())
 }
 
+fn llvm_opt_flags(ir_len: usize) -> (&'static str, &'static str) {
+    let opt_flag = if ir_len > 16 * 1024 * 1024 {
+        "-O2"
+    } else {
+        "-O3"
+    };
+    let llc_flag = if ir_len > 24 * 1024 * 1024 {
+        "-O2"
+    } else {
+        "-O3"
+    };
+    (opt_flag, llc_flag)
+}
+
 /// Compiles `llvm_ir` together with zero or more `(tag, asm_src)` `.s` microkernels into one
 /// linked AMDGPU HSACO ELF64 shared object via `opt` + `llc` + `llvm-mc` + `ld.lld`.
 pub fn compile_llvm_ir_and_asm_to_hsaco(
@@ -245,11 +259,7 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
-    let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
-        "-O1"
-    } else {
-        "-O3"
-    };
+    let (opt_flag, llc_flag) = llvm_opt_flags(llvm_ir.len());
     let mcpu = format!("-mcpu={}", target.as_str());
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
@@ -272,7 +282,7 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     };
 
     let llc_out = Command::new(&llc)
-        .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
+        .args(["-march=amdgcn", &mcpu, "-filetype=obj", llc_flag])
         .arg(&llc_input)
         .arg("-o")
         .arg(&ir_obj_path)
@@ -338,11 +348,7 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
-    let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
-        "-O1"
-    } else {
-        "-O3"
-    };
+    let (opt_flag, llc_flag) = llvm_opt_flags(llvm_ir.len());
     let mcpu = format!("-mcpu={}", target.as_str());
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
@@ -365,7 +371,7 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     };
 
     let llc_out = Command::new(&llc)
-        .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
+        .args(["-march=amdgcn", &mcpu, "-filetype=obj", llc_flag])
         .arg(&llc_input)
         .arg("-o")
         .arg(&obj_path)

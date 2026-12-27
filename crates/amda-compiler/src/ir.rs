@@ -49,13 +49,38 @@ pub fn warp_pack64_subwarp_lds_stride(kernel: &IrKernel) -> u32 {
     }
 }
 
+fn kernel_uses_extern_shared_or_mma(kernel: &IrKernel) -> bool {
+    let mut touches_shared = false;
+    for inst in &kernel.insts {
+        match &inst.op {
+            IrOp::MmaSync { .. } => return true,
+            IrOp::Load {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | IrOp::Store {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | IrOp::Atomic {
+                space: AddressSpace::Shared,
+                ..
+            } => touches_shared = true,
+            _ => {}
+        }
+    }
+    touches_shared && kernel.shared_bytes == 0
+}
+
 /// Returns `true` when `kernel` can safely pack two `block = [32, 1, 1]` CUDA warps into a
 /// single `64`-lane hardware Wave64 workgroup on `target` (`shared_bytes <= 16 KiB`, no generic
-/// `cvta.to.shared` pointer escaping, and `max_flat_workgroup_size` either `32` or `>= 64`).
+/// `cvta.to.shared` pointer escaping, no `mma.sync` / `.extern .shared`, and
+/// `max_flat_workgroup_size` either `32` or `>= 64`).
 pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
     let max_wg = kernel.metadata.max_flat_workgroup_size;
     if target.native_wave_size() != 64
         || crate::lds_spill::is_lds_spill_kernel(kernel)
+        || kernel_uses_extern_shared_or_mma(kernel)
         || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
         || (max_wg != 32 && max_wg < 64)
     {
@@ -93,6 +118,7 @@ pub fn is_wg256_companion_eligible(kernel: &IrKernel, target: IsaTarget) -> bool
         .sum();
     target.native_wave_size() == 64
         && !crate::lds_spill::is_lds_spill_kernel(kernel)
+        && !kernel_uses_extern_shared_or_mma(kernel)
         && kernel.metadata.max_flat_workgroup_size > 256
         && vgpr_slots >= 192
 }
@@ -1150,6 +1176,18 @@ pub enum MmaSyncKind {
 }
 
 impl MmaSyncKind {
+    const fn fb_suffix(self) -> &'static str {
+        match self {
+            Self::F32F16M16N8K16 => "f32_f16_m16n8k16",
+            Self::F32Bf16M16N8K16 => "f32_bf16_m16n8k16",
+            Self::S32S8M16N8K32 => "s32_s8_m16n8k32",
+            Self::F32E4m3E4m3M16N8K32 => "f32_e4m3_e4m3_m16n8k32",
+            Self::F32E4m3E5m2M16N8K32 => "f32_e4m3_e5m2_m16n8k32",
+            Self::F32E5m2E4m3M16N8K32 => "f32_e5m2_e4m3_m16n8k32",
+            Self::F32E5m2E5m2M16N8K32 => "f32_e5m2_e5m2_m16n8k32",
+        }
+    }
+
     fn from_tag(tag: u8) -> Result<Self, CompileError> {
         match tag {
             1 => Ok(Self::F32F16M16N8K16),
@@ -9620,9 +9658,17 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let mut has_mma_bf16 = false;
     let mut has_mma_s8 = false;
     let mut has_mma_fp8 = [false; 4]; // [fp8_fp8, fp8_bf8, bf8_fp8, bf8_bf8]
+    let mut used_mma_kinds: Vec<MmaSyncKind> = Vec::new();
     for k in &module.kernels {
-        for inst in &k.insts {
+        let iter_insts = k
+            .insts
+            .iter()
+            .chain(k.funcs.iter().flat_map(|f| f.insts.iter()));
+        for inst in iter_insts {
             if let IrOp::MmaSync { kind, .. } = &inst.op {
+                if !used_mma_kinds.contains(kind) {
+                    used_mma_kinds.push(*kind);
+                }
                 match kind {
                     MmaSyncKind::F32F16M16N8K16 => has_mma_f16 = true,
                     MmaSyncKind::F32Bf16M16N8K16 => has_mma_bf16 = true,
@@ -9818,6 +9864,15 @@ pub(crate) fn emit_llvm_ir_with_bf16(
         }
         Some(idx)
     };
+    let mma_fb_attr_idx = if used_mma_kinds.is_empty() {
+        None
+    } else {
+        let idx = 6 + custom_wg_sizes.len() + usize::from(fn_attr_idx.is_some());
+        for &kind in &used_mma_kinds {
+            emit_mma_fb_helper(&mut out, kind, idx);
+        }
+        Some(idx)
+    };
 
     let wave_feat = if target == IsaTarget::Gfx1030 {
         "+wavefrontsize32,-wavefrontsize64,-unaligned-access-mode"
@@ -9864,11 +9919,28 @@ pub(crate) fn emit_llvm_ir_with_bf16(
             wave_feat
         );
     }
+    if let Some(attr_idx) = mma_fb_attr_idx {
+        // Shared cold scalar/sub-wave fallback for `mma.sync` (uses convergent `ds.bpermute`).
+        let _ = writeln!(
+            out,
+            "attributes #{attr_idx} = {{ noinline cold convergent nounwind willreturn \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
+            target.as_str(),
+            wave_feat
+        );
+    }
     if used_no_fine_grained_md {
         let _ = writeln!(out, "\n!0 = !{{}}");
     }
 
     out
+}
+
+struct MmaChainState {
+    kind: MmaSyncKind,
+    dsts: [u32; 4],
+    acc0_slot: String,
+    acc1_slot: String,
+    base_c_slot: String,
 }
 
 struct LlvmEmitter<'a> {
@@ -9897,6 +9969,11 @@ struct LlvmEmitter<'a> {
     ptr_origins: Vec<Option<u32>>,
     base_i64_names: HashMap<u32, String>,
     func_sigs: &'a HashMap<String, (Vec<IrType>, Vec<IrType>)>,
+    /// Entry-block allocas emitted for deferred CDNA Wave64 `mma.sync` K-chains (promoted by mem2reg).
+    extra_entry_allocas: String,
+    mma_chain_id: usize,
+    active_mma_chains: Vec<MmaChainState>,
+    block_full_wave: Option<String>,
     func_ret_tys: Option<&'a [IrType]>,
     func_in_count: usize,
 }
@@ -9942,6 +10019,10 @@ impl<'a> LlvmEmitter<'a> {
             ptr_origins,
             base_i64_names,
             func_sigs,
+            extra_entry_allocas: String::new(),
+            mma_chain_id: 0,
+            active_mma_chains: Vec::new(),
+            block_full_wave: None,
             func_ret_tys,
             func_in_count,
         }
@@ -10510,6 +10591,8 @@ impl<'a> LlvmEmitter<'a> {
     fn emit_inst(&mut self, inst: &IrInst) {
         // Labels open a new block unconditionally
         if let IrOp::Label(lbl) = &inst.op {
+            self.flush_all_mma_chains();
+            self.block_full_wave = None;
             let clean = sanitize_llvm_ident(lbl);
             if !self.block_terminated {
                 let _ = writeln!(self.out, "  br label %{clean}");
@@ -10523,6 +10606,8 @@ impl<'a> LlvmEmitter<'a> {
 
         // Branch handles its own predicate directly via `br i1`
         if let IrOp::Branch(lbl) = &inst.op {
+            self.flush_all_mma_chains();
+            self.block_full_wave = None;
             let clean = sanitize_llvm_ident(lbl);
             if let Some(pg) = inst.pred {
                 let (p_val, p_ty) = self.load_reg(pg.reg);
@@ -10546,6 +10631,21 @@ impl<'a> LlvmEmitter<'a> {
                 self.block_terminated = true;
             }
             return;
+        }
+
+        if inst.pred.is_some() {
+            self.flush_all_mma_chains();
+            self.block_full_wave = None;
+        } else if !matches!(inst.op, IrOp::MmaSync { .. }) {
+            if matches!(
+                inst.op,
+                IrOp::Barrier | IrOp::MemBar | IrOp::Return | IrOp::Call { .. }
+            ) {
+                self.flush_all_mma_chains();
+                self.block_full_wave = None;
+            } else {
+                self.flush_mma_chains_touching_op(&inst.op);
+            }
         }
 
         self.emit_predicated(inst.pred, |this| this.emit_op(&inst.op));
@@ -12186,38 +12286,6 @@ impl<'a> LlvmEmitter<'a> {
         res
     }
 
-    fn emit_half2_or_bf16x2_to_f32(&mut self, packed_i32: &str, bf16: bool) -> (String, String) {
-        if bf16 {
-            let lo16 = self.next_tmp();
-            let lo_sh = self.next_tmp();
-            let lo_f = self.next_tmp();
-            let hi_sh = self.next_tmp();
-            let hi_f = self.next_tmp();
-            let _ = writeln!(self.out, "  {lo16} = and i32 {packed_i32}, 65535");
-            let _ = writeln!(self.out, "  {lo_sh} = shl i32 {lo16}, 16");
-            let _ = writeln!(self.out, "  {lo_f} = bitcast i32 {lo_sh} to float");
-            let _ = writeln!(self.out, "  {hi_sh} = and i32 {packed_i32}, -65536");
-            let _ = writeln!(self.out, "  {hi_f} = bitcast i32 {hi_sh} to float");
-            (lo_f, hi_f)
-        } else {
-            let lo16 = self.next_tmp();
-            let lo_h = self.next_tmp();
-            let lo_f = self.next_tmp();
-            let hi_u = self.next_tmp();
-            let hi16 = self.next_tmp();
-            let hi_h = self.next_tmp();
-            let hi_f = self.next_tmp();
-            let _ = writeln!(self.out, "  {lo16} = trunc i32 {packed_i32} to i16");
-            let _ = writeln!(self.out, "  {lo_h} = bitcast i16 {lo16} to half");
-            let _ = writeln!(self.out, "  {lo_f} = fpext half {lo_h} to float");
-            let _ = writeln!(self.out, "  {hi_u} = lshr i32 {packed_i32}, 16");
-            let _ = writeln!(self.out, "  {hi16} = trunc i32 {hi_u} to i16");
-            let _ = writeln!(self.out, "  {hi_h} = bitcast i16 {hi16} to half");
-            let _ = writeln!(self.out, "  {hi_f} = fpext half {hi_h} to float");
-            (lo_f, hi_f)
-        }
-    }
-
     fn emit_i32_vec_from_words(&mut self, words: &[String]) -> String {
         let n = words.len();
         let mut vec = "undef".to_owned();
@@ -12258,6 +12326,561 @@ impl<'a> LlvmEmitter<'a> {
         out
     }
 
+    fn emit_mma_fb_call(
+        &mut self,
+        kind: MmaSyncKind,
+        hw_lane: &str,
+        a_vals: &[String],
+        b_vals: &[String],
+        c_vals: &[String],
+    ) -> [String; 4] {
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_llvm = if is_s8 { "i32" } else { "float" };
+        let ret_ty = format!("{{ {acc_llvm}, {acc_llvm}, {acc_llvm}, {acc_llvm} }}");
+        let sym = format!("@__amda_mma_fb_{}", kind.fb_suffix());
+        let call_ret = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {call_ret} = call fastcc {ret_ty} {sym}(i32 {hw_lane}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, {acc_llvm} {}, {acc_llvm} {}, {acc_llvm} {}, {acc_llvm} {})",
+            a_vals[0], a_vals[1], a_vals[2], a_vals[3], b_vals[0], b_vals[1],
+            c_vals[0], c_vals[1], c_vals[2], c_vals[3]
+        );
+        core::array::from_fn(|k| {
+            let e = self.next_tmp();
+            let _ = writeln!(self.out, "  {e} = extractvalue {ret_ty} {call_ret}, {k}");
+            e
+        })
+    }
+
+    fn emit_mma_cdna_mfma_step(
+        &mut self,
+        kind: MmaSyncKind,
+        hw_lane: &str,
+        a_vals: &[String],
+        b_vals: &[String],
+        acc_in: [&str; 2],
+        scale_fp8: bool,
+    ) -> [String; 2] {
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_llvm = if is_s8 { "i32" } else { "float" };
+        let l16 = self.next_tmp();
+        let lg = self.next_tmp();
+        let g_a = self.next_tmp();
+        let m_hi = self.next_tmp();
+        let b_in_bounds = self.next_tmp();
+        let ga4 = self.next_tmp();
+        let lg_bit0 = self.next_tmp();
+        let t0 = self.next_tmp();
+        let k_hi = self.next_tmp();
+        let base_src = self.next_tmp();
+        let b_sw_off = self.next_tmp();
+        let bs0 = self.next_tmp();
+        let bs1 = self.next_tmp();
+        let _ = writeln!(self.out, "  {l16} = and i32 {hw_lane}, 15");
+        let _ = writeln!(self.out, "  {lg} = lshr i32 {hw_lane}, 4");
+        let _ = writeln!(self.out, "  {g_a} = and i32 {l16}, 7");
+        let _ = writeln!(self.out, "  {m_hi} = icmp uge i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {b_in_bounds} = icmp ult i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {ga4} = shl i32 {g_a}, 2");
+        let _ = writeln!(self.out, "  {lg_bit0} = and i32 {lg}, 1");
+        let _ = writeln!(self.out, "  {t0} = shl i32 {lg_bit0}, 1");
+        let _ = writeln!(self.out, "  {k_hi} = icmp uge i32 {lg}, 2");
+        let _ = writeln!(self.out, "  {base_src} = add i32 {ga4}, {t0}");
+        // Merge sw=0 (l16 < 8) and sw=1 (l16 >= 8) B-operand bpermutes (8 -> 4 ds_bpermutes).
+        let _ = writeln!(self.out, "  {b_sw_off} = select i1 {m_hi}, i32 32, i32 0");
+        let _ = writeln!(self.out, "  {bs0} = or i32 {base_src}, {b_sw_off}");
+        let _ = writeln!(self.out, "  {bs1} = or i32 {bs0}, 1");
+        let mut b_words_shared = Vec::with_capacity(2);
+        for bs_lane in [&bs0, &bs1] {
+            let bp_b0 = self.emit_bpermute_lane(bs_lane, &b_vals[0]);
+            let bp_b1 = self.emit_bpermute_lane(bs_lane, &b_vals[1]);
+            let sel_b = self.next_tmp();
+            let _ = writeln!(self.out, "  {sel_b} = select i1 {k_hi}, i32 {bp_b1}, i32 {bp_b0}");
+            b_words_shared.push(sel_b);
+        }
+
+        let elem_16 = match self.bf16_abi {
+            Bf16OperandAbi::Bfloat => "bfloat",
+            Bf16OperandAbi::I16 => "i16",
+        };
+        let mut sw_res = [String::new(), String::new()];
+        for sw in 0..2u32 {
+            let sw_off = sw * 32;
+            let b_mask = if sw == 0 { &b_in_bounds } else { &m_hi };
+            let s0 = self.next_tmp();
+            let s1 = self.next_tmp();
+            let _ = writeln!(self.out, "  {s0} = or i32 {base_src}, {sw_off}");
+            let _ = writeln!(self.out, "  {s1} = or i32 {s0}, 1");
+            let mut a_words = Vec::with_capacity(2);
+            for s_lane in [&s0, &s1] {
+                let bp_a0 = self.emit_bpermute_lane(s_lane, &a_vals[0]);
+                let bp_a1 = self.emit_bpermute_lane(s_lane, &a_vals[1]);
+                let bp_a2 = self.emit_bpermute_lane(s_lane, &a_vals[2]);
+                let bp_a3 = self.emit_bpermute_lane(s_lane, &a_vals[3]);
+                let sel_lo = self.next_tmp();
+                let sel_hi = self.next_tmp();
+                let aw = self.next_tmp();
+                let _ = writeln!(self.out, "  {sel_lo} = select i1 {k_hi}, i32 {bp_a2}, i32 {bp_a0}");
+                let _ = writeln!(self.out, "  {sel_hi} = select i1 {k_hi}, i32 {bp_a3}, i32 {bp_a1}");
+                let _ = writeln!(self.out, "  {aw} = select i1 {m_hi}, i32 {sel_hi}, i32 {sel_lo}");
+                a_words.push(aw);
+            }
+            let b_words: Vec<String> = b_words_shared
+                .iter()
+                .map(|sb| {
+                    let bw = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bw} = select i1 {b_mask}, i32 {sb}, i32 0");
+                    bw
+                })
+                .collect();
+            let a_v2 = self.emit_i32_vec_from_words(&a_words);
+            let b_v2 = self.emit_i32_vec_from_words(&b_words);
+            let acc_cur = acc_in[sw as usize];
+            let res_vec = self.next_tmp();
+            match kind {
+                MmaSyncKind::F32F16M16N8K16 => {
+                    let a_h = self.next_tmp();
+                    let b_h = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_h} = bitcast <2 x i32> {a_v2} to <4 x half>");
+                    let _ = writeln!(self.out, "  {b_h} = bitcast <2 x i32> {b_v2} to <4 x half>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> {a_h}, <4 x half> {b_h}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                    );
+                }
+                MmaSyncKind::F32Bf16M16N8K16 => {
+                    let a_bf = self.next_tmp();
+                    let b_bf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_bf} = bitcast <2 x i32> {a_v2} to <4 x {elem_16}>");
+                    let _ = writeln!(self.out, "  {b_bf} = bitcast <2 x i32> {b_v2} to <4 x {elem_16}>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x {elem_16}> {a_bf}, <4 x {elem_16}> {b_bf}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                    );
+                }
+                MmaSyncKind::S32S8M16N8K32 => {
+                    let a_64 = self.next_tmp();
+                    let b_64 = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_64} = bitcast <2 x i32> {a_v2} to i64");
+                    let _ = writeln!(self.out, "  {b_64} = bitcast <2 x i32> {b_v2} to i64");
+                    let _ = writeln!(
+                        self.out,
+                        "  {res_vec} = call <4 x i32> @llvm.amdgcn.mfma.i32.16x16x32.i8(i64 {a_64}, i64 {b_64}, <4 x i32> {acc_cur}, i32 0, i32 0, i32 0)"
+                    );
+                }
+                MmaSyncKind::F32E4m3E4m3M16N8K32
+                | MmaSyncKind::F32E4m3E5m2M16N8K32
+                | MmaSyncKind::F32E5m2E4m3M16N8K32
+                | MmaSyncKind::F32E5m2E5m2M16N8K32 => {
+                    let (a_is_e5m2, b_is_e5m2) = kind.fp8_operand_pair().expect("fp8 pair");
+                    let a_fmt = if a_is_e5m2 { "bf8" } else { "fp8" };
+                    let b_fmt = if b_is_e5m2 { "bf8" } else { "fp8" };
+                    let a_raw = self.next_tmp();
+                    let b_raw = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_raw} = bitcast <2 x i32> {a_v2} to i64");
+                    let _ = writeln!(self.out, "  {b_raw} = bitcast <2 x i32> {b_v2} to i64");
+                    if self.target == IsaTarget::Gfx942 {
+                        let a_san = self.next_tmp();
+                        let b_san = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {a_san} = call i64 @__amda_fp8_sanitize_negzero_i64(i64 {a_raw})"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  {b_san} = call i64 @__amda_fp8_sanitize_negzero_i64(i64 {b_raw})"
+                        );
+                        if scale_fp8 {
+                            let raw_vec = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {raw_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_san}, i64 {b_san}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                            );
+                            let _ = writeln!(
+                                self.out,
+                                "  {res_vec} = fmul <4 x float> {raw_vec}, <float 4.0, float 4.0, float 4.0, float 4.0>"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_san}, i64 {b_san}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_raw}, i64 {b_raw}, <4 x float> {acc_cur}, i32 0, i32 0, i32 0)"
+                        );
+                    }
+                }
+            }
+            let _ = acc_llvm;
+            sw_res[sw as usize] = res_vec;
+        }
+        sw_res
+    }
+
+    fn emit_mma_cdna_scatter(
+        &mut self,
+        kind: MmaSyncKind,
+        hw_lane: &str,
+        sw_res: &[String; 2],
+        c_vals: &[String; 4],
+    ) -> [String; 4] {
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_llvm = if is_s8 { "i32" } else { "float" };
+        let ptx_lane = self.next_tmp();
+        let g = self.next_tmp();
+        let t = self.next_tmp();
+        let l16 = self.next_tmp();
+        let m_hi = self.next_tmp();
+        let lg0 = self.next_tmp();
+        let lg2 = self.next_tmp();
+        let e_idx = self.next_tmp();
+        let c0 = self.next_tmp();
+        let c1 = self.next_tmp();
+        let row0_base = self.next_tmp();
+        let row1_base = self.next_tmp();
+        let lane_d0 = self.next_tmp();
+        let lane_d1 = self.next_tmp();
+        let lane_d2 = self.next_tmp();
+        let lane_d3 = self.next_tmp();
+        let _ = writeln!(self.out, "  {ptx_lane} = and i32 {hw_lane}, 31");
+        let _ = writeln!(self.out, "  {g} = lshr i32 {ptx_lane}, 2");
+        let _ = writeln!(self.out, "  {t} = and i32 {ptx_lane}, 3");
+        let _ = writeln!(self.out, "  {l16} = and i32 {hw_lane}, 15");
+        let _ = writeln!(self.out, "  {m_hi} = icmp uge i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {lg0} = lshr i32 {g}, 2");
+        let _ = writeln!(self.out, "  {lg2} = add i32 {lg0}, 2");
+        let _ = writeln!(self.out, "  {e_idx} = and i32 {g}, 3");
+        let _ = writeln!(self.out, "  {c0} = shl i32 {t}, 1");
+        let _ = writeln!(self.out, "  {c1} = or i32 {c0}, 1");
+        let _ = writeln!(self.out, "  {row0_base} = shl i32 {lg0}, 4");
+        let _ = writeln!(self.out, "  {row1_base} = shl i32 {lg2}, 4");
+        let _ = writeln!(self.out, "  {lane_d0} = or i32 {row0_base}, {c0}");
+        let _ = writeln!(self.out, "  {lane_d1} = or i32 {row0_base}, {c1}");
+        let _ = writeln!(self.out, "  {lane_d2} = or i32 {row1_base}, {c0}");
+        let _ = writeln!(self.out, "  {lane_d3} = or i32 {row1_base}, {c1}");
+        let d_lanes = [lane_d0, lane_d1, lane_d2, lane_d3];
+
+        let mut sw_res_i32: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for sw in 0..2usize {
+            let mut res_i32 = Vec::with_capacity(4);
+            for e in 0..4u32 {
+                let ext = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {ext} = extractelement <4 x {acc_llvm}> {}, i32 {e}",
+                    sw_res[sw]
+                );
+                if is_s8 {
+                    res_i32.push(ext);
+                } else {
+                    let bc = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bc} = bitcast float {ext} to i32");
+                    res_i32.push(bc);
+                }
+            }
+            sw_res_i32[sw] = res_i32;
+        }
+        // Merge subwarp 0 (cols 0..7) and subwarp 1 (cols 8..15) so a single 16-bpermute gather serves both.
+        let mut res_merged = Vec::with_capacity(4);
+        for (s1, s0) in sw_res_i32[1].iter().zip(&sw_res_i32[0]) {
+            let m_e = self.next_tmp();
+            let _ = writeln!(self.out, "  {m_e} = select i1 {m_hi}, i32 {s1}, i32 {s0}");
+            res_merged.push(m_e);
+        }
+        let is_sw1 = self.next_tmp();
+        let sw_col_off = self.next_tmp();
+        let _ = writeln!(self.out, "  {is_sw1} = icmp uge i32 {hw_lane}, 32");
+        let _ = writeln!(self.out, "  {sw_col_off} = select i1 {is_sw1}, i32 8, i32 0");
+        let mut merged = Vec::with_capacity(4);
+        for (k, dl) in d_lanes.iter().enumerate() {
+            let dl_eff = self.next_tmp();
+            let _ = writeln!(self.out, "  {dl_eff} = or i32 {dl}, {sw_col_off}");
+            let mut cands = [String::new(), String::new(), String::new(), String::new()];
+            for e in 0..4usize {
+                cands[e] = self.emit_bpermute_lane(&dl_eff, &res_merged[e]);
+            }
+            let picked = self.emit_sel_from_4(&e_idx, &cands);
+            let val_acc = if is_s8 {
+                picked
+            } else {
+                let bc = self.next_tmp();
+                let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
+                bc
+            };
+            let added = self.next_tmp();
+            let add_op = if is_s8 { "add" } else { "fadd" };
+            let _ = writeln!(self.out, "  {added} = {add_op} {acc_llvm} {val_acc}, {}", c_vals[k]);
+            merged.push(added);
+        }
+        [
+            merged[0].clone(),
+            merged[1].clone(),
+            merged[2].clone(),
+            merged[3].clone(),
+        ]
+    }
+
+    fn get_or_emit_block_full_wave(&mut self) -> String {
+        if let Some(full) = &self.block_full_wave {
+            return full.clone();
+        }
+        let m64 = self.next_tmp();
+        let ok = self.next_tmp();
+        let _ = writeln!(self.out, "  {m64} = call i64 @llvm.amdgcn.ballot.i64(i1 true)");
+        let _ = writeln!(self.out, "  {ok} = icmp eq i64 {m64}, -1");
+        self.block_full_wave = Some(ok.clone());
+        ok
+    }
+
+    fn flush_mma_chain_state(&mut self, chain: MmaChainState) {
+        if self.block_terminated {
+            return;
+        }
+        self.ensure_open_block();
+        let full_wave = self
+            .block_full_wave
+            .clone()
+            .unwrap_or_else(|| self.get_or_emit_block_full_wave());
+        let is_s8 = chain.kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+        let acc_llvm = acc_ir_ty.llvm_ty();
+        let hw_lbl = self.next_bb("mma_scatter_hw");
+        let done_lbl = self.next_bb("mma_scatter_done");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {full_wave}, label %{hw_lbl}, label %{done_lbl}\n\n{hw_lbl}:"
+        );
+        let hw_lane = self.emit_special(SpecialReg::LaneId);
+        let mut acc0 = self.next_tmp();
+        let mut acc1 = self.next_tmp();
+        let base_c_vec = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {acc0} = load <4 x {acc_llvm}>, ptr addrspace(5) {}, align 16",
+            chain.acc0_slot
+        );
+        let _ = writeln!(
+            self.out,
+            "  {acc1} = load <4 x {acc_llvm}>, ptr addrspace(5) {}, align 16",
+            chain.acc1_slot
+        );
+        let _ = writeln!(
+            self.out,
+            "  {base_c_vec} = load <4 x {acc_llvm}>, ptr addrspace(5) {}, align 16",
+            chain.base_c_slot
+        );
+        if self.target == IsaTarget::Gfx942 && chain.kind.is_fp8() {
+            let s0 = self.next_tmp();
+            let s1 = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {s0} = fmul <4 x float> {acc0}, <float 4.0, float 4.0, float 4.0, float 4.0>"
+            );
+            let _ = writeln!(
+                self.out,
+                "  {s1} = fmul <4 x float> {acc1}, <float 4.0, float 4.0, float 4.0, float 4.0>"
+            );
+            acc0 = s0;
+            acc1 = s1;
+        }
+        let c_vals: [String; 4] = core::array::from_fn(|k| {
+            let v = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {v} = extractelement <4 x {acc_llvm}> {base_c_vec}, i32 {k}"
+            );
+            v
+        });
+        let scattered = self.emit_mma_cdna_scatter(chain.kind, &hw_lane, &[acc0, acc1], &c_vals);
+        for (k, val) in scattered.iter().enumerate() {
+            self.store_reg(chain.dsts[k], val, acc_ir_ty);
+        }
+        let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{done_lbl}:");
+        self.block_terminated = false;
+    }
+
+    fn flush_all_mma_chains(&mut self) {
+        if self.active_mma_chains.is_empty() {
+            return;
+        }
+        let chains = std::mem::take(&mut self.active_mma_chains);
+        for chain in chains {
+            self.flush_mma_chain_state(chain);
+        }
+    }
+
+    fn flush_mma_chains_overlapping(&mut self, regs: &[u32]) {
+        if self.active_mma_chains.is_empty() {
+            return;
+        }
+        let mut to_flush = Vec::new();
+        let mut i = 0;
+        while i < self.active_mma_chains.len() {
+            if self.active_mma_chains[i]
+                .dsts
+                .iter()
+                .any(|r| regs.contains(r))
+            {
+                to_flush.push(self.active_mma_chains.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for chain in to_flush {
+            self.flush_mma_chain_state(chain);
+        }
+    }
+
+    fn flush_mma_chains_touching_op(&mut self, op: &IrOp) {
+        if self.active_mma_chains.is_empty() {
+            return;
+        }
+        let mut to_flush = Vec::new();
+        let mut i = 0;
+        while i < self.active_mma_chains.len() {
+            let dsts = self.active_mma_chains[i].dsts;
+            if op_reads_any_reg(op, &dsts) || dsts.iter().any(|&r| op_writes_reg(op, r)) {
+                to_flush.push(self.active_mma_chains.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for chain in to_flush {
+            self.flush_mma_chain_state(chain);
+        }
+    }
+
+    fn flush_mma_chains_touching_custom(&mut self, op: &LlvmCustomOp) {
+        if self.active_mma_chains.is_empty() {
+            return;
+        }
+        let mut to_flush = Vec::new();
+        let mut i = 0;
+        while i < self.active_mma_chains.len() {
+            let dsts = self.active_mma_chains[i].dsts;
+            if custom_op_touches_any_reg(op, &dsts) {
+                to_flush.push(self.active_mma_chains.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for chain in to_flush {
+            self.flush_mma_chain_state(chain);
+        }
+    }
+
+    fn regs_dead_in_bb(&self, start_pc: usize, regs: &[u32; 4]) -> bool {
+        let mut written = [false; 4];
+        let mut pc = start_pc;
+        let limit = (start_pc + 256).min(self.kernel.insts.len());
+        while pc < limit {
+            let inst = &self.kernel.insts[pc];
+            if inst.pred.is_some() {
+                return false;
+            }
+            if let Ok(idx) = self
+                .kernel
+                .llvm_spans
+                .binary_search_by_key(&(pc as u32), |s| s.start_pc)
+            {
+                let span = &self.kernel.llvm_spans[idx];
+                if custom_op_touches_any_reg(&span.op, regs) {
+                    return false;
+                }
+                pc = (span.end_pc as usize) + 1;
+                continue;
+            }
+            if matches!(
+                inst.op,
+                IrOp::Label(_)
+                    | IrOp::Branch(_)
+                    | IrOp::Barrier
+                    | IrOp::MemBar
+                    | IrOp::Return
+                    | IrOp::Call { .. }
+            ) {
+                return false;
+            }
+            if op_reads_any_reg(&inst.op, regs) {
+                return false;
+            }
+            for (k, &r) in regs.iter().enumerate() {
+                if op_writes_reg(&inst.op, r) {
+                    written[k] = true;
+                }
+            }
+            if written.iter().all(|&w| w) {
+                return true;
+            }
+            pc += 1;
+        }
+        false
+    }
+
+    fn can_mma_chain_continue(&self, start_pc: usize, dsts: [u32; 4], kind: MmaSyncKind) -> bool {
+        let mut pc = start_pc + 1;
+        let limit = (start_pc + 256).min(self.kernel.insts.len());
+        while pc < limit {
+            let inst = &self.kernel.insts[pc];
+            if inst.pred.is_some() {
+                return false;
+            }
+            if let Ok(idx) = self
+                .kernel
+                .llvm_spans
+                .binary_search_by_key(&(pc as u32), |s| s.start_pc)
+            {
+                let span = &self.kernel.llvm_spans[idx];
+                if custom_op_touches_any_reg(&span.op, &dsts) {
+                    return false;
+                }
+                pc = (span.end_pc as usize) + 1;
+                continue;
+            }
+            match &inst.op {
+                IrOp::Label(_)
+                | IrOp::Branch(_)
+                | IrOp::Barrier
+                | IrOp::MemBar
+                | IrOp::Return
+                | IrOp::Call { .. } => return false,
+                IrOp::MmaSync {
+                    kind: k2,
+                    dsts: d2,
+                    a: a2,
+                    b: b2,
+                    c: c2,
+                } => {
+                    let ab_hits = a2.iter().chain(b2.iter()).any(|r| dsts.contains(r));
+                    if *k2 == kind && *d2 == dsts && *c2 == dsts && !ab_hits {
+                        return true;
+                    }
+                    if *k2 == kind
+                        && *c2 == dsts
+                        && !ab_hits
+                        && !d2.iter().any(|r| dsts.contains(r))
+                        && self.regs_dead_in_bb(pc + 1, &dsts)
+                    {
+                        return true;
+                    }
+                    if d2.iter().chain(a2.iter()).chain(b2.iter()).chain(c2.iter()).any(|r| dsts.contains(r)) {
+                        return false;
+                    }
+                }
+                other => {
+                    if op_reads_any_reg(other, &dsts) || dsts.iter().any(|&r| op_writes_reg(other, r)) {
+                        return false;
+                    }
+                }
+            }
+            pc += 1;
+        }
+        false
+    }
+
     fn emit_mma_sync_llvm(
         &mut self,
         kind: MmaSyncKind,
@@ -12268,10 +12891,214 @@ impl<'a> LlvmEmitter<'a> {
     ) {
         let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
         let is_bf16 = kind == MmaSyncKind::F32Bf16M16N8K16;
+        let wave32 = self.target.native_wave_size() == 32;
         let hw_supported =
             !kind.is_fp8() || matches!(self.target, IsaTarget::Gfx942 | IsaTarget::Gfx950);
         let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
         let acc_llvm = acc_ir_ty.llvm_ty();
+
+        // CDNA Wave64 K-chain accumulator threading: keep <4 x float>/<4 x i32> in native MFMA
+        // register layout across chained `mma.sync` ops and run the 16-bpermute scatter once.
+        let cur_inst_pred = self
+            .kernel
+            .insts
+            .get(self.current_pc as usize)
+            .and_then(|i| i.pred);
+        let dsts_distinct = (0..4).all(|i| ((i + 1)..4).all(|j| dsts[i] != dsts[j]));
+        let ab_overlap_dsts = a.iter().chain(b.iter()).any(|r| dsts.contains(r));
+        if hw_supported && !wave32 && cur_inst_pred.is_none() && dsts_distinct && !ab_overlap_dsts {
+            // Check if continuing an existing active chain (in-place or dead-source SSA move).
+            let cont_idx = self.active_mma_chains.iter().position(|ch| {
+                ch.kind == kind
+                    && ch.dsts == c
+                    && (c == dsts
+                        || (!dsts.iter().any(|r| ch.dsts.contains(r))
+                            && self.regs_dead_in_bb(self.current_pc as usize + 1, &c)))
+            });
+            if let Some(_idx) = cont_idx {
+                if c != dsts {
+                    self.flush_mma_chains_overlapping(&dsts);
+                }
+                // Re-locate after potential flush.
+                let idx = self
+                    .active_mma_chains
+                    .iter()
+                    .position(|ch| ch.kind == kind && ch.dsts == c)
+                    .expect("active chain must remain after disjoint flush");
+                let acc0_slot = self.active_mma_chains[idx].acc0_slot.clone();
+                let acc1_slot = self.active_mma_chains[idx].acc1_slot.clone();
+                let mut a_vals = Vec::with_capacity(4);
+                for &ar in &a {
+                    let (v, t) = self.load_reg(ar);
+                    a_vals.push(self.coerce_val(&v, t, IrType::U32));
+                }
+                let mut b_vals = Vec::with_capacity(2);
+                for &br in &b {
+                    let (v, t) = self.load_reg(br);
+                    b_vals.push(self.coerce_val(&v, t, IrType::U32));
+                }
+                let full_wave = self.get_or_emit_block_full_wave();
+                let hw_lane = self.emit_special(SpecialReg::LaneId);
+                let hw_lbl = self.next_bb("mma_hw");
+                let fb_lbl = self.next_bb("mma_fb");
+                let done_lbl = self.next_bb("mma_done");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {full_wave}, label %{hw_lbl}, label %{fb_lbl}\n\n{hw_lbl}:"
+                );
+                let prev0 = self.next_tmp();
+                let prev1 = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {prev0} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc0_slot}, align 16"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {prev1} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc1_slot}, align 16"
+                );
+                let nxt = self.emit_mma_cdna_mfma_step(
+                    kind,
+                    &hw_lane,
+                    &a_vals,
+                    &b_vals,
+                    [&prev0, &prev1],
+                    false,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> {}, ptr addrspace(5) {acc0_slot}, align 16",
+                    nxt[0]
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> {}, ptr addrspace(5) {acc1_slot}, align 16",
+                    nxt[1]
+                );
+                let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
+                let mut c_vals_fb = Vec::with_capacity(4);
+                for &cr in &c {
+                    let (v, t) = self.load_reg(cr);
+                    c_vals_fb.push(self.coerce_val(&v, t, acc_ir_ty));
+                }
+                let fb_res = self.emit_mma_fb_call(kind, &hw_lane, &a_vals, &b_vals, &c_vals_fb);
+                for (k, val) in fb_res.iter().enumerate() {
+                    self.store_reg(dsts[k], val, acc_ir_ty);
+                }
+                let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{done_lbl}:");
+                self.block_terminated = false;
+                if c != dsts {
+                    self.active_mma_chains[idx].dsts = dsts;
+                }
+                return;
+            }
+
+            // Not continuing an existing chain: flush any overlapping chains first.
+            let mut touched = Vec::with_capacity(14);
+            touched.extend_from_slice(&dsts);
+            touched.extend_from_slice(&a);
+            touched.extend_from_slice(&b);
+            touched.extend_from_slice(&c);
+            self.flush_mma_chains_overlapping(&touched);
+
+            if (c == dsts || !c.iter().any(|r| dsts.contains(r)))
+                && self.can_mma_chain_continue(self.current_pc as usize, dsts, kind)
+            {
+                let mut a_vals = Vec::with_capacity(4);
+                for &ar in &a {
+                    let (v, t) = self.load_reg(ar);
+                    a_vals.push(self.coerce_val(&v, t, IrType::U32));
+                }
+                let mut b_vals = Vec::with_capacity(2);
+                for &br in &b {
+                    let (v, t) = self.load_reg(br);
+                    b_vals.push(self.coerce_val(&v, t, IrType::U32));
+                }
+                let mut c_vals = Vec::with_capacity(4);
+                for &cr in &c {
+                    let (v, t) = self.load_reg(cr);
+                    c_vals.push(self.coerce_val(&v, t, acc_ir_ty));
+                }
+                self.mma_chain_id += 1;
+                let cid = self.mma_chain_id;
+                let acc0_slot = format!("%__amda_mma_acc0_{cid}");
+                let acc1_slot = format!("%__amda_mma_acc1_{cid}");
+                let base_c_slot = format!("%__amda_mma_c_{cid}");
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  {acc0_slot} = alloca <4 x {acc_llvm}>, align 16, addrspace(5)"
+                );
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  {acc1_slot} = alloca <4 x {acc_llvm}>, align 16, addrspace(5)"
+                );
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  {base_c_slot} = alloca <4 x {acc_llvm}>, align 16, addrspace(5)"
+                );
+                let mut c_vec = "undef".to_owned();
+                for (k, cv) in c_vals.iter().enumerate() {
+                    let nxt = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {nxt} = insertelement <4 x {acc_llvm}> {c_vec}, {acc_llvm} {cv}, i32 {k}"
+                    );
+                    c_vec = nxt;
+                }
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> {c_vec}, ptr addrspace(5) {base_c_slot}, align 16"
+                );
+                let full_wave = self.get_or_emit_block_full_wave();
+                let hw_lane = self.emit_special(SpecialReg::LaneId);
+                let hw_lbl = self.next_bb("mma_hw");
+                let fb_lbl = self.next_bb("mma_fb");
+                let done_lbl = self.next_bb("mma_done");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {full_wave}, label %{hw_lbl}, label %{fb_lbl}\n\n{hw_lbl}:"
+                );
+                let nxt = self.emit_mma_cdna_mfma_step(
+                    kind,
+                    &hw_lane,
+                    &a_vals,
+                    &b_vals,
+                    ["zeroinitializer", "zeroinitializer"],
+                    false,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> {}, ptr addrspace(5) {acc0_slot}, align 16",
+                    nxt[0]
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> {}, ptr addrspace(5) {acc1_slot}, align 16",
+                    nxt[1]
+                );
+                let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
+                let fb_res = self.emit_mma_fb_call(kind, &hw_lane, &a_vals, &b_vals, &c_vals);
+                for (k, val) in fb_res.iter().enumerate() {
+                    self.store_reg(dsts[k], val, acc_ir_ty);
+                }
+                let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{done_lbl}:");
+                self.block_terminated = false;
+                self.active_mma_chains.push(MmaChainState {
+                    kind,
+                    dsts,
+                    acc0_slot,
+                    acc1_slot,
+                    base_c_slot,
+                });
+                return;
+            }
+        } else if !self.active_mma_chains.is_empty() {
+            let mut touched = Vec::with_capacity(14);
+            touched.extend_from_slice(&dsts);
+            touched.extend_from_slice(&a);
+            touched.extend_from_slice(&b);
+            touched.extend_from_slice(&c);
+            self.flush_mma_chains_overlapping(&touched);
+        }
 
         let mut a_vals = Vec::with_capacity(4);
         for &ar in &a {
@@ -12289,7 +13116,6 @@ impl<'a> LlvmEmitter<'a> {
             c_vals.push(self.coerce_val(&v, t, acc_ir_ty));
         }
 
-        let wave32 = self.target.native_wave_size() == 32;
         let hw_lane = self.emit_special(SpecialReg::LaneId);
         let hw_lbl = self.next_bb("mma_hw");
         let fb_lbl = self.next_bb("mma_fb");
@@ -12340,203 +13166,21 @@ impl<'a> LlvmEmitter<'a> {
                 c_vals[3].clone(),
             ]
         } else if !wave32 {
-            // CDNA (`gfx942`/`gfx950`, Wave64): execute 2 hardware MFMAs across subwarps `0..31` and `32..63`.
-            let ga4 = self.next_tmp();
-            let lg_bit0 = self.next_tmp();
-            let t0 = self.next_tmp();
-            let k_hi = self.next_tmp();
-            let _ = writeln!(self.out, "  {ga4} = shl i32 {g_a}, 2");
-            let _ = writeln!(self.out, "  {lg_bit0} = and i32 {lg}, 1");
-            let _ = writeln!(self.out, "  {t0} = shl i32 {lg_bit0}, 1");
-            let _ = writeln!(self.out, "  {k_hi} = icmp uge i32 {lg}, 2");
-
-            let lg0 = self.next_tmp();
-            let lg2 = self.next_tmp();
-            let e_idx = self.next_tmp();
-            let c0 = self.next_tmp();
-            let c1 = self.next_tmp();
-            let row0_base = self.next_tmp();
-            let row1_base = self.next_tmp();
-            let lane_d0 = self.next_tmp();
-            let lane_d1 = self.next_tmp();
-            let lane_d2 = self.next_tmp();
-            let lane_d3 = self.next_tmp();
-            let _ = writeln!(self.out, "  {lg0} = lshr i32 {g}, 2");
-            let _ = writeln!(self.out, "  {lg2} = add i32 {lg0}, 2");
-            let _ = writeln!(self.out, "  {e_idx} = and i32 {g}, 3");
-            let _ = writeln!(self.out, "  {c0} = shl i32 {t}, 1");
-            let _ = writeln!(self.out, "  {c1} = or i32 {c0}, 1");
-            let _ = writeln!(self.out, "  {row0_base} = shl i32 {lg0}, 4");
-            let _ = writeln!(self.out, "  {row1_base} = shl i32 {lg2}, 4");
-            let _ = writeln!(self.out, "  {lane_d0} = or i32 {row0_base}, {c0}");
-            let _ = writeln!(self.out, "  {lane_d1} = or i32 {row0_base}, {c1}");
-            let _ = writeln!(self.out, "  {lane_d2} = or i32 {row1_base}, {c0}");
-            let _ = writeln!(self.out, "  {lane_d3} = or i32 {row1_base}, {c1}");
-            let d_lanes = [lane_d0, lane_d1, lane_d2, lane_d3];
-
-            let mut sw_res_i32: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-            let elem_16 = match self.bf16_abi {
-                Bf16OperandAbi::Bfloat => "bfloat",
-                Bf16OperandAbi::I16 => "i16",
-            };
-            for sw in 0..2u32 {
-                let sw_off = sw * 32;
-                let b_mask = if sw == 0 { &b_in_bounds } else { &m_hi };
-                let base_src = self.next_tmp();
-                let s0 = self.next_tmp();
-                let s1 = self.next_tmp();
-                let _ = writeln!(self.out, "  {base_src} = add i32 {ga4}, {t0}");
-                let _ = writeln!(self.out, "  {s0} = or i32 {base_src}, {sw_off}");
-                let _ = writeln!(self.out, "  {s1} = or i32 {s0}, 1");
-                let mut a_words = Vec::with_capacity(2);
-                let mut b_words = Vec::with_capacity(2);
-                for s_lane in [&s0, &s1] {
-                    let bp_a0 = self.emit_bpermute_lane(s_lane, &a_vals[0]);
-                    let bp_a1 = self.emit_bpermute_lane(s_lane, &a_vals[1]);
-                    let bp_a2 = self.emit_bpermute_lane(s_lane, &a_vals[2]);
-                    let bp_a3 = self.emit_bpermute_lane(s_lane, &a_vals[3]);
-                    let sel_lo = self.next_tmp();
-                    let sel_hi = self.next_tmp();
-                    let aw = self.next_tmp();
-                    let _ = writeln!(self.out, "  {sel_lo} = select i1 {k_hi}, i32 {bp_a2}, i32 {bp_a0}");
-                    let _ = writeln!(self.out, "  {sel_hi} = select i1 {k_hi}, i32 {bp_a3}, i32 {bp_a1}");
-                    let _ = writeln!(self.out, "  {aw} = select i1 {m_hi}, i32 {sel_hi}, i32 {sel_lo}");
-                    a_words.push(aw);
-
-                    let bp_b0 = self.emit_bpermute_lane(s_lane, &b_vals[0]);
-                    let bp_b1 = self.emit_bpermute_lane(s_lane, &b_vals[1]);
-                    let sel_b = self.next_tmp();
-                    let bw = self.next_tmp();
-                    let _ = writeln!(self.out, "  {sel_b} = select i1 {k_hi}, i32 {bp_b1}, i32 {bp_b0}");
-                    let _ = writeln!(self.out, "  {bw} = select i1 {b_mask}, i32 {sel_b}, i32 0");
-                    b_words.push(bw);
-                }
-                let a_v2 = self.emit_i32_vec_from_words(&a_words);
-                let b_v2 = self.emit_i32_vec_from_words(&b_words);
-                let res_vec = self.next_tmp();
-                match kind {
-                    MmaSyncKind::F32F16M16N8K16 => {
-                        let a_h = self.next_tmp();
-                        let b_h = self.next_tmp();
-                        let _ = writeln!(self.out, "  {a_h} = bitcast <2 x i32> {a_v2} to <4 x half>");
-                        let _ = writeln!(self.out, "  {b_h} = bitcast <2 x i32> {b_v2} to <4 x half>");
-                        let _ = writeln!(
-                            self.out,
-                            "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> {a_h}, <4 x half> {b_h}, <4 x float> zeroinitializer, i32 0, i32 0, i32 0)"
-                        );
-                    }
-                    MmaSyncKind::F32Bf16M16N8K16 => {
-                        let a_bf = self.next_tmp();
-                        let b_bf = self.next_tmp();
-                        let _ = writeln!(self.out, "  {a_bf} = bitcast <2 x i32> {a_v2} to <4 x {elem_16}>");
-                        let _ = writeln!(self.out, "  {b_bf} = bitcast <2 x i32> {b_v2} to <4 x {elem_16}>");
-                        let _ = writeln!(
-                            self.out,
-                            "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x {elem_16}> {a_bf}, <4 x {elem_16}> {b_bf}, <4 x float> zeroinitializer, i32 0, i32 0, i32 0)"
-                        );
-                    }
-                    MmaSyncKind::S32S8M16N8K32 => {
-                        let a_64 = self.next_tmp();
-                        let b_64 = self.next_tmp();
-                        let _ = writeln!(self.out, "  {a_64} = bitcast <2 x i32> {a_v2} to i64");
-                        let _ = writeln!(self.out, "  {b_64} = bitcast <2 x i32> {b_v2} to i64");
-                        let _ = writeln!(
-                            self.out,
-                            "  {res_vec} = call <4 x i32> @llvm.amdgcn.mfma.i32.16x16x32.i8(i64 {a_64}, i64 {b_64}, <4 x i32> zeroinitializer, i32 0, i32 0, i32 0)"
-                        );
-                    }
-                    MmaSyncKind::F32E4m3E4m3M16N8K32
-                    | MmaSyncKind::F32E4m3E5m2M16N8K32
-                    | MmaSyncKind::F32E5m2E4m3M16N8K32
-                    | MmaSyncKind::F32E5m2E5m2M16N8K32 => {
-                        let (a_is_e5m2, b_is_e5m2) =
-                            kind.fp8_operand_pair().expect("fp8 pair");
-                        let a_fmt = if a_is_e5m2 { "bf8" } else { "fp8" };
-                        let b_fmt = if b_is_e5m2 { "bf8" } else { "fp8" };
-                        let a_raw = self.next_tmp();
-                        let b_raw = self.next_tmp();
-                        let _ = writeln!(self.out, "  {a_raw} = bitcast <2 x i32> {a_v2} to i64");
-                        let _ = writeln!(self.out, "  {b_raw} = bitcast <2 x i32> {b_v2} to i64");
-                        if self.target == IsaTarget::Gfx942 {
-                            let a_san = self.next_tmp();
-                            let b_san = self.next_tmp();
-                            let raw_vec = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {a_san} = call i64 @__amda_fp8_sanitize_negzero_i64(i64 {a_raw})"
-                            );
-                            let _ = writeln!(
-                                self.out,
-                                "  {b_san} = call i64 @__amda_fp8_sanitize_negzero_i64(i64 {b_raw})"
-                            );
-                            let _ = writeln!(
-                                self.out,
-                                "  {raw_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_san}, i64 {b_san}, <4 x float> zeroinitializer, i32 0, i32 0, i32 0)"
-                            );
-                            let _ = writeln!(
-                                self.out,
-                                "  {res_vec} = fmul <4 x float> {raw_vec}, <float 4.0, float 4.0, float 4.0, float 4.0>"
-                            );
-                        } else {
-                            let _ = writeln!(
-                                self.out,
-                                "  {res_vec} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x32.{a_fmt}.{b_fmt}(i64 {a_raw}, i64 {b_raw}, <4 x float> zeroinitializer, i32 0, i32 0, i32 0)"
-                            );
-                        }
-                    }
-                }
-                let mut res_i32 = Vec::with_capacity(4);
-                for e in 0..4u32 {
-                    let ext = self.next_tmp();
-                    let _ = writeln!(self.out, "  {ext} = extractelement <4 x {acc_llvm}> {res_vec}, i32 {e}");
-                    if is_s8 {
-                        res_i32.push(ext);
-                    } else {
-                        let bc = self.next_tmp();
-                        let _ = writeln!(self.out, "  {bc} = bitcast float {ext} to i32");
-                        res_i32.push(bc);
-                    }
-                }
-                sw_res_i32[sw as usize] = res_i32;
-            }
-            // Merge subwarp 0 (cols 0..7) and subwarp 1 (cols 8..15) so a single 16-bpermute gather serves both.
-            let mut res_merged = Vec::with_capacity(4);
-            for (s1, s0) in sw_res_i32[1].iter().zip(&sw_res_i32[0]) {
-                let m_e = self.next_tmp();
-                let _ = writeln!(self.out, "  {m_e} = select i1 {m_hi}, i32 {s1}, i32 {s0}");
-                res_merged.push(m_e);
-            }
-            let is_sw1 = self.next_tmp();
-            let sw_col_off = self.next_tmp();
-            let _ = writeln!(self.out, "  {is_sw1} = icmp uge i32 {hw_lane}, 32");
-            let _ = writeln!(self.out, "  {sw_col_off} = select i1 {is_sw1}, i32 8, i32 0");
-            let mut merged = Vec::with_capacity(4);
-            for (k, dl) in d_lanes.iter().enumerate() {
-                let dl_eff = self.next_tmp();
-                let _ = writeln!(self.out, "  {dl_eff} = or i32 {dl}, {sw_col_off}");
-                let mut cands = [String::new(), String::new(), String::new(), String::new()];
-                for e in 0..4usize {
-                    cands[e] = self.emit_bpermute_lane(&dl_eff, &res_merged[e]);
-                }
-                let picked = self.emit_sel_from_4(&e_idx, &cands);
-                let val_acc = if is_s8 {
-                    picked
-                } else {
-                    let bc = self.next_tmp();
-                    let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
-                    bc
-                };
-                let added = self.next_tmp();
-                let add_op = if is_s8 { "add" } else { "fadd" };
-                let _ = writeln!(self.out, "  {added} = {add_op} {acc_llvm} {val_acc}, {}", c_vals[k]);
-                merged.push(added);
-            }
-            [
-                merged[0].clone(),
-                merged[1].clone(),
-                merged[2].clone(),
-                merged[3].clone(),
-            ]
+            let sw_res = self.emit_mma_cdna_mfma_step(
+                kind,
+                &hw_lane,
+                &a_vals,
+                &b_vals,
+                ["zeroinitializer", "zeroinitializer"],
+                true,
+            );
+            let c_arr: [String; 4] = [
+                c_vals[0].clone(),
+                c_vals[1].clone(),
+                c_vals[2].clone(),
+                c_vals[3].clone(),
+            ];
+            self.emit_mma_cdna_scatter(kind, &hw_lane, &sw_res, &c_arr)
         } else if self.target.is_gfx11_family() {
             // RDNA3 (`gfx1100..gfx1151`, Wave32)
             let ga4 = self.next_tmp();
@@ -12833,123 +13477,7 @@ impl<'a> LlvmEmitter<'a> {
         };
 
         let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
-        // Scalar/sub-wave fallback matching PTX m16n8k16/k32 bit-for-bit when wave mask != -1
-        let fb_ptx = self.next_tmp();
-        let fb_g = self.next_tmp();
-        let fb_t = self.next_tmp();
-        let fb_wb = self.next_tmp();
-        let fb_ga4 = self.next_tmp();
-        let fb_a0 = self.next_tmp();
-        let fb_be4 = self.next_tmp();
-        let fb_be0 = self.next_tmp();
-        let fb_bo4 = self.next_tmp();
-        let fb_bo0 = self.next_tmp();
-        let fb_ce = self.next_tmp();
-        let fb_co = self.next_tmp();
-        let _ = writeln!(self.out, "  {fb_ptx} = and i32 {hw_lane}, 31");
-        let _ = writeln!(self.out, "  {fb_g} = lshr i32 {fb_ptx}, 2");
-        let _ = writeln!(self.out, "  {fb_t} = and i32 {fb_ptx}, 3");
-        let _ = writeln!(self.out, "  {fb_wb} = and i32 {hw_lane}, 32");
-        let _ = writeln!(self.out, "  {fb_ga4} = shl i32 {fb_g}, 2");
-        let _ = writeln!(self.out, "  {fb_a0} = or i32 {fb_wb}, {fb_ga4}");
-        let _ = writeln!(self.out, "  {fb_ce} = shl i32 {fb_t}, 1");
-        let _ = writeln!(self.out, "  {fb_co} = or i32 {fb_ce}, 1");
-        let _ = writeln!(self.out, "  {fb_be4} = shl i32 {fb_ce}, 2");
-        let _ = writeln!(self.out, "  {fb_bo4} = shl i32 {fb_co}, 2");
-        let _ = writeln!(self.out, "  {fb_be0} = or i32 {fb_wb}, {fb_be4}");
-        let _ = writeln!(self.out, "  {fb_bo0} = or i32 {fb_wb}, {fb_bo4}");
-
-        let mut acc = c_vals.clone();
-        for kh in 0..2usize {
-            let a_lo = &a_vals[kh * 2];
-            let a_hi = &a_vals[kh * 2 + 1];
-            let b_reg = &b_vals[kh];
-            for kt in 0..4u32 {
-                let la = self.next_tmp();
-                let lbe = self.next_tmp();
-                let lbo = self.next_tmp();
-                let _ = writeln!(self.out, "  {la} = or i32 {fb_a0}, {kt}");
-                let _ = writeln!(self.out, "  {lbe} = or i32 {fb_be0}, {kt}");
-                let _ = writeln!(self.out, "  {lbo} = or i32 {fb_bo0}, {kt}");
-                let av0 = self.emit_bpermute_lane(&la, a_lo);
-                let av1 = self.emit_bpermute_lane(&la, a_hi);
-                let bve = self.emit_bpermute_lane(&lbe, b_reg);
-                let bvo = self.emit_bpermute_lane(&lbo, b_reg);
-                if is_s8 {
-                    let n0 = self.next_tmp();
-                    let n1 = self.next_tmp();
-                    let n2 = self.next_tmp();
-                    let n3 = self.next_tmp();
-                    let _ = writeln!(self.out, "  {n0} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bve}, i32 {}, i1 false)", acc[0]);
-                    let _ = writeln!(self.out, "  {n1} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bvo}, i32 {}, i1 false)", acc[1]);
-                    let _ = writeln!(self.out, "  {n2} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bve}, i32 {}, i1 false)", acc[2]);
-                    let _ = writeln!(self.out, "  {n3} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bvo}, i32 {}, i1 false)", acc[3]);
-                    acc = vec![n0, n1, n2, n3];
-                } else if let Some((a_e5m2, b_e5m2)) = kind.fp8_operand_pair() {
-                    let a_hlp = if a_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
-                    let b_hlp = if b_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
-                    let decode4 = |this: &mut Self, word: &str, hlp: &str| -> [String; 4] {
-                        core::array::from_fn(|byte_idx| {
-                            let sh = if byte_idx == 0 {
-                                word.to_owned()
-                            } else {
-                                let s = this.next_tmp();
-                                let _ = writeln!(this.out, "  {s} = lshr i32 {word}, {}", byte_idx * 8);
-                                s
-                            };
-                            let b8 = this.next_tmp();
-                            let h = this.next_tmp();
-                            let f = this.next_tmp();
-                            let _ = writeln!(this.out, "  {b8} = trunc i32 {sh} to i8");
-                            let _ = writeln!(this.out, "  {h} = call half {hlp}(i8 {b8})");
-                            let _ = writeln!(this.out, "  {f} = fpext half {h} to float");
-                            f
-                        })
-                    };
-                    let a0s = decode4(self, &av0, a_hlp);
-                    let a1s = decode4(self, &av1, a_hlp);
-                    let bes = decode4(self, &bve, b_hlp);
-                    let bos = decode4(self, &bvo, b_hlp);
-                    let mut fma4 = |af: &[String; 4], bf: &[String; 4], init: &str| -> String {
-                        let mut cur = init.to_owned();
-                        for idx in 0..4usize {
-                            let m = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {m} = call float @llvm.fma.f32(float {}, float {}, float {cur})",
-                                af[idx], bf[idx]
-                            );
-                            cur = m;
-                        }
-                        cur
-                    };
-                    acc = vec![
-                        fma4(&a0s, &bes, &acc[0]),
-                        fma4(&a0s, &bos, &acc[1]),
-                        fma4(&a1s, &bes, &acc[2]),
-                        fma4(&a1s, &bos, &acc[3]),
-                    ];
-                } else {
-                    let (a0f0, a0f1) = self.emit_half2_or_bf16x2_to_f32(&av0, is_bf16);
-                    let (a1f0, a1f1) = self.emit_half2_or_bf16x2_to_f32(&av1, is_bf16);
-                    let (bef0, bef1) = self.emit_half2_or_bf16x2_to_f32(&bve, is_bf16);
-                    let (bof0, bof1) = self.emit_half2_or_bf16x2_to_f32(&bvo, is_bf16);
-                    let mut fma2 = |af0: &str, af1: &str, bf0: &str, bf1: &str, cur: &str| {
-                        let m0 = self.next_tmp();
-                        let m1 = self.next_tmp();
-                        let _ = writeln!(self.out, "  {m0} = call float @llvm.fma.f32(float {af0}, float {bf0}, float {cur})");
-                        let _ = writeln!(self.out, "  {m1} = call float @llvm.fma.f32(float {af1}, float {bf1}, float {m0})");
-                        m1
-                    };
-                    let n0 = fma2(&a0f0, &a0f1, &bef0, &bef1, &acc[0]);
-                    let n1 = fma2(&a0f0, &a0f1, &bof0, &bof1, &acc[1]);
-                    let n2 = fma2(&a1f0, &a1f1, &bef0, &bef1, &acc[2]);
-                    let n3 = fma2(&a1f0, &a1f1, &bof0, &bof1, &acc[3]);
-                    acc = vec![n0, n1, n2, n3];
-                }
-            }
-        }
-
+        let fb_res = self.emit_mma_fb_call(kind, &hw_lane, &a_vals, &b_vals, &c_vals);
         let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{done_lbl}:");
         let mut phis = Vec::with_capacity(4);
         for k in 0..4usize {
@@ -12957,7 +13485,7 @@ impl<'a> LlvmEmitter<'a> {
             let _ = writeln!(
                 self.out,
                 "  {phi} = phi {acc_llvm} [ {}, %{hw_lbl} ], [ {}, %{fb_lbl} ]",
-                hw_res[k], acc[k]
+                hw_res[k], fb_res[k]
             );
             phis.push(phi);
         }
@@ -13721,6 +14249,193 @@ fn format_llvm_f32(v: f32) -> String {
 
 fn format_llvm_f64(v: f64) -> String {
     format!("0x{:016X}", v.to_bits())
+}
+
+fn emit_mma_fb_helper(out: &mut String, kind: MmaSyncKind, attr_idx: usize) {
+    let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+    let is_bf16 = kind == MmaSyncKind::F32Bf16M16N8K16;
+    let acc_llvm = if is_s8 { "i32" } else { "float" };
+    let ret_ty = format!("{{ {acc_llvm}, {acc_llvm}, {acc_llvm}, {acc_llvm} }}");
+    let sym = format!("@__amda_mma_fb_{}", kind.fb_suffix());
+    let mut tmp = 0usize;
+    let next = |tmp: &mut usize| -> String {
+        *tmp += 1;
+        format!("%t{}", *tmp)
+    };
+    let emit_bperm = |out: &mut String, tmp: &mut usize, lane: &str, src: &str| -> String {
+        let addr = next(tmp);
+        let res = next(tmp);
+        let _ = writeln!(out, "  {addr} = shl i32 {lane}, 2");
+        let _ = writeln!(
+            out,
+            "  {res} = call i32 @llvm.amdgcn.ds.bpermute(i32 {addr}, i32 {src})"
+        );
+        res
+    };
+    let emit_unpack2 = |out: &mut String, tmp: &mut usize, packed: &str| -> (String, String) {
+        if is_bf16 {
+            let lo16 = next(tmp);
+            let lo_sh = next(tmp);
+            let lo_f = next(tmp);
+            let hi_sh = next(tmp);
+            let hi_f = next(tmp);
+            let _ = writeln!(out, "  {lo16} = and i32 {packed}, 65535");
+            let _ = writeln!(out, "  {lo_sh} = shl i32 {lo16}, 16");
+            let _ = writeln!(out, "  {lo_f} = bitcast i32 {lo_sh} to float");
+            let _ = writeln!(out, "  {hi_sh} = and i32 {packed}, -65536");
+            let _ = writeln!(out, "  {hi_f} = bitcast i32 {hi_sh} to float");
+            (lo_f, hi_f)
+        } else {
+            let lo16 = next(tmp);
+            let lo_h = next(tmp);
+            let lo_f = next(tmp);
+            let hi_u = next(tmp);
+            let hi16 = next(tmp);
+            let hi_h = next(tmp);
+            let hi_f = next(tmp);
+            let _ = writeln!(out, "  {lo16} = trunc i32 {packed} to i16");
+            let _ = writeln!(out, "  {lo_h} = bitcast i16 {lo16} to half");
+            let _ = writeln!(out, "  {lo_f} = fpext half {lo_h} to float");
+            let _ = writeln!(out, "  {hi_u} = lshr i32 {packed}, 16");
+            let _ = writeln!(out, "  {hi16} = trunc i32 {hi_u} to i16");
+            let _ = writeln!(out, "  {hi_h} = bitcast i16 {hi16} to half");
+            let _ = writeln!(out, "  {hi_f} = fpext half {hi_h} to float");
+            (lo_f, hi_f)
+        }
+    };
+
+    let _ = writeln!(
+        out,
+        "define internal fastcc {ret_ty} {sym}(i32 %hw_lane, i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, {acc_llvm} %c0, {acc_llvm} %c1, {acc_llvm} %c2, {acc_llvm} %c3) #{attr_idx} {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let fb_ptx = next(&mut tmp);
+    let fb_g = next(&mut tmp);
+    let fb_t = next(&mut tmp);
+    let fb_wb = next(&mut tmp);
+    let fb_ga4 = next(&mut tmp);
+    let fb_a0 = next(&mut tmp);
+    let fb_ce = next(&mut tmp);
+    let fb_co = next(&mut tmp);
+    let fb_be4 = next(&mut tmp);
+    let fb_bo4 = next(&mut tmp);
+    let fb_be0 = next(&mut tmp);
+    let fb_bo0 = next(&mut tmp);
+    let _ = writeln!(out, "  {fb_ptx} = and i32 %hw_lane, 31");
+    let _ = writeln!(out, "  {fb_g} = lshr i32 {fb_ptx}, 2");
+    let _ = writeln!(out, "  {fb_t} = and i32 {fb_ptx}, 3");
+    let _ = writeln!(out, "  {fb_wb} = and i32 %hw_lane, 32");
+    let _ = writeln!(out, "  {fb_ga4} = shl i32 {fb_g}, 2");
+    let _ = writeln!(out, "  {fb_a0} = or i32 {fb_wb}, {fb_ga4}");
+    let _ = writeln!(out, "  {fb_ce} = shl i32 {fb_t}, 1");
+    let _ = writeln!(out, "  {fb_co} = or i32 {fb_ce}, 1");
+    let _ = writeln!(out, "  {fb_be4} = shl i32 {fb_ce}, 2");
+    let _ = writeln!(out, "  {fb_bo4} = shl i32 {fb_co}, 2");
+    let _ = writeln!(out, "  {fb_be0} = or i32 {fb_wb}, {fb_be4}");
+    let _ = writeln!(out, "  {fb_bo0} = or i32 {fb_wb}, {fb_bo4}");
+
+    let a_vals = ["%a0", "%a1", "%a2", "%a3"];
+    let b_vals = ["%b0", "%b1"];
+    let mut acc = vec!["%c0".to_owned(), "%c1".to_owned(), "%c2".to_owned(), "%c3".to_owned()];
+    for kh in 0..2usize {
+        let a_lo = a_vals[kh * 2];
+        let a_hi = a_vals[kh * 2 + 1];
+        let b_reg = b_vals[kh];
+        for kt in 0..4u32 {
+            let la = next(&mut tmp);
+            let lbe = next(&mut tmp);
+            let lbo = next(&mut tmp);
+            let _ = writeln!(out, "  {la} = or i32 {fb_a0}, {kt}");
+            let _ = writeln!(out, "  {lbe} = or i32 {fb_be0}, {kt}");
+            let _ = writeln!(out, "  {lbo} = or i32 {fb_bo0}, {kt}");
+            let av0 = emit_bperm(out, &mut tmp, &la, a_lo);
+            let av1 = emit_bperm(out, &mut tmp, &la, a_hi);
+            let bve = emit_bperm(out, &mut tmp, &lbe, b_reg);
+            let bvo = emit_bperm(out, &mut tmp, &lbo, b_reg);
+            if is_s8 {
+                let n0 = next(&mut tmp);
+                let n1 = next(&mut tmp);
+                let n2 = next(&mut tmp);
+                let n3 = next(&mut tmp);
+                let _ = writeln!(out, "  {n0} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bve}, i32 {}, i1 false)", acc[0]);
+                let _ = writeln!(out, "  {n1} = call i32 @llvm.amdgcn.sdot4(i32 {av0}, i32 {bvo}, i32 {}, i1 false)", acc[1]);
+                let _ = writeln!(out, "  {n2} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bve}, i32 {}, i1 false)", acc[2]);
+                let _ = writeln!(out, "  {n3} = call i32 @llvm.amdgcn.sdot4(i32 {av1}, i32 {bvo}, i32 {}, i1 false)", acc[3]);
+                acc = vec![n0, n1, n2, n3];
+            } else if let Some((a_e5m2, b_e5m2)) = kind.fp8_operand_pair() {
+                let a_hlp = if a_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
+                let b_hlp = if b_e5m2 { "@__amda_e5m2_to_f16" } else { "@__amda_e4m3_to_f16" };
+                let decode4 = |out: &mut String, tmp: &mut usize, word: &str, hlp: &str| -> [String; 4] {
+                    core::array::from_fn(|byte_idx| {
+                        let sh = if byte_idx == 0 {
+                            word.to_owned()
+                        } else {
+                            let s = next(tmp);
+                            let _ = writeln!(out, "  {s} = lshr i32 {word}, {}", byte_idx * 8);
+                            s
+                        };
+                        let b8 = next(tmp);
+                        let h = next(tmp);
+                        let f = next(tmp);
+                        let _ = writeln!(out, "  {b8} = trunc i32 {sh} to i8");
+                        let _ = writeln!(out, "  {h} = call half {hlp}(i8 {b8})");
+                        let _ = writeln!(out, "  {f} = fpext half {h} to float");
+                        f
+                    })
+                };
+                let a0s = decode4(out, &mut tmp, &av0, a_hlp);
+                let a1s = decode4(out, &mut tmp, &av1, a_hlp);
+                let bes = decode4(out, &mut tmp, &bve, b_hlp);
+                let bos = decode4(out, &mut tmp, &bvo, b_hlp);
+                let fma4 = |out: &mut String, tmp: &mut usize, af: &[String; 4], bf: &[String; 4], init: &str| -> String {
+                    let mut cur = init.to_owned();
+                    for idx in 0..4usize {
+                        let m = next(tmp);
+                        let _ = writeln!(
+                            out,
+                            "  {m} = call float @llvm.fma.f32(float {}, float {}, float {cur})",
+                            af[idx], bf[idx]
+                        );
+                        cur = m;
+                    }
+                    cur
+                };
+                let n0 = fma4(out, &mut tmp, &a0s, &bes, &acc[0]);
+                let n1 = fma4(out, &mut tmp, &a0s, &bos, &acc[1]);
+                let n2 = fma4(out, &mut tmp, &a1s, &bes, &acc[2]);
+                let n3 = fma4(out, &mut tmp, &a1s, &bos, &acc[3]);
+                acc = vec![n0, n1, n2, n3];
+            } else {
+                let (a0f0, a0f1) = emit_unpack2(out, &mut tmp, &av0);
+                let (a1f0, a1f1) = emit_unpack2(out, &mut tmp, &av1);
+                let (bef0, bef1) = emit_unpack2(out, &mut tmp, &bve);
+                let (bof0, bof1) = emit_unpack2(out, &mut tmp, &bvo);
+                let fma2 = |out: &mut String, tmp: &mut usize, af0: &str, af1: &str, bf0: &str, bf1: &str, cur: &str| {
+                    let m0 = next(tmp);
+                    let m1 = next(tmp);
+                    let _ = writeln!(out, "  {m0} = call float @llvm.fma.f32(float {af0}, float {bf0}, float {cur})");
+                    let _ = writeln!(out, "  {m1} = call float @llvm.fma.f32(float {af1}, float {bf1}, float {m0})");
+                    m1
+                };
+                let n0 = fma2(out, &mut tmp, &a0f0, &a0f1, &bef0, &bef1, &acc[0]);
+                let n1 = fma2(out, &mut tmp, &a0f0, &a0f1, &bof0, &bof1, &acc[1]);
+                let n2 = fma2(out, &mut tmp, &a1f0, &a1f1, &bef0, &bef1, &acc[2]);
+                let n3 = fma2(out, &mut tmp, &a1f0, &a1f1, &bof0, &bof1, &acc[3]);
+                acc = vec![n0, n1, n2, n3];
+            }
+        }
+    }
+    let r0 = next(&mut tmp);
+    let r1 = next(&mut tmp);
+    let r2 = next(&mut tmp);
+    let r3 = next(&mut tmp);
+    let _ = writeln!(out, "  {r0} = insertvalue {ret_ty} undef, {acc_llvm} {}, 0", acc[0]);
+    let _ = writeln!(out, "  {r1} = insertvalue {ret_ty} {r0}, {acc_llvm} {}, 1", acc[1]);
+    let _ = writeln!(out, "  {r2} = insertvalue {ret_ty} {r1}, {acc_llvm} {}, 2", acc[2]);
+    let _ = writeln!(out, "  {r3} = insertvalue {ret_ty} {r2}, {acc_llvm} {}, 3", acc[3]);
+    let _ = writeln!(out, "  ret {ret_ty} {r3}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
 }
 
 fn emit_llvm_math_helpers(out: &mut String) {
@@ -14854,6 +15569,12 @@ fn emit_llvm_kernel_with_attr(
                 (pc..=span.end_pc as usize)
                     .all(|idx| kernel.insts.get(idx).and_then(|i| i.pred) == Some(*pg))
             });
+            if pred.is_some() {
+                emitter.flush_all_mma_chains();
+                emitter.block_full_wave = None;
+            } else {
+                emitter.flush_mma_chains_touching_custom(&span.op);
+            }
             emitter.emit_predicated(pred, |e| e.emit_custom_op(&span.op));
             pc = (span.end_pc as usize) + 1;
         } else if let Some(pg) = kernel.insts[pc].pred {
@@ -14899,6 +15620,8 @@ fn emit_llvm_kernel_with_attr(
                     }
                 }
                 emitter.ensure_open_block();
+                emitter.flush_all_mma_chains();
+                emitter.block_full_wave = None;
                 emitter.emit_predicated(Some(pg), |e| {
                     let mut idx = pc;
                     while idx < end {
@@ -14920,6 +15643,7 @@ fn emit_llvm_kernel_with_attr(
             pc += 1;
         }
     }
+    emitter.flush_all_mma_chains();
     if !emitter.block_terminated {
         let ret = emitter.return_stmt();
         emitter.out.push_str(ret);
@@ -14929,8 +15653,16 @@ fn emit_llvm_kernel_with_attr(
     }
 
     let used_md = emitter.used_no_fine_grained_md;
+    let extra_allocas = emitter.extra_entry_allocas;
     let slots = declare_reg_slots(&kernel.reg_types, &out[slots_at..]);
-    out.insert_str(slots_at, &slots);
+    if extra_allocas.is_empty() {
+        out.insert_str(slots_at, &slots);
+    } else {
+        let mut combined = String::with_capacity(slots.len() + extra_allocas.len());
+        combined.push_str(&slots);
+        combined.push_str(&extra_allocas);
+        out.insert_str(slots_at, &combined);
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     used_md
@@ -14996,26 +15728,34 @@ fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
 }
 
 fn kernel_needs_workgroup_fence_on_barrier(kernel: &IrKernel) -> bool {
-    let mut has_global_store = false;
-    let mut has_global_load = false;
-    let mut has_membar_cta = false;
+    let n = kernel.insts.len();
+    let mut is_gstore = vec![false; n];
+    let mut is_gload = vec![false; n];
+    let mut is_barrier = vec![false; n];
+    let mut any_store = false;
+    let mut any_load = false;
+    let mut any_barrier = false;
+
     for (pc, inst) in kernel.insts.iter().enumerate() {
         match &inst.op {
             IrOp::Store {
                 space: AddressSpace::Global | AddressSpace::Generic,
                 ..
-            } => has_global_store = true,
+            } => {
+                is_gstore[pc] = true;
+                any_store = true;
+            }
             IrOp::Load {
                 space: AddressSpace::Global | AddressSpace::Generic,
                 ..
-            } => has_global_load = true,
+            } => {
+                is_gload[pc] = true;
+                any_load = true;
+            }
             IrOp::Atomic {
                 space: AddressSpace::Global | AddressSpace::Generic,
                 ..
-            } => {
-                has_global_store = true;
-                has_global_load = true;
-            }
+            } => return true,
             IrOp::MemBar => {
                 let scope = kernel
                     .atomic_modes
@@ -15023,34 +15763,104 @@ fn kernel_needs_workgroup_fence_on_barrier(kernel: &IrKernel) -> bool {
                     .ok()
                     .map(|idx| kernel.atomic_modes[idx].1 & 0x3);
                 if scope != Some(ATOMIC_SCOPE_SINGLETHREAD) {
-                    has_membar_cta = true;
+                    return true;
                 }
             }
+            IrOp::Barrier => {
+                is_barrier[pc] = true;
+                any_barrier = true;
+            }
+            IrOp::Call { .. } if !kernel.funcs.is_empty() => return true,
             _ => {}
         }
     }
     for span in &kernel.llvm_spans {
-        match &span.op {
+        if matches!(
+            &span.op,
             LlvmCustomOp::VolatileStore {
                 space: AddressSpace::Global | AddressSpace::Generic,
                 ..
+            } | LlvmCustomOp::VolatileVecStore {
+                space: AddressSpace::Global | AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileLoad {
+                space: AddressSpace::Global | AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileVecLoad {
+                space: AddressSpace::Global | AddressSpace::Generic,
+                ..
             }
-            | LlvmCustomOp::VolatileVecStore {
-                space: AddressSpace::Global | AddressSpace::Generic,
-                ..
-            } => has_global_store = true,
-            LlvmCustomOp::VolatileLoad {
-                space: AddressSpace::Global | AddressSpace::Generic,
-                ..
-            }
-            | LlvmCustomOp::VolatileVecLoad {
-                space: AddressSpace::Global | AddressSpace::Generic,
-                ..
-            } => has_global_load = true,
-            _ => {}
+        ) {
+            return true;
         }
     }
-    has_membar_cta || (has_global_store && has_global_load)
+    if !(any_barrier && any_store && any_load) {
+        return false;
+    }
+
+    // Check CFG reachability for any path: global_store ->* barrier ->* global_load.
+    // Kernels whose only global store is in the post-loop epilogue (e.g. FlashAttention-2's `O`)
+    // never satisfy this and only need a singlethread compiler fence around `s_barrier`.
+    let mut label_pc: HashMap<&str, usize> = HashMap::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Label(lbl) = &inst.op {
+            label_pc.insert(lbl.as_str(), pc);
+        }
+    }
+    let push_succs = |pc: usize, work: &mut Vec<usize>, seen: &mut [bool]| {
+        let inst = &kernel.insts[pc];
+        match &inst.op {
+            IrOp::Return if inst.pred.is_none() => {}
+            IrOp::Branch(lbl) => {
+                if let Some(&tpc) = label_pc.get(lbl.as_str()) {
+                    if !seen[tpc] {
+                        seen[tpc] = true;
+                        work.push(tpc);
+                    }
+                }
+                if inst.pred.is_some() && pc + 1 < n && !seen[pc + 1] {
+                    seen[pc + 1] = true;
+                    work.push(pc + 1);
+                }
+            }
+            _ => {
+                if pc + 1 < n && !seen[pc + 1] {
+                    seen[pc + 1] = true;
+                    work.push(pc + 1);
+                }
+            }
+        }
+    };
+
+    let mut after_store = vec![false; n];
+    let mut work = Vec::new();
+    for (pc, &s) in is_gstore.iter().enumerate() {
+        if s && !after_store[pc] {
+            after_store[pc] = true;
+            work.push(pc);
+        }
+    }
+    while let Some(pc) = work.pop() {
+        push_succs(pc, &mut work, &mut after_store);
+    }
+
+    let mut after_bar = vec![false; n];
+    for (pc, &b) in is_barrier.iter().enumerate() {
+        if b && after_store[pc] && !after_bar[pc] {
+            after_bar[pc] = true;
+            work.push(pc);
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    while let Some(pc) = work.pop() {
+        if is_gload[pc] {
+            return true;
+        }
+        push_succs(pc, &mut work, &mut after_bar);
+    }
+    false
 }
 
 fn detect_single_param_global_origins(kernel: &IrKernel) -> Vec<Option<u32>> {
@@ -15245,6 +16055,124 @@ fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
         IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
         IrOp::Call { dsts, .. } => dsts.contains(&reg),
         _ => op_dst(op) == Some(reg),
+    }
+}
+
+fn operand_reads_any_reg(op: &IrOperand, regs: &[u32; 4]) -> bool {
+    matches!(op, IrOperand::Reg(r) if regs.contains(r))
+}
+
+fn op_reads_any_reg(op: &IrOp, regs: &[u32; 4]) -> bool {
+    match op {
+        IrOp::LoadParam { .. }
+        | IrOp::Label(_)
+        | IrOp::Branch(_)
+        | IrOp::Barrier
+        | IrOp::MemBar
+        | IrOp::Return => false,
+        IrOp::Load { base, .. } => operand_reads_any_reg(base, regs),
+        IrOp::Store { base, src, .. } => {
+            operand_reads_any_reg(base, regs) || operand_reads_any_reg(src, regs)
+        }
+        IrOp::CvtaToGlobal { src, .. }
+        | IrOp::CvtaToShared { src, .. }
+        | IrOp::Mov { src, .. }
+        | IrOp::Cvt { src, .. }
+        | IrOp::Neg { src, .. }
+        | IrOp::Abs { src, .. }
+        | IrOp::UnaryMath { src, .. } => operand_reads_any_reg(src, regs),
+        IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
+            operand_reads_any_reg(lhs, regs) || operand_reads_any_reg(rhs, regs)
+        }
+        IrOp::Mad { a, b, c, .. } => {
+            operand_reads_any_reg(a, regs)
+                || operand_reads_any_reg(b, regs)
+                || operand_reads_any_reg(c, regs)
+        }
+        IrOp::Selp { a, b, pred, .. } => {
+            regs.contains(pred)
+                || operand_reads_any_reg(a, regs)
+                || operand_reads_any_reg(b, regs)
+        }
+        IrOp::Bfe { src, pos, len, .. } => {
+            operand_reads_any_reg(src, regs)
+                || operand_reads_any_reg(pos, regs)
+                || operand_reads_any_reg(len, regs)
+        }
+        IrOp::Bfi {
+            insert,
+            base,
+            pos,
+            len,
+            ..
+        } => {
+            operand_reads_any_reg(insert, regs)
+                || operand_reads_any_reg(base, regs)
+                || operand_reads_any_reg(pos, regs)
+                || operand_reads_any_reg(len, regs)
+        }
+        IrOp::Prmt { a, b, sel, .. } => {
+            operand_reads_any_reg(a, regs)
+                || operand_reads_any_reg(b, regs)
+                || operand_reads_any_reg(sel, regs)
+        }
+        IrOp::Dp4a { a, b, c, .. } => {
+            operand_reads_any_reg(a, regs)
+                || operand_reads_any_reg(b, regs)
+                || operand_reads_any_reg(c, regs)
+        }
+        IrOp::Atomic { base, val, cmp, .. } => {
+            operand_reads_any_reg(base, regs)
+                || operand_reads_any_reg(val, regs)
+                || cmp.as_ref().is_some_and(|c| operand_reads_any_reg(c, regs))
+        }
+        IrOp::WarpShuffle {
+            src, lane_delta, ..
+        } => operand_reads_any_reg(src, regs) || operand_reads_any_reg(lane_delta, regs),
+        IrOp::WarpVote { pred, .. } => regs.contains(pred),
+        IrOp::MmaSync { a, b, c, .. } => a
+            .iter()
+            .chain(b.iter())
+            .chain(c.iter())
+            .any(|r| regs.contains(r)),
+        IrOp::CvtFp8x2 { a, b, .. } => {
+            operand_reads_any_reg(a, regs)
+                || b.as_ref().is_some_and(|x| operand_reads_any_reg(x, regs))
+        }
+        IrOp::Call { args, .. } => args.iter().any(|x| operand_reads_any_reg(x, regs)),
+    }
+}
+
+fn custom_op_touches_any_reg(op: &LlvmCustomOp, regs: &[u32; 4]) -> bool {
+    match op {
+        LlvmCustomOp::Floating { op, .. } => {
+            op_reads_any_reg(op, regs) || regs.iter().any(|&r| op_writes_reg(op, r))
+        }
+        LlvmCustomOp::Clz { dst, src, .. }
+        | LlvmCustomOp::Popc { dst, src, .. }
+        | LlvmCustomOp::Brev { dst, src, .. }
+        | LlvmCustomOp::CvtRound { dst, src, .. } => {
+            regs.contains(dst) || operand_reads_any_reg(src, regs)
+        }
+        LlvmCustomOp::F16x2 { dst, a, b, c, .. } => {
+            regs.contains(dst)
+                || operand_reads_any_reg(a, regs)
+                || b.as_ref().is_some_and(|x| operand_reads_any_reg(x, regs))
+                || c.as_ref().is_some_and(|x| operand_reads_any_reg(x, regs))
+        }
+        LlvmCustomOp::ReadCycleCounter { dst, .. } => regs.contains(dst),
+        LlvmCustomOp::VolatileLoad { dst, base, .. } => {
+            regs.contains(dst) || operand_reads_any_reg(base, regs)
+        }
+        LlvmCustomOp::VolatileStore { base, src, .. } => {
+            operand_reads_any_reg(base, regs) || operand_reads_any_reg(src, regs)
+        }
+        LlvmCustomOp::VolatileVecLoad { dsts, base, .. } => {
+            dsts.iter().any(|r| regs.contains(r)) || operand_reads_any_reg(base, regs)
+        }
+        LlvmCustomOp::VolatileVecStore { base, srcs, .. } => {
+            operand_reads_any_reg(base, regs) || srcs.iter().any(|x| operand_reads_any_reg(x, regs))
+        }
     }
 }
 

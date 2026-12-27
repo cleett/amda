@@ -224,6 +224,9 @@ CUresult cuDeviceGetCount(int *count);
 CUresult cuDeviceGet(CUdevice *device, int ordinal);
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev);
 CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev);
+#ifndef cuDeviceTotalMem
+#define cuDeviceTotalMem cuDeviceTotalMem_v2
+#endif
 CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev);
 CUresult cuDeviceGetProperties(CUdevprop *prop, CUdevice dev);
 CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev);
@@ -233,6 +236,12 @@ CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev);
 
 CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
 CUresult cuCtxDestroy_v2(CUcontext ctx);
+#ifndef cuCtxCreate
+#define cuCtxCreate cuCtxCreate_v2
+#endif
+#ifndef cuCtxDestroy
+#define cuCtxDestroy cuCtxDestroy_v2
+#endif
 CUresult cuCtxPushCurrent_v2(CUcontext ctx);
 CUresult cuCtxPopCurrent_v2(CUcontext *pctx);
 CUresult cuCtxSetCurrent(CUcontext ctx);
@@ -251,6 +260,15 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
 CUresult cuMemFree_v2(CUdeviceptr dptr);
+#ifndef cuMemGetInfo
+#define cuMemGetInfo cuMemGetInfo_v2
+#endif
+#ifndef cuMemAlloc
+#define cuMemAlloc cuMemAlloc_v2
+#endif
+#ifndef cuMemFree
+#define cuMemFree cuMemFree_v2
+#endif
 CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize, unsigned int flags);
 CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
 CUresult cuMemAllocHost_v2(void **pp, size_t bytesize);
@@ -262,11 +280,26 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream);
 CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N);
 CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N);
+#ifndef cuMemsetD8
+#define cuMemsetD8 cuMemsetD8_v2
+#endif
+#ifndef cuMemsetD32
+#define cuMemsetD32 cuMemsetD32_v2
+#endif
 CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream);
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream hStream);
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t byteCount);
 CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t byteCount);
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t byteCount);
+#ifndef cuMemcpyHtoD
+#define cuMemcpyHtoD cuMemcpyHtoD_v2
+#endif
+#ifndef cuMemcpyDtoH
+#define cuMemcpyDtoH cuMemcpyDtoH_v2
+#endif
+#ifndef cuMemcpyDtoD
+#define cuMemcpyDtoD cuMemcpyDtoD_v2
+#endif
 CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount, CUstream hStream);
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t byteCount, CUstream hStream);
 CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t byteCount, CUstream hStream);
@@ -906,6 +939,19 @@ typedef enum cudaFuncCache_enum {
     cudaFuncCachePreferL1 = 2,
     cudaFuncCachePreferEqual = 3
 } cudaFuncCache;
+
+typedef enum CUfunction_attribute_enum {
+    CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0,
+    CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1,
+    CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES = 2,
+    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3,
+    CU_FUNC_ATTRIBUTE_NUM_REGS = 4,
+    CU_FUNC_ATTRIBUTE_PTX_VERSION = 5,
+    CU_FUNC_ATTRIBUTE_BINARY_VERSION = 6,
+    CU_FUNC_ATTRIBUTE_CACHE_MODE_CA = 7,
+    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8,
+    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+} CUfunction_attribute;
 
 CUresult cuStreamQuery(CUstream hStream);
 CUresult cuFuncGetAttribute(int *pi, int attrib, CUfunction hfunc);
