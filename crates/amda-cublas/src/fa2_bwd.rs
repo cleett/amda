@@ -6,7 +6,7 @@
 //!   variable-length training backward with stream-ordered `zero_tensors` support)
 //!
 //! Hardware `/dev/kfd` dispatches load the on-demand Tier-1 AMDGPU LLVM IR module
-//! (`; AMDA_FA2_BWD_MODULE v1`, cached in `~/.cache/amda` with `+0 KiB` `core_builtin.amda-aot`
+//! (`; AMDA_FA2_BWD_MODULE v2`, cached in `~/.cache/amda` with `+0 KiB` `core_builtin.amda-aot`
 //! growth), falling back seamlessly to [`FA2_BWD_PTX`] on `MockBackend` or when external `llc` is
 //! disabled (`AMDA_DISABLE_EXTERNAL_LLVM=1`).
 
@@ -21,10 +21,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v1\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v2\0";
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
 const FA2_BWD_BC: u32 = 8;
+const FA2_BWD_TILE_D128: u32 = 16;
 const FA2_BWD_BLOCK_THREADS: u32 = 256;
 const FA2_BWD_INTERNAL_DTYPE_F32: u32 = 2;
 
@@ -1630,18 +1631,37 @@ pub(crate) fn fa2_bwd_ptx_source() -> &'static str {
 struct Fa2BwdModule {
     _module: usize,
     fn_prep: usize,
+    fn_dkv_d128: usize,
     fn_main: usize,
+    fn_dq_d128: usize,
+    fn_dq: usize,
     fn_post: usize,
-    /// Present (`!= 0`) on [`FA2_BWD_PTX`] fallback; `0` on Tier-1 native `; AMDA_FA2_BWD_MODULE v1`.
-    fn_dq_ptx: usize,
+}
+
+impl Fa2BwdModule {
+    #[inline]
+    fn select_dkv(&self, head_dim: u32) -> (usize, u32) {
+        if head_dim <= 128 && self.fn_dkv_d128 != 0 {
+            (self.fn_dkv_d128, FA2_BWD_TILE_D128)
+        } else {
+            (self.fn_main, FA2_BWD_BC)
+        }
+    }
+
+    #[inline]
+    fn select_dq(&self, head_dim: u32) -> (usize, u32) {
+        if head_dim <= 128 && self.fn_dq_d128 != 0 {
+            (self.fn_dq_d128, FA2_BWD_TILE_D128)
+        } else {
+            (self.fn_dq, FA2_BWD_BR)
+        }
+    }
 }
 
 #[derive(Default)]
 struct Fa2BwdScratch {
     d_ptr: CUdeviceptr,
     d_bytes: usize,
-    dq_ptr: CUdeviceptr,
-    dq_bytes: usize,
 }
 
 type ScratchKey = (usize, usize, usize);
@@ -1712,13 +1732,23 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
         Ok(Fa2BwdModule {
             _module: module as usize,
             fn_prep: get(c"amda_fa2_bwd_prep")?,
-            fn_main: get(c"amda_fa2_bwd_main")?,
-            fn_post: get(c"amda_fa2_bwd_post")?,
-            fn_dq_ptx: if loaded_tier1 {
+            fn_dkv_d128: if loaded_tier1 {
+                get(c"amda_fa2_bwd_dkv_d128")?
+            } else {
                 0
+            },
+            fn_main: get(c"amda_fa2_bwd_main")?,
+            fn_dq_d128: if loaded_tier1 {
+                get(c"amda_fa2_bwd_dq_d128")?
+            } else {
+                0
+            },
+            fn_dq: if loaded_tier1 {
+                get(c"amda_fa2_bwd_dq")?
             } else {
                 get(c"amda_fa2_bwd_dq_ptx")?
             },
+            fn_post: get(c"amda_fa2_bwd_post")?,
         })
     })();
     match res {
@@ -1736,9 +1766,8 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
 fn ensure_fa2_bwd_scratch(
     api: &CudaDispatchTable,
     need_d_bytes: usize,
-    need_dq_bytes: usize,
     stream: CudaStreamT,
-) -> Result<(CUdeviceptr, CUdeviceptr), CublasStatusT> {
+) -> Result<CUdeviceptr, CublasStatusT> {
     let key: ScratchKey = (
         current_ctx_key(api),
         stream as usize,
@@ -1752,11 +1781,8 @@ fn ensure_fa2_bwd_scratch(
             Err(p) => p.into_inner(),
         };
         if let Some(entry) = guard.get(&key) {
-            let ok_d = need_d_bytes == 0 || (entry.d_ptr != 0 && entry.d_bytes >= need_d_bytes);
-            let ok_dq =
-                need_dq_bytes == 0 || (entry.dq_ptr != 0 && entry.dq_bytes >= need_dq_bytes);
-            if ok_d && ok_dq {
-                return Ok((entry.d_ptr, entry.dq_ptr));
+            if need_d_bytes == 0 || (entry.d_ptr != 0 && entry.d_bytes >= need_d_bytes) {
+                return Ok(entry.d_ptr);
             }
         }
     }
@@ -1800,22 +1826,7 @@ fn ensure_fa2_bwd_scratch(
         }
     }
 
-    if need_dq_bytes > 0 && (entry.dq_ptr == 0 || entry.dq_bytes < need_dq_bytes) {
-        let alloc_bytes = need_dq_bytes.max(262_144).next_multiple_of(65_536);
-        let mut new_ptr: CUdeviceptr = 0;
-        if alloc(&mut new_ptr, alloc_bytes) != CUDA_SUCCESS {
-            return Err(CublasStatusT::CUBLAS_STATUS_ALLOC_FAILED);
-        }
-        let old = entry.dq_ptr;
-        entry.dq_ptr = new_ptr;
-        entry.dq_bytes = alloc_bytes;
-        if old != 0 {
-            sync_if_not_capturing();
-            let _ = free(old);
-        }
-    }
-
-    Ok((entry.d_ptr, entry.dq_ptr))
+    Ok(entry.d_ptr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1954,12 +1965,13 @@ fn launch_bwd_main_chunked(
     softcap: f32,
     dtype: u32,
     max_seqlen_k: u32,
+    tile_bc: u32,
     stream: CudaStreamT,
 ) -> Result<(), CublasStatusT> {
     if batch_size == 0 || max_seqlen_k == 0 || num_heads_kv == 0 {
         return Ok(());
     }
-    let gx = max_seqlen_k.div_ceil(FA2_BWD_BC);
+    let gx = max_seqlen_k.div_ceil(tile_bc);
     let mut d_do = dout;
     let mut d_q = q;
     let mut d_k = k;
@@ -2072,7 +2084,7 @@ fn launch_bwd_main_chunked(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_bwd_dq_ptx_chunked(
+fn launch_bwd_dq_chunked(
     api: &CudaDispatchTable,
     func: usize,
     dout: CUdeviceptr,
@@ -2113,12 +2125,13 @@ fn launch_bwd_dq_ptx_chunked(
     softcap: f32,
     dtype: u32,
     max_seqlen_q: u32,
+    tile_br: u32,
     stream: CudaStreamT,
 ) -> Result<(), CublasStatusT> {
     if batch_size == 0 || max_seqlen_q == 0 || num_heads_q == 0 {
         return Ok(());
     }
-    let gx = max_seqlen_q.div_ceil(FA2_BWD_BR);
+    let gx = max_seqlen_q.div_ceil(tile_br);
     let mut d_do = dout;
     let mut d_q = q;
     let mut d_k = k;
@@ -2402,7 +2415,7 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
         let nhkv_u32 = num_heads_kv as u32;
         let hd_u32 = head_dim as u32;
         let dt_u32 = dtype as u32;
-        let uses_dq_accum = m.fn_dq_ptx == 0;
+        let _ = dq_accum;
 
         if sq_u32 == 0 {
             if dk.is_null() || dv.is_null() {
@@ -2503,9 +2516,6 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             .checked_mul(nhq_u32 as usize)
             .and_then(|v| v.checked_mul(sq_u32 as usize))
             .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
-        let dq_elems = d_elems
-            .checked_mul(hd_u32 as usize)
-            .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
         let need_d_bytes = if softmax_d.is_null() {
             d_elems
                 .checked_mul(4)
@@ -2513,30 +2523,13 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
         } else {
             0
         };
-        let need_dq_bytes = if uses_dq_accum && dq_accum.is_null() {
-            dq_elems
-                .checked_mul(4)
-                .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?
-        } else {
-            0
-        };
-        let (scratch_d, scratch_dq) = if need_d_bytes > 0 || need_dq_bytes > 0 {
-            ensure_fa2_bwd_scratch(api, need_d_bytes, need_dq_bytes, stream)?
-        } else {
-            (0, 0)
-        };
         let d_buf_ptr = if softmax_d.is_null() {
-            scratch_d
+            ensure_fa2_bwd_scratch(api, need_d_bytes, stream)?
         } else {
             softmax_d as CUdeviceptr
         };
-        let dq_acc_ptr = if !dq_accum.is_null() {
-            dq_accum as CUdeviceptr
-        } else if uses_dq_accum {
-            scratch_dq
-        } else {
-            0
-        };
+        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32);
+        let (fn_dq, tile_br) = m.select_dq(hd_u32);
 
         launch_bwd_prep_chunked(
             api,
@@ -2544,7 +2537,7 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             dout as CUdeviceptr,
             out as CUdeviceptr,
             d_buf_ptr,
-            dq_acc_ptr,
+            0,
             0,
             do_stride_b as u64,
             do_stride_s as u64,
@@ -2564,14 +2557,14 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
 
         launch_bwd_main_chunked(
             api,
-            m.fn_main,
+            fn_dkv,
             dout as CUdeviceptr,
             q as CUdeviceptr,
             k as CUdeviceptr,
             v as CUdeviceptr,
             softmax_lse as CUdeviceptr,
             d_buf_ptr,
-            dq_acc_ptr,
+            0,
             dk as CUdeviceptr,
             dv as CUdeviceptr,
             0,
@@ -2608,72 +2601,54 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             softcap,
             dt_u32,
             sk_u32,
+            tile_bc,
             stream,
         )?;
 
-        if uses_dq_accum {
-            launch_bwd_post_chunked(
-                api,
-                m.fn_post,
-                dq as CUdeviceptr,
-                dq_acc_ptr,
-                0,
-                dq_stride_b as u64,
-                dq_stride_s as u64,
-                dq_stride_h as u64,
-                b_u32,
-                sq_u32,
-                nhq_u32,
-                hd_u32,
-                dt_u32,
-                sq_u32,
-                stream,
-            )
-        } else {
-            launch_bwd_dq_ptx_chunked(
-                api,
-                m.fn_dq_ptx,
-                dout as CUdeviceptr,
-                q as CUdeviceptr,
-                k as CUdeviceptr,
-                v as CUdeviceptr,
-                softmax_lse as CUdeviceptr,
-                d_buf_ptr,
-                dq as CUdeviceptr,
-                0,
-                0,
-                do_stride_b as u64,
-                do_stride_s as u64,
-                do_stride_h as u64,
-                q_stride_b as u64,
-                q_stride_s as u64,
-                q_stride_h as u64,
-                k_stride_b as u64,
-                k_stride_s as u64,
-                k_stride_h as u64,
-                v_stride_b as u64,
-                v_stride_s as u64,
-                v_stride_h as u64,
-                dq_stride_b as u64,
-                dq_stride_s as u64,
-                dq_stride_h as u64,
-                b_u32,
-                0,
-                sq_u32,
-                sk_u32,
-                nhq_u32,
-                nhkv_u32,
-                hd_u32,
-                softmax_scale,
-                u32::from(is_causal != 0),
-                window_left,
-                window_right,
-                softcap,
-                dt_u32,
-                sq_u32,
-                stream,
-            )
-        }
+        launch_bwd_dq_chunked(
+            api,
+            fn_dq,
+            dout as CUdeviceptr,
+            q as CUdeviceptr,
+            k as CUdeviceptr,
+            v as CUdeviceptr,
+            softmax_lse as CUdeviceptr,
+            d_buf_ptr,
+            dq as CUdeviceptr,
+            0,
+            0,
+            do_stride_b as u64,
+            do_stride_s as u64,
+            do_stride_h as u64,
+            q_stride_b as u64,
+            q_stride_s as u64,
+            q_stride_h as u64,
+            k_stride_b as u64,
+            k_stride_s as u64,
+            k_stride_h as u64,
+            v_stride_b as u64,
+            v_stride_s as u64,
+            v_stride_h as u64,
+            dq_stride_b as u64,
+            dq_stride_s as u64,
+            dq_stride_h as u64,
+            b_u32,
+            0,
+            sq_u32,
+            sk_u32,
+            nhq_u32,
+            nhkv_u32,
+            hd_u32,
+            softmax_scale,
+            u32::from(is_causal != 0),
+            window_left,
+            window_right,
+            softcap,
+            dt_u32,
+            sq_u32,
+            tile_br,
+            stream,
+        )
     })
 }
 
@@ -2784,7 +2759,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
 
         let api = resolve_cuda_api()?;
         let m = load_fa2_bwd_module(api)?;
-        let uses_dq_accum = m.fn_dq_ptx == 0;
+        let _ = dq_accum;
 
         if zero_all {
             if tk_u32 > 0 {
@@ -2845,7 +2820,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
                     stream,
                 )?;
             }
-            if tq_u32 > 0 && !uses_dq_accum {
+            if tq_u32 > 0 {
                 if dq.is_null() {
                     return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
                 }
@@ -2870,29 +2845,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
         }
 
         if b_u32 == 0 || tq_u32 == 0 || msq_u32 == 0 {
-            if zero_all && tq_u32 > 0 && uses_dq_accum {
-                if dq.is_null() {
-                    return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
-                }
-                launch_bwd_post_chunked(
-                    api,
-                    m.fn_post,
-                    dq as CUdeviceptr,
-                    0,
-                    0,
-                    0,
-                    dq_stride_t as u64,
-                    dq_stride_h as u64,
-                    1,
-                    tq_u32,
-                    nhq_u32,
-                    hd_u32,
-                    dt_u32,
-                    tq_u32,
-                    stream,
-                )?;
-            } else if !zero_all && b_u32 > 0 && tk_u32 > 0 && msk_u32 > 0 && !cu_seqlens_k.is_null()
-            {
+            if !zero_all && b_u32 > 0 && tk_u32 > 0 && msk_u32 > 0 && !cu_seqlens_k.is_null() {
                 if dk.is_null() || dv.is_null() {
                     return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
                 }
@@ -2939,25 +2892,6 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
                 return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
             }
             if zero_all {
-                if uses_dq_accum {
-                    return launch_bwd_post_chunked(
-                        api,
-                        m.fn_post,
-                        dq as CUdeviceptr,
-                        0,
-                        0,
-                        0,
-                        dq_stride_t as u64,
-                        dq_stride_h as u64,
-                        1,
-                        tq_u32,
-                        nhq_u32,
-                        hd_u32,
-                        dt_u32,
-                        tq_u32,
-                        stream,
-                    );
-                }
                 return Ok(());
             }
             return launch_bwd_post_chunked(
@@ -2997,9 +2931,6 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
         let d_elems = (nhq_u32 as usize)
             .checked_mul(tq_u32 as usize)
             .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
-        let dq_elems = d_elems
-            .checked_mul(hd_u32 as usize)
-            .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
         let need_d_bytes = if softmax_d.is_null() {
             d_elems
                 .checked_mul(4)
@@ -3007,50 +2938,13 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
         } else {
             0
         };
-        let need_dq_bytes = if uses_dq_accum && dq_accum.is_null() {
-            dq_elems
-                .checked_mul(4)
-                .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?
-        } else {
-            0
-        };
-        let (scratch_d, scratch_dq) = if need_d_bytes > 0 || need_dq_bytes > 0 {
-            ensure_fa2_bwd_scratch(api, need_d_bytes, need_dq_bytes, stream)?
-        } else {
-            (0, 0)
-        };
         let d_buf_ptr = if softmax_d.is_null() {
-            scratch_d
+            ensure_fa2_bwd_scratch(api, need_d_bytes, stream)?
         } else {
             softmax_d as CUdeviceptr
         };
-        let dq_acc_ptr = if !dq_accum.is_null() {
-            dq_accum as CUdeviceptr
-        } else if uses_dq_accum {
-            scratch_dq
-        } else {
-            0
-        };
-
-        if zero_all && dq_acc_ptr != 0 {
-            launch_bwd_post_chunked(
-                api,
-                m.fn_post,
-                dq_acc_ptr,
-                0,
-                0,
-                0,
-                (nhq_u32 as u64) * (hd_u32 as u64),
-                hd_u32 as u64,
-                1,
-                tq_u32,
-                nhq_u32,
-                hd_u32,
-                FA2_BWD_INTERNAL_DTYPE_F32,
-                tq_u32,
-                stream,
-            )?;
-        }
+        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32);
+        let (fn_dq, tile_br) = m.select_dq(hd_u32);
 
         launch_bwd_prep_chunked(
             api,
@@ -3058,7 +2952,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             dout as CUdeviceptr,
             out as CUdeviceptr,
             d_buf_ptr,
-            dq_acc_ptr,
+            0,
             cu_seqlens_q as CUdeviceptr,
             0,
             do_stride_t as u64,
@@ -3078,14 +2972,14 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
 
         launch_bwd_main_chunked(
             api,
-            m.fn_main,
+            fn_dkv,
             dout as CUdeviceptr,
             q as CUdeviceptr,
             k as CUdeviceptr,
             v as CUdeviceptr,
             softmax_lse as CUdeviceptr,
             d_buf_ptr,
-            dq_acc_ptr,
+            0,
             dk as CUdeviceptr,
             dv as CUdeviceptr,
             cu_seqlens_q as CUdeviceptr,
@@ -3122,92 +3016,54 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             softcap,
             dt_u32,
             msk_u32,
+            tile_bc,
             stream,
         )?;
 
-        if uses_dq_accum {
-            if zero_all {
-                launch_bwd_post_chunked(
-                    api,
-                    m.fn_post,
-                    dq as CUdeviceptr,
-                    dq_acc_ptr,
-                    0,
-                    0,
-                    dq_stride_t as u64,
-                    dq_stride_h as u64,
-                    1,
-                    tq_u32,
-                    nhq_u32,
-                    hd_u32,
-                    dt_u32,
-                    tq_u32,
-                    stream,
-                )
-            } else {
-                launch_bwd_post_chunked(
-                    api,
-                    m.fn_post,
-                    dq as CUdeviceptr,
-                    dq_acc_ptr,
-                    cu_seqlens_q as CUdeviceptr,
-                    0,
-                    dq_stride_t as u64,
-                    dq_stride_h as u64,
-                    b_u32,
-                    msq_u32,
-                    nhq_u32,
-                    hd_u32,
-                    dt_u32,
-                    msq_u32,
-                    stream,
-                )
-            }
-        } else {
-            launch_bwd_dq_ptx_chunked(
-                api,
-                m.fn_dq_ptx,
-                dout as CUdeviceptr,
-                q as CUdeviceptr,
-                k as CUdeviceptr,
-                v as CUdeviceptr,
-                softmax_lse as CUdeviceptr,
-                d_buf_ptr,
-                dq as CUdeviceptr,
-                cu_seqlens_q as CUdeviceptr,
-                cu_seqlens_k as CUdeviceptr,
-                0,
-                do_stride_t as u64,
-                do_stride_h as u64,
-                0,
-                q_stride_t as u64,
-                q_stride_h as u64,
-                0,
-                k_stride_t as u64,
-                k_stride_h as u64,
-                0,
-                v_stride_t as u64,
-                v_stride_h as u64,
-                0,
-                dq_stride_t as u64,
-                dq_stride_h as u64,
-                b_u32,
-                tq_u32,
-                msq_u32,
-                msk_u32,
-                nhq_u32,
-                nhkv_u32,
-                hd_u32,
-                softmax_scale,
-                u32::from(is_causal != 0),
-                window_left,
-                window_right,
-                softcap,
-                dt_u32,
-                msq_u32,
-                stream,
-            )
-        }
+        launch_bwd_dq_chunked(
+            api,
+            fn_dq,
+            dout as CUdeviceptr,
+            q as CUdeviceptr,
+            k as CUdeviceptr,
+            v as CUdeviceptr,
+            softmax_lse as CUdeviceptr,
+            d_buf_ptr,
+            dq as CUdeviceptr,
+            cu_seqlens_q as CUdeviceptr,
+            cu_seqlens_k as CUdeviceptr,
+            0,
+            do_stride_t as u64,
+            do_stride_h as u64,
+            0,
+            q_stride_t as u64,
+            q_stride_h as u64,
+            0,
+            k_stride_t as u64,
+            k_stride_h as u64,
+            0,
+            v_stride_t as u64,
+            v_stride_h as u64,
+            0,
+            dq_stride_t as u64,
+            dq_stride_h as u64,
+            b_u32,
+            tq_u32,
+            msq_u32,
+            msk_u32,
+            nhq_u32,
+            nhkv_u32,
+            hd_u32,
+            softmax_scale,
+            u32::from(is_causal != 0),
+            window_left,
+            window_right,
+            softcap,
+            dt_u32,
+            msq_u32,
+            tile_br,
+            stream,
+        )
     })
 }
 

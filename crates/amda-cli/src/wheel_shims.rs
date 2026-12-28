@@ -1093,11 +1093,10 @@ def _sdpa_bhsd_bwd_impl(dout, q, k, v, out, lse, scale, is_causal):
     dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
     dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     softmax_d = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
-    dq_accum = torch.empty((b, sq, nhq, d), dtype=torch.float32, device=q.device)
     dt = _torch_dtype_code(torch, q.dtype)
     rc = get_amda_cublas_lib().amdaWheelFlashAttnBwd(
         _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse_c),
-        _ptr(dq), _ptr(dk), _ptr(dv), _ptr(softmax_d), _ptr(dq_accum),
+        _ptr(dq), _ptr(dk), _ptr(dv), _ptr(softmax_d), 0,
         int(b), int(sq), int(skv), int(nhq), int(nhkv), int(d),
         int(dout.stride(0)), int(dout.stride(2)), int(dout.stride(1)),
         int(q.stride(0)), int(q.stride(2)), int(q.stride(1)),
@@ -2119,11 +2118,10 @@ def flash_attn_bwd(*args, **kwargs):
     dk_w = dk if (dk is not None and dk.stride(-1) == 1) else torch.empty_like(k)
     dv_w = dv if (dv is not None and dv.stride(-1) == 1) else torch.empty_like(v)
     softmax_d = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
-    dq_accum = torch.empty((b, sq, nhq, d), dtype=torch.float32, device=q.device)
     dt = _torch_dtype_code(torch, q.dtype)
     rc = get_amda_cublas_lib().amdaWheelFlashAttnBwd(
         _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse),
-        _ptr(dq_w), _ptr(dk_w), _ptr(dv_w), _ptr(softmax_d), _ptr(dq_accum),
+        _ptr(dq_w), _ptr(dk_w), _ptr(dv_w), _ptr(softmax_d), 0,
         int(b), int(sq), int(sk), int(nhq), int(nhkv), int(d),
         int(dout.stride(0)), int(dout.stride(1)), int(dout.stride(2)),
         int(q.stride(0)), int(q.stride(1)), int(q.stride(2)),
@@ -2222,12 +2220,11 @@ def flash_attn_varlen_bwd(*args, **kwargs):
         dv_w = torch.zeros_like(v) if zero_tensors else torch.empty_like(v)
 
     softmax_d = torch.empty((nhq, total_q), dtype=torch.float32, device=q.device)
-    dq_accum = torch.empty((total_q, nhq, d), dtype=torch.float32, device=q.device)
     dt = _torch_dtype_code(torch, q.dtype)
     rc = get_amda_cublas_lib().amdaWheelFlashAttnVarlenBwd(
         _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse),
         _ptr(dq_w), _ptr(dk_w), _ptr(dv_w), _ptr(cu_q), _ptr(cu_k),
-        _ptr(softmax_d), _ptr(dq_accum),
+        _ptr(softmax_d), 0,
         int(b), int(total_q), int(total_k), int(max_seqlen_q), int(max_seqlen_k),
         int(nhq), int(nhkv), int(d),
         int(dout.stride(0)), int(dout.stride(1)),
