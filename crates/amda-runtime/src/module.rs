@@ -523,9 +523,8 @@ impl KernelFunction {
             .cloned()
     }
 
-    /// A kernel derived from `self` that is launched as is, without native replacements.
-    pub(crate) fn with_plain_kernel(
-        &self,
+    /// A standalone spilled kernel entry without native replacement tags.
+    pub(crate) fn plain_spilled(
         name: String,
         handle: KernelHandle,
         metadata: KernelMetadata,
@@ -564,6 +563,16 @@ impl KernelFunction {
             tier: CompileTier::Tier1Optimizing,
             regalloc: None,
         }
+    }
+
+    /// A kernel derived from `self` that is launched as is, without native replacements.
+    pub(crate) fn with_plain_kernel(
+        &self,
+        name: String,
+        handle: KernelHandle,
+        metadata: KernelMetadata,
+    ) -> Self {
+        Self::plain_spilled(name, handle, metadata)
     }
 }
 
@@ -769,17 +778,35 @@ impl LoadedModule {
         candidates: &[UnpackedFatbin],
         shared_handles: Option<(Arc<dyn DeviceBackend>, Arc<Compiler>)>,
     ) -> Result<Self, RuntimeError> {
-        let mut first_err: Option<CompileError> = None;
+        let mut first_err: Option<RuntimeError> = None;
         for (idx, cand) in candidates.iter().enumerate() {
             match compiler.compile_module_artifact_with_mode(cand.ptx.as_bytes(), isa, false) {
                 Ok(artifact) => {
                     let chosen_arch = ptx_arch(&cand.ptx).or(Some(cand.arch as i32));
-                    let mut loaded = Self::load_from_compiled_artifact(
+                    let mut loaded = match Self::load_from_compiled_artifact(
                         backend,
                         device,
                         artifact,
                         chosen_arch,
-                    )?;
+                    ) {
+                        Ok(loaded) => loaded,
+                        Err(load_err) => {
+                            if crate::trace::trace_enabled() && idx + 1 < candidates.len() {
+                                crate::trace::trace_log(
+                                    "module",
+                                    &format!(
+                                        "fatbin candidate sm_{} load failed on {isa} ({load_err}); falling back to sm_{}",
+                                        cand.arch,
+                                        candidates[idx + 1].arch
+                                    ),
+                                );
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(load_err);
+                            }
+                            continue;
+                        }
+                    };
                     let remaining = &candidates[idx + 1..];
                     if !remaining.is_empty() {
                         if let Some((backend_arc, compiler_arc)) = shared_handles {
@@ -818,14 +845,12 @@ impl LoadedModule {
                         );
                     }
                     if first_err.is_none() {
-                        first_err = Some(e);
+                        first_err = Some(RuntimeError::Compile(e));
                     }
                 }
             }
         }
-        Err(RuntimeError::Compile(
-            first_err.unwrap_or(CompileError::MissingPtxInFatbin),
-        ))
+        Err(first_err.unwrap_or(RuntimeError::Compile(CompileError::MissingPtxInFatbin)))
     }
 
     fn load_eager(
@@ -1086,74 +1111,97 @@ impl LoadedModule {
             }
         }
 
-        let mut primary_err: Option<CompileError> = None;
-        let mut compiled_art = if in_primary {
+        let mut first_err: Option<RuntimeError> = None;
+        let mut resolved: Option<(
+            amda_compiler::CompiledArtifact,
+            CodeObjectId,
+            KernelHandle,
+            KernelMetadata,
+        )> = None;
+
+        let mut try_candidate = |ptx_src: &str,
+                                 entries: &[(String, usize, usize)],
+                                 fallback_mod: &OnceLock<PtxModule>,
+                                 module_digest: &[u8; 32]| {
             match lazy.compiler.compile_ptx_single_kernel_lazy(
-                &lazy.ptx_src,
-                &lazy.entries,
-                &lazy.fallback_ptx_mod,
-                &lazy.module_digest,
+                ptx_src,
+                entries,
+                fallback_mod,
+                module_digest,
                 name,
                 lazy.isa,
                 lazy.policy,
             ) {
-                Ok(art) => Some(art),
+                Ok(art) => match lazy.backend.load_code_object(lazy.device, &art.hsaco) {
+                    Ok(co) => match lazy.backend.get_kernel(co, name) {
+                        Ok((h, meta)) => Some((art, co, h, meta)),
+                        Err(e) => {
+                            let _ = lazy.backend.unload_code_object(co);
+                            if first_err.is_none() {
+                                first_err = Some(e.into());
+                            }
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.into());
+                        }
+                        None
+                    }
+                },
                 Err(e) => {
-                    primary_err = Some(e);
+                    if first_err.is_none() {
+                        first_err = Some(RuntimeError::Compile(e));
+                    }
                     None
                 }
             }
-        } else {
-            None
         };
 
-        if compiled_art.is_none() {
+        if in_primary {
+            resolved = try_candidate(
+                &lazy.ptx_src,
+                &lazy.entries,
+                &lazy.fallback_ptx_mod,
+                &lazy.module_digest,
+            );
+        }
+
+        if resolved.is_none() {
             for fb in &lazy.fallback_candidates {
                 if !fb.entries.iter().any(|(k, _, _)| k == name) {
                     continue;
                 }
-                match lazy.compiler.compile_ptx_single_kernel_lazy(
+                resolved = try_candidate(
                     &fb.ptx_src,
                     &fb.entries,
                     &fb.fallback_ptx_mod,
                     &fb.module_digest,
-                    name,
-                    lazy.isa,
-                    lazy.policy,
-                ) {
-                    Ok(art) => {
-                        compiled_art = Some(art);
-                        break;
-                    }
-                    Err(e) => {
-                        if primary_err.is_none() {
-                            primary_err = Some(e);
-                        }
-                    }
+                );
+                if resolved.is_some() {
+                    break;
                 }
             }
         }
 
-        let artifact = match compiled_art {
-            Some(art) => art,
+        let (artifact, code_object, handle, mut resolved_meta) = match resolved {
+            Some(quad) => quad,
             None => {
-                let e = primary_err
-                    .unwrap_or_else(|| CompileError::LoweringError(format!("kernel '{name}' not found")));
-                if !matches!(e, CompileError::CacheIo(_)) {
-                    lazy.failed_kernels
-                        .lock()
-                        .expect("lazy failed_kernels lock")
-                        .insert(name.to_owned(), e.to_string());
+                let err = first_err.unwrap_or_else(|| {
+                    RuntimeError::Compile(CompileError::LoweringError(format!(
+                        "kernel '{name}' not found"
+                    )))
+                });
+                if let RuntimeError::Compile(ref ce) = err {
+                    if !matches!(ce, CompileError::CacheIo(_)) {
+                        lazy.failed_kernels
+                            .lock()
+                            .expect("lazy failed_kernels lock")
+                            .insert(name.to_owned(), ce.to_string());
+                    }
                 }
-                return Err(RuntimeError::Compile(e));
-            }
-        };
-        let code_object = lazy.backend.load_code_object(lazy.device, &artifact.hsaco)?;
-        let (handle, mut resolved_meta) = match lazy.backend.get_kernel(code_object, name) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = lazy.backend.unload_code_object(code_object);
-                return Err(e.into());
+                return Err(err);
             }
         };
         let ir_kernel = artifact
@@ -1317,7 +1365,7 @@ impl LoadedModule {
 
 /// Returns total LDS allocation (bytes) combining static LDS (`fixed`) and launch dynamic
 /// shared memory (`dynamic`), 16-byte aligned before appending dynamic `.extern .shared`.
-pub(crate) const fn effective_group_segment_size(fixed: u32, dynamic: u32) -> u32 {
+pub const fn effective_group_segment_size(fixed: u32, dynamic: u32) -> u32 {
     if dynamic > 0 {
         let aligned_fixed = fixed.saturating_add(15) & !15;
         aligned_fixed.saturating_add(dynamic)

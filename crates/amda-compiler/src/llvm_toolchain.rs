@@ -260,7 +260,7 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     let ir_obj_path = tmp.path().join("kernel_ir.o");
     let hsaco_path = tmp.path().join("kernel.hsaco");
 
-    fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
+    fs::write(&ll_path, for_llvm(&llc, tools.opt.as_deref(), llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
     let (opt_flag, llc_flag) = llvm_opt_flags(llvm_ir.len());
@@ -360,7 +360,7 @@ pub fn compile_llvm_ir_to_hsaco_with_opt(
     let obj_path = tmp.path().join("kernel.o");
     let hsaco_path = tmp.path().join("kernel.hsaco");
 
-    fs::write(&ll_path, for_llvm(&llc, llvm_ir).as_ref())
+    fs::write(&ll_path, for_llvm(&llc, tools.opt.as_deref(), llvm_ir).as_ref())
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
     let mcpu = format!("-mcpu={}", target.as_str());
@@ -469,16 +469,46 @@ pub fn disassemble_hsaco_with_objdump(
 pub(crate) const FLUSH_F32_DENORMALS_ATTR: &str =
     "\"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" ";
 const FLUSH_F32_DENORMALS_FPENV: &str = "denormal_fpenv(float: preservesign) ";
+const LDS_MMRA_ANNOTATION: &str = ", !mmra !{!\"amdgpu-synchronize-as\", !\"local\"}";
 
-/// LLVM 23 replaced the string attribute by `denormal_fpenv` and ignores the
-/// old spelling in textual IR without a diagnostic. Older releases reject the
-/// new one, so ask `llc` which it parses.
-fn for_llvm<'a>(llc: &Path, llvm_ir: &'a str) -> Cow<'a, str> {
-    if llvm_ir.contains(FLUSH_F32_DENORMALS_ATTR) && llc_has_denormal_fpenv(llc) {
-        Cow::Owned(llvm_ir.replace(FLUSH_F32_DENORMALS_ATTR, FLUSH_F32_DENORMALS_FPENV))
-    } else {
-        Cow::Borrowed(llvm_ir)
+/// Strips `!mmra` metadata annotations from `llvm_ir` for older LLVM toolchains (`<= 18.x`)
+/// whose `LLParser` / `Verifier` does not support Memory Model Relaxation Annotations.
+pub(crate) fn strip_unsupported_mmra(llvm_ir: &str) -> String {
+    llvm_ir.replace(LDS_MMRA_ANNOTATION, "")
+}
+
+/// Adapts textual LLVM IR to the installed `opt` / `llc` release:
+/// - LLVM 23+ replaced `"denormal-fp-math-f32"` with `denormal_fpenv`.
+/// - LLVM <= 18 toolchains that reject `!mmra` metadata drop `, !mmra !{...}` cleanly.
+fn for_llvm<'a>(llc: &Path, opt: Option<&Path>, llvm_ir: &'a str) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed(llvm_ir);
+    if out.contains(FLUSH_F32_DENORMALS_ATTR)
+        && llc_has_denormal_fpenv(llc)
+        && opt.is_none_or(opt_has_denormal_fpenv)
+    {
+        out = Cow::Owned(out.replace(FLUSH_F32_DENORMALS_ATTR, FLUSH_F32_DENORMALS_FPENV));
     }
+    if out.contains(LDS_MMRA_ANNOTATION)
+        && (!llc_has_mmra(llc) || opt.is_some_and(|o| !opt_has_mmra(o)))
+    {
+        out = Cow::Owned(strip_unsupported_mmra(&out));
+    }
+    out
+}
+
+fn probe_llvm_ir_parser(tool: &Path, args: &[&str], probe: &str) -> bool {
+    (|| {
+        let mut child = Command::new(tool)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let _ = child.stdin.take()?.write_all(probe.as_bytes());
+        Some(child.wait().ok()?.success())
+    })()
+    .unwrap_or(false)
 }
 
 fn llc_has_denormal_fpenv(llc: &Path) -> bool {
@@ -487,21 +517,65 @@ fn llc_has_denormal_fpenv(llc: &Path) -> bool {
     if let Some(&has) = known.get(llc) {
         return has;
     }
-    let has = (|| {
-        let mut child = Command::new(llc)
-            .args(["-march=amdgcn", "-filetype=null", "-o", "-", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let probe = format!("define void @f() {FLUSH_F32_DENORMALS_FPENV}{{\n ret void\n}}\n");
-        // A parser that stops early closes the pipe. Its exit status decides.
-        let _ = child.stdin.take()?.write_all(probe.as_bytes());
-        Some(child.wait().ok()?.success())
-    })()
-    .unwrap_or(false);
+    let probe = format!("define void @f() {FLUSH_F32_DENORMALS_FPENV}{{\n ret void\n}}\n");
+    let has = probe_llvm_ir_parser(
+        llc,
+        &["-march=amdgcn", "-filetype=null", "-o", "-", "-"],
+        &probe,
+    );
     known.insert(llc.to_path_buf(), has);
+    has
+}
+
+fn opt_has_denormal_fpenv(opt: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&has) = known.get(opt) {
+        return has;
+    }
+    let probe = format!("define void @f() {FLUSH_F32_DENORMALS_FPENV}{{\n ret void\n}}\n");
+    let has = probe_llvm_ir_parser(
+        opt,
+        &["-passes=verify", "-disable-output", "-"],
+        &probe,
+    );
+    known.insert(opt.to_path_buf(), has);
+    has
+}
+
+fn llc_has_mmra(llc: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&has) = known.get(llc) {
+        return has;
+    }
+    let probe = format!(
+        "define void @f() {{\n  fence syncscope(\"workgroup\") release{LDS_MMRA_ANNOTATION}\n  ret void\n}}\n"
+    );
+    let has = probe_llvm_ir_parser(
+        llc,
+        &["-march=amdgcn", "-filetype=null", "-o", "-", "-"],
+        &probe,
+    );
+    known.insert(llc.to_path_buf(), has);
+    has
+}
+
+fn opt_has_mmra(opt: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&has) = known.get(opt) {
+        return has;
+    }
+    let probe = format!(
+        "define void @f() {{\n  fence syncscope(\"workgroup\") release{LDS_MMRA_ANNOTATION}\n  ret void\n}}\n"
+    );
+    let has = probe_llvm_ir_parser(
+        opt,
+        &["-passes=verify", "-disable-output", "-"],
+        &probe,
+    );
+    known.insert(opt.to_path_buf(), has);
     has
 }
 
@@ -945,5 +1019,38 @@ asm_noop:
         let dis = disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
             .expect("objdump must succeed");
         assert!(dis.is_some());
+    }
+
+    #[test]
+    fn strip_unsupported_mmra_preserves_valid_workgroup_fence_ir() {
+        let ir = "\
+target triple = \"amdgcn-amd-amdhsa\"
+@lds_buf = internal unnamed_addr addrspace(3) global [64 x float] undef, align 16
+declare void @llvm.amdgcn.s.barrier()
+define amdgpu_kernel void @mmra_test(ptr addrspace(1) %out) {
+  store float 2.5, ptr addrspace(3) @lds_buf, align 4
+  fence syncscope(\"workgroup\") release, !mmra !{!\"amdgpu-synchronize-as\", !\"local\"}
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope(\"workgroup\") acquire, !mmra !{!\"amdgpu-synchronize-as\", !\"local\"}
+  %v = load float, ptr addrspace(3) @lds_buf, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+";
+        let stripped = strip_unsupported_mmra(ir);
+        assert!(!stripped.contains("!mmra"));
+        assert!(stripped.contains("fence syncscope(\"workgroup\") release\n"));
+        assert!(stripped.contains("fence syncscope(\"workgroup\") acquire\n"));
+
+        let _env_lock = read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
+            || !tc.has_codegen_tools()
+        {
+            return;
+        }
+        let hsaco = compile_llvm_ir_to_hsaco(&stripped, IsaTarget::Gfx1101)
+            .expect("stripped workgroup fence IR must compile cleanly on gfx1101");
+        assert!(!hsaco.is_empty());
     }
 }

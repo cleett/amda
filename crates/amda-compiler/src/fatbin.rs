@@ -476,7 +476,7 @@ fn extract_module_from_fatbin<'a>(
 
     let mut matched_hsaco: Option<Vec<u8>> = None;
     let mut first_hsaco: Option<Vec<u8>> = None;
-    let mut best_ptx: Option<((bool, u32), String)> = None;
+    let mut best_ptx: Option<((bool, bool, u32), String)> = None;
     let mut cubin_archs: Vec<u32> = Vec::new();
     let rank_target = target.unwrap_or(IsaTarget::Gfx942);
 
@@ -541,20 +541,25 @@ fn extract_module_from_fatbin<'a>(
                 }
             }
         } else if kind == FATBIN_KIND_PTX {
-            // Entries newer than `max_ptx_arch` are only a fallback.
+            let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
+                decode_utf8_ptx(&decompressed)?
+            } else {
+                decode_utf8_ptx(raw)?
+            };
+            let has_entries = !crate::ptx::parser::scan_ptx_entries_fast(&ptx).is_empty();
+            // Entries newer than `max_ptx_arch` or lacking `.entry` kernels are only a fallback.
             let supported = max_ptx_arch.is_none_or(|max| arch_code <= max);
-            let rank = (supported, ptx_arch_rank_for_target(arch_code, rank_target));
+            let rank = (
+                has_entries,
+                supported,
+                ptx_arch_rank_for_target(arch_code, rank_target),
+            );
             let is_better = match &best_ptx {
                 None => true,
                 Some((best_rank, _)) => rank > *best_rank,
             };
             if is_better {
-                let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
-                    let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
-                    decode_utf8_ptx(&decompressed)?
-                } else {
-                    decode_utf8_ptx(raw)?
-                };
                 best_ptx = Some((rank, ptx));
             }
         } else if kind == FATBIN_KIND_ELF {
@@ -641,7 +646,7 @@ fn unpack_fatbin_candidates_for_target_with_max(
         ));
     }
 
-    let mut ranked: Vec<((bool, u32), UnpackedFatbin)> = Vec::new();
+    let mut ranked: Vec<((bool, bool, u32), UnpackedFatbin)> = Vec::new();
     let mut cubin_archs: Vec<u32> = Vec::new();
     let mut pos = header_size;
     while pos + 48 <= end {
@@ -685,8 +690,13 @@ fn unpack_fatbin_candidates_for_target_with_max(
             } else {
                 decode_utf8_ptx(raw)?
             };
+            let has_entries = !crate::ptx::parser::scan_ptx_entries_fast(&ptx).is_empty();
             let supported = max_ptx_arch.is_none_or(|max| arch_code <= max);
-            let key = (supported, ptx_arch_rank_for_target(arch_code, target));
+            let key = (
+                has_entries,
+                supported,
+                ptx_arch_rank_for_target(arch_code, target),
+            );
             ranked.push((
                 key,
                 UnpackedFatbin {
@@ -1883,6 +1893,54 @@ mod tests {
             assert!(unpack_fatbin_for_target(&fb, IsaTarget::Gfx942)
                 .unwrap()
                 .contains(".target sm_89"));
+        }
+    }
+
+    #[test]
+    fn empty_ifdef_stubbed_ptx_slice_ranks_below_populated_slices() {
+        // Multi-arch fatbins built with `-gencode compute_50..compute_90` often emit empty 0-entry
+        // PTX headers on lower SMs when kernels are `#if __CUDA_ARCH__ >= 800`-gated (#242).
+        let mut entries = Vec::new();
+        let stub_61 = ".version 8.5\n.target sm_61\n.address_size 64\n\n";
+        let full_80 = ".version 8.5\n.target sm_80\n.address_size 64\n.visible .entry pdl_probe(.param .u64 p) { ret; }\n";
+        let full_89 = ".version 8.5\n.target sm_89\n.address_size 64\n.visible .entry pdl_probe(.param .u64 p) { ret; }\n";
+        for (arch, src) in [(61u32, stub_61), (80, full_80), (89, full_89)] {
+            let mut raw = src.as_bytes().to_vec();
+            raw.push(0);
+            let comp = lz4_compress_block(&raw);
+            append_fatbin_entry(
+                &mut entries,
+                FATBIN_KIND_PTX,
+                arch,
+                &comp,
+                FATBIN_FLAG_LZ4,
+                raw.len(),
+            );
+        }
+        let mut fb = Vec::with_capacity(16 + entries.len());
+        fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        fb.extend_from_slice(&1u16.to_le_bytes());
+        fb.extend_from_slice(&16u16.to_le_bytes());
+        fb.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        fb.extend_from_slice(&entries);
+
+        let c_1030 = unpack_fatbin_candidates_for_target_with_max(&fb, IsaTarget::Gfx1030, None)
+            .expect("gfx1030 candidates");
+        assert_eq!(
+            c_1030.iter().map(|c| c.arch).collect::<Vec<_>>(),
+            vec![80, 89, 61],
+            "0-entry sm_61 stub must rank behind populated sm_80/sm_89 slices"
+        );
+        if std::env::var_os("AMDA_CUDA_ARCH").is_none() {
+            let chosen = unpack_fatbin_for_target(&fb, IsaTarget::Gfx1030).expect("unpack 1030");
+            assert!(chosen.contains(".entry pdl_probe"));
+            let inspected =
+                inspect_module_bytes_for_target(&fb, Some(IsaTarget::Gfx1030), false)
+                    .expect("inspect 1030");
+            match inspected {
+                ExtractedInput::FatbinPtx(ptx) => assert!(ptx.contains(".entry pdl_probe")),
+                other => panic!("expected FatbinPtx, got {other:?}"),
+            }
         }
     }
 }

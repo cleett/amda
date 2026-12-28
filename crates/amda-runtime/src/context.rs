@@ -3411,6 +3411,13 @@ impl Context {
         let mmvq_table = self.mmvq_native_table();
         let mmq_table = self.mmq_native_table();
         let fattn_table = self.fattn_native_table();
+        let mut lds_spiller = |h: KernelHandle,
+                               m: &KernelMetadata,
+                               ir: Option<&amda_compiler::IrKernel>,
+                               smem: u32,
+                               ka: &[u8]| {
+            self.lds_spill_raw(h, m, ir, smem, ka)
+        };
         let exec = graph.instantiate_from_context(
             Arc::clone(&self.backend),
             Arc::clone(&self.memory),
@@ -3425,6 +3432,7 @@ impl Context {
             fattn_table,
             Arc::clone(&self.dirty_queues),
             Arc::clone(&self.signal_pool),
+            Some(&mut lds_spiller),
         )?;
         if exec.fused_pairs() > 0 {
             let mut st = self.tier_stats.lock().expect("tier stats lock");

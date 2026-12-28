@@ -636,7 +636,7 @@ impl Compiler {
         }
 
         let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
-        self.compile_ir_single_flight(
+        match self.compile_ir_single_flight(
             key,
             IrFallback::PtxAndOwnedIr(ptx_src, ir),
             target,
@@ -645,7 +645,33 @@ impl Compiler {
                 let reparsed = parse_ptx(ptx_src)?;
                 lower_ptx_to_ir(&reparsed, target)
             },
-        )
+        ) {
+            Ok(art) => Ok(art),
+            Err(_)
+                if policy == TierPolicy::Auto
+                    && tier == CompileTier::Tier0Fast
+                    && crate::cache::tier1_has_external_llvm() =>
+            {
+                let t1 = CompileTier::Tier1Optimizing;
+                if let Ok(mut g) = self.auto_tiers.write() {
+                    g.insert(auto_key, t1);
+                }
+                let reparsed = parse_ptx(ptx_src)?;
+                let ir_t1 = lower_ptx_to_ir(&reparsed, target)?;
+                let key_t1 = ArtifactCache::compute_key(target, t1, ptx_src.as_bytes());
+                self.compile_ir_single_flight(
+                    key_t1,
+                    IrFallback::PtxAndOwnedIr(ptx_src, ir_t1),
+                    target,
+                    t1,
+                    || {
+                        let r = parse_ptx(ptx_src)?;
+                        lower_ptx_to_ir(&r, target)
+                    },
+                )
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Compiles an already-lowered [`IrModule`] directly at `tier` (used for hot promotion).
@@ -731,9 +757,28 @@ impl Compiler {
         let threshold = promote_threshold_from_env();
         let tier = select_tier(&ir, policy, 0, false, threshold);
         let key = ArtifactCache::compute_key(target, tier, &key_payload);
-        self.compile_ir_single_flight(key, IrFallback::OwnedIr(ir), target, tier, || {
+        match self.compile_ir_single_flight(key, IrFallback::OwnedIr(ir), target, tier, || {
             lower_ptx_to_ir(&single_ptx, target)
-        })
+        }) {
+            Ok(art) => Ok(art),
+            Err(_)
+                if policy == TierPolicy::Auto
+                    && tier == CompileTier::Tier0Fast
+                    && crate::cache::tier1_has_external_llvm() =>
+            {
+                let t1 = CompileTier::Tier1Optimizing;
+                let ir_t1 = lower_ptx_to_ir(&single_ptx, target)?;
+                let key_t1 = ArtifactCache::compute_key(target, t1, &key_payload);
+                self.compile_ir_single_flight(
+                    key_t1,
+                    IrFallback::OwnedIr(ir_t1),
+                    target,
+                    t1,
+                    || lower_ptx_to_ir(&single_ptx, target),
+                )
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Compiles or loads from AOT/disk cache a single `.entry` kernel from raw `ptx_src` without
@@ -781,16 +826,22 @@ impl Compiler {
             }
         }
 
+        let mut slice_failure: Option<(PtxModule, CompileError)> = None;
         if let Some(sliced) = slice_ptx_for_single_entry(ptx_src, entries, kernel_name) {
             if let Ok(parsed_slice) = parse_ptx(&sliced) {
                 if parsed_slice.kernels.iter().any(|k| k.name == kernel_name) {
-                    return self.compile_ptx_single_kernel(
+                    match self.compile_ptx_single_kernel(
                         &parsed_slice,
                         module_digest,
                         kernel_name,
                         target,
                         policy,
-                    );
+                    ) {
+                        Ok(art) => return Ok(art),
+                        Err(e) => {
+                            slice_failure = Some((parsed_slice, e));
+                        }
+                    }
                 }
             }
         }
@@ -803,6 +854,23 @@ impl Compiler {
                 fallback_mod.get().expect("fallback PtxModule initialized")
             }
         };
+        if let Some((parsed_slice, slice_err)) = slice_failure {
+            let slice_k = parsed_slice.kernels.iter().find(|k| k.name == kernel_name);
+            let full_k = full_mod.kernels.iter().find(|k| k.name == kernel_name);
+            let differs = parsed_slice.funcs.len() != full_mod.funcs.len()
+                || parsed_slice.shared_decls.len() != full_mod.shared_decls.len()
+                || parsed_slice.const_decls.len() != full_mod.const_decls.len()
+                || match (slice_k, full_k) {
+                    (Some(sk), Some(fk)) => {
+                        sk.params.len() != fk.params.len()
+                            || sk.statements.len() != fk.statements.len()
+                    }
+                    _ => true,
+                };
+            if !differs {
+                return Err(slice_err);
+            }
+        }
         self.compile_ptx_single_kernel(full_mod, module_digest, kernel_name, target, policy)
     }
 
@@ -904,6 +972,7 @@ impl Compiler {
             }
         }
         let mut llvm = emit_llvm_ir(&ir, target);
+        let mut tier1_hsaco_err: Option<CompileError> = None;
 
         if crate::cache::tier1_has_external_llvm() {
             let compiled_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
@@ -1039,8 +1108,20 @@ impl Compiler {
                                 ir,
                                 cache_hit,
                             });
+                        } else {
+                            tier1_hsaco_err = Some(CompileError::LoweringError(format!(
+                                "Tier 1 external LLVM produced empty .text section on {target}"
+                            )));
                         }
+                    } else {
+                        tier1_hsaco_err = Some(CompileError::LoweringError(format!(
+                            "Tier 1 external LLVM HSACO missing .text section on {target}"
+                        )));
                     }
+                } else if let Err(parse_err) = parse_hsaco(&llvm_hsaco) {
+                    tier1_hsaco_err = Some(CompileError::LoweringError(format!(
+                        "Tier 1 external LLVM produced invalid HSACO on {target}: {parse_err}"
+                    )));
                 }
             }
         }
@@ -1085,7 +1166,11 @@ impl Compiler {
                     cache_hit,
                 })
             }
-            Err(err) => Err(err),
+            Err(err) => Err(if tier == CompileTier::Tier1Optimizing {
+                tier1_hsaco_err.unwrap_or(err)
+            } else {
+                err
+            }),
         }
     }
 
@@ -2968,6 +3053,37 @@ mod tests {
             assert!(warm_t1.cache_hit);
             assert!(warm_t1.llvm_ir.is_none());
             assert!(warm_t1.native_asm.is_none());
+
+            // Also verify single-kernel lazy Auto escalates Tier0Fast failure -> Tier1Optimizing (#242).
+            let entries = crate::ptx::parser::scan_ptx_entries_fast(&high_sgpr_ptx);
+            let fallback_mod = std::sync::OnceLock::new();
+            let digest = crate::cache::sha256(high_sgpr_ptx.as_bytes());
+            let single_err0 = compiler
+                .compile_ptx_single_kernel_lazy(
+                    &high_sgpr_ptx,
+                    &entries,
+                    &fallback_mod,
+                    &digest,
+                    "high_sgpr",
+                    target,
+                    TierPolicy::ForceTier0,
+                )
+                .expect_err("single-kernel ForceTier0 must stay strict");
+            assert!(single_err0
+                .to_string()
+                .contains("allocator ran out of physical"));
+            let single_auto = compiler
+                .compile_ptx_single_kernel_lazy(
+                    &high_sgpr_ptx,
+                    &entries,
+                    &fallback_mod,
+                    &digest,
+                    "high_sgpr",
+                    target,
+                    TierPolicy::Auto,
+                )
+                .expect("single-kernel Auto must escalate Tier 0 regalloc failure to Tier 1");
+            assert_eq!(single_auto.tier, CompileTier::Tier1Optimizing);
         }
     }
 

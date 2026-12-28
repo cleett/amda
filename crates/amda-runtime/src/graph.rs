@@ -844,6 +844,7 @@ impl ExecutionGraph {
             None,
             Arc::new(Mutex::new(HashSet::new())),
             None,
+            None,
         )
     }
 
@@ -872,6 +873,7 @@ impl ExecutionGraph {
             None,
             Arc::new(Mutex::new(HashSet::new())),
             None,
+            None,
         )
     }
 
@@ -891,6 +893,7 @@ impl ExecutionGraph {
         fattn_table: Option<Arc<FattnNativeTable>>,
         dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
         signal_pool: Arc<Mutex<Vec<SignalId>>>,
+        lds_spiller: Option<&mut GraphLdsSpiller<'_>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
         self.instantiate_internal(
             backend,
@@ -906,6 +909,7 @@ impl ExecutionGraph {
             fattn_table,
             dirty_queues,
             Some(signal_pool),
+            lds_spiller,
         )
     }
 
@@ -4794,6 +4798,7 @@ impl ExecutionGraph {
         fattn_table: Option<Arc<FattnNativeTable>>,
         dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
         signal_pool: Option<Arc<Mutex<Vec<SignalId>>>>,
+        mut lds_spiller: Option<&mut GraphLdsSpiller<'_>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
         let topo = self.topological_order()?;
         let dev_info = backend.devices().get(device);
@@ -5785,19 +5790,67 @@ impl ExecutionGraph {
             for staged in staged_steps {
                 match staged {
                     StagedStep::Kernel {
-                        kernel_handle,
-                        metadata,
+                        mut kernel_handle,
+                        mut metadata,
                         grid_dim,
                         block_dim,
-                        shared_mem,
-                        kernarg_bytes,
-                        access,
-                        recipe,
+                        mut shared_mem,
+                        mut kernarg_bytes,
+                        mut access,
+                        mut recipe,
                     } => {
-                        let eff_lds = crate::module::effective_group_segment_size(
+                        let mut eff_lds = crate::module::effective_group_segment_size(
                             metadata.group_segment_fixed_size,
                             shared_mem,
                         );
+                        if eff_lds > lds_bytes_per_cu {
+                            if let (
+                                PacketRecipeKind::RegularKernel {
+                                    node_idx,
+                                    orig_handle,
+                                    ..
+                                },
+                                Some(spiller),
+                            ) = (&*recipe, lds_spiller.as_mut())
+                            {
+                                let node_idx_val = *node_idx;
+                                let orig_handle_val = *orig_handle;
+                                if let Some(GraphNode::KernelLaunch {
+                                    metadata: orig_meta,
+                                    ir_kernel: orig_ir,
+                                    ..
+                                }) = self.nodes.get(node_idx_val)
+                                {
+                                    if let Some(sp) = spiller(
+                                        orig_handle_val,
+                                        orig_meta,
+                                        orig_ir.as_deref(),
+                                        shared_mem,
+                                        &kernarg_bytes,
+                                    )? {
+                                        let orig_ka_size = orig_meta.kernarg_segment_size as usize;
+                                        kernel_handle = sp.handle;
+                                        metadata = sp.metadata.clone();
+                                        shared_mem = 0;
+                                        kernarg_bytes = sp.kernarg;
+                                        access = StepAccessProfile::unknown();
+                                        *recipe = PacketRecipeKind::LdsSpilledKernel {
+                                            node_idx: node_idx_val,
+                                            orig_handle: orig_handle_val,
+                                            orig_kernarg_size: orig_ka_size,
+                                            max_dynamic_shared_bytes: sp.max_dynamic_shared_bytes,
+                                            spilled_handle: sp.handle,
+                                            spilled_meta: sp.metadata,
+                                            slab_ptr: sp.slab_ptr,
+                                        };
+                                        eff_lds = crate::module::effective_group_segment_size(
+                                            metadata.group_segment_fixed_size,
+                                            shared_mem,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if eff_lds > lds_bytes_per_cu {
                             return Err(RuntimeError::InvalidArgument(format!(
                                 "effective LDS {eff_lds} B exceeds device lds_bytes_per_cu {lds_bytes_per_cu} B for {}",
@@ -7449,6 +7502,15 @@ fn cvt_v4_access_profile(dec: &DecodedGgmlCvtV4Launch) -> StepAccessProfile {
     )
 }
 
+pub(crate) type GraphLdsSpiller<'a> = dyn FnMut(
+        KernelHandle,
+        &KernelMetadata,
+        Option<&IrKernel>,
+        u32,
+        &[u8],
+    ) -> Result<Option<crate::lds_spill::RawSpillLaunch>, RuntimeError>
+    + 'a;
+
 #[derive(Debug, Clone)]
 enum PacketRecipeKind {
     RegularKernel {
@@ -7458,6 +7520,15 @@ enum PacketRecipeKind {
         wp_candidate: Option<(KernelHandle, u32)>,
         active_meta: KernelMetadata,
         arg0_ptr_override: Option<(u64, u64)>,
+    },
+    LdsSpilledKernel {
+        node_idx: usize,
+        orig_handle: KernelHandle,
+        orig_kernarg_size: usize,
+        max_dynamic_shared_bytes: usize,
+        spilled_handle: KernelHandle,
+        spilled_meta: KernelMetadata,
+        slab_ptr: u64,
     },
     NativeRmsNormQ8_1 {
         rms_idx: usize,
@@ -8222,6 +8293,7 @@ fn packet_recipe_unchanged(
 ) -> bool {
     match kind {
         PacketRecipeKind::RegularKernel { node_idx, .. }
+        | PacketRecipeKind::LdsSpilledKernel { node_idx, .. }
         | PacketRecipeKind::GpuMemopDtoD { node_idx, .. }
         | PacketRecipeKind::GpuMemopMemset { node_idx, .. }
         | PacketRecipeKind::NativeRmsNormQ8_1Direct {
@@ -13718,6 +13790,52 @@ impl ExecutableGraph {
                                     None,
                                 ));
                             }
+                            PacketRecipeKind::LdsSpilledKernel {
+                                node_idx,
+                                orig_handle,
+                                orig_kernarg_size,
+                                max_dynamic_shared_bytes,
+                                spilled_handle,
+                                spilled_meta,
+                                slab_ptr,
+                            } => {
+                                let Some(GraphNode::KernelLaunch {
+                                    kernel_handle,
+                                    grid_dim,
+                                    block_dim,
+                                    shared_mem,
+                                    kernarg_bytes,
+                                    ..
+                                }) = nodes.get(*node_idx)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if kernel_handle != orig_handle
+                                    || *shared_mem as usize > *max_dynamic_shared_bytes
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let mut new_ka =
+                                    vec![0u8; spilled_meta.kernarg_segment_size as usize];
+                                let copy_len = kernarg_bytes.len().min(*orig_kernarg_size);
+                                new_ka[..copy_len].copy_from_slice(&kernarg_bytes[..copy_len]);
+                                let slab_off = orig_kernarg_size.next_multiple_of(8);
+                                new_ka[slab_off..slab_off + 8]
+                                    .copy_from_slice(&slab_ptr.to_le_bytes());
+                                if !write_ka(&new_ka) {
+                                    return Ok(Some(false));
+                                }
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    *spilled_handle,
+                                    spilled_meta,
+                                    *grid_dim,
+                                    *block_dim,
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(StepAccessProfile::unknown());
+                            }
                             PacketRecipeKind::NativeRmsNormQ8_1 {
                                 rms_idx,
                                 rms_orig_handle,
@@ -16567,9 +16685,13 @@ impl ExecutableGraph {
             let blocks_y = grid_y / wg_y;
             let blocks_z = grid_z / wg_z;
             let kname = match pkt_recipes.get(p_idx).map(|r| &r.kind) {
-                Some(PacketRecipeKind::RegularKernel { active_meta, .. }) => {
-                    active_meta.name.as_str()
-                }
+                Some(
+                    PacketRecipeKind::RegularKernel { active_meta, .. }
+                    | PacketRecipeKind::LdsSpilledKernel {
+                        spilled_meta: active_meta,
+                        ..
+                    },
+                ) => active_meta.name.as_str(),
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedQ8_1 { native_meta, .. }

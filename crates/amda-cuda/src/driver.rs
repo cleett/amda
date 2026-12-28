@@ -83,7 +83,24 @@ const CUDA_DRIVER_VERSION: c_int = 13050;
 const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 const VMM_RECOMMENDED_GRANULARITY: usize = 2 * 1024 * 1024;
 static WARNED_NO_PTX: AtomicBool = AtomicBool::new(false);
+static WARNED_INVALID_IMAGE: AtomicBool = AtomicBool::new(false);
 static WARNED_EXPORT_TABLE: Once = Once::new();
+
+pub(crate) fn report_invalid_image_diagnostic(where_tag: &str, detail: &str) {
+    let tools = amda_compiler::LlvmToolchain::discover();
+    let msg = format!(
+        "[{where_tag}] {detail} (toolchain: llc={:?}, lld={:?})",
+        tools.llc, tools.lld
+    );
+    amda_runtime::trace_log("cuda-driver", &msg);
+    if std::env::var("AMDA_QUIET").as_deref() != Ok("1")
+        && !WARNED_INVALID_IMAGE.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "AMDA DIAGNOSTIC: {msg} (set AMDA_TRACE=1 for full per-kernel trace)"
+        );
+    }
+}
 
 /// Parses an `AMDA_CUDA_ARCH` override string (`61|70|75|80|86|89|90|100|120`, with optional `sm_` or `.`).
 fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
@@ -374,8 +391,29 @@ fn graph_kernel(
         {
             return Ok((spill.func, 0, spill.kernarg));
         }
+        let eff_lds = amda_runtime::effective_group_segment_size(
+            func.metadata.group_segment_fixed_size,
+            shared_mem,
+        );
+        if eff_lds > ctx.device_info().features.lds_bytes_per_cu {
+            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        }
     }
     Ok((func, shared_mem, kernargs))
+}
+
+fn invalidate_active_capture(ctx_id: usize, hStream: CUstream) {
+    let mut g = global().lock().expect("global lock");
+    let cap_opt = if is_default_stream(hStream) {
+        g.default_stream_captures.get_mut(&ctx_id)
+    } else {
+        g.streams
+            .get_mut(&(hStream as usize))
+            .and_then(|st| st.capture.as_mut())
+    };
+    if let Some(cap) = cap_opt {
+        cap.invalidated = true;
+    }
 }
 
 fn launch_kernel_with_packed_args(
@@ -423,7 +461,15 @@ fn launch_kernel_with_packed_args(
             buf[..packed_kernargs.len()].copy_from_slice(packed_kernargs);
             buf
         };
-        let (func, shared_mem, cap_ka) = graph_kernel(&ctx, func, shared_mem, cap_ka)?;
+        let (func, shared_mem, cap_ka) = match graph_kernel(&ctx, func, shared_mem, cap_ka) {
+            Ok(t) => t,
+            Err(e) => {
+                if e == CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED {
+                    invalidate_active_capture(ctx_id, hStream);
+                }
+                return Err(e);
+            }
+        };
         let mut g = global().lock().expect("global lock");
         let cap = if is_default_stream(hStream) {
             g.default_stream_captures.get_mut(&ctx_id)
@@ -854,7 +900,10 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
         RuntimeError::Hal(HalError::OutOfMemory(_)) => CUresult::CUDA_ERROR_OUT_OF_MEMORY,
         RuntimeError::Hal(HalError::InvalidHandle(_)) => CUresult::CUDA_ERROR_INVALID_HANDLE,
         RuntimeError::Hal(HalError::KernelNotFound(_)) => CUresult::CUDA_ERROR_NOT_FOUND,
-        RuntimeError::Hal(HalError::InvalidCodeObject(_)) => CUresult::CUDA_ERROR_INVALID_IMAGE,
+        RuntimeError::Hal(HalError::InvalidCodeObject(msg)) => {
+            report_invalid_image_diagnostic("HalError::InvalidCodeObject", &msg);
+            CUresult::CUDA_ERROR_INVALID_IMAGE
+        }
         RuntimeError::Hal(HalError::PeerAccessAlreadyEnabled) => {
             CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
         }
@@ -879,7 +928,10 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
             }
             CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
         }
-        RuntimeError::Compile(_) | RuntimeError::Elf(_) => CUresult::CUDA_ERROR_INVALID_IMAGE,
+        RuntimeError::Compile(_) | RuntimeError::Elf(_) => {
+            report_invalid_image_diagnostic("map_runtime_err", &err.to_string());
+            CUresult::CUDA_ERROR_INVALID_IMAGE
+        }
         RuntimeError::InvalidArgument(_) => CUresult::CUDA_ERROR_INVALID_VALUE,
         RuntimeError::InvalidHandle(_) => CUresult::CUDA_ERROR_INVALID_HANDLE,
         RuntimeError::KernelNotFound(_) => CUresult::CUDA_ERROR_NOT_FOUND,
@@ -3633,9 +3685,12 @@ pub extern "C" fn cuModuleGetFunction(
         let func = match mod_arc.get_function(kname) {
             Ok(f) => f,
             Err(e) => {
-                amda_runtime::trace_log(
-                    "cuda-driver",
-                    &format!("cuModuleGetFunction FAILED kname={kname}: {e}"),
+                let isa_str = ctx_opt
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_owned(), |c| c.device_info().isa.to_string());
+                report_invalid_image_diagnostic(
+                    "cuModuleGetFunction",
+                    &format!("kernel={kname} isa={isa_str}: {e}"),
                 );
                 return Err(map_runtime_err(e));
             }
@@ -3836,7 +3891,15 @@ pub extern "C" fn cuLaunchKernel(
                 );
             }
             let (func, sharedMemBytes, kernarg_bytes) =
-                graph_kernel(&ctx, func, sharedMemBytes, kernarg_bytes)?;
+                match graph_kernel(&ctx, func, sharedMemBytes, kernarg_bytes) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if e == CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED {
+                            invalidate_active_capture(ctx_id, hStream);
+                        }
+                        return Err(e);
+                    }
+                };
             let mut g = global().lock().expect("global lock");
             let cap = if is_default_stream(hStream) {
                 g.default_stream_captures.get_mut(&ctx_id)

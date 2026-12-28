@@ -13,7 +13,8 @@ use amda_compiler::lds_spill::{
     is_lds_spill_eligible, lds_spill_data_offset, lds_spill_kernel, lds_spill_slab_bytes,
     LDS_SPILL_GROUP_BYTES, LDS_SPILL_MAX_SHARED_BYTES,
 };
-use amda_compiler::{tier1_has_external_llvm, CompileTier, IrModule};
+use amda_compiler::{tier1_has_external_llvm, CompileTier, IrKernel, IrModule};
+use amda_elf::KernelMetadata;
 use amda_hal::{CodeObjectId, KernelHandle};
 
 use crate::context::Context;
@@ -25,6 +26,16 @@ use crate::module::{effective_group_segment_size, KernelFunction};
 pub struct SpillLaunch {
     pub func: Arc<KernelFunction>,
     pub kernarg: Vec<u8>,
+}
+
+/// Raw spill kernel parameters used by `ExecutionGraph` instantiation and in-place updates.
+#[derive(Debug, Clone)]
+pub(crate) struct RawSpillLaunch {
+    pub handle: KernelHandle,
+    pub metadata: KernelMetadata,
+    pub kernarg: Vec<u8>,
+    pub slab_ptr: u64,
+    pub max_dynamic_shared_bytes: usize,
 }
 
 /// Per-context slab and the spill variants compiled so far, keyed by the original kernel.
@@ -39,17 +50,76 @@ impl Context {
     /// Largest dynamic shared memory `func` can be launched with when the part beyond the LDS limit
     /// is kept in VRAM. `None` if the kernel uses no shared memory or cannot be recompiled.
     pub fn lds_spill_max_dynamic_bytes(&self, func: &KernelFunction) -> Option<usize> {
+        self.lds_spill_max_dynamic_bytes_raw(
+            func.handle,
+            &func.metadata,
+            func.ir_kernel.as_deref(),
+        )
+    }
+
+    pub(crate) fn lds_spill_max_dynamic_bytes_raw(
+        &self,
+        handle: KernelHandle,
+        metadata: &KernelMetadata,
+        ir_kernel: Option<&IrKernel>,
+    ) -> Option<usize> {
         let mut state = self.lds_spill.lock().expect("lds spill lock");
-        let eligible = *state.eligible.entry(func.handle).or_insert_with(|| {
+        let eligible = *state.eligible.entry(handle).or_insert_with(|| {
             self.device_info().features.lds_bytes_per_cu == LDS_SPILL_GROUP_BYTES
-                && func.ir_kernel.as_deref().is_some_and(is_lds_spill_eligible)
+                && ir_kernel.is_some_and(is_lds_spill_eligible)
                 && (tier1_has_external_llvm()
                     || self.device_info().backend_name == "mock-virtual-gpu")
         });
         eligible.then(|| {
-            let fixed = func.metadata.group_segment_fixed_size.next_multiple_of(16);
+            let fixed = metadata.group_segment_fixed_size.next_multiple_of(16);
             LDS_SPILL_MAX_SHARED_BYTES.saturating_sub(fixed) as usize
         })
+    }
+
+    /// Raw spill lookup used by `ExecutionGraph` instantiation when a captured `fattn_tile` /
+    /// `mmq_few` / PTX kernel falls through native interception with `shared_mem` exceeding LDS.
+    pub(crate) fn lds_spill_raw(
+        &self,
+        handle: KernelHandle,
+        metadata: &KernelMetadata,
+        ir_kernel: Option<&IrKernel>,
+        shared_mem: u32,
+        kernarg_bytes: &[u8],
+    ) -> Result<Option<RawSpillLaunch>, RuntimeError> {
+        let total =
+            effective_group_segment_size(metadata.group_segment_fixed_size, shared_mem);
+        let Some(max_dyn) = self.lds_spill_max_dynamic_bytes_raw(handle, metadata, ir_kernel)
+        else {
+            return Ok(None);
+        };
+        if total <= self.device_info().features.lds_bytes_per_cu || shared_mem as usize > max_dyn {
+            return Ok(None);
+        }
+        let mut state = self.lds_spill.lock().expect("lds spill lock");
+        let slab = match state.slab {
+            Some(slab) => slab,
+            None => *state.slab.insert(self.alloc_lds_spill_slab()?),
+        };
+        let spilled = match state.kernels.entry(handle) {
+            Entry::Occupied(e) => Arc::clone(&e.get().0),
+            Entry::Vacant(e) => {
+                let (h, m, obj) = self.compile_lds_spill_raw(metadata, ir_kernel)?;
+                let kf = Arc::new(KernelFunction::plain_spilled(m.name.clone(), h, m));
+                Arc::clone(&e.insert((kf, obj)).0)
+            }
+        };
+        let mut ka = vec![0u8; spilled.metadata.kernarg_segment_size as usize];
+        let n = kernarg_bytes.len().min(metadata.kernarg_segment_size as usize);
+        ka[..n].copy_from_slice(&kernarg_bytes[..n]);
+        let slab_off = (metadata.kernarg_segment_size as usize).next_multiple_of(8);
+        ka[slab_off..slab_off + 8].copy_from_slice(&slab.to_le_bytes());
+        Ok(Some(RawSpillLaunch {
+            handle: spilled.handle,
+            metadata: spilled.metadata.clone(),
+            kernarg: ka,
+            slab_ptr: slab,
+            max_dynamic_shared_bytes: max_dyn,
+        }))
     }
 
     /// Returns the kernel and kernarg segment to launch instead of `func` when `shared_mem` exceeds
@@ -101,17 +171,18 @@ impl Context {
         Ok(slab)
     }
 
-    fn compile_lds_spill(
+    fn compile_lds_spill_raw(
         &self,
-        func: &KernelFunction,
-    ) -> Result<(Arc<KernelFunction>, CodeObjectId), RuntimeError> {
+        orig_meta: &KernelMetadata,
+        ir_kernel: Option<&IrKernel>,
+    ) -> Result<(KernelHandle, KernelMetadata, CodeObjectId), RuntimeError> {
         let too_large = || {
             RuntimeError::InvalidArgument(format!(
                 "no spill variant for {} with more than {LDS_SPILL_GROUP_BYTES} B of shared memory",
-                func.name
+                orig_meta.name
             ))
         };
-        let kernel = func.ir_kernel.as_deref().and_then(lds_spill_kernel).ok_or_else(too_large)?;
+        let kernel = ir_kernel.and_then(lds_spill_kernel).ok_or_else(too_large)?;
         let name = kernel.name.clone();
         let isa = self.device_info().isa;
         let module = IrModule { target: isa, kernels: vec![kernel] };
@@ -129,7 +200,19 @@ impl Context {
             }
         };
         self.needs_sys_acquire.store(true, Ordering::Release);
-        Ok((Arc::new(func.with_plain_kernel(name, handle, metadata)), code_object))
+        Ok((handle, metadata, code_object))
+    }
+
+    fn compile_lds_spill(
+        &self,
+        func: &KernelFunction,
+    ) -> Result<(Arc<KernelFunction>, CodeObjectId), RuntimeError> {
+        let (handle, metadata, code_object) =
+            self.compile_lds_spill_raw(&func.metadata, func.ir_kernel.as_deref())?;
+        Ok((
+            Arc::new(func.with_plain_kernel(metadata.name.clone(), handle, metadata)),
+            code_object,
+        ))
     }
 
     /// Unloads the spill variants of the given kernels. The caller has flushed the queues.

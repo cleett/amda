@@ -15,6 +15,9 @@ use amda_cuda::{
 };
 use amda_elf::IsaTarget;
 use core::ffi::c_void;
+use std::sync::Mutex;
+
+static M12_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
@@ -39,6 +42,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
 
 #[test]
 fn cu_func_set_attribute_99kib_dynamic_smem_executes_via_lds_spill_on_64kib_target() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptx = c"\
 .version 8.8
 .target sm_89
@@ -161,6 +165,7 @@ fn cu_func_set_attribute_99kib_dynamic_smem_executes_via_lds_spill_on_64kib_targ
 
 #[test]
 fn ptx90_sm120a_elect_redux_f32_fp4_fp6_ue8m0_and_cache_hints_execute_and_tier1_compile() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptx = "\
 .version 9.0
 .target sm_120a
@@ -350,6 +355,7 @@ $L_DONE:
 
 #[test]
 fn single_cta_cp_async_bulk_mbarrier_and_turing_m8n8k16_ldmatrix_execute_end_to_end() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptx = "\
 .version 9.0
 .target sm_100a
@@ -562,6 +568,7 @@ $L_WAIT_PHASE0:
 
 #[test]
 fn e2m1_rne_tie_points_e2m3_arrive_expect_tx_test_wait_ldmatrix_trans_and_m8n8k16_satfinite() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptx = "\
 .version 8.7
 .target sm_103a
@@ -749,4 +756,359 @@ $L_TEST_WAIT:
     assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);
     assert_eq!(cuMemFree_v2(d_sat), CUresult::CUDA_SUCCESS);
     assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
+}
+
+#[test]
+fn issue242_captured_unintercepted_mmq_few_80kib_smem_instantiates_updates_and_replays_via_lds_spill() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use amda_cuda::driver::{
+        cuGraphDestroy, cuGraphExecDestroy, cuGraphExecUpdate_v2, cuGraphInstantiateWithFlags,
+        cuGraphLaunch, cuStreamBeginCapture_v2, cuStreamCreate, cuStreamDestroy_v2,
+        cuStreamEndCapture, cuStreamSynchronize,
+    };
+    use amda_cuda::types::{
+        CUgraph, CUgraphExec, CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUstream,
+        CUstreamCaptureMode,
+    };
+
+    // `_Z13mul_mat_q_fewIL9ggml_type12ELi1ELi1ELb0ELb0EEvPKv` matches `fingerprint_ggml_mmq_few_with_ir`,
+    // so `ctx.native_max_dynamic_shared_bytes(&func) == Some(99 * 1024)` and `graph_kernel` records
+    // the unspilled 80 KiB node into `ExecutionGraph`. When `ncols_x` (`tag`, param 5) is non-256-aligned
+    // (13 / 29), `decode_graph_mmq_few_launch_for_target` declines native interception and falls through
+    // to `ExecutionGraph`'s `lds_spiller` (#242).
+    let ptx = c"\
+.version 8.8
+.target sm_80
+.address_size 64
+.extern .shared .align 16 .b8 dyn_smem[];
+
+.visible .entry _Z13mul_mat_q_fewIL9ggml_type12ELi1ELi1ELb0ELb0EEvPKv(
+    .param .u64 p0,
+    .param .u64 p1,
+    .param .u64 p2,
+    .param .u64 p3,
+    .param .u64 out_ptr,
+    .param .u32 tag,
+    .param .u32 p6,
+    .param .u32 p7,
+    .param .u64 p8,
+    .param .u32 p9,
+    .param .u32 p10,
+    .param .u64 p11,
+    .param .u32 p12,
+    .param .u32 p13,
+    .param .u64 p14,
+    .param .u32 p15,
+    .param .u8 p16,
+    .param .u64 p17,
+    .param .u32 p18
+) {
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [tag];
+    cvta.to.global.u64 %rd1, %rd0;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, dyn_smem;
+
+    // Write in low LDS (< 64 KiB) and high spilled VRAM (79 KiB + 4*tid.x > 64 KiB).
+    shl.b32 %r3, %r1, 2;
+    add.u32 %r4, %r2, %r3;
+    add.u32 %r5, %r1, %r0;
+    st.shared.u32 [%r4], %r5;
+
+    mov.u32 %r6, 80896;
+    add.u32 %r7, %r6, %r3;
+    add.u32 %r8, %r2, %r7;
+    mul.lo.u32 %r9, %r0, 100;
+    add.u32 %r9, %r9, %r1;
+    st.shared.u32 [%r8], %r9;
+
+    bar.sync 0;
+
+    mov.u32 %r10, 31;
+    sub.u32 %r10, %r10, %r1;
+    shl.b32 %r11, %r10, 2;
+    add.u32 %r12, %r2, %r11;
+    ld.shared.u32 %r13, [%r12];
+
+    add.u32 %r14, %r6, %r11;
+    add.u32 %r14, %r2, %r14;
+    ld.shared.u32 %r15, [%r14];
+    add.u32 %r13, %r13, %r15;
+
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r13;
+    ret;
+}
+";
+
+    assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+    assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+    let mut module: CUmodule = core::ptr::null_mut();
+    assert_eq!(
+        cuModuleLoadData(&mut module, ptx.as_ptr() as *const c_void),
+        CUresult::CUDA_SUCCESS
+    );
+    let mut func: CUfunction = core::ptr::null_mut();
+    assert_eq!(
+        cuModuleGetFunction(
+            &mut func,
+            module,
+            c"_Z13mul_mat_q_fewIL9ggml_type12ELi1ELi1ELb0ELb0EEvPKv".as_ptr()
+        ),
+        CUresult::CUDA_SUCCESS
+    );
+
+    let dyn_bytes: u32 = 80 * 1024;
+    assert_eq!(
+        cuFuncSetAttribute(
+            func,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            dyn_bytes as i32
+        ),
+        CUresult::CUDA_SUCCESS
+    );
+
+    let mut d_out: CUdeviceptr = 0;
+    assert_eq!(cuMemAlloc_v2(&mut d_out, 32 * 4), CUresult::CUDA_SUCCESS);
+    let mut stream: CUstream = core::ptr::null_mut();
+    assert_eq!(cuStreamCreate(&mut stream, 1), CUresult::CUDA_SUCCESS);
+
+    let capture_with_tag = |tag_val: u32| -> CUgraph {
+        let mut z64: u64 = 0;
+        let mut z32: u32 = 0;
+        let mut z8: u8 = 0;
+        let mut out_arg = d_out;
+        let mut tag_arg = tag_val;
+        let mut params: [*mut c_void; 19] = [
+            (&mut z64 as *mut u64).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut out_arg as *mut CUdeviceptr).cast(),
+            (&mut tag_arg as *mut u32).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z32 as *mut u32).cast(),
+            (&mut z8 as *mut u8).cast(),
+            (&mut z64 as *mut u64).cast(),
+            (&mut z32 as *mut u32).cast(),
+        ];
+        assert_eq!(
+            cuStreamBeginCapture_v2(stream, CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuLaunchKernel(
+                func,
+                1,
+                1,
+                1,
+                32,
+                1,
+                1,
+                dyn_bytes,
+                stream,
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut graph: CUgraph = core::ptr::null_mut();
+        assert_eq!(
+            cuStreamEndCapture(stream, &mut graph),
+            CUresult::CUDA_SUCCESS
+        );
+        graph
+    };
+
+    let g1 = capture_with_tag(13);
+    let mut gexec: CUgraphExec = core::ptr::null_mut();
+    assert_eq!(
+        cuGraphInstantiateWithFlags(&mut gexec, g1, 0),
+        CUresult::CUDA_SUCCESS,
+        "cuGraphInstantiateWithFlags must spill >64 KiB un-intercepted mmq_few/fattn_tile instead of returning CUDA_ERROR_INVALID_VALUE"
+    );
+    assert_eq!(cuGraphLaunch(gexec, stream), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuStreamSynchronize(stream), CUresult::CUDA_SUCCESS);
+
+    let mut host = [0u32; 32];
+    assert_eq!(
+        cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), d_out, 32 * 4),
+        CUresult::CUDA_SUCCESS
+    );
+    for (tid, &got) in host.iter().enumerate() {
+        let rev = (31 - tid) as u32;
+        assert_eq!(got, (rev + 13) + (1300 + rev), "first launch lane {tid}");
+    }
+
+    // Verify in-place `cuGraphExecUpdate_v2` patches spilled kernargs cleanly without rebuild!
+    let g2 = capture_with_tag(29);
+    let mut upd = CUgraphExecUpdateResultInfo {
+        result: CUgraphExecUpdateResult::CU_GRAPH_EXEC_UPDATE_ERROR,
+        errorNode: core::ptr::null_mut(),
+        errorFromNode: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        cuGraphExecUpdate_v2(gexec, g2, &mut upd),
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        upd.result,
+        CUgraphExecUpdateResult::CU_GRAPH_EXEC_UPDATE_SUCCESS
+    );
+    assert_eq!(cuGraphLaunch(gexec, stream), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuStreamSynchronize(stream), CUresult::CUDA_SUCCESS);
+    assert_eq!(
+        cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), d_out, 32 * 4),
+        CUresult::CUDA_SUCCESS
+    );
+    for (tid, &got) in host.iter().enumerate() {
+        let rev = (31 - tid) as u32;
+        assert_eq!(got, (rev + 29) + (2900 + rev), "updated launch lane {tid}");
+    }
+
+    assert_eq!(cuGraphDestroy(g2), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuGraphExecDestroy(gexec), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuGraphDestroy(g1), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuStreamDestroy_v2(stream), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
+}
+
+#[test]
+fn issue242_cuda_func_get_attributes_pdl_probe_resolves_multiarch_stubbed_fatbin() {
+    let _guard = M12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use amda_compiler::fatbin::{lz4_compress_block, FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC};
+    use amda_cuda::runtime::{
+        __cudaRegisterFatBinary, __cudaRegisterFunction, __cudaUnregisterFatBinary,
+        cudaFuncGetAttributes,
+    };
+    use amda_cuda::types::CudaFuncAttributes;
+
+    fn append_ptx_slice(buf: &mut Vec<u8>, arch: u32, ptx: &str) {
+        let mut raw = ptx.as_bytes().to_vec();
+        raw.push(0);
+        let comp = lz4_compress_block(&raw);
+        let padded = (comp.len() + 7) & !7;
+        buf.extend_from_slice(&1u16.to_le_bytes()); // FATBIN_KIND_PTX
+        buf.extend_from_slice(&0x0101u16.to_le_bytes());
+        buf.extend_from_slice(&64u32.to_le_bytes());
+        buf.extend_from_slice(&(padded as u64).to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&arch.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0x2000u64.to_le_bytes()); // FATBIN_FLAG_LZ4
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&comp);
+        buf.resize(buf.len() + (padded - comp.len()), 0);
+    }
+
+    // Simulate `llama.cpp` `libggml-cuda.so` multi-arch fatbin (`compute_61`, `compute_80`, `compute_89`):
+    // - `compute_61`: 0-entry `#if __CUDA_ARCH__ >= 800` stub
+    // - `compute_89`: 10-entry lazy module where `pdl_probe` has only `sm_80` body (`pdl_sm80_only` missing in `sm_89`)
+    // - `compute_80`: defines both `pdl_probe` and `pdl_sm80_only`
+    let stub_61 = ".version 8.5\n.target sm_61\n.address_size 64\n\n";
+    let mut slice_89 = String::from(
+        ".version 8.5\n.target sm_89\n.address_size 64\n\
+         .visible .entry pdl_probe(.param .u64 p) { ret; }\n",
+    );
+    for i in 0..9 {
+        slice_89.push_str(&format!(
+            ".visible .entry extra_sm89_{i}(.param .u64 p) {{ ret; }}\n"
+        ));
+    }
+    let slice_80 = ".version 8.5\n.target sm_80\n.address_size 64\n\
+        .visible .entry pdl_probe(.param .u64 p) { ret; }\n\
+        .visible .entry pdl_sm80_only(.param .u64 p) { ret; }\n";
+
+    let mut entries = Vec::new();
+    append_ptx_slice(&mut entries, 61, stub_61);
+    append_ptx_slice(&mut entries, 89, &slice_89);
+    append_ptx_slice(&mut entries, 80, slice_80);
+
+    let mut fatbin = Vec::with_capacity(16 + entries.len());
+    fatbin.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+    fatbin.extend_from_slice(&1u16.to_le_bytes());
+    fatbin.extend_from_slice(&16u16.to_le_bytes());
+    fatbin.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    fatbin.extend_from_slice(&entries);
+
+    #[repr(C)]
+    struct FatBinWrapper {
+        magic: u32,
+        version: i32,
+        data: *const u8,
+        filename_or_fatbins: *const c_void,
+    }
+    let wrapper = FatBinWrapper {
+        magic: FATBIN_WRAPPER_MAGIC,
+        version: 1,
+        data: fatbin.as_ptr(),
+        filename_or_fatbins: core::ptr::null(),
+    };
+
+    assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+    assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+    let handle = __cudaRegisterFatBinary((&wrapper as *const FatBinWrapper).cast_mut().cast());
+    assert!(!handle.is_null());
+
+    let host_stub_1: u8 = 1;
+    let host_stub_2: u8 = 2;
+    __cudaRegisterFunction(
+        handle,
+        (&host_stub_1 as *const u8).cast(),
+        c"pdl_probe".as_ptr().cast_mut(),
+        c"pdl_probe".as_ptr(),
+        -1,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    __cudaRegisterFunction(
+        handle,
+        (&host_stub_2 as *const u8).cast(),
+        c"pdl_sm80_only".as_ptr().cast_mut(),
+        c"pdl_sm80_only".as_ptr(),
+        -1,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+
+    // Exact `ggml_cuda_kernel_can_use_pdl` check (`cudaFuncGetAttributes(&attr, kernel)`):
+    let mut attr1: CudaFuncAttributes = unsafe { core::mem::zeroed() };
+    assert_eq!(
+        cudaFuncGetAttributes(&mut attr1, (&host_stub_1 as *const u8).cast()),
+        CudaErrorT::CudaSuccess
+    );
+    assert!(attr1.ptxVersion >= 80);
+
+    let mut attr2: CudaFuncAttributes = unsafe { core::mem::zeroed() };
+    assert_eq!(
+        cudaFuncGetAttributes(&mut attr2, (&host_stub_2 as *const u8).cast()),
+        CudaErrorT::CudaSuccess,
+        "cudaFuncGetAttributes must fall back across PTX slices when an entry is absent from primary slice"
+    );
+
+    __cudaUnregisterFatBinary(handle);
 }

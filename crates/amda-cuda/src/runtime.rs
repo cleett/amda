@@ -2957,7 +2957,15 @@ fn resolve_runtime_function(func: *const c_void, dev: usize) -> Result<CUfunctio
         let Some(bytes) = image_bytes else {
             return Err(CudaErrorT::CudaErrorInvalidDeviceFunction);
         };
-        let loaded_mod = load_module_from_slice(&bytes).map_err(map_cu_result)?;
+        let loaded_mod = load_module_from_slice(&bytes).map_err(|rc| {
+            if rc == CUresult::CUDA_ERROR_INVALID_IMAGE {
+                crate::driver::report_invalid_image_diagnostic(
+                    "resolve_runtime_function::load_module",
+                    &format!("kernel={kernel_name} dev={dev} fatbin_len={}", bytes.len()),
+                );
+            }
+            map_cu_result(rc)
+        })?;
         let mut duplicate_mod: Option<CUmodule> = None;
         let chosen = {
             let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
@@ -2984,6 +2992,12 @@ fn resolve_runtime_function(func: *const c_void, dev: usize) -> Result<CUfunctio
     let mut resolved_fn: CUfunction = core::ptr::null_mut();
     let rc = cuModuleGetFunction(&mut resolved_fn, hmod, c_kname.as_ptr());
     if rc != CUresult::CUDA_SUCCESS {
+        if rc == CUresult::CUDA_ERROR_INVALID_IMAGE {
+            crate::driver::report_invalid_image_diagnostic(
+                "resolve_runtime_function::get_function",
+                &format!("kernel={kernel_name} dev={dev}"),
+            );
+        }
         return Err(if rc == CUresult::CUDA_ERROR_NOT_FOUND {
             CudaErrorT::CudaErrorInvalidDeviceFunction
         } else {

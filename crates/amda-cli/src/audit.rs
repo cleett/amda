@@ -1825,41 +1825,51 @@ pub fn run_audit(opts: &AuditOptions) -> Result<AuditReport, String> {
                 let Some(rec) = bytes.get(start..end) else {
                     continue;
                 };
-                let Ok(ptx_blob) = unpack_fatbin(rec) else {
-                    continue;
-                };
-                if let Some(code) = parse_ptx_target_arch_code(&ptx_blob) {
-                    all_ptx_archs.insert(code);
+                let mut candidate_blobs: Vec<String> = Vec::with_capacity(1 + targets.len());
+                if let Ok(default_blob) = unpack_fatbin(rec) {
+                    candidate_blobs.push(default_blob);
                 }
-                let trimmed = ptx_blob.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let h = fnv1a_64(trimmed.as_bytes());
-                if seen_ptx_hashes.insert((h, trimmed.len())) {
-                    ptx_modules_unique += 1;
-                    if ptx_modules_unique.is_multiple_of(50) {
-                        eprintln!(
-                            "[amda audit] progress: {ptx_modules_unique} unique PTX modules audited"
-                        );
+                for &target in &targets {
+                    if let Ok(target_blob) =
+                        amda_compiler::unpack_fatbin_for_target(rec, target)
+                    {
+                        candidate_blobs.push(target_blob);
                     }
-                    batch.push(DeduplicatedPtxModule {
-                        fnv_hash: h,
-                        first_source: disp_path.clone(),
-                        ptx_src: ptx_blob,
-                    });
-                    if batch.len() >= wave_cap {
-                        drain_and_compile_ptx_batch(
-                            &mut batch,
-                            &targets,
-                            opts.jobs,
-                            opts.tier0_only,
-                            &target_tier1_ok,
-                            &mut per_isa_ptx,
-                            &mut fingerprint_set,
-                            &mut lds_spill_kernels,
-                            &mut ptx_compile_errors,
-                        );
+                }
+                for ptx_blob in candidate_blobs {
+                    if let Some(code) = parse_ptx_target_arch_code(&ptx_blob) {
+                        all_ptx_archs.insert(code);
+                    }
+                    let trimmed = ptx_blob.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let h = fnv1a_64(trimmed.as_bytes());
+                    if seen_ptx_hashes.insert((h, trimmed.len())) {
+                        ptx_modules_unique += 1;
+                        if ptx_modules_unique.is_multiple_of(50) {
+                            eprintln!(
+                                "[amda audit] progress: {ptx_modules_unique} unique PTX modules audited"
+                            );
+                        }
+                        batch.push(DeduplicatedPtxModule {
+                            fnv_hash: h,
+                            first_source: disp_path.clone(),
+                            ptx_src: ptx_blob,
+                        });
+                        if batch.len() >= wave_cap {
+                            drain_and_compile_ptx_batch(
+                                &mut batch,
+                                &targets,
+                                opts.jobs,
+                                opts.tier0_only,
+                                &target_tier1_ok,
+                                &mut per_isa_ptx,
+                                &mut fingerprint_set,
+                                &mut lds_spill_kernels,
+                                &mut ptx_compile_errors,
+                            );
+                        }
                     }
                 }
             }

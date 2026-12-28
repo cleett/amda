@@ -32,7 +32,7 @@ pub use memory::{
     VmmAccessProt, VmmMapping, VmmPhysicalHandle, VmmRegistry, VmmReservation, ALIAS_ALIGNMENT,
     VMM_GRANULARITY,
 };
-pub use module::{pack_kernargs, KernelFunction, LoadedModule};
+pub use module::{effective_group_segment_size, pack_kernargs, KernelFunction, LoadedModule};
 pub use profile::{
     gpu_profile_enabled, gpu_profile_snapshot, parse_profile_every, parse_profile_flag,
     record_kernel_profile_sample, GpuProfilerState, KernelProfileStats, ProfileKey, ProfileRow,
@@ -7746,6 +7746,7 @@ mod tests {
                 Some(native_tbl),
                 Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 Arc::new(std::sync::Mutex::new(Vec::new())),
+                None,
             )
             .expect("instantiate stream-k fattn graph");
         assert_eq!(exec.step_count(), 1, "stream-k fixup must be elided");
