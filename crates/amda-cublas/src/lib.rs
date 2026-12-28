@@ -774,8 +774,8 @@ struct FastKernels {
     /// Native CDNA FP32 MFMA Split-K GEMM module (`0` when unavailable or disabled).
     f32_mfma_module: usize,
     f32_mfma_splitk: usize,
-    f32_mfma_m16x128: usize,
-    f32_mfma_128xn16: usize,
+    f32_mfma_m16x32: usize,
+    f32_mfma_32xn16: usize,
     f32_splitk_reduce_flat: usize,
 }
 
@@ -783,7 +783,7 @@ struct FastKernels {
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
-const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v5\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v6\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1612,13 +1612,29 @@ fn select_gemm_strategy(
         if caps.has_asm_256x256 && m >= 3072 && n >= 3072 {
             return GemmStrategy::Asm256x256;
         }
+        if caps.has_asm_256x128
+            && ((m >= 3072 && n > 1024) || (n >= 3072 && m > 1024))
+            && t_256x128 >= cu
+        {
+            return GemmStrategy::Asm256x128;
+        }
         if caps.has_asm_256x128 && n <= 1024 && t_256x128 >= (cu * 3) / 4 {
             return GemmStrategy::Asm256x128;
+        }
+        if caps.has_asm_128
+            && (1536..3072).contains(&m)
+            && (1536..3072).contains(&n)
+            && (k >= 2048 || t128 >= cu)
+        {
+            return GemmStrategy::Asm128x128;
         }
         if caps.has_asm_128x64 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
             return GemmStrategy::Asm128x64;
         }
         if caps.has_asm_128 && (1536..3072).contains(&m) && (1536..3072).contains(&n) {
+            return GemmStrategy::Asm128x128;
+        }
+        if caps.has_asm_128 && n == 1024 && m >= 2048 && k >= 2048 {
             return GemmStrategy::Asm128x128;
         }
         if caps.has_asm_128x64
@@ -1928,8 +1944,8 @@ impl FastKernels {
                 let (
                     f32_mfma_module,
                     f32_mfma_splitk,
-                    f32_mfma_m16x128,
-                    f32_mfma_128xn16,
+                    f32_mfma_m16x32,
+                    f32_mfma_32xn16,
                     f32_splitk_reduce_flat,
                 ) = Self::load_f32_mfma(api);
                 let get_from = |mod_handle: usize, kname: &str| -> usize {
@@ -2031,8 +2047,8 @@ impl FastKernels {
                     q4_ptx_fn,
                     f32_mfma_module,
                     f32_mfma_splitk,
-                    f32_mfma_m16x128,
-                    f32_mfma_128xn16,
+                    f32_mfma_m16x32,
+                    f32_mfma_32xn16,
                     f32_splitk_reduce_flat,
                 }
             }
@@ -2251,8 +2267,8 @@ impl FastKernels {
             let _ = (api.cu_module_unload)(module);
             return (0, 0, 0, 0, 0);
         }
-        let m16 = get(c"amda_f32_mfma_m16x128_splitk");
-        let n16 = get(c"amda_f32_mfma_128xn16_splitk");
+        let m16 = get(c"amda_f32_mfma_m16x32_splitk");
+        let n16 = get(c"amda_f32_mfma_32xn16_splitk");
         let reduce = get(c"amda_f32_splitk_reduce_flat");
         (module as usize, gemm, m16, n16, reduce)
     }
@@ -4455,8 +4471,9 @@ fn dispatch_gemm(
         };
     }
 
-    // Fast-path CDNA FP32 Matrix-Core GEMM (`64x64`, skinny `16x128`, skinny `128x16`) before
-    // `select_tuned_gemm_strategy` so FP32 LoRA/SFT launches skip `AUTOTUNE_CACHE` lock contention.
+    // Fast-path CDNA FP32 Matrix-Core GEMM (`64x64`, 1-Wave64 skinny `16x32` & `32x16` with
+    // zero-`buffer_wbl2` single-pass inline-ASM Split-K) before `select_tuned_gemm_strategy` so
+    // FP32 LoRA/SFT launches skip `AUTOTUNE_CACHE` lock contention and Pass-2 kernel launches.
     if matches!(prec, GemmPrecision::F32)
         && gz == 1
         && k > 0
@@ -4465,31 +4482,59 @@ fn dispatch_gemm(
         && !env_disable_f32_mfma()
     {
         let cu_count = kernels.cu_count;
-        let (mfma_fn, tm, tn) = if (m as u32) <= 16 && fast.f32_mfma_m16x128 != 0 {
-            (fast.f32_mfma_m16x128, 16u32, 128u32)
-        } else if (n as u32) <= 16 && fast.f32_mfma_128xn16 != 0 {
-            (fast.f32_mfma_128xn16, 128u32, 16u32)
-        } else {
-            (fast.f32_mfma_splitk, 64u32, 64u32)
-        };
+        let (mfma_fn, tm, tn, blk_threads, is_skinny16) =
+            if (m as u32) <= 16 && fast.f32_mfma_m16x32 != 0 {
+                (fast.f32_mfma_m16x32, 16u32, 32u32, 64u32, true)
+            } else if (n as u32) <= 16 && fast.f32_mfma_32xn16 != 0 {
+                (fast.f32_mfma_32xn16, 32u32, 16u32, 64u32, true)
+            } else {
+                (
+                    fast.f32_mfma_splitk,
+                    64u32,
+                    64u32,
+                    fast_kernels::FAST_BLOCK_THREADS,
+                    false,
+                )
+            };
         let n_tiles = (m as u32).div_ceil(tm) * (n as u32).div_ceil(tn);
         let mut chosen_sk: u32 = 1;
         let mut chosen_ws: u64 = 0;
-        if n_tiles < cu_count.max(1)
+        let mut chosen_flags: u64 = 0;
+        let target_wgs = if is_skinny16 {
+            cu_count.max(1).saturating_mul(3)
+        } else {
+            cu_count.max(1)
+        };
+        if n_tiles < target_wgs
             && (k as u32) >= 256
-            && (m as u32).is_multiple_of(4)
-            && fast.f32_splitk_reduce_flat != 0
+            && (is_skinny16
+                || ((m as u32).is_multiple_of(4) && fast.f32_splitk_reduce_flat != 0))
         {
             let sk_ws_opt =
                 cached_sk_ws.or_else(|| ensure_streamk_workspace(ctx.handle_id, ext, cu_count));
-            if let Some((ws_p, _, nwgs)) = sk_ws_opt {
+            if let Some((ws_p, ws_f, nwgs)) = sk_ws_opt {
                 let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4).max(ASM_SPLITK_WS_BYTES);
-                let mn_bytes = (m as usize).saturating_mul(n as usize).saturating_mul(4);
-                if mn_bytes > 0 {
-                    let max_sk_ws = (ws_bytes / mn_bytes).min(16) as u32;
-                    let min_k_per_split = if n_tiles <= 8 { 128u32 } else { 256u32 };
+                let use_sp_skinny =
+                    is_skinny16 && ws_f != 0 && n_tiles <= PERSIST_SK_MAX_TILES;
+                let slice_bytes = if use_sp_skinny {
+                    (n_tiles as usize).saturating_mul(512 * 4)
+                } else {
+                    (m as usize).saturating_mul(n as usize).saturating_mul(4)
+                };
+                if slice_bytes > 0
+                    && (use_sp_skinny
+                        || ((m as u32).is_multiple_of(4) && fast.f32_splitk_reduce_flat != 0))
+                {
+                    let max_sk_ws = (ws_bytes / slice_bytes).min(16) as u32;
+                    let min_k_per_split = if is_skinny16 {
+                        if n_tiles <= 32 { 128u32 } else { 256u32 }
+                    } else if n_tiles <= 8 {
+                        128u32
+                    } else {
+                        256u32
+                    };
                     let max_sk = ((k as u32) / min_k_per_split).min(max_sk_ws);
-                    let raw_sk = ((cu_count + n_tiles / 2) / n_tiles.max(1)).min(max_sk);
+                    let raw_sk = ((target_wgs + n_tiles / 2) / n_tiles.max(1)).min(max_sk);
                     let q_sk = if raw_sk >= 12 && max_sk >= 16 {
                         16
                     } else if raw_sk >= 6 && max_sk >= 8 {
@@ -4504,6 +4549,9 @@ fn dispatch_gemm(
                     if q_sk > 1 {
                         chosen_sk = q_sk;
                         chosen_ws = ws_p;
+                        if use_sp_skinny {
+                            chosen_flags = ws_f;
+                        }
                     }
                 }
             }
@@ -4512,6 +4560,7 @@ fn dispatch_gemm(
         let mut db_ptr = d_b as u64;
         let mut dc_ptr = d_c as u64;
         let mut ws_ptr = chosen_ws;
+        let mut flags_ptr = chosen_flags;
         let mut sk_m = m as u32;
         let mut sk_n = n as u32;
         let mut sk_k = k as u32;
@@ -4523,11 +4572,12 @@ fn dispatch_gemm(
         let mut sk_split_k = chosen_sk;
         let mut sk_alpha = alpha;
         let mut sk_beta = beta;
-        let mut sk_params: [*mut c_void; 15] = [
+        let mut sk_params: [*mut c_void; 16] = [
             (&mut da_ptr as *mut u64).cast(),
             (&mut db_ptr as *mut u64).cast(),
             (&mut dc_ptr as *mut u64).cast(),
             (&mut ws_ptr as *mut u64).cast(),
+            (&mut flags_ptr as *mut u64).cast(),
             (&mut sk_m as *mut u32).cast(),
             (&mut sk_n as *mut u32).cast(),
             (&mut sk_k as *mut u32).cast(),
@@ -4545,7 +4595,7 @@ fn dispatch_gemm(
             (m as u32).div_ceil(tm),
             (n as u32).div_ceil(tn),
             chosen_sk,
-            fast_kernels::FAST_BLOCK_THREADS,
+            blk_threads,
             1,
             1,
             0,
@@ -4556,7 +4606,7 @@ fn dispatch_gemm(
         if rc1 != CUDA_SUCCESS {
             return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
         }
-        if chosen_sk == 1 {
+        if chosen_sk == 1 || chosen_flags != 0 {
             return Ok(());
         }
         let mut red_m = m as u32;
@@ -12202,7 +12252,10 @@ pub(crate) mod tests {
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x224);
         assert_eq!(select_gemm_strategy(8192, 8192, 8192, 1, 304, asm_caps), GemmStrategy::Asm256x224);
         assert_eq!(select_gemm_strategy(4096, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x256);
-        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);
+        assert_eq!(select_gemm_strategy(2048, 2048, 256, 1, 304, asm_caps), GemmStrategy::Asm128x64);
+        assert_eq!(select_gemm_strategy(5632, 2048, 2048, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(select_gemm_strategy(5632, 1024, 2048, 1, 304, asm_caps), GemmStrategy::Asm128x128);
         assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);

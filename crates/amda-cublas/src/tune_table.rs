@@ -874,9 +874,10 @@ pub(crate) fn lookup_curated_sku_strategy(
                 };
                 return pick_first_supported(prefs, m, n, batch, caps, include_tile64);
             }
-            // Asm64x64 (4 WGs/CU, SPLITK<=2) wins on TN (`ta=1, tb=0`) skinny & medium GEMMs
-            // (+47.6% on 3584x512, +32.8% on 4096x256, +26% on 1024^3, +5% on 2048^3), whereas
-            // NN (`ta=0, tb=0`, e.g. PyTorch `torch.mm`) prefers wider 128-row Asm128x64 tiles.
+            // Asm64x64 (2 WGs/CU, BK=256B, SPLITK<=2) wins on TN (`ta=1, tb=0`) skinny & <=1536
+            // medium GEMMs (+47.6% on 3584x512, +32.8% on 4096x256, +26% on 1024^3) and shallow-K
+            // (k <= 1536) 2048x2048, whereas deep-K (k >= 2048) 2048x{1024,2048} shapes prefer
+            // 8-wave Asm128x128 (256..512 WGs with single-pass Split-K and 2x lower HBM traffic).
             if key.ta == 1
                 && key.tb == 0
                 && batch == 1
@@ -884,7 +885,9 @@ pub(crate) fn lookup_curated_sku_strategy(
                     || (m <= 512 && (256..=8192).contains(&n)))
                     && u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)))
                         < u64::from(key.cu_count.max(304)))
-                    || ((1024..=2048).contains(&m) && (1024..=2048).contains(&n)))
+                    || ((1024..=2048).contains(&m)
+                        && (1024..=2048).contains(&n)
+                        && ((m <= 1536 && n <= 1536) || k <= 1536)))
             {
                 return pick_first_supported(
                     &[
