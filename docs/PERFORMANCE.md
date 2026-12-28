@@ -4,7 +4,7 @@ This page is the single up-to-date snapshot of AMDA's verified silicon performan
 
 For historical milestones and reproducible microbenchmarks (`amda bench`), see [BENCHMARKS.md](BENCHMARKS.md). For raw run logs and methodology, see [docs/hardware_reports/](hardware_reports/README.md).
 
-> **Last updated:** December 27, 2026 (`main` @ `ecda250`, release `261226.208` + PRs `#199` / `#203`).
+> **Last updated:** December 28, 2026 (`main` @ `0f005b8`, release `261228.237`, incorporating PRs `#205`, `#207`, `#208`, `#209`, `#210`, `#229`, `#231`, `#232`, `#234`).
 
 ---
 
@@ -15,17 +15,18 @@ For historical milestones and reproducible microbenchmarks (`amda bench`), see [
 | **Collectives** | `8× AllReduce` `4 KiB` / `256 KiB` (`f16`) | `8× MI300X` OAM | `18.97` / `26.11 µs` | `180.1` / `184.6 µs` (`RCCL`) | **`9.5×` / `7.1×` faster** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **Fused TP** | `8×` Fused TP Decode (`4096×512` `f16` / `bf16`) | `8× MI300X` OAM | `32.64` / `32.48 µs` | `196.2` / `200.6 µs` (`hip-graph`) | **`6.0×` / `6.2×` faster** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **Collectives BW** | `8× AllReduce` `128 MiB` (`f32`) | `8× MI300X` OAM | `275.95 GB/s` | `269.19 GB/s` (`RCCL`) | **`1.03×` xGMI parity** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
-| **PyTorch SDPA** | `sdpa_f16` `b2×h32×s2048` / `b4×h32×s1024` | `1× MI300X` VF | `240.3` / `207.5 TF/s` | `221.4` / `175.3 TF/s` (`rocm7.1`) | **`1.09×` / `1.18×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
+| **PyTorch SDPA** | `sdpa_f16` `b2×h32×s2048` / `b4×h32×s1024` | `1× MI300X` VF | `240.3` / `207.5 TF/s` | `221.4` / `175.3 TF/s` (`rocm7.1`) | **`1.10×–1.20×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md), [`#231`](https://github.com/cleett/amda/pull/231) |
 | **Triton** | `rmsnorm` `4096×4096` `bf16` | `1× MI300X` VF | `16.5 µs` | `21.7 µs` (`rocm7.1`) | **`1.31×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
+| **Triton FA2** | `num_stages=1`/`2` (native LDS) | `1× MI300X` VF | `5.94` / `6.58 ms` | `12.31` / `12.82 ms` (pre-`#231`) | **`2.07×` / `1.95×` faster** (`0` spills) | [`#231`](https://github.com/cleett/amda/pull/231) |
 | **PyTorch FP8** | `_scaled_mm` `8192³` | `1× MI300X` VF | `1,153–1,211 TF/s` | `1,085–1,120 TF/s` (`rocm7.1`) | **`1.06×–1.08×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
-| **cuDNN** | `conv1x1` / `UNet 1280×16 NHWC BF16` / `LSTM` | `1× MI300X` VF | `12.4` / `86.4` / `474.0 µs` | `37.7` / `175.9` / `683.1 µs` (`MIOpen`) | **`3.03×` / `2.04×` / `1.44×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
+| **cuDNN** | `11/22` shapes (`conv1x1` / `UNet NHWC` / `LSTM`) | `1× MI300X` VF | up to `3.22×` (`grp4` `0.97×`) | MIOpen (`rocm7.1`) | **`11/22` WIN (up to `3.22×`)** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md), [`#231`](https://github.com/cleett/amda/pull/231) |
 | **LLM (`llama.cpp`)** | `Qwen4-35B-A3B Q8_0` (`pp512` / `tg128`, `b13603`) | `1× MI300X` VF | `7,641.4` / `138.7 tok/s` | `6,860.8` / `136.2 tok/s` (`ggml-hip`) | **`+11.4%` / `+1.9%` WIN** | [`#138`](https://github.com/cleett/amda/pull/138) |
 | **LLM 8× DP** | `Qwen4-35B-A3B Q8_0` (`444.2B` params) | `8× MI300X` OAM | `770.9 tok/s` (`31,339` pp) | n/a | `0` failures (`25/25` soak) | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **Dense GEMM** | `4096³` BF16 / FP8 | `1× MI325X` | `834.1` / `1,488.5 TF/s` | `828.8` / `1,499.1 TF/s` (`hipBLASLt`) | **`1.01×` / `0.99×`** | [`m87`](hardware_reports/gfx942-20261215-m87.md) |
 | **Small GEMM** | `1024³` FP16 (`autotune`) | `1× MI300X` VF | `251.65 TF/s` | `234.83 TF/s` (`hipBLASLt`) | **`1.07×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
-| **CDNA4 GEMM** | `4096³` FP16 / FP8 (`gfx950` DB-LDS) | `1× MI355X` OAM | `1,435.9` / `2,769.6 TF/s` | `1,750.6` / `2,898.1 TF/s` (`ROCm 10.2`) | `0.82×` / **`0.96×`** | [`#46`](https://github.com/cleett/amda/pull/46) |
-| **RDNA4 GEMM** | `4096³` FP16 | `1× R9700` (`gfx1201`) | `92.3 TF/s` | `151.7 TF/s` (`ROCm 10.1`) | `0.61×` *(open gap)* | [`gfx1201`](hardware_reports/gfx1201-20261221-9780160.md) |
-| **Core Package** | `amda-core-linux-x86_64.tar.gz` / `.deb` | Linux `x86_64` | **`14.22` / `6.98 MiB`** | `10–25 GB` (`/opt/rocm`) | **`~700–1,800×` smaller** | [`261226.208`](https://github.com/cleett/amda/releases/tag/261226.208) |
+| **CDNA4 GEMM** | `4096³` FP16 / FP8 (`gfx950` DB-LDS) | `1× MI355X` OAM | `1,435.9` / `2,769.6 TF/s` | `1,750.6` / `2,898.1 TF/s` (`ROCm 10.2`) | `0.82×` / **`0.96×`** (`#207` merged) | [`#46`](https://github.com/cleett/amda/pull/46), [`#207`](https://github.com/cleett/amda/pull/207) |
+| **RDNA4 GEMM** | `4096³` FP16 | `1× R9700` (`gfx1201`) | `92.3 TF/s` *(pre-`#210`)* | `151.7 TF/s` (`ROCm 10.1`) | `0.61×` (`#210` `v28` merged) | [`gfx1201`](hardware_reports/gfx1201-20261221-9780160.md), [`#210`](https://github.com/cleett/amda/pull/210) |
+| **Core Package** | `amda-core-linux-x86_64.tar.gz` / `.deb` | Linux `x86_64` | **`~15.5` / `~7 MiB`** (`< 20 MiB`) | `10–25 GB` (`/opt/rocm`) | `54` HSACOs (`11.16 MiB` LZ4) | [`261228.237`](https://github.com/cleett/amda/releases/tag/261228.237) |
 
 ---
 
@@ -53,6 +54,12 @@ Unmodified `torch 2.16.0.dev20261102+cu130` + `triton 3.9.0` on AMDA (`hip=None`
 
 Accuracy on `#203`: **`16/16` `mm_acc` PASS** (`NN`/`NT`/`TN`/`TT`, `max_err <= 0.000712` FP16, `<= 0.002573` BF16) and **`5/5` `sdpa_acc` PASS** (`full_f16=0.000147`, `causal_f16=0.000570`, `full_bf16=0.000675`, `causal_bf16=0.003863`, `causal_sq_ne_skv_f16=0.000287`).
 
+### Round-2 Update (`634415628`, PRs `#231` / `#208` / `#205` / `#209`)
+- **Triton FA2 (`#208` + `#231`)**: native-LDS `num_stages=1` improved **`12.31 → 5.94 ms` (`2.07×` faster, `0` spills)**; `num_stages=2` improved **`12.82 → 6.58 ms` (`1.95×` faster, `0` spills)**. VRAM-spilled `num_stages=3` (`90 KiB` `.shared`) remains at **`0.09×` ROCm** (`0` scratch spills on `__amda_ldsspill`).
+- **PyTorch `SDPA` / `RMSNorm` / `FP8`**: `sdpa_f16` reached **`1.10×–1.20×` ROCm**, `triton_rmsnorm_4096×4096_bf16` **`1.11×–1.34×`**, `scaled_mm_fp8_8192³` **`1.03×` (`1,113.4 TF/s`)**.
+- **PyTorch `NN` GEMMs (`#209` + `#231`)**: `mm_f16_2048³` **`0.88×`** (from `0.84×`), `mm_f16_3584×512` **`0.81×`** (from `0.78×`), `mm_f16_4096³` **`0.94×`** (`513.1 TF/s`), `mm_bf16_4096³` **`0.93×`** (`535.0 TF/s`).
+- Hard gates on `634415628`: `BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`, `EXT_ACC_FAILURES=0`, `CUDNN_ACC_FAILURES=0`, `21/21` `mm_acc`/`sdpa_acc` PASS.
+
 ---
 
 ## 3. `cuDNN` vs `MIOpen` (`1× MI300X` & `gfx1030` `#197` Verification)
@@ -72,12 +79,12 @@ Accuracy on `#203`: **`16/16` `mm_acc` PASS** (`NN`/`NT`/`TN`/`TT`, `max_err <= 
 | **Wins** | `unet_320_64_nhwc_f16` | `96.64` | `102.71` | **`1.06×`** | Improved from `0.72×` (`#203`) |
 | **Near parity** | `unet_1280_16_nchw_f16` | `118.09` | `114.08` | **`0.97×`** | Within 3% |
 | **Near parity** | `unet_640_32_nhwc_f16` | `105.31` | `94.43` | `0.90×` | Within 10% |
-| **Open gaps** | `i197_3to64_7x7_nhwc_f32` / `f16` | `568.36` / `580.34` | `203.52` / `156.96` | `0.36×` / `0.27×` | Targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) |
-| **Open gaps** | `conv3x3_grp4_nchw_f16` | `134.54` | `27.78` | `0.21×` | Targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) |
-| **Open gaps** | `i197_128to4_3x3_nchw_f32` | `220.30` | `36.92` | `0.17×` | Targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) |
-| **Open gaps** | `i197_256g8_3x3_nchw_f32` / `f16` | `316.94` / `374.69` | `30.31` / `28.24` | `0.10×` / `0.08×` | Targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) |
+| **Open gaps** | `i197_3to64_7x7_nhwc_f32` / `f16` | `568.36` / `580.34` | `203.52` / `156.96` | `0.36×` / `0.27×` | Improved after PR [`#205`](https://github.com/cleett/amda/pull/205) / [`#231`](https://github.com/cleett/amda/pull/231) (merged) |
+| **Open gaps** | `conv3x3_grp4_nchw_f16` | `134.54` | `27.78` | `0.21×` | **`0.97×`** (`27.98 vs 27.15 µs`) after [`#205`](https://github.com/cleett/amda/pull/205) / [`#231`](https://github.com/cleett/amda/pull/231) |
+| **Open gaps** | `i197_128to4_3x3_nchw_f32` | `220.30` | `36.92` | `0.17×` | **`0.43×`** (`2.39×` faster) after [`#205`](https://github.com/cleett/amda/pull/205) / [`#231`](https://github.com/cleett/amda/pull/231) |
+| **Open gaps** | `i197_256g8_3x3_nchw_f32` / `f16` | `316.94` / `374.69` | `30.31` / `28.24` | `0.10×` / `0.08×` | `f16` **`0.75×`** (`44.07 vs 33.00 µs`) after [`#205`](https://github.com/cleett/amda/pull/205) / [`#231`](https://github.com/cleett/amda/pull/231) |
 
-Full 22-shape table (including `conv3x3_nchw`, `conv3x3_fused_add_relu`, and `unet_*_nchw`) is in [`gfx942-20261227-ecda250.md`](hardware_reports/gfx942-20261227-ecda250.md).
+Round-2 `cuDNN` summary on `634415628` (`#205` + `#231` merged): **`11/22` shapes beat Stock ROCm MIOpen up to `3.22×`**, and `conv3x3_fused_add_relu_f16` improved from **`0.50× → 0.92×` (`53.20 vs 49.19 µs`, `1.85×` speedup)**. Full 22-shape baseline table is in [`gfx942-20261227-ecda250.md`](hardware_reports/gfx942-20261227-ecda250.md).
 
 ### Community `gfx1030` `#197` Verification (RX 6800 XT, `@OSguard`, [`#199#issuecomment-8104733854`](https://github.com/cleett/amda/pull/199#issuecomment-8104733854))
 
@@ -108,7 +115,7 @@ All six regressions reported in Issue `#197` were fixed by PR `#199` (all output
 | **MI355X** (`gfx950`) | `4096³` | FP16 / BF16 / FP8 | `1,435.9` / `1,413.3` / `2,769.6` | `1,750.6` / `1,733.6` / `2,898.1` (`10.2`) | `0.82×` / `0.82×` / **`0.96×`** | [`#46`](https://github.com/cleett/amda/pull/46) |
 | **R9700** (`gfx1201`) | `4096³` | FP16 / BF16 / FP8 | `92.3` / `90.2` / `143.6` | `151.7` / `150.0` / `317.1` (`10.1`) | `0.61×` / `0.60×` / `0.45×` *(pre-`#194`)* | [`gfx1201`](hardware_reports/gfx1201-20261221-9780160.md) |
 
-*(Note: `gfx1201` R9700 numbers are from `9780160` before `#192`–`#194` RDNA3/4 `tile128_db_lt` / `skinny_128x64` landed; live re-benchmarking is pending community hardware.)*
+*(Note: Suite A `TN` `1× MI300X` gains from merged PRs `#209` + `#231` on `634415628`: `4096×256×4096` `0.58× → 0.81×` ROCm (`+40%`), `3584×512×3584` `0.48× → 0.64×` default / `0.88×` autotuned, `1024³` `0.95× → 0.99×`. `gfx950` PR `#207` `v27` AOT and `gfx1201` PR `#210` `v28` AOT — `11.2 → 18.6 TF/s` on R9700 `4096³` F16 under `@hibagus` hardware test — are merged on `main` and pending full multi-shape re-sweeps.)*
 
 ---
 
@@ -144,9 +151,9 @@ Bare-metal Hot Aisle `ENC1-CLS01-SVR14` (`1.536 TiB` HBM3, `56` directed xGMI li
 
 | Area | Current State | Tracking |
 | --- | --- | --- |
-| **`triton_fa2_f16_b2_h16_s2048`** (`1× MI300X`) | `15.84 ms` (`2.17 TF/s`) vs ROCm `0.94 ms` (**`0.06×`**); PyTorch `SDPA` already bypasses this (`1.09×–1.18×`), while Triton FA2 itself needs deeper IR/lowering work beyond `mma.sync` `ds_bpermute` count. | Open (PR `#203` follow-up) |
-| **`cuDNN` `i197_*` & grouped NCHW** (`1× MI300X`) | `0.08×–0.36×` MIOpen on `main` (`ecda250`). Zero-workspace `conv_nhwc_igemm` + `conv_nchw_direct_3x3` (`0` spills across 5 SKUs offline, CI green) implemented in Draft PR [`#205`](https://github.com/cleett/amda/pull/205). | [`#204`](https://github.com/cleett/amda/issues/204) / Draft [`#205`](https://github.com/cleett/amda/pull/205) *(pending live `1× MI300X` run)* |
-| **Medium / skinny `MI300X` GEMMs** | `2048³` (`0.69×`), `3584×512×3584` (`0.74×`), PyTorch `4096×14336×4096` (`0.75×`). | Tile/dispatch tuning backlog |
-| **CDNA4 `MI355X` (`gfx950`) FP16/BF16** | `0.82×` ROCm `10.2` (FP8 is `0.96×`). | [`#25`](https://github.com/cleett/amda/issues/25) |
-| **RDNA4 `R9700` (`gfx1201`)** | `0.61×` FP16 / `0.45×` FP8 on pre-`#194` `9780160`; awaiting live rerun after `#192`–`#194`. | Community hardware rerun |
-| **`8× MI300X` `vLLM 0.35.0` V1 `TP=8`** | Cross-process `amda-nccl` DMA-BUF rendezvous (`M10c`) is code-complete; awaiting `8× MI300X` cloud availability. | [`M10_PLAN.md`](M10_PLAN.md) |
+| **`triton_fa2` VRAM-spilled `num_stages=3`** (`1× MI300X`) | Native-LDS `num_stages=1`/`2` improved **`1.95×–2.07×` (`0` spills)** in `#208`/`#231`. Only `90 KiB` `.shared` VRAM-spilled `num_stages=3` remains at **`0.09×` ROCm** (`0` scratch spills on `__amda_ldsspill`); PyTorch `SDPA` already beats ROCm (`1.10×–1.20×`). | Open follow-up |
+| **`cuDNN` small-`K` / grouped `i197_*`** (`1× MI300X`) | PRs [`#205`](https://github.com/cleett/amda/pull/205) & [`#231`](https://github.com/cleett/amda/pull/231) merged (`11/22` beat MIOpen; `conv3x3_grp4` `0.97×`, `conv3x3_fused_add_relu` `0.92×`). Only `i197_128to4_3x3_nchw_f32` (`0.43×`) and `i197_256g8_3x3_nchw_f16` (`0.75×`) remain below parity. | [`#204`](https://github.com/cleett/amda/issues/204) / [`#197`](https://github.com/cleett/amda/issues/197) |
+| **Medium / skinny `MI300X` GEMMs** | Improved in `#209`/`#231` (`TN` `4096×256` `0.81×`, `3584×512` `0.64×`/`0.88×` autotuned, `NN` `2048³` `0.88×`, `4096³` `0.94×`). | Ongoing tuning |
+| **CDNA4 `MI355X` (`gfx950`) multi-shape sweep** | PR [`#207`](https://github.com/cleett/amda/pull/207) (`v27` AOT + `#192` `LGKM_CNT` fix) hardware-verified and merged; baseline was `0.82×` FP16/BF16, `0.96×` FP8. | [`#25`](https://github.com/cleett/amda/issues/25) |
+| **RDNA4 `R9700` (`gfx1201`) multi-shape sweep** | PR [`#210`](https://github.com/cleett/amda/pull/210) (Wave32 `.s` WMMA GEMMs + 4 `@hibagus` R9700 fixes + `v28` AOT) merged; awaiting full multi-shape community re-sweep. | [`#44`](https://github.com/cleett/amda/issues/44) |
+| **`8× MI300X` `vLLM 0.36` V1 `TP=8`** | Cross-process `amda-nccl` DMA-BUF rendezvous (`M10c`) is code-complete; awaiting `8× MI300X` cloud availability. | [`#26`](https://github.com/cleett/amda/issues/26), [`M10_PLAN.md`](M10_PLAN.md) |
