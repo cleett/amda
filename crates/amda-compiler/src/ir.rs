@@ -1816,16 +1816,18 @@ fn lower_kernel(
     let mut atomic_modes = Vec::new();
     let mut carry_reg: Option<u32> = None;
 
-    // Spill only scalar/pointer address-taken kernel parameters (`p.size <= p.ty.byte_size()`)
-    // into `.local` private scratch; aggregate `byref([N x i8])` parameters (`p.size > p.ty.byte_size()`,
-    // such as PyTorch `multi_tensor_apply_kernel`'s 25.7 KiB `TensorListMetadata`) already reside
-    // directly in 64-bit `addrspace(4)` kernarg memory (`%arg_{p.name}`) with zero scratch copy.
+    // Spill scalar/pointer and small (< 256 B) address-taken kernel parameters into 8-byte-aligned
+    // `.local` private scratch so unaligned 2..255 B functor/iterator structs never hit hardware
+    // SMEM `s_load_dword` alignment truncation; large aggregate `byref([N x i8])` parameters
+    // (`p.size >= 256`, such as PyTorch `multi_tensor_apply_kernel`'s 25.7 KiB `TensorListMetadata`)
+    // remain zero-copy directly in 64-bit `addrspace(4)` kernarg memory (`%arg_{p.name}`).
+    const ZERO_COPY_BYREF_MIN_BYTES: u32 = 256;
     if !addr_taken_params.is_empty() {
         let mut sorted_pidxs: Vec<u32> = addr_taken_params.into_iter().collect();
         sorted_pidxs.sort_unstable();
         for pidx in sorted_pidxs {
             if let Some(p) = ir_params.get(pidx as usize) {
-                if p.size > p.ty.byte_size() {
+                if p.size >= ZERO_COPY_BYREF_MIN_BYTES && p.size > p.ty.byte_size() {
                     continue;
                 }
                 private_bytes = align_up_u32(private_bytes, 8);
@@ -12603,7 +12605,27 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
                     let lt = ty.llvm_ty();
-                    let align = ty.byte_size().max(1);
+                    let unaligned_param_load = *space == AddressSpace::Constant
+                        || matches!(
+                            base,
+                            IrOperand::Param(pidx)
+                                if this
+                                    .kernel
+                                    .params
+                                    .get(*pidx as usize)
+                                    .is_some_and(|p| !p.is_global_ptr)
+                        )
+                        || (*space == AddressSpace::Generic
+                            && this
+                                .kernel
+                                .params
+                                .iter()
+                                .any(|p| !p.is_global_ptr && p.size >= 256));
+                    let align = if unaligned_param_load {
+                        1
+                    } else {
+                        ty.byte_size().max(1)
+                    };
                     let res = this.next_tmp();
                     let _ = writeln!(
                         this.out,
@@ -12669,8 +12691,25 @@ impl<'a> LlvmEmitter<'a> {
                     let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
                     let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") acquire");
                 } else {
+                    // Drain all in-flight LDS writes (`ds_write_*`) before `s_barrier` so peer
+                    // wavefronts never read stale shared memory in multi-warp reductions, while
+                    // keeping `singlethread` IR fences so `SIMemoryLegalizer` never emits global
+                    // `buffer_inv` on epilogue-only global-store kernels.
+                    let wait_ds = if self.target.is_gfx12_family() {
+                        "s_wait_dscnt 0"
+                    } else {
+                        "s_waitcnt lgkmcnt(0)"
+                    };
                     let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
+                    let _ = writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{wait_ds}\", \"~{{memory}}\"()"
+                    );
                     let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
+                    let _ = writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"\", \"~{{memory}}\"()"
+                    );
                     let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
                 }
             }
@@ -21492,6 +21531,75 @@ O_ZERO:
             let hsaco = crate::llvm_toolchain::compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942)
                 .expect("compile bf16x2 LLVM IR to gfx942 HSACO");
             assert!(!hsaco.is_empty());
+        }
+    }
+
+    #[test]
+    fn lds_only_multiwarp_barrier_drains_ds_writes_before_s_barrier_without_buffer_inv() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry triton_ce_bwd_lds_reduce(.param .u64 out_p, .param .u32 label_v) {
+    .shared .align 4 .b8 smem[32];
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<3>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd1, [out_p];
+    ld.param.u32 %r1, [label_v];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r2, %tid.x;
+    setp.eq.u32 %p1, %r2, %r1;
+    @%p1 mov.u32 %r3, smem;
+    @%p1 st.shared.f32 [%r3], 0fBF800000;
+    bar.sync 0;
+    mov.u32 %r4, smem;
+    ld.shared.f32 %f1, [%r4];
+    setp.eq.u32 %p2, %r2, 0;
+    @%p2 st.global.f32 [%rd2], %f1;
+    ret;
+}
+"#;
+        let parsed = crate::ptx::parse_ptx(ptx).expect("parse LDS reduce PTX");
+        for (target, expected_wait) in [
+            (IsaTarget::Gfx942, "s_waitcnt lgkmcnt(0)"),
+            (IsaTarget::Gfx1201, "s_wait_dscnt 0"),
+        ] {
+            let ir = lower_ptx_to_ir(&parsed, target).expect("lower LDS reduce PTX");
+            let llvm = emit_llvm_ir(&ir, target);
+            assert!(
+                llvm.contains("fence syncscope(\"singlethread\") seq_cst")
+                    && llvm.contains(expected_wait),
+                "expected singlethread fence + {expected_wait} before s.barrier on {target}:\n{llvm}"
+            );
+            assert!(
+                !llvm.contains("fence syncscope(\"workgroup\") acquire"),
+                "epilogue-only global-store kernel must not emit workgroup acquire fence on {target}"
+            );
+            validate_llvm_ir(&llvm).expect("validate LDS reduce LLVM IR");
+            if crate::cache::tier1_has_external_llvm() {
+                let hsaco = crate::llvm_toolchain::compile_llvm_ir_to_hsaco(&llvm, target)
+                    .expect("compile LDS reduce HSACO");
+                if let Ok(Some(disasm)) =
+                    crate::llvm_toolchain::disassemble_hsaco_with_objdump(&hsaco, target)
+                {
+                    let wait_pos = disasm.find(expected_wait).unwrap_or_else(|| {
+                        panic!("missing '{expected_wait}' in {target} disassembly:\n{disasm}")
+                    });
+                    let bar_pos = disasm.find("s_barrier").unwrap_or_else(|| {
+                        panic!("missing 's_barrier' in {target} disassembly:\n{disasm}")
+                    });
+                    assert!(
+                        wait_pos < bar_pos,
+                        "expected {expected_wait} before s_barrier on {target}:\n{disasm}"
+                    );
+                    assert!(
+                        !disasm.contains("buffer_inv"),
+                        "unexpected buffer_inv in {target} disassembly:\n{disasm}"
+                    );
+                }
+            }
         }
     }
 }

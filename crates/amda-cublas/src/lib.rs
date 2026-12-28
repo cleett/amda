@@ -2733,8 +2733,9 @@ fn can_transpose_to_asm_tn(
         || beta != 0.0
         || bias_ptr != 0
         || (flags & 0xFF) != 0
-        || m < 256
-        || n < 256
+        || m < 8
+        || n < 8
+        || m.max(n) < 256
         || k < 128
         || !m.is_multiple_of(4)
         || !ldc.is_multiple_of(4)
@@ -2747,6 +2748,62 @@ fn can_transpose_to_asm_tn(
         .saturating_mul(u64::from(n))
         .saturating_mul(u64::from(k));
     if work < 256 * 256 * 256 {
+        return None;
+    }
+    let a_bytes = if ta == 0 {
+        usize::try_from(u64::from(m).saturating_mul(u64::from(k)).saturating_mul(2))
+            .ok()?
+            .next_multiple_of(256)
+    } else {
+        0
+    };
+    let b_bytes = if tb == 1 {
+        usize::try_from(u64::from(n).saturating_mul(u64::from(k)).saturating_mul(2))
+            .ok()?
+            .next_multiple_of(256)
+    } else {
+        0
+    };
+    let total = a_bytes.checked_add(b_bytes)?;
+    if total == 0 || total > MAX_TRANSPOSE_WS_BYTES {
+        return None;
+    }
+    Some((a_bytes, b_bytes))
+}
+
+/// Pre-transposes `NN`/`NT`/`TT` `beta != 0.0` FP16/BF16 GEMMs (such as `torch.compile` `addmm`
+/// and fused gradient accumulation) to `TN` (`ta = 1, tb = 0`) so the beta-accumulating Tile MFMA
+/// kernels execute their vectorized `<8 x i16>` `k_fast` loop instead of scalar 2-byte loads.
+#[allow(clippy::too_many_arguments)]
+fn can_transpose_to_tile_tn(
+    has_transpose_fn: bool,
+    ta: u32,
+    tb: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    ldc: u32,
+    d_c: u64,
+    batch: u32,
+    beta: f32,
+    bias_ptr: u64,
+    flags: u32,
+) -> Option<(usize, usize)> {
+    if !has_transpose_fn
+        || (ta == 1 && tb == 0)
+        || std::env::var("AMDA_CUBLAS_TRANSPOSE_ASM").as_deref() == Ok("0")
+        || batch != 1
+        || beta == 0.0
+        || bias_ptr != 0
+        || (flags & 0xFF) != 0
+        || m < 256
+        || n < 256
+        || k < 256
+        || !m.is_multiple_of(4)
+        || !ldc.is_multiple_of(4)
+        || !k.is_multiple_of(64)
+        || (d_c & 7) != 0
+    {
         return None;
     }
     let a_bytes = if ta == 0 {
@@ -3815,7 +3872,23 @@ fn dispatch_gemm(
                 beta,
                 0,
                 0,
-            ) {
+            )
+            .or_else(|| {
+                can_transpose_to_tile_tn(
+                    fast.transpose_u16 != 0,
+                    ta_flag,
+                    tb_flag,
+                    arg_m,
+                    arg_n,
+                    arg_k,
+                    arg_ldc,
+                    d_c as u64,
+                    gz,
+                    beta,
+                    0,
+                    0,
+                )
+            }) {
                 if let Some(ws_base) =
                     ensure_transpose_workspace(ctx.handle_id, ext, a_bytes + b_bytes)
                 {
@@ -7712,7 +7785,23 @@ fn dispatch_gemm_lt(
                     beta,
                     bias,
                     flags,
-                ) {
+                )
+                .or_else(|| {
+                    can_transpose_to_tile_tn(
+                        kernels.fast.transpose_u16 != 0,
+                        ta,
+                        tb,
+                        m,
+                        n,
+                        k,
+                        ldc,
+                        d_c as u64,
+                        args.batch_count as u32,
+                        beta,
+                        bias,
+                        flags,
+                    )
+                }) {
                     if let Some(ws_base) =
                         ensure_transpose_workspace(handle as usize, ext, a_bytes + b_bytes)
                     {
@@ -12033,6 +12122,19 @@ pub(crate) mod tests {
         );
         assert_eq!(
             can_transpose_to_asm_tn(true, true, 0, 0, 128, 128, 128, 128, 0x1000, 1, 0.0, 0, 0),
+            None
+        );
+        // LoRA rank-16 NT/NN weight-gradient GEMMs (`16 x 2048 x 2048`) pre-transpose to ASM TN.
+        assert_eq!(
+            can_transpose_to_asm_tn(true, true, 0, 1, 16, 2048, 2048, 16, 0x1000, 1, 0.0, 0, 0),
+            Some((16 * 2048 * 2, 2048 * 2048 * 2))
+        );
+        assert_eq!(
+            can_transpose_to_tile_tn(true, 0, 0, 2048, 2048, 2048, 2048, 0x1000, 1, 1.0, 0, 0),
+            Some((2048 * 2048 * 2, 0))
+        );
+        assert_eq!(
+            can_transpose_to_tile_tn(true, 1, 0, 2048, 2048, 2048, 2048, 0x1000, 1, 1.0, 0, 0),
             None
         );
         assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, caps), GemmStrategy::Tile256);

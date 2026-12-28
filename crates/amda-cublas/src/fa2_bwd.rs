@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v3\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v4\0";
+const MAX_GQA_SPLIT_WS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
 const FA2_BWD_BC: u32 = 8;
@@ -1638,6 +1639,7 @@ struct Fa2BwdModule {
     fn_post: usize,
     fn_fwd_d128: usize,
     fn_fwd_d256: usize,
+    fn_gqa_reduce: usize,
 }
 
 impl Fa2BwdModule {
@@ -1673,6 +1675,8 @@ impl Fa2BwdModule {
 struct Fa2BwdScratch {
     d_ptr: CUdeviceptr,
     d_bytes: usize,
+    gqa_ws_ptr: CUdeviceptr,
+    gqa_ws_bytes: usize,
 }
 
 type ScratchKey = (usize, usize, usize);
@@ -1770,6 +1774,11 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
             } else {
                 0
             },
+            fn_gqa_reduce: if loaded_tier1 {
+                get(c"amda_fa2_bwd_gqa_reduce")?
+            } else {
+                0
+            },
         })
     })();
     match res {
@@ -1787,8 +1796,9 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
 fn ensure_fa2_bwd_scratch(
     api: &CudaDispatchTable,
     need_d_bytes: usize,
+    need_gqa_ws_bytes: usize,
     stream: CudaStreamT,
-) -> Result<CUdeviceptr, CublasStatusT> {
+) -> Result<(CUdeviceptr, CUdeviceptr), CublasStatusT> {
     let key: ScratchKey = (
         current_ctx_key(api),
         stream as usize,
@@ -1802,8 +1812,18 @@ fn ensure_fa2_bwd_scratch(
             Err(p) => p.into_inner(),
         };
         if let Some(entry) = guard.get(&key) {
-            if need_d_bytes == 0 || (entry.d_ptr != 0 && entry.d_bytes >= need_d_bytes) {
-                return Ok(entry.d_ptr);
+            let d_ok = need_d_bytes == 0 || (entry.d_ptr != 0 && entry.d_bytes >= need_d_bytes);
+            let gqa_ok = need_gqa_ws_bytes == 0
+                || (entry.gqa_ws_ptr != 0 && entry.gqa_ws_bytes >= need_gqa_ws_bytes);
+            if d_ok && gqa_ok {
+                return Ok((
+                    entry.d_ptr,
+                    if need_gqa_ws_bytes > 0 {
+                        entry.gqa_ws_ptr
+                    } else {
+                        0
+                    },
+                ));
             }
         }
     }
@@ -1847,7 +1867,57 @@ fn ensure_fa2_bwd_scratch(
         }
     }
 
-    Ok(entry.d_ptr)
+    if need_gqa_ws_bytes > 0
+        && (entry.gqa_ws_ptr == 0 || entry.gqa_ws_bytes < need_gqa_ws_bytes)
+    {
+        let alloc_bytes = need_gqa_ws_bytes.max(65_536).next_multiple_of(65_536);
+        let mut new_ptr: CUdeviceptr = 0;
+        if alloc(&mut new_ptr, alloc_bytes) != CUDA_SUCCESS {
+            return Err(CublasStatusT::CUBLAS_STATUS_ALLOC_FAILED);
+        }
+        let old = entry.gqa_ws_ptr;
+        entry.gqa_ws_ptr = new_ptr;
+        entry.gqa_ws_bytes = alloc_bytes;
+        if old != 0 {
+            sync_if_not_capturing();
+            let _ = free(old);
+        }
+    }
+
+    Ok((
+        entry.d_ptr,
+        if need_gqa_ws_bytes > 0 {
+            entry.gqa_ws_ptr
+        } else {
+            0
+        },
+    ))
+}
+
+fn compute_gqa_split_ws_bytes(
+    fn_gqa_reduce: usize,
+    total_k_tokens: usize,
+    num_heads_q: u32,
+    num_heads_kv: u32,
+    head_dim: u32,
+) -> usize {
+    if fn_gqa_reduce == 0 || num_heads_q <= num_heads_kv || total_k_tokens == 0 {
+        return 0;
+    }
+    let hd_pad = (head_dim as usize).div_ceil(8) * 8;
+    let Some(bytes) = total_k_tokens
+        .checked_mul(num_heads_q as usize)
+        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_mul(hd_pad))
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return 0;
+    };
+    if bytes <= MAX_GQA_SPLIT_WS_BYTES {
+        bytes
+    } else {
+        0
+    }
 }
 
 /// Dispatches strided 4D or packed-varlen training FlashAttention-2 forward (`+ softmax_lse`)
@@ -2228,6 +2298,97 @@ fn launch_bwd_main_chunked(
             (&mut wl as *mut i32).cast(),
             (&mut wr as *mut i32).cast(),
             (&mut scap as *mut f32).cast(),
+            (&mut dt as *mut u32).cast(),
+        ];
+        let gy = if dq_accum != 0 {
+            num_heads_q
+        } else {
+            num_heads_kv
+        };
+        let rc = (api.cu_launch_kernel)(
+            func as CUfunction,
+            gx,
+            gy,
+            chunk,
+            FA2_BWD_BLOCK_THREADS,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc != CUDA_SUCCESS {
+            return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_bwd_gqa_reduce_chunked(
+    api: &CudaDispatchTable,
+    func: usize,
+    gqa_ws_ptr: CUdeviceptr,
+    dk: CUdeviceptr,
+    dv: CUdeviceptr,
+    cu_seqlens_k: CUdeviceptr,
+    dk_s0: u64,
+    dk_s1: u64,
+    dk_s2: u64,
+    dv_s0: u64,
+    dv_s1: u64,
+    dv_s2: u64,
+    batch_size: u32,
+    seqlen_k_const: u32,
+    num_heads_q: u32,
+    num_heads_kv: u32,
+    head_dim: u32,
+    dtype: u32,
+    max_seqlen_k: u32,
+    stream: CudaStreamT,
+) -> Result<(), CublasStatusT> {
+    if batch_size == 0 || max_seqlen_k == 0 || num_heads_kv == 0 || head_dim == 0 {
+        return Ok(());
+    }
+    let gx = max_seqlen_k.div_ceil(FA2_BWD_BR);
+    let mut d_ws = gqa_ws_ptr;
+    let mut d_dk = dk;
+    let mut d_dv = dv;
+    let mut d_cuk = cu_seqlens_k;
+    let mut dks0 = dk_s0;
+    let mut dks1 = dk_s1;
+    let mut dks2 = dk_s2;
+    let mut dvs0 = dv_s0;
+    let mut dvs1 = dv_s1;
+    let mut dvs2 = dv_s2;
+    let mut skc = seqlen_k_const;
+    let mut nhq = num_heads_q;
+    let mut nhkv = num_heads_kv;
+    let mut hd = head_dim;
+    let mut dt = dtype;
+
+    let mut done = 0u32;
+    while done < batch_size {
+        let chunk = (batch_size - done).min(MAX_GRID_Z_U32);
+        let mut boff = done;
+        let mut params: [*mut c_void; 16] = [
+            (&mut d_ws as *mut CUdeviceptr).cast(),
+            (&mut d_dk as *mut CUdeviceptr).cast(),
+            (&mut d_dv as *mut CUdeviceptr).cast(),
+            (&mut d_cuk as *mut CUdeviceptr).cast(),
+            (&mut dks0 as *mut u64).cast(),
+            (&mut dks1 as *mut u64).cast(),
+            (&mut dks2 as *mut u64).cast(),
+            (&mut dvs0 as *mut u64).cast(),
+            (&mut dvs1 as *mut u64).cast(),
+            (&mut dvs2 as *mut u64).cast(),
+            (&mut boff as *mut u32).cast(),
+            (&mut skc as *mut u32).cast(),
+            (&mut nhq as *mut u32).cast(),
+            (&mut nhkv as *mut u32).cast(),
+            (&mut hd as *mut u32).cast(),
             (&mut dt as *mut u32).cast(),
         ];
         let rc = (api.cu_launch_kernel)(
@@ -2691,8 +2852,20 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
         } else {
             0
         };
+        let total_k_tokens = (b_u32 as usize)
+            .checked_mul(sk_u32 as usize)
+            .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
+        let need_gqa_ws_bytes = compute_gqa_split_ws_bytes(
+            m.fn_gqa_reduce,
+            total_k_tokens,
+            nhq_u32,
+            nhkv_u32,
+            hd_u32,
+        );
+        let (scratch_d, gqa_ws_ptr) =
+            ensure_fa2_bwd_scratch(api, need_d_bytes, need_gqa_ws_bytes, stream)?;
         let d_buf_ptr = if softmax_d.is_null() {
-            ensure_fa2_bwd_scratch(api, need_d_bytes, stream)?
+            scratch_d
         } else {
             softmax_d as CUdeviceptr
         };
@@ -2732,7 +2905,7 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             v as CUdeviceptr,
             softmax_lse as CUdeviceptr,
             d_buf_ptr,
-            0,
+            gqa_ws_ptr,
             dk as CUdeviceptr,
             dv as CUdeviceptr,
             0,
@@ -2772,6 +2945,31 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             tile_bc,
             stream,
         )?;
+
+        if gqa_ws_ptr != 0 {
+            launch_bwd_gqa_reduce_chunked(
+                api,
+                m.fn_gqa_reduce,
+                gqa_ws_ptr,
+                dk as CUdeviceptr,
+                dv as CUdeviceptr,
+                0,
+                dk_stride_b as u64,
+                dk_stride_s as u64,
+                dk_stride_h as u64,
+                dv_stride_b as u64,
+                dv_stride_s as u64,
+                dv_stride_h as u64,
+                b_u32,
+                sk_u32,
+                nhq_u32,
+                nhkv_u32,
+                hd_u32,
+                dt_u32,
+                sk_u32,
+                stream,
+            )?;
+        }
 
         launch_bwd_dq_chunked(
             api,
@@ -3106,8 +3304,17 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
         } else {
             0
         };
+        let need_gqa_ws_bytes = compute_gqa_split_ws_bytes(
+            m.fn_gqa_reduce,
+            tk_u32 as usize,
+            nhq_u32,
+            nhkv_u32,
+            hd_u32,
+        );
+        let (scratch_d, gqa_ws_ptr) =
+            ensure_fa2_bwd_scratch(api, need_d_bytes, need_gqa_ws_bytes, stream)?;
         let d_buf_ptr = if softmax_d.is_null() {
-            ensure_fa2_bwd_scratch(api, need_d_bytes, stream)?
+            scratch_d
         } else {
             softmax_d as CUdeviceptr
         };
@@ -3147,7 +3354,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             v as CUdeviceptr,
             softmax_lse as CUdeviceptr,
             d_buf_ptr,
-            0,
+            gqa_ws_ptr,
             dk as CUdeviceptr,
             dv as CUdeviceptr,
             cu_seqlens_q as CUdeviceptr,
@@ -3187,6 +3394,31 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             tile_bc,
             stream,
         )?;
+
+        if gqa_ws_ptr != 0 {
+            launch_bwd_gqa_reduce_chunked(
+                api,
+                m.fn_gqa_reduce,
+                gqa_ws_ptr,
+                dk as CUdeviceptr,
+                dv as CUdeviceptr,
+                cu_seqlens_k as CUdeviceptr,
+                0,
+                dk_stride_t as u64,
+                dk_stride_h as u64,
+                0,
+                dv_stride_t as u64,
+                dv_stride_h as u64,
+                b_u32,
+                msk_u32,
+                nhq_u32,
+                nhkv_u32,
+                hd_u32,
+                dt_u32,
+                msk_u32,
+                stream,
+            )?;
+        }
 
         launch_bwd_dq_chunked(
             api,

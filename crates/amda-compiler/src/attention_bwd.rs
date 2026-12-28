@@ -28,30 +28,32 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v3";
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v4";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v3";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v4";
 
 /// Kernel 1: `D = rowsum(dO * O)` (`256` threads, `0 B` LDS).
 pub const FA2_BWD_PREP_KERNEL_NAME: &str = "amda_fa2_bwd_prep";
-/// Kernel 2: `16 × 16` zero-atomic `dK, dV` kernel for `head_dim <= 128` (`256` threads, `18,560 B` LDS).
+/// Kernel 2: `16 × 16` zero-atomic `dK, dV` kernel for `head_dim <= 128` (`256` threads, `17,024 B` LDS).
 pub const FA2_BWD_DKV_D128_KERNEL_NAME: &str = "amda_fa2_bwd_dkv_d128";
-/// Kernel 3: `8 × 8` zero-atomic `dK, dV` kernel for `128 < head_dim <= 256` (`256` threads, `16,448 B` LDS).
+/// Kernel 3: `8 × 8` zero-atomic `dK, dV` kernel for `128 < head_dim <= 256` (`256` threads, `16,704 B` LDS).
 pub const FA2_BWD_MAIN_KERNEL_NAME: &str = "amda_fa2_bwd_main";
-/// Kernel 4: `16 × 16` zero-atomic `dQ` kernel for `head_dim <= 128` (`256` threads, `18,432 B` LDS).
+/// Kernel 4: `16 × 16` zero-atomic `dQ` kernel for `head_dim <= 128` (`256` threads, `16,896 B` LDS).
 pub const FA2_BWD_DQ_D128_KERNEL_NAME: &str = "amda_fa2_bwd_dq_d128";
-/// Kernel 5: `8 × 8` zero-atomic `dQ` kernel for `128 < head_dim <= 256` (`256` threads, `16,384 B` LDS).
+/// Kernel 5: `8 × 8` zero-atomic `dQ` kernel for `128 < head_dim <= 256` (`256` threads, `16,640 B` LDS).
 pub const FA2_BWD_DQ_KERNEL_NAME: &str = "amda_fa2_bwd_dq";
 /// Kernel 6: Strided zero-fill / `f32` -> `f16`/`bf16` helper (`256` threads, `0 B` LDS).
 pub const FA2_BWD_POST_KERNEL_NAME: &str = "amda_fa2_bwd_post";
-/// Kernel 7: `16 × 16` vectorized tiled training forward + `softmax_lse` for `head_dim <= 128` (`18,432 B` LDS).
+/// Kernel 7: `16 × 16` vectorized tiled training forward + `softmax_lse` for `head_dim <= 128` (`16,896 B` LDS).
 pub const FA2_FWD_TRAIN_D128_KERNEL_NAME: &str = "amda_fa2_fwd_train_d128";
-/// Kernel 8: `8 × 8` vectorized tiled training forward + `softmax_lse` for `128 < head_dim <= 256` (`16,384 B` LDS).
+/// Kernel 8: `8 × 8` vectorized tiled training forward + `softmax_lse` for `128 < head_dim <= 256` (`16,640 B` LDS).
 pub const FA2_FWD_TRAIN_D256_KERNEL_NAME: &str = "amda_fa2_fwd_train_d256";
+/// Kernel 9: Deterministic FP32 GQA `dK, dV` reduction across `num_heads_q / num_heads_kv` (`256` threads, `0 B` LDS).
+pub const FA2_BWD_GQA_REDUCE_KERNEL_NAME: &str = "amda_fa2_bwd_gqa_reduce";
 
 /// Threads per workgroup for all FA2 backward kernels.
 pub const FA2_BWD_BLOCK_THREADS: u32 = 256;
@@ -61,14 +63,14 @@ pub const FA2_BWD_BR: u32 = 8;
 pub const FA2_BWD_BC: u32 = 8;
 /// Query/Key tile dimension for `head_dim <= 128` (`Br = Bc = 16`, `100%` ALU lane occupancy).
 pub const FA2_BWD_TILE_D128: u32 = 16;
-/// Static LDS bytes used by [`FA2_BWD_DKV_D128_KERNEL_NAME`] (`2 × (16 × 144 × 4) + 64 + 64 = 18,560 B`).
-pub const FA2_BWD_DKV_D128_LDS_BYTES: u32 = 9216 + 9216 + 64 + 64;
-/// Static LDS bytes used by [`FA2_BWD_MAIN_KERNEL_NAME`] (`2 × 8 KiB + 32 B + 32 B = 16,448 B`).
-pub const FA2_BWD_MAIN_LDS_BYTES: u32 = 8192 + 8192 + 32 + 32;
-/// Static LDS bytes used by [`FA2_BWD_DQ_D128_KERNEL_NAME`] (`2 × (16 × 144 × 4) = 18,432 B`).
-pub const FA2_BWD_DQ_D128_LDS_BYTES: u32 = 9216 + 9216;
-/// Static LDS bytes used by [`FA2_BWD_DQ_KERNEL_NAME`] (`2 × 8 KiB = 16,384 B`).
-pub const FA2_BWD_DQ_LDS_BYTES: u32 = 8192 + 8192;
+/// Static LDS bytes used by [`FA2_BWD_DKV_D128_KERNEL_NAME`] (`2 × (16 × 33 × 16) + 64 + 64 = 17,024 B`).
+pub const FA2_BWD_DKV_D128_LDS_BYTES: u32 = 8448 + 8448 + 64 + 64;
+/// Static LDS bytes used by [`FA2_BWD_MAIN_KERNEL_NAME`] (`2 × (8 × 65 × 16) + 32 + 32 = 16,704 B`).
+pub const FA2_BWD_MAIN_LDS_BYTES: u32 = 8320 + 8320 + 32 + 32;
+/// Static LDS bytes used by [`FA2_BWD_DQ_D128_KERNEL_NAME`] (`2 × (16 × 33 × 16) = 16,896 B`).
+pub const FA2_BWD_DQ_D128_LDS_BYTES: u32 = 8448 + 8448;
+/// Static LDS bytes used by [`FA2_BWD_DQ_KERNEL_NAME`] (`2 × (8 × 65 × 16) = 16,640 B`).
+pub const FA2_BWD_DQ_LDS_BYTES: u32 = 8320 + 8320;
 /// Unpadded kernarg bytes for [`FA2_BWD_PREP_KERNEL_NAME`] (`11 × 8 + 6 × 4 = 112 B`).
 pub const FA2_BWD_PREP_KERNARG_BYTES: u32 = 112;
 /// Unpadded kernarg bytes for [`FA2_BWD_MAIN_KERNEL_NAME`] & [`FA2_BWD_DKV_D128_KERNEL_NAME`] (`29 × 8 + 13 × 4 = 284 B`).
@@ -79,8 +81,10 @@ pub const FA2_BWD_DQ_KERNARG_BYTES: u32 = 244;
 pub const FA2_BWD_POST_KERNARG_BYTES: u32 = 68;
 /// Unpadded kernarg bytes for [`FA2_FWD_TRAIN_D128_KERNEL_NAME`] & [`FA2_FWD_TRAIN_D256_KERNEL_NAME`] (`19 × 8 + 13 × 4 = 204 B`).
 pub const FA2_FWD_TRAIN_KERNARG_BYTES: u32 = 204;
+/// Unpadded kernarg bytes for [`FA2_BWD_GQA_REDUCE_KERNEL_NAME`] (`10 × 8 + 6 × 4 = 104 B`).
+pub const FA2_BWD_GQA_REDUCE_KERNARG_BYTES: u32 = 104;
 /// Number of kernels exported by [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_KERNEL_COUNT: usize = 8;
+pub const FA2_BWD_KERNEL_COUNT: usize = 9;
 
 const ATTN_BWD_DATALAYOUT: &str = concat!(
     "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-",
@@ -332,6 +336,38 @@ pub fn flash_attn_bwd_module_kernel_metadata_list(target: IsaTarget) -> Vec<Kern
             max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
             args: flash_attn_fwd_train_kernel_args(),
         },
+        KernelMetadata {
+            name: FA2_BWD_GQA_REDUCE_KERNEL_NAME.to_owned(),
+            symbol: format!("{FA2_BWD_GQA_REDUCE_KERNEL_NAME}.kd"),
+            kernarg_segment_size: FA2_BWD_GQA_REDUCE_KERNARG_BYTES,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+            args: flash_attn_bwd_gqa_reduce_kernel_args(),
+        },
+    ]
+}
+
+/// Kernel argument layout for [`FA2_BWD_GQA_REDUCE_KERNEL_NAME`] (`104 B`).
+pub fn flash_attn_bwd_gqa_reduce_kernel_args() -> Vec<KernelArgMetadata> {
+    vec![
+        ptr_arg("gqa_ws_ptr", 0),
+        ptr_arg("dk_ptr", 8),
+        ptr_arg("dv_ptr", 16),
+        ptr_arg("cu_seqlens_k_ptr", 24),
+        val_arg("dk_s0", 32, 8),
+        val_arg("dk_s1", 40, 8),
+        val_arg("dk_s2", 48, 8),
+        val_arg("dv_s0", 56, 8),
+        val_arg("dv_s1", 64, 8),
+        val_arg("dv_s2", 72, 8),
+        val_arg("batch_offset", 80, 4),
+        val_arg("seqlen_k_const", 84, 4),
+        val_arg("num_heads_q", 88, 4),
+        val_arg("num_heads_kv", 92, 4),
+        val_arg("head_dim", 96, 4),
+        val_arg("dtype", 100, 4),
     ]
 }
 
@@ -380,7 +416,6 @@ fn llvm_f32_hex(bits: u32) -> String {
 /// Emits the complete AMDGPU LLVM IR module for FlashAttention-2 backward on `target`.
 pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
     let wave_size = target.native_wave_size();
-    let wave_mask = wave_size - 1;
     let wave_features = if wave_size == 64 {
         "-wavefrontsize32,+wavefrontsize64"
     } else {
@@ -389,7 +424,7 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
     let log2_e = llvm_f32_hex(0x3FB8_AA3B);
 
     let mut out = String::with_capacity(144 * 1024);
-    let _ = writeln!(out, "; ModuleID = 'amda_fa2_bwd_v2'");
+    let _ = writeln!(out, "; ModuleID = 'amda_fa2_bwd_v4'");
     let _ = writeln!(out, "target datalayout = \"{ATTN_BWD_DATALAYOUT}\"");
     let _ = writeln!(out, "target triple = \"amdgcn-amd-amdhsa\"\n");
 
@@ -399,7 +434,8 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
          declare i32 @llvm.amdgcn.workgroup.id.y() #2\n\
          declare i32 @llvm.amdgcn.workgroup.id.z() #2\n\
          declare void @llvm.amdgcn.s.barrier() #3\n\
-         declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #4\n\
+         declare i32 @llvm.amdgcn.update.dpp.i32(i32, i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg) #4\n\
+         declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #4\n\
          declare float @llvm.fma.f32(float, float, float) #2\n\
          declare float @llvm.exp2.f32(float) #2\n\
          declare float @llvm.log2.f32(float) #2\n\
@@ -410,53 +446,19 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
          declare i32 @llvm.smin.i32(i32, i32) #2\n\n",
     );
 
-    emit_bwd_helpers(&mut out, &log2_e);
-    emit_bwd_prep_kernel(&mut out, wave_mask);
-    emit_bwd_dkv_kernel(
-        &mut out,
-        FA2_BWD_DKV_D128_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_TILE_D128,
-    );
-    emit_bwd_dkv_kernel(
-        &mut out,
-        FA2_BWD_MAIN_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_BC,
-    );
-    emit_bwd_dq_kernel(
-        &mut out,
-        FA2_BWD_DQ_D128_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_TILE_D128,
-    );
-    emit_bwd_dq_kernel(
-        &mut out,
-        FA2_BWD_DQ_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_BR,
-    );
+    emit_bwd_helpers(&mut out, target, &log2_e);
+    emit_bwd_prep_kernel(&mut out);
+    emit_bwd_dkv_kernel(&mut out, FA2_BWD_DKV_D128_KERNEL_NAME, &log2_e, FA2_BWD_TILE_D128);
+    emit_bwd_dkv_kernel(&mut out, FA2_BWD_MAIN_KERNEL_NAME, &log2_e, FA2_BWD_BC);
+    emit_bwd_dq_kernel(&mut out, FA2_BWD_DQ_D128_KERNEL_NAME, &log2_e, FA2_BWD_TILE_D128);
+    emit_bwd_dq_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, FA2_BWD_BR);
     emit_bwd_post_kernel(&mut out);
-    emit_fa2_fwd_train_kernel(
-        &mut out,
-        FA2_FWD_TRAIN_D128_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_TILE_D128,
-    );
-    emit_fa2_fwd_train_kernel(
-        &mut out,
-        FA2_FWD_TRAIN_D256_KERNEL_NAME,
-        wave_mask,
-        &log2_e,
-        FA2_BWD_BR,
-    );
+    emit_fa2_fwd_train_kernel(&mut out, FA2_FWD_TRAIN_D128_KERNEL_NAME, &log2_e, FA2_BWD_TILE_D128);
+    emit_fa2_fwd_train_kernel(&mut out, FA2_FWD_TRAIN_D256_KERNEL_NAME, &log2_e, FA2_BWD_BR);
+    emit_bwd_gqa_reduce_kernel(&mut out);
 
     let cpu = target.as_str();
+    let unroll_cnt = if target.is_rdna() { 2 } else { 4 };
     let _ = writeln!(
         out,
         "attributes #0 = {{ nounwind \"amdgpu-flat-work-group-size\"=\"256,256\" \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}"
@@ -465,23 +467,35 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
         out,
         "attributes #1 = {{ nounwind \"amdgpu-flat-work-group-size\"=\"256,256\" \"amdgpu-waves-per-eu\"=\"1,4\" \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}"
     );
-    out.push_str(
-        "attributes #2 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n\
-         attributes #3 = { convergent nocallback nofree nounwind willreturn }\n\
-         attributes #4 = { convergent nocallback nofree nosync nounwind willreturn memory(none) }\n\
-         attributes #5 = { alwaysinline nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n\
-         attributes #6 = { alwaysinline nofree nosync nounwind willreturn }\n\
-         attributes #7 = { alwaysinline convergent nocallback nofree nosync nounwind willreturn memory(none) }\n\
-         !1 = distinct !{!1, !2}\n\
-         !2 = !{!\"llvm.loop.unroll.disable\"}\n",
+    let _ = writeln!(
+        out,
+        "attributes #2 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}\n\
+         attributes #3 = {{ convergent nocallback nofree nounwind willreturn }}\n\
+         attributes #4 = {{ convergent nocallback nofree nosync nounwind willreturn memory(none) }}\n\
+         attributes #5 = {{ alwaysinline nocallback nofree nosync nounwind speculatable willreturn memory(none) \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" }}\n\
+         attributes #6 = {{ alwaysinline nofree nosync nounwind willreturn \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" }}\n\
+         attributes #7 = {{ alwaysinline convergent nocallback nofree nosync nounwind willreturn memory(none) \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" }}\n\
+         !1 = distinct !{{!1, !2}}\n\
+         !2 = !{{!\"llvm.loop.unroll.count\", i32 {unroll_cnt}}}"
     );
     out
 }
 
-fn emit_bwd_helpers(out: &mut String, log2_e: &str) {
+fn emit_bwd_helpers(out: &mut String, target: IsaTarget, log2_e: &str) {
     let twenty = llvm_f32_hex(0x41A0_0000);
     let neg_one = llvm_f32_hex(0xBF80_0000);
     let two = llvm_f32_hex(0x4000_0000);
+    let (step8_op, step4_op) = if target.is_rdna() {
+        (
+            "call i32 @llvm.amdgcn.ds.swizzle(i32 %i16, i32 8223)",
+            "call i32 @llvm.amdgcn.ds.swizzle(i32 %i8, i32 4127)",
+        )
+    } else {
+        (
+            "call i32 @llvm.amdgcn.update.dpp.i32(i32 %i16, i32 %i16, i32 296, i32 15, i32 15, i1 true)",
+            "call i32 @llvm.amdgcn.update.dpp.i32(i32 %i8, i32 %i8, i32 292, i32 15, i32 15, i1 true)",
+        )
+    };
 
     let _ = write!(
         out,
@@ -536,48 +550,33 @@ fn emit_bwd_helpers(out: &mut String, log2_e: &str) {
          \x20 %r = select i1 %sat, float %sat_val, float %raw\n\
          \x20 ret float %r\n\
          }}\n\n\
-         define internal float @__amda_bperm_sum16(float %v, i32 %a8, i32 %a4, i32 %a2, i32 %a1) #7 {{\n\
+         define internal float @__amda_bperm_sum16(float %v) #7 {{\n\
          entry:\n\
          \x20 %i16 = bitcast float %v to i32\n\
-         \x20 %p8 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a8, i32 %i16)\n\
+         \x20 %p8 = {step8_op}\n\
          \x20 %f8 = bitcast i32 %p8 to float\n\
          \x20 %s8 = fadd float %v, %f8\n\
          \x20 %i8 = bitcast float %s8 to i32\n\
-         \x20 %p4 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a4, i32 %i8)\n\
+         \x20 %p4 = {step4_op}\n\
          \x20 %f4 = bitcast i32 %p4 to float\n\
          \x20 %s4 = fadd float %s8, %f4\n\
          \x20 %i4 = bitcast float %s4 to i32\n\
-         \x20 %p2 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a2, i32 %i4)\n\
+         \x20 %p2 = call i32 @llvm.amdgcn.update.dpp.i32(i32 %i4, i32 %i4, i32 78, i32 15, i32 15, i1 true)\n\
          \x20 %f2 = bitcast i32 %p2 to float\n\
          \x20 %s2 = fadd float %s4, %f2\n\
          \x20 %i2 = bitcast float %s2 to i32\n\
-         \x20 %p1 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a1, i32 %i2)\n\
+         \x20 %p1 = call i32 @llvm.amdgcn.update.dpp.i32(i32 %i2, i32 %i2, i32 177, i32 15, i32 15, i1 true)\n\
          \x20 %f1 = bitcast i32 %p1 to float\n\
          \x20 %s1 = fadd float %s2, %f1\n\
          \x20 ret float %s1\n\
          }}\n\n\
-         define internal float @__amda_bperm_sum32(float %v, i32 %a16, i32 %a8, i32 %a4, i32 %a2, i32 %a1) #7 {{\n\
+         define internal float @__amda_bperm_sum32(float %v) #7 {{\n\
          entry:\n\
          \x20 %i0 = bitcast float %v to i32\n\
-         \x20 %p16 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a16, i32 %i0)\n\
+         \x20 %p16 = call i32 @llvm.amdgcn.ds.swizzle(i32 %i0, i32 16415)\n\
          \x20 %f16 = bitcast i32 %p16 to float\n\
          \x20 %s16 = fadd float %v, %f16\n\
-         \x20 %i16 = bitcast float %s16 to i32\n\
-         \x20 %p8 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a8, i32 %i16)\n\
-         \x20 %f8 = bitcast i32 %p8 to float\n\
-         \x20 %s8 = fadd float %s16, %f8\n\
-         \x20 %i8 = bitcast float %s8 to i32\n\
-         \x20 %p4 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a4, i32 %i8)\n\
-         \x20 %f4 = bitcast i32 %p4 to float\n\
-         \x20 %s4 = fadd float %s8, %f4\n\
-         \x20 %i4 = bitcast float %s4 to i32\n\
-         \x20 %p2 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a2, i32 %i4)\n\
-         \x20 %f2 = bitcast i32 %p2 to float\n\
-         \x20 %s2 = fadd float %s4, %f2\n\
-         \x20 %i2 = bitcast float %s2 to i32\n\
-         \x20 %p1 = call i32 @llvm.amdgcn.ds.bpermute(i32 %a1, i32 %i2)\n\
-         \x20 %f1 = bitcast i32 %p1 to float\n\
-         \x20 %s1 = fadd float %s2, %f1\n\
+         \x20 %s1 = call float @__amda_bperm_sum16(float %s16)\n\
          \x20 ret float %s1\n\
          }}\n\n"
     );
@@ -718,7 +717,7 @@ fn emit_bwd_helpers(out: &mut String, log2_e: &str) {
     );
 }
 
-fn emit_bwd_prep_kernel(out: &mut String, wave_mask: u32) {
+fn emit_bwd_prep_kernel(out: &mut String) {
     let _ = write!(
         out,
         "define amdgpu_kernel void @{FA2_BWD_PREP_KERNEL_NAME}(\n\
@@ -743,17 +742,6 @@ fn emit_bwd_prep_kernel(out: &mut String, wave_mask: u32) {
          \x20 %sq_base = shl i32 %wgx, 3\n\
          \x20 %sq = add i32 %sq_base, %sub\n\
          \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
-         \x20 %wlane = and i32 %tid, {wave_mask}\n\
-         \x20 %wl16 = xor i32 %wlane, 16\n\
-         \x20 %a16 = shl nuw i32 %wl16, 2\n\
-         \x20 %wl8 = xor i32 %wlane, 8\n\
-         \x20 %a8 = shl nuw i32 %wl8, 2\n\
-         \x20 %wl4 = xor i32 %wlane, 4\n\
-         \x20 %a4 = shl nuw i32 %wl4, 2\n\
-         \x20 %wl2 = xor i32 %wlane, 2\n\
-         \x20 %a2 = shl nuw i32 %wl2, 2\n\
-         \x20 %wl1 = xor i32 %wlane, 1\n\
-         \x20 %a1 = shl nuw i32 %wl1, 2\n\
          \x20 %cuq_i = ptrtoint ptr addrspace(1) %cu_seqlens_q_ptr to i64\n\
          \x20 %is_varlen = icmp ne i64 %cuq_i, 0\n\
          \x20 br i1 %is_varlen, label %varlen_q, label %bshd_q\n\n\
@@ -824,7 +812,7 @@ fn emit_bwd_prep_kernel(out: &mut String, wave_mask: u32) {
     }
 
     out.push_str(
-        "  %row_sum = call float @__amda_bperm_sum32(float %acc_7, i32 %a16, i32 %a8, i32 %a4, i32 %a2, i32 %a1)\n\
+        "  %row_sum = call float @__amda_bperm_sum32(float %acc_7)\n\
          \x20 %is_l0 = icmp eq i32 %dlane, 0\n\
          \x20 %do_write = and i1 %row_valid, %is_l0\n\
          \x20 br i1 %do_write, label %st_d, label %exit\n\n\
@@ -838,47 +826,17 @@ fn emit_bwd_prep_kernel(out: &mut String, wave_mask: u32) {
     );
 }
 
-fn emit_bperm_addrs(out: &mut String, wave_mask: u32, dlanes: u32) -> &'static str {
-    let _ = writeln!(out, "  %wlane = and i32 %tid, {wave_mask}");
-    if dlanes == 32 {
-        out.push_str(
-            "  %wl16 = xor i32 %wlane, 16\n\
-             \x20 %a16 = shl nuw i32 %wl16, 2\n",
-        );
-    }
-    out.push_str(
-        "  %wl8 = xor i32 %wlane, 8\n\
-         \x20 %a8 = shl nuw i32 %wl8, 2\n\
-         \x20 %wl4 = xor i32 %wlane, 4\n\
-         \x20 %a4 = shl nuw i32 %wl4, 2\n\
-         \x20 %wl2 = xor i32 %wlane, 2\n\
-         \x20 %a2 = shl nuw i32 %wl2, 2\n\
-         \x20 %wl1 = xor i32 %wlane, 1\n\
-         \x20 %a1 = shl nuw i32 %wl1, 2\n",
-    );
-    if dlanes == 32 {
-        "i32 %a16, i32 %a8, i32 %a4, i32 %a2, i32 %a1"
-    } else {
-        "i32 %a8, i32 %a4, i32 %a2, i32 %a1"
-    }
-}
-
 /// Emits a zero-atomic `dK, dV` kernel for `tile_n = 16` (`head_dim <= 128`, `16` subgroups × `16`
-/// `d`-lanes, padded `row_stride = 144`) or `tile_n = 8` (`head_dim <= 256`, `8` subgroups × `32`
-/// `d`-lanes, `row_stride = 256`).
-fn emit_bwd_dkv_kernel(
-    out: &mut String,
-    name: &str,
-    wave_mask: u32,
-    log2_e: &str,
-    tile_n: u32,
-) {
+/// `d`-lanes, padded `33 x <4 x float>` LDS stride) or `tile_n = 8` (`head_dim <= 256`, `8`
+/// subgroups × `32` `d`-lanes, padded `65 x <4 x float>` LDS stride), with optional GQA-parallel
+/// `(kv_tile, h_q, batch)` split into `dq_accum_ptr` when non-null.
+fn emit_bwd_dkv_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
     let tile_shift = if tile_n == 16 { 4u32 } else { 3u32 };
-    let lds_stride = if tile_n == 16 { 144u32 } else { 256u32 };
-    let lds_elems = tile_n * lds_stride;
+    let lds_v4_stride = if tile_n == 16 { 33u32 } else { 65u32 };
+    let lds_v4_elems = tile_n * lds_v4_stride;
     let bperm_fn = if dlanes == 16 {
         "@__amda_bperm_sum16"
     } else {
@@ -891,8 +849,8 @@ fn emit_bwd_dkv_kernel(
 
     let _ = write!(
         out,
-        "@{name}.lds_q = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\
-         @{name}.lds_do = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\
+        "@{name}.lds_q = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\
+         @{name}.lds_do = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\
          @{name}.lds_lse = internal addrspace(3) global [{tile_n} x float] undef, align 16\n\
          @{name}.lds_d = internal addrspace(3) global [{tile_n} x float] undef, align 16\n\n\
          define amdgpu_kernel void @{name}(\n\
@@ -920,7 +878,7 @@ fn emit_bwd_dkv_kernel(
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %hkv = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wgy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
          \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
          \x20 %b = add i32 %wgz, %batch_offset\n\
          \x20 %sub = lshr i32 %tid, {dlane_shift}\n\
@@ -929,6 +887,11 @@ fn emit_bwd_dkv_kernel(
          \x20 %k_tile_start = shl i32 %wgx, {tile_shift}\n\
          \x20 %k_col = add i32 %k_tile_start, %sub\n\
          \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %gqa_ws_i = ptrtoint ptr addrspace(1) %dq_accum_ptr to i64\n\
+         \x20 %is_gqa_split = icmp ne i64 %gqa_ws_i, 0\n\
+         \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
+         \x20 %hkv_sp = udiv i32 %wgy, %gqa_ratio\n\
+         \x20 %hkv = select i1 %is_gqa_split, i32 %hkv_sp, i32 %wgy\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hkv64 = zext i32 %hkv to i64\n\
          \x20 %cuq_i = ptrtoint ptr addrspace(1) %cu_seqlens_q_ptr to i64\n\
@@ -963,12 +926,8 @@ fn emit_bwd_dkv_kernel(
          \x20 %seqlen_k_b = phi i32 [ %skl_v, %ld_cuk ], [ %seqlen_k_const, %const_k ]\n\
          \x20 %tile_oob = icmp uge i32 %k_tile_start, %seqlen_k_b\n\
          \x20 br i1 %tile_oob, label %exit, label %load_kv\n\n\
-         load_kv:\n"
-    );
-    let bperm_args = emit_bperm_addrs(out, wave_mask, dlanes);
-    let _ = write!(
-        out,
-        "  %k_valid = icmp ult i32 %k_col, %seqlen_k_b\n\
+         load_kv:\n\
+         \x20 %k_valid = icmp ult i32 %k_col, %seqlen_k_b\n\
          \x20 %kg32 = add i32 %k_start, %k_col\n\
          \x20 %kg64 = zext i32 %kg32 to i64\n\
          \x20 %kc64 = zext i32 %k_col to i64\n\
@@ -990,7 +949,10 @@ fn emit_bwd_dkv_kernel(
          \x20 %v_rb = select i1 %is_vk, i64 %v_rb_vk, i64 %v_rb_4d\n\
          \x20 %vk_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %k_ptr, i64 %k_rb, i32 %dbase, i32 %head_dim, i1 %k_valid, i1 %is_f16)\n\
          \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_valid, i1 %is_f16)\n\
-         \x20 %sub_stride = mul nuw i32 %sub, {lds_stride}\n"
+         \x20 %sub_stride = mul nuw i32 %sub, {lds_v4_stride}\n\
+         \x20 %dl_hi = add nuw i32 %dlane, {dlanes}\n\
+         \x20 %lq_idx_lo = add nuw i32 %sub_stride, %dlane\n\
+         \x20 %lq_idx_hi = add nuw i32 %sub_stride, %dl_hi\n"
     );
 
     for s in 0..8u32 {
@@ -1025,9 +987,11 @@ fn emit_bwd_dkv_kernel(
          \x20 %q_max = select i1 %wl_ge0, i32 %qx_clamped, i32 %sq_m1\n\
          \x20 %sk_m1 = sub i32 %seqlen_k_b, 1\n\
          \x20 %has_scap = fcmp ogt float %softcap, 0.0\n\
-         \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
-         \x20 %hq_start = mul i32 %hkv, %gqa_ratio\n\
-         \x20 %hq_end = add i32 %hq_start, %gqa_ratio\n\
+         \x20 %hq_st_ns = mul i32 %hkv, %gqa_ratio\n\
+         \x20 %hq_en_ns = add i32 %hq_st_ns, %gqa_ratio\n\
+         \x20 %hq_en_sp = add nuw i32 %wgy, 1\n\
+         \x20 %hq_start = select i1 %is_gqa_split, i32 %wgy, i32 %hq_st_ns\n\
+         \x20 %hq_end = select i1 %is_gqa_split, i32 %hq_en_sp, i32 %hq_en_ns\n\
          \x20 %q_nonempty = icmp sle i32 %q_min, %q_max\n\
          \x20 br i1 %q_nonempty, label %hq_loop, label %store_dk_dv_zero\n\n\
          hq_loop:\n\
@@ -1089,27 +1053,20 @@ fn emit_bwd_dkv_kernel(
          \x20 %lse_idx_4d = add i64 %lse_b2, %qr_ld64\n\
          \x20 %lse_idx = select i1 %is_vq, i64 %lse_idx_vq, i64 %lse_idx_4d\n\
          \x20 %vq_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %q_ptr, i64 %q_rb, i32 %dbase, i32 %head_dim, i1 %q_ld_ok, i1 %is_f16)\n\
-         \x20 %vdo_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %dout_ptr, i64 %do_rb, i32 %dbase, i32 %head_dim, i1 %q_ld_ok, i1 %is_f16)\n"
-    );
-
-    for s in 0..8u32 {
-        let s_dl = s * dlanes;
-        let _ = write!(
-            out,
-            "  %qf_{s} = extractelement <8 x float> %vq_vec, i32 {s}\n\
-             \x20 %dof_{s} = extractelement <8 x float> %vdo_vec, i32 {s}\n\
-             \x20 %lq_o1_{s} = add nuw i32 %sub_stride, {s_dl}\n\
-             \x20 %lq_idx_{s} = add nuw i32 %lq_o1_{s}, %dlane\n\
-             \x20 %lq_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %lq_idx_{s}\n\
-             \x20 store float %qf_{s}, ptr addrspace(3) %lq_p_{s}, align 4\n\
-             \x20 %ldo_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %lq_idx_{s}\n\
-             \x20 store float %dof_{s}, ptr addrspace(3) %ldo_p_{s}, align 4\n"
-        );
-    }
-
-    let _ = write!(
-        out,
-        "  %is_l0 = icmp eq i32 %dlane, 0\n\
+         \x20 %vdo_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %dout_ptr, i64 %do_rb, i32 %dbase, i32 %head_dim, i1 %q_ld_ok, i1 %is_f16)\n\
+         \x20 %vq_lo = shufflevector <8 x float> %vq_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vq_hi = shufflevector <8 x float> %vq_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %vdo_lo = shufflevector <8 x float> %vdo_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vdo_hi = shufflevector <8 x float> %vdo_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %lq_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %lq_idx_lo\n\
+         \x20 %lq_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %lq_idx_hi\n\
+         \x20 store <4 x float> %vq_lo, ptr addrspace(3) %lq_p_lo, align 16\n\
+         \x20 store <4 x float> %vq_hi, ptr addrspace(3) %lq_p_hi, align 16\n\
+         \x20 %ldo_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %lq_idx_lo\n\
+         \x20 %ldo_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %lq_idx_hi\n\
+         \x20 store <4 x float> %vdo_lo, ptr addrspace(3) %ldo_p_lo, align 16\n\
+         \x20 store <4 x float> %vdo_hi, ptr addrspace(3) %ldo_p_hi, align 16\n\
+         \x20 %is_l0 = icmp eq i32 %dlane, 0\n\
          \x20 br i1 %is_l0, label %chk_ld_lse, label %ld_tile_sync\n\n\
          chk_ld_lse:\n\
          \x20 br i1 %q_ld_ok, label %do_ld_lse, label %zero_ld_lse\n\n\
@@ -1143,9 +1100,22 @@ fn emit_bwd_dkv_kernel(
         );
     }
 
-    let _ = writeln!(out, "  %r_stride = mul nuw i32 %r, {lds_stride}");
+    let _ = write!(
+        out,
+        "  %r_stride = mul nuw i32 %r, {lds_v4_stride}\n\
+         \x20 %ridx_lo = add nuw i32 %r_stride, %dlane\n\
+         \x20 %ridx_hi = add nuw i32 %r_stride, %dl_hi\n\
+         \x20 %rq_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %ridx_lo\n\
+         \x20 %rq_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %ridx_hi\n\
+         \x20 %rq_lo = load <4 x float>, ptr addrspace(3) %rq_p_lo, align 16\n\
+         \x20 %rq_hi = load <4 x float>, ptr addrspace(3) %rq_p_hi, align 16\n\
+         \x20 %rdo_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %ridx_lo\n\
+         \x20 %rdo_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %ridx_hi\n\
+         \x20 %rdo_lo = load <4 x float>, ptr addrspace(3) %rdo_p_lo, align 16\n\
+         \x20 %rdo_hi = load <4 x float>, ptr addrspace(3) %rdo_p_hi, align 16\n"
+    );
     for s in 0..8u32 {
-        let s_dl = s * dlanes;
+        let (vec_tag, lane) = if s < 4 { ("lo", s) } else { ("hi", s - 4) };
         let qk_prev = if s == 0 {
             "0.0".to_owned()
         } else {
@@ -1158,12 +1128,8 @@ fn emit_bwd_dkv_kernel(
         };
         let _ = write!(
             out,
-            "  %ro1_{s} = add nuw i32 %r_stride, {s_dl}\n\
-             \x20 %ridx_{s} = add nuw i32 %ro1_{s}, %dlane\n\
-             \x20 %rq_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_q, i32 0, i32 %ridx_{s}\n\
-             \x20 %rq_{s} = load float, ptr addrspace(3) %rq_p_{s}, align 4\n\
-             \x20 %rdo_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_do, i32 0, i32 %ridx_{s}\n\
-             \x20 %rdo_{s} = load float, ptr addrspace(3) %rdo_p_{s}, align 4\n\
+            "  %rq_{s} = extractelement <4 x float> %rq_{vec_tag}, i32 {lane}\n\
+             \x20 %rdo_{s} = extractelement <4 x float> %rdo_{vec_tag}, i32 {lane}\n\
              \x20 %qk_p_{s} = call float @llvm.fma.f32(float %rq_{s}, float %k_{s}, float {qk_prev})\n\
              \x20 %dov_p_{s} = call float @llvm.fma.f32(float %rdo_{s}, float %v_{s}, float {dov_prev})\n"
         );
@@ -1171,8 +1137,8 @@ fn emit_bwd_dkv_kernel(
 
     let _ = write!(
         out,
-        "  %dot_qk = call float {bperm_fn}(float %qk_p_7, {bperm_args})\n\
-         \x20 %dot_dov = call float {bperm_fn}(float %dov_p_7, {bperm_args})\n\
+        "  %dot_qk = call float {bperm_fn}(float %qk_p_7)\n\
+         \x20 %dot_dov = call float {bperm_fn}(float %dov_p_7)\n\
          \x20 %i_row = add i32 %q_tile_base, %r\n\
          \x20 %i_ok = icmp sle i32 %i_row, %q_max\n\
          \x20 %center = add i32 %i_row, %delta_sk_sq\n\
@@ -1279,26 +1245,8 @@ fn emit_bwd_dkv_kernel(
              \x20 %dv_fin_{s} = phi float [ 0.0, %store_dk_dv_zero ], [ %dv_ql_{s}, %store_dk_dv_done ]"
         );
     }
-    out.push_str(
-        "  br i1 %k_valid, label %do_store_dk_dv, label %exit\n\n\
-         do_store_dk_dv:\n\
-         \x20 %dk_v1 = mul i64 %kg64, %dk_s1\n\
-         \x20 %dk_vh = mul i64 %hkv64, %dk_s2\n\
-         \x20 %dk_rb_vk = add i64 %dk_v1, %dk_vh\n\
-         \x20 %dk_b0 = mul i64 %b64, %dk_s0\n\
-         \x20 %dk_b1 = mul i64 %kc64, %dk_s1\n\
-         \x20 %dk_b01 = add i64 %dk_b0, %dk_b1\n\
-         \x20 %dk_rb_4d = add i64 %dk_b01, %dk_vh\n\
-         \x20 %dk_rb = select i1 %is_vk, i64 %dk_rb_vk, i64 %dk_rb_4d\n\
-         \x20 %dv_v1 = mul i64 %kg64, %dv_s1\n\
-         \x20 %dv_vh = mul i64 %hkv64, %dv_s2\n\
-         \x20 %dv_rb_vk = add i64 %dv_v1, %dv_vh\n\
-         \x20 %dv_b0 = mul i64 %b64, %dv_s0\n\
-         \x20 %dv_b1 = mul i64 %kc64, %dv_s1\n\
-         \x20 %dv_b01 = add i64 %dv_b0, %dv_b1\n\
-         \x20 %dv_rb_4d = add i64 %dv_b01, %dv_vh\n\
-         \x20 %dv_rb = select i1 %is_vk, i64 %dv_rb_vk, i64 %dv_rb_4d\n",
-    );
+    out.push_str("  br i1 %k_valid, label %do_store_dk_dv, label %exit\n\n\
+                  do_store_dk_dv:\n");
     for s in 0..8u32 {
         let prev_dk = if s == 0 {
             "undef".to_owned()
@@ -1317,7 +1265,60 @@ fn emit_bwd_dkv_kernel(
         );
     }
     out.push_str(
-        "  call void @__amda_store_vec8_or_tail(ptr addrspace(1) %dk_ptr, i64 %dk_rb, i32 %dbase, i32 %head_dim, <8 x float> %vdk_7, i1 %is_f16)\n\
+        "  br i1 %is_gqa_split, label %chk_gqa_ws, label %store_direct_dk_dv\n\n\
+         chk_gqa_ws:\n\
+         \x20 %d_in_gqa = icmp ult i32 %dbase, %head_dim\n\
+         \x20 br i1 %d_in_gqa, label %do_store_gqa_ws, label %exit\n\n\
+         do_store_gqa_ws:\n\
+         \x20 %skc64_g = zext i32 %seqlen_k_const to i64\n\
+         \x20 %kt_4d_0 = mul i64 %b64, %skc64_g\n\
+         \x20 %kt_4d = add i64 %kt_4d_0, %kc64\n\
+         \x20 %ktok = select i1 %is_vk, i64 %kg64, i64 %kt_4d\n\
+         \x20 %hd_p7 = add nuw i32 %head_dim, 7\n\
+         \x20 %nvec8 = lshr i32 %hd_p7, 3\n\
+         \x20 %nvec8_64 = zext i32 %nvec8 to i64\n\
+         \x20 %stride_hq_v4 = shl nuw i64 %nvec8_64, 2\n\
+         \x20 %nhq64_g = zext i32 %num_heads_q to i64\n\
+         \x20 %wgy64 = zext i32 %wgy to i64\n\
+         \x20 %dl64 = zext i32 %dlane to i64\n\
+         \x20 %kt_nhq = mul i64 %ktok, %nhq64_g\n\
+         \x20 %slot_g = add i64 %kt_nhq, %wgy64\n\
+         \x20 %base_v4 = mul i64 %slot_g, %stride_hq_v4\n\
+         \x20 %off_dk_lo = add i64 %base_v4, %dl64\n\
+         \x20 %off_dk_hi = add i64 %off_dk_lo, %nvec8_64\n\
+         \x20 %off_dv_lo = add i64 %off_dk_hi, %nvec8_64\n\
+         \x20 %off_dv_hi = add i64 %off_dv_lo, %nvec8_64\n\
+         \x20 %vdk_lo4 = shufflevector <8 x float> %vdk_7, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vdk_hi4 = shufflevector <8 x float> %vdk_7, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %vdv_lo4 = shufflevector <8 x float> %vdv_7, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vdv_hi4 = shufflevector <8 x float> %vdv_7, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %p_dk_lo = getelementptr inbounds <4 x float>, ptr addrspace(1) %dq_accum_ptr, i64 %off_dk_lo\n\
+         \x20 %p_dk_hi = getelementptr inbounds <4 x float>, ptr addrspace(1) %dq_accum_ptr, i64 %off_dk_hi\n\
+         \x20 %p_dv_lo = getelementptr inbounds <4 x float>, ptr addrspace(1) %dq_accum_ptr, i64 %off_dv_lo\n\
+         \x20 %p_dv_hi = getelementptr inbounds <4 x float>, ptr addrspace(1) %dq_accum_ptr, i64 %off_dv_hi\n\
+         \x20 store <4 x float> %vdk_lo4, ptr addrspace(1) %p_dk_lo, align 16\n\
+         \x20 store <4 x float> %vdk_hi4, ptr addrspace(1) %p_dk_hi, align 16\n\
+         \x20 store <4 x float> %vdv_lo4, ptr addrspace(1) %p_dv_lo, align 16\n\
+         \x20 store <4 x float> %vdv_hi4, ptr addrspace(1) %p_dv_hi, align 16\n\
+         \x20 br label %exit\n\n\
+         store_direct_dk_dv:\n\
+         \x20 %dk_v1 = mul i64 %kg64, %dk_s1\n\
+         \x20 %dk_vh = mul i64 %hkv64, %dk_s2\n\
+         \x20 %dk_rb_vk = add i64 %dk_v1, %dk_vh\n\
+         \x20 %dk_b0 = mul i64 %b64, %dk_s0\n\
+         \x20 %dk_b1 = mul i64 %kc64, %dk_s1\n\
+         \x20 %dk_b01 = add i64 %dk_b0, %dk_b1\n\
+         \x20 %dk_rb_4d = add i64 %dk_b01, %dk_vh\n\
+         \x20 %dk_rb = select i1 %is_vk, i64 %dk_rb_vk, i64 %dk_rb_4d\n\
+         \x20 %dv_v1 = mul i64 %kg64, %dv_s1\n\
+         \x20 %dv_vh = mul i64 %hkv64, %dv_s2\n\
+         \x20 %dv_rb_vk = add i64 %dv_v1, %dv_vh\n\
+         \x20 %dv_b0 = mul i64 %b64, %dv_s0\n\
+         \x20 %dv_b1 = mul i64 %kc64, %dv_s1\n\
+         \x20 %dv_b01 = add i64 %dv_b0, %dv_b1\n\
+         \x20 %dv_rb_4d = add i64 %dv_b01, %dv_vh\n\
+         \x20 %dv_rb = select i1 %is_vk, i64 %dv_rb_vk, i64 %dv_rb_4d\n\
+         \x20 call void @__amda_store_vec8_or_tail(ptr addrspace(1) %dk_ptr, i64 %dk_rb, i32 %dbase, i32 %head_dim, <8 x float> %vdk_7, i1 %is_f16)\n\
          \x20 call void @__amda_store_vec8_or_tail(ptr addrspace(1) %dv_ptr, i64 %dv_rb, i32 %dbase, i32 %head_dim, <8 x float> %vdv_7, i1 %is_f16)\n\
          \x20 br label %exit\n\n\
          exit:\n\
@@ -1328,19 +1329,14 @@ fn emit_bwd_dkv_kernel(
 
 /// Emits a zero-atomic `dQ` kernel partitioned over `(q_tile, h_q, batch)` for `tile_n = 16`
 /// (`head_dim <= 128`) or `tile_n = 8` (`head_dim <= 256`).
-fn emit_bwd_dq_kernel(
-    out: &mut String,
-    name: &str,
-    wave_mask: u32,
-    log2_e: &str,
-    tile_n: u32,
-) {
+fn emit_bwd_dq_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
     let tile_shift = if tile_n == 16 { 4u32 } else { 3u32 };
-    let lds_stride = if tile_n == 16 { 144u32 } else { 256u32 };
-    let lds_elems = tile_n * lds_stride;
+    let tile_n_m1 = tile_n - 1;
+    let lds_v4_stride = if tile_n == 16 { 33u32 } else { 65u32 };
+    let lds_v4_elems = tile_n * lds_v4_stride;
     let bperm_fn = if dlanes == 16 {
         "@__amda_bperm_sum16"
     } else {
@@ -1353,8 +1349,8 @@ fn emit_bwd_dq_kernel(
 
     let _ = write!(
         out,
-        "@{name}.lds_k = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\
-         @{name}.lds_v = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\n\
+        "@{name}.lds_k = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\
+         @{name}.lds_v = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\n\
          define amdgpu_kernel void @{name}(\n\
          \x20 ptr addrspace(1) %dout_ptr,\n\
          \x20 ptr addrspace(1) %q_ptr,\n\
@@ -1383,8 +1379,7 @@ fn emit_bwd_dq_kernel(
          \x20 %sub = lshr i32 %tid, {dlane_shift}\n\
          \x20 %dlane = and i32 %tid, {dlane_mask}\n\
          \x20 %dbase = shl nuw i32 %dlane, 3\n\
-         \x20 %q_tile_start = shl i32 %wgx, {tile_shift}\n\
-         \x20 %q_row = add i32 %q_tile_start, %sub\n\
+         \x20 %raw_q_tile = shl i32 %wgx, {tile_shift}\n\
          \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
@@ -1403,9 +1398,17 @@ fn emit_bwd_dq_kernel(
          q_bounds:\n\
          \x20 %q_start = phi i32 [ %qs_v, %ld_cuq ], [ 0, %const_q ]\n\
          \x20 %seqlen_q_b = phi i32 [ %sql_v, %ld_cuq ], [ %seqlen_q_const, %const_q ]\n\
-         \x20 %tile_oob = icmp uge i32 %q_tile_start, %seqlen_q_b\n\
+         \x20 %tile_oob = icmp uge i32 %raw_q_tile, %seqlen_q_b\n\
          \x20 br i1 %tile_oob, label %exit, label %k_resolve\n\n\
          k_resolve:\n\
+         \x20 %sq_pad = add i32 %seqlen_q_b, {tile_n_m1}\n\
+         \x20 %act_tiles = lshr i32 %sq_pad, {tile_shift}\n\
+         \x20 %at_m1 = sub i32 %act_tiles, 1\n\
+         \x20 %wgx_rev = sub i32 %at_m1, %wgx\n\
+         \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
+         \x20 %wgx_eff = select i1 %caus_nz, i32 %wgx_rev, i32 %wgx\n\
+         \x20 %q_tile_start = shl i32 %wgx_eff, {tile_shift}\n\
+         \x20 %q_row = add i32 %q_tile_start, %sub\n\
          \x20 %q_valid = icmp ult i32 %q_row, %seqlen_q_b\n\
          \x20 %qg32 = add i32 %q_start, %q_row\n\
          \x20 %qg64 = zext i32 %qg32 to i64\n\
@@ -1432,7 +1435,6 @@ fn emit_bwd_dq_kernel(
          \x20 %qt_end = call i32 @llvm.umin.i32(i32 %qt_end_cand, i32 %seqlen_q_b)\n\
          \x20 %i_max = sub i32 %qt_end, 1\n\
          \x20 %delta_sk_sq = sub i32 %seqlen_k_b, %seqlen_q_b\n\
-         \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
          \x20 %eff_wr = select i1 %caus_nz, i32 0, i32 %window_right\n\
          \x20 %wl_ge0 = icmp sge i32 %window_left, 0\n\
          \x20 %km_t1 = add i32 %q_tile_start, %delta_sk_sq\n\
@@ -1447,13 +1449,8 @@ fn emit_bwd_dq_kernel(
          \x20 %k_max = select i1 %wr_ge0, i32 %kx_clamped, i32 %sk_m1\n\
          \x20 %k_nonempty = icmp sle i32 %k_min, %k_max\n\
          \x20 br i1 %k_nonempty, label %load_q_regs, label %store_dq_zero\n\n\
-         load_q_regs:\n"
-    );
-
-    let bperm_args = emit_bperm_addrs(out, wave_mask, dlanes);
-    let _ = write!(
-        out,
-        "  %center_i = add i32 %q_row, %delta_sk_sq\n\
+         load_q_regs:\n\
+         \x20 %center_i = add i32 %q_row, %delta_sk_sq\n\
          \x20 %cmin_raw = sub i32 %center_i, %window_left\n\
          \x20 %cmin_cl = call i32 @llvm.smax.i32(i32 %cmin_raw, i32 0)\n\
          \x20 %c_min = select i1 %wl_ge0, i32 %cmin_cl, i32 0\n\
@@ -1492,7 +1489,10 @@ fn emit_bwd_dq_kernel(
          \x20 %lse_idx = select i1 %is_vq, i64 %lse_idx_vq, i64 %lse_idx_4d\n\
          \x20 %vq_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %q_ptr, i64 %q_rb, i32 %dbase, i32 %head_dim, i1 %q_valid, i1 %is_f16)\n\
          \x20 %vdo_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %dout_ptr, i64 %do_rb, i32 %dbase, i32 %head_dim, i1 %q_valid, i1 %is_f16)\n\
-         \x20 %sub_stride = mul nuw i32 %sub, {lds_stride}\n"
+         \x20 %sub_stride = mul nuw i32 %sub, {lds_v4_stride}\n\
+         \x20 %dl_hi = add nuw i32 %dlane, {dlanes}\n\
+         \x20 %lk_idx_lo = add nuw i32 %sub_stride, %dlane\n\
+         \x20 %lk_idx_hi = add nuw i32 %sub_stride, %dl_hi\n"
     );
 
     for s in 0..8u32 {
@@ -1552,27 +1552,20 @@ fn emit_bwd_dq_kernel(
          \x20 %v_rb_4d = add i64 %v_b01, %v_vh\n\
          \x20 %v_rb = select i1 %is_vk, i64 %v_rb_vk, i64 %v_rb_4d\n\
          \x20 %vk_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %k_ptr, i64 %k_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n\
-         \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n"
-    );
-
-    for s in 0..8u32 {
-        let s_dl = s * dlanes;
-        let _ = write!(
-            out,
-            "  %kf_{s} = extractelement <8 x float> %vk_vec, i32 {s}\n\
-             \x20 %vf_{s} = extractelement <8 x float> %vv_vec, i32 {s}\n\
-             \x20 %lk_o1_{s} = add nuw i32 %sub_stride, {s_dl}\n\
-             \x20 %lk_idx_{s} = add nuw i32 %lk_o1_{s}, %dlane\n\
-             \x20 %lk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_{s}\n\
-             \x20 store float %kf_{s}, ptr addrspace(3) %lk_p_{s}, align 4\n\
-             \x20 %lv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_{s}\n\
-             \x20 store float %vf_{s}, ptr addrspace(3) %lv_p_{s}, align 4\n"
-        );
-    }
-
-    let _ = write!(
-        out,
-        "{barrier}\
+         \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n\
+         \x20 %vk_lo = shufflevector <8 x float> %vk_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vk_hi = shufflevector <8 x float> %vk_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %vv_lo = shufflevector <8 x float> %vv_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vv_hi = shufflevector <8 x float> %vv_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %lk_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_lo\n\
+         \x20 %lk_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_hi\n\
+         \x20 store <4 x float> %vk_lo, ptr addrspace(3) %lk_p_lo, align 16\n\
+         \x20 store <4 x float> %vk_hi, ptr addrspace(3) %lk_p_hi, align 16\n\
+         \x20 %lv_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_lo\n\
+         \x20 %lv_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_hi\n\
+         \x20 store <4 x float> %vv_lo, ptr addrspace(3) %lv_p_lo, align 16\n\
+         \x20 store <4 x float> %vv_hi, ptr addrspace(3) %lv_p_hi, align 16\n\
+         {barrier}\
          \x20 br label %c_loop\n\n\
          c_loop:\n\
          \x20 %c = phi i32 [ 0, %kt_loop ], [ %c_next, %c_latch ]\n"
@@ -1584,9 +1577,22 @@ fn emit_bwd_dq_kernel(
         );
     }
 
-    let _ = writeln!(out, "  %c_stride = mul nuw i32 %c, {lds_stride}");
+    let _ = write!(
+        out,
+        "  %c_stride = mul nuw i32 %c, {lds_v4_stride}\n\
+         \x20 %cidx_lo = add nuw i32 %c_stride, %dlane\n\
+         \x20 %cidx_hi = add nuw i32 %c_stride, %dl_hi\n\
+         \x20 %rk_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_lo\n\
+         \x20 %rk_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_hi\n\
+         \x20 %rk_lo = load <4 x float>, ptr addrspace(3) %rk_p_lo, align 16\n\
+         \x20 %rk_hi = load <4 x float>, ptr addrspace(3) %rk_p_hi, align 16\n\
+         \x20 %rv_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_lo\n\
+         \x20 %rv_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_hi\n\
+         \x20 %rv_lo = load <4 x float>, ptr addrspace(3) %rv_p_lo, align 16\n\
+         \x20 %rv_hi = load <4 x float>, ptr addrspace(3) %rv_p_hi, align 16\n"
+    );
     for s in 0..8u32 {
-        let s_dl = s * dlanes;
+        let (vec_tag, lane) = if s < 4 { ("lo", s) } else { ("hi", s - 4) };
         let qk_prev = if s == 0 {
             "0.0".to_owned()
         } else {
@@ -1599,12 +1605,8 @@ fn emit_bwd_dq_kernel(
         };
         let _ = write!(
             out,
-            "  %co1_{s} = add nuw i32 %c_stride, {s_dl}\n\
-             \x20 %cidx_{s} = add nuw i32 %co1_{s}, %dlane\n\
-             \x20 %rk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_{s}\n\
-             \x20 %rk_{s} = load float, ptr addrspace(3) %rk_p_{s}, align 4\n\
-             \x20 %rv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_{s}\n\
-             \x20 %rv_{s} = load float, ptr addrspace(3) %rv_p_{s}, align 4\n\
+            "  %rk_{s} = extractelement <4 x float> %rk_{vec_tag}, i32 {lane}\n\
+             \x20 %rv_{s} = extractelement <4 x float> %rv_{vec_tag}, i32 {lane}\n\
              \x20 %qk_p_{s} = call float @llvm.fma.f32(float %q_{s}, float %rk_{s}, float {qk_prev})\n\
              \x20 %dov_p_{s} = call float @llvm.fma.f32(float %do_{s}, float %rv_{s}, float {dov_prev})\n"
         );
@@ -1612,8 +1614,8 @@ fn emit_bwd_dq_kernel(
 
     let _ = write!(
         out,
-        "  %dot_qk = call float {bperm_fn}(float %qk_p_7, {bperm_args})\n\
-         \x20 %dot_dov = call float {bperm_fn}(float %dov_p_7, {bperm_args})\n\
+        "  %dot_qk = call float {bperm_fn}(float %qk_p_7)\n\
+         \x20 %dot_dov = call float {bperm_fn}(float %dov_p_7)\n\
          \x20 %j_col = add i32 %k_tile_base, %c\n\
          \x20 %j_ok = icmp sle i32 %j_col, %k_max\n\
          \x20 %ge_cmin = icmp sge i32 %j_col, %c_min\n\
@@ -1873,19 +1875,14 @@ fn emit_bwd_post_kernel(out: &mut String) {
     );
 }
 
-fn emit_fa2_fwd_train_kernel(
-    out: &mut String,
-    name: &str,
-    wave_mask: u32,
-    log2_e: &str,
-    tile_n: u32,
-) {
+fn emit_fa2_fwd_train_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
     let tile_shift = if tile_n == 16 { 4u32 } else { 3u32 };
-    let lds_stride = if tile_n == 16 { 144u32 } else { 256u32 };
-    let lds_elems = tile_n * lds_stride;
+    let tile_n_m1 = tile_n - 1;
+    let lds_v4_stride = if tile_n == 16 { 33u32 } else { 65u32 };
+    let lds_v4_elems = tile_n * lds_v4_stride;
     let bperm_fn = if dlanes == 16 {
         "@__amda_bperm_sum16"
     } else {
@@ -1901,8 +1898,8 @@ fn emit_fa2_fwd_train_kernel(
 
     let _ = write!(
         out,
-        "@{name}.lds_k = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\
-         @{name}.lds_v = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\n\
+        "@{name}.lds_k = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\
+         @{name}.lds_v = internal addrspace(3) global [{lds_v4_elems} x <4 x float>] undef, align 16\n\n\
          define amdgpu_kernel void @{name}(\n\
          \x20 ptr addrspace(1) %q_ptr,\n\
          \x20 ptr addrspace(1) %k_ptr,\n\
@@ -1928,8 +1925,7 @@ fn emit_fa2_fwd_train_kernel(
          \x20 %sub = lshr i32 %tid, {dlane_shift}\n\
          \x20 %dlane = and i32 %tid, {dlane_mask}\n\
          \x20 %dbase = shl nuw i32 %dlane, 3\n\
-         \x20 %q_tile_start = shl i32 %wgx, {tile_shift}\n\
-         \x20 %q_row = add i32 %q_tile_start, %sub\n\
+         \x20 %raw_q_tile = shl i32 %wgx, {tile_shift}\n\
          \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
@@ -1951,9 +1947,17 @@ fn emit_fa2_fwd_train_kernel(
          q_bounds:\n\
          \x20 %q_start = phi i32 [ %qs_v, %ld_cuq ], [ 0, %const_q ]\n\
          \x20 %seqlen_q_b = phi i32 [ %sql_v, %ld_cuq ], [ %seqlen_q_const, %const_q ]\n\
-         \x20 %tile_oob = icmp uge i32 %q_tile_start, %seqlen_q_b\n\
+         \x20 %tile_oob = icmp uge i32 %raw_q_tile, %seqlen_q_b\n\
          \x20 br i1 %tile_oob, label %exit, label %k_resolve\n\n\
          k_resolve:\n\
+         \x20 %sq_pad = add i32 %seqlen_q_b, {tile_n_m1}\n\
+         \x20 %act_tiles = lshr i32 %sq_pad, {tile_shift}\n\
+         \x20 %at_m1 = sub i32 %act_tiles, 1\n\
+         \x20 %wgx_rev = sub i32 %at_m1, %wgx\n\
+         \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
+         \x20 %wgx_eff = select i1 %caus_nz, i32 %wgx_rev, i32 %wgx\n\
+         \x20 %q_tile_start = shl i32 %wgx_eff, {tile_shift}\n\
+         \x20 %q_row = add i32 %q_tile_start, %sub\n\
          \x20 %q_valid = icmp ult i32 %q_row, %seqlen_q_b\n\
          \x20 %qg32 = add i32 %q_start, %q_row\n\
          \x20 %qg64 = zext i32 %qg32 to i64\n\
@@ -1987,7 +1991,6 @@ fn emit_fa2_fwd_train_kernel(
          \x20 %qt_end = call i32 @llvm.umin.i32(i32 %qt_end_cand, i32 %seqlen_q_b)\n\
          \x20 %i_max = sub i32 %qt_end, 1\n\
          \x20 %delta_sk_sq = sub i32 %seqlen_k_b, %seqlen_q_b\n\
-         \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
          \x20 %eff_wr = select i1 %caus_nz, i32 0, i32 %window_right\n\
          \x20 %wl_ge0 = icmp sge i32 %window_left, 0\n\
          \x20 %km_t1 = add i32 %q_tile_start, %delta_sk_sq\n\
@@ -2002,13 +2005,8 @@ fn emit_fa2_fwd_train_kernel(
          \x20 %k_max = select i1 %wr_ge0, i32 %kx_clamped, i32 %sk_m1\n\
          \x20 %k_nonempty = icmp sle i32 %k_min, %k_max\n\
          \x20 br i1 %k_nonempty, label %load_q_regs, label %store_out_zero\n\n\
-         load_q_regs:\n"
-    );
-
-    let bperm_args = emit_bperm_addrs(out, wave_mask, dlanes);
-    let _ = write!(
-        out,
-        "  %center_i = add i32 %q_row, %delta_sk_sq\n\
+         load_q_regs:\n\
+         \x20 %center_i = add i32 %q_row, %delta_sk_sq\n\
          \x20 %cmin_raw = sub i32 %center_i, %window_left\n\
          \x20 %cmin_cl = call i32 @llvm.smax.i32(i32 %cmin_raw, i32 0)\n\
          \x20 %c_min = select i1 %wl_ge0, i32 %cmin_cl, i32 0\n\
@@ -2028,7 +2026,10 @@ fn emit_fa2_fwd_train_kernel(
          \x20 %q_rb_4d = add i64 %q_b01, %q_vh\n\
          \x20 %q_rb = select i1 %is_vq, i64 %q_rb_vq, i64 %q_rb_4d\n\
          \x20 %vq_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %q_ptr, i64 %q_rb, i32 %dbase, i32 %head_dim, i1 %q_valid, i1 %is_f16)\n\
-         \x20 %sub_stride = mul nuw i32 %sub, {lds_stride}\n"
+         \x20 %sub_stride = mul nuw i32 %sub, {lds_v4_stride}\n\
+         \x20 %dl_hi = add nuw i32 %dlane, {dlanes}\n\
+         \x20 %lk_idx_lo = add nuw i32 %sub_stride, %dlane\n\
+         \x20 %lk_idx_hi = add nuw i32 %sub_stride, %dl_hi\n"
     );
 
     for s in 0..8u32 {
@@ -2074,27 +2075,20 @@ fn emit_fa2_fwd_train_kernel(
          \x20 %v_rb_4d = add i64 %v_b01, %v_vh\n\
          \x20 %v_rb = select i1 %is_vk, i64 %v_rb_vk, i64 %v_rb_4d\n\
          \x20 %vk_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %k_ptr, i64 %k_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n\
-         \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n"
-    );
-
-    for s in 0..8u32 {
-        let s_dl = s * dlanes;
-        let _ = write!(
-            out,
-            "  %kf_{s} = extractelement <8 x float> %vk_vec, i32 {s}\n\
-             \x20 %vf_{s} = extractelement <8 x float> %vv_vec, i32 {s}\n\
-             \x20 %lk_o1_{s} = add nuw i32 %sub_stride, {s_dl}\n\
-             \x20 %lk_idx_{s} = add nuw i32 %lk_o1_{s}, %dlane\n\
-             \x20 %lk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_{s}\n\
-             \x20 store float %kf_{s}, ptr addrspace(3) %lk_p_{s}, align 4\n\
-             \x20 %lv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_{s}\n\
-             \x20 store float %vf_{s}, ptr addrspace(3) %lv_p_{s}, align 4\n"
-        );
-    }
-
-    let _ = write!(
-        out,
-        "{barrier}\
+         \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n\
+         \x20 %vk_lo = shufflevector <8 x float> %vk_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vk_hi = shufflevector <8 x float> %vk_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %vv_lo = shufflevector <8 x float> %vv_vec, <8 x float> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+         \x20 %vv_hi = shufflevector <8 x float> %vv_vec, <8 x float> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %lk_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_lo\n\
+         \x20 %lk_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_hi\n\
+         \x20 store <4 x float> %vk_lo, ptr addrspace(3) %lk_p_lo, align 16\n\
+         \x20 store <4 x float> %vk_hi, ptr addrspace(3) %lk_p_hi, align 16\n\
+         \x20 %lv_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_lo\n\
+         \x20 %lv_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_hi\n\
+         \x20 store <4 x float> %vv_lo, ptr addrspace(3) %lv_p_lo, align 16\n\
+         \x20 store <4 x float> %vv_hi, ptr addrspace(3) %lv_p_hi, align 16\n\
+         {barrier}\
          \x20 br label %c_loop\n\n\
          c_loop:\n\
          \x20 %c = phi i32 [ 0, %kt_loop ], [ %c_next, %c_latch ]\n\
@@ -2108,9 +2102,22 @@ fn emit_fa2_fwd_train_kernel(
         );
     }
 
-    let _ = writeln!(out, "  %c_stride = mul nuw i32 %c, {lds_stride}");
+    let _ = write!(
+        out,
+        "  %c_stride = mul nuw i32 %c, {lds_v4_stride}\n\
+         \x20 %cidx_lo = add nuw i32 %c_stride, %dlane\n\
+         \x20 %cidx_hi = add nuw i32 %c_stride, %dl_hi\n\
+         \x20 %rk_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_lo\n\
+         \x20 %rk_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_hi\n\
+         \x20 %rk_lo = load <4 x float>, ptr addrspace(3) %rk_p_lo, align 16\n\
+         \x20 %rk_hi = load <4 x float>, ptr addrspace(3) %rk_p_hi, align 16\n\
+         \x20 %rv_p_lo = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_lo\n\
+         \x20 %rv_p_hi = getelementptr inbounds [{lds_v4_elems} x <4 x float>], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_hi\n\
+         \x20 %rv_lo = load <4 x float>, ptr addrspace(3) %rv_p_lo, align 16\n\
+         \x20 %rv_hi = load <4 x float>, ptr addrspace(3) %rv_p_hi, align 16\n"
+    );
     for s in 0..8u32 {
-        let s_dl = s * dlanes;
+        let (vec_tag, lane) = if s < 4 { ("lo", s) } else { ("hi", s - 4) };
         let qk_prev = if s == 0 {
             "0.0".to_owned()
         } else {
@@ -2118,19 +2125,15 @@ fn emit_fa2_fwd_train_kernel(
         };
         let _ = write!(
             out,
-            "  %co1_{s} = add nuw i32 %c_stride, {s_dl}\n\
-             \x20 %cidx_{s} = add nuw i32 %co1_{s}, %dlane\n\
-             \x20 %rk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_{s}\n\
-             \x20 %rk_{s} = load float, ptr addrspace(3) %rk_p_{s}, align 4\n\
-             \x20 %rv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_{s}\n\
-             \x20 %rv_{s} = load float, ptr addrspace(3) %rv_p_{s}, align 4\n\
+            "  %rk_{s} = extractelement <4 x float> %rk_{vec_tag}, i32 {lane}\n\
+             \x20 %rv_{s} = extractelement <4 x float> %rv_{vec_tag}, i32 {lane}\n\
              \x20 %qk_p_{s} = call float @llvm.fma.f32(float %q_{s}, float %rk_{s}, float {qk_prev})\n"
         );
     }
 
     let _ = write!(
         out,
-        "  %dot_qk = call float {bperm_fn}(float %qk_p_7, {bperm_args})\n\
+        "  %dot_qk = call float {bperm_fn}(float %qk_p_7)\n\
          \x20 %j_col = add i32 %k_tile_base, %c\n\
          \x20 %j_ok = icmp sle i32 %j_col, %k_max\n\
          \x20 %ge_cmin = icmp sge i32 %j_col, %c_min\n\
@@ -2260,6 +2263,129 @@ fn emit_fa2_fwd_train_kernel(
     );
 }
 
+fn emit_bwd_gqa_reduce_kernel(out: &mut String) {
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{FA2_BWD_GQA_REDUCE_KERNEL_NAME}(\n\
+         \x20 ptr addrspace(1) %gqa_ws_ptr,\n\
+         \x20 ptr addrspace(1) %dk_ptr,\n\
+         \x20 ptr addrspace(1) %dv_ptr,\n\
+         \x20 ptr addrspace(1) %cu_seqlens_k_ptr,\n\
+         \x20 i64 %dk_s0, i64 %dk_s1, i64 %dk_s2,\n\
+         \x20 i64 %dv_s0, i64 %dv_s1, i64 %dv_s2,\n\
+         \x20 i32 %batch_offset, i32 %seqlen_k_const,\n\
+         \x20 i32 %num_heads_q, i32 %num_heads_kv,\n\
+         \x20 i32 %head_dim, i32 %dtype) #0 {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %hkv = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %b = add i32 %wgz, %batch_offset\n\
+         \x20 %sub = lshr i32 %tid, 5\n\
+         \x20 %dlane = and i32 %tid, 31\n\
+         \x20 %dbase = shl nuw i32 %dlane, 3\n\
+         \x20 %sk_base = shl i32 %wgx, 3\n\
+         \x20 %k_col = add i32 %sk_base, %sub\n\
+         \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %b64 = zext i32 %b to i64\n\
+         \x20 %hkv64 = zext i32 %hkv to i64\n\
+         \x20 %cuk_i = ptrtoint ptr addrspace(1) %cu_seqlens_k_ptr to i64\n\
+         \x20 %is_vk = icmp ne i64 %cuk_i, 0\n\
+         \x20 br i1 %is_vk, label %varlen_k, label %bshd_k\n\n\
+         varlen_k:\n\
+         \x20 %cuk_p0 = getelementptr inbounds i32, ptr addrspace(1) %cu_seqlens_k_ptr, i64 %b64\n\
+         \x20 %k_start = load i32, ptr addrspace(1) %cuk_p0, align 4\n\
+         \x20 %cuk_p1 = getelementptr inbounds i32, ptr addrspace(1) %cuk_p0, i64 1\n\
+         \x20 %k_end = load i32, ptr addrspace(1) %cuk_p1, align 4\n\
+         \x20 %sk_len_v = sub i32 %k_end, %k_start\n\
+         \x20 %rv_v = icmp ult i32 %k_col, %sk_len_v\n\
+         \x20 %kg_v32 = add i32 %k_start, %k_col\n\
+         \x20 %kg_v = zext i32 %kg_v32 to i64\n\
+         \x20 %dk_v1 = mul i64 %kg_v, %dk_s1\n\
+         \x20 %dk_v2 = mul i64 %hkv64, %dk_s2\n\
+         \x20 %dk_rb_v = add i64 %dk_v1, %dk_v2\n\
+         \x20 %dv_v1 = mul i64 %kg_v, %dv_s1\n\
+         \x20 %dv_v2 = mul i64 %hkv64, %dv_s2\n\
+         \x20 %dv_rb_v = add i64 %dv_v1, %dv_v2\n\
+         \x20 br label %row_resolved\n\n\
+         bshd_k:\n\
+         \x20 %rv_b = icmp ult i32 %k_col, %seqlen_k_const\n\
+         \x20 %kc64_b = zext i32 %k_col to i64\n\
+         \x20 %skc64_b = zext i32 %seqlen_k_const to i64\n\
+         \x20 %dk_b0 = mul i64 %b64, %dk_s0\n\
+         \x20 %dk_b1 = mul i64 %kc64_b, %dk_s1\n\
+         \x20 %dk_b2 = mul i64 %hkv64, %dk_s2\n\
+         \x20 %dk_b01 = add i64 %dk_b0, %dk_b1\n\
+         \x20 %dk_rb_b = add i64 %dk_b01, %dk_b2\n\
+         \x20 %dv_b0 = mul i64 %b64, %dv_s0\n\
+         \x20 %dv_b1 = mul i64 %kc64_b, %dv_s1\n\
+         \x20 %dv_b2 = mul i64 %hkv64, %dv_s2\n\
+         \x20 %dv_b01 = add i64 %dv_b0, %dv_b1\n\
+         \x20 %dv_rb_b = add i64 %dv_b01, %dv_b2\n\
+         \x20 %kt_b0 = mul i64 %b64, %skc64_b\n\
+         \x20 %kt_b = add i64 %kt_b0, %kc64_b\n\
+         \x20 br label %row_resolved\n\n\
+         row_resolved:\n\
+         \x20 %row_valid = phi i1 [ %rv_v, %varlen_k ], [ %rv_b, %bshd_k ]\n\
+         \x20 %dk_rb = phi i64 [ %dk_rb_v, %varlen_k ], [ %dk_rb_b, %bshd_k ]\n\
+         \x20 %dv_rb = phi i64 [ %dv_rb_v, %varlen_k ], [ %dv_rb_b, %bshd_k ]\n\
+         \x20 %ktok = phi i64 [ %kg_v, %varlen_k ], [ %kt_b, %bshd_k ]\n\
+         \x20 %d_in = icmp ult i32 %dbase, %head_dim\n\
+         \x20 %active = and i1 %row_valid, %d_in\n\
+         \x20 br i1 %active, label %reduce_init, label %exit\n\n\
+         reduce_init:\n\
+         \x20 %hd_p7 = add nuw i32 %head_dim, 7\n\
+         \x20 %nvec8 = lshr i32 %hd_p7, 3\n\
+         \x20 %nvec8_64 = zext i32 %nvec8 to i64\n\
+         \x20 %stride_hq_v4 = shl nuw i64 %nvec8_64, 2\n\
+         \x20 %nhq64 = zext i32 %num_heads_q to i64\n\
+         \x20 %dl64 = zext i32 %dlane to i64\n\
+         \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
+         \x20 %hq_start = mul i32 %hkv, %gqa_ratio\n\
+         \x20 %hq_end = add i32 %hq_start, %gqa_ratio\n\
+         \x20 %kt_nhq = mul i64 %ktok, %nhq64\n\
+         \x20 br label %hq_loop\n\n\
+         hq_loop:\n\
+         \x20 %hq = phi i32 [ %hq_start, %reduce_init ], [ %hq_next, %hq_loop ]\n\
+         \x20 %acc_dk_lo = phi <4 x float> [ zeroinitializer, %reduce_init ], [ %nxt_dk_lo, %hq_loop ]\n\
+         \x20 %acc_dk_hi = phi <4 x float> [ zeroinitializer, %reduce_init ], [ %nxt_dk_hi, %hq_loop ]\n\
+         \x20 %acc_dv_lo = phi <4 x float> [ zeroinitializer, %reduce_init ], [ %nxt_dv_lo, %hq_loop ]\n\
+         \x20 %acc_dv_hi = phi <4 x float> [ zeroinitializer, %reduce_init ], [ %nxt_dv_hi, %hq_loop ]\n\
+         \x20 %hq64 = zext i32 %hq to i64\n\
+         \x20 %slot = add i64 %kt_nhq, %hq64\n\
+         \x20 %base_v4 = mul i64 %slot, %stride_hq_v4\n\
+         \x20 %off_dk_lo = add i64 %base_v4, %dl64\n\
+         \x20 %off_dk_hi = add i64 %off_dk_lo, %nvec8_64\n\
+         \x20 %off_dv_lo = add i64 %off_dk_hi, %nvec8_64\n\
+         \x20 %off_dv_hi = add i64 %off_dv_lo, %nvec8_64\n\
+         \x20 %p_dk_lo = getelementptr inbounds <4 x float>, ptr addrspace(1) %gqa_ws_ptr, i64 %off_dk_lo\n\
+         \x20 %p_dk_hi = getelementptr inbounds <4 x float>, ptr addrspace(1) %gqa_ws_ptr, i64 %off_dk_hi\n\
+         \x20 %p_dv_lo = getelementptr inbounds <4 x float>, ptr addrspace(1) %gqa_ws_ptr, i64 %off_dv_lo\n\
+         \x20 %p_dv_hi = getelementptr inbounds <4 x float>, ptr addrspace(1) %gqa_ws_ptr, i64 %off_dv_hi\n\
+         \x20 %ld_dk_lo = load <4 x float>, ptr addrspace(1) %p_dk_lo, align 16\n\
+         \x20 %ld_dk_hi = load <4 x float>, ptr addrspace(1) %p_dk_hi, align 16\n\
+         \x20 %ld_dv_lo = load <4 x float>, ptr addrspace(1) %p_dv_lo, align 16\n\
+         \x20 %ld_dv_hi = load <4 x float>, ptr addrspace(1) %p_dv_hi, align 16\n\
+         \x20 %nxt_dk_lo = fadd <4 x float> %acc_dk_lo, %ld_dk_lo\n\
+         \x20 %nxt_dk_hi = fadd <4 x float> %acc_dk_hi, %ld_dk_hi\n\
+         \x20 %nxt_dv_lo = fadd <4 x float> %acc_dv_lo, %ld_dv_lo\n\
+         \x20 %nxt_dv_hi = fadd <4 x float> %acc_dv_hi, %ld_dv_hi\n\
+         \x20 %hq_next = add nuw i32 %hq, 1\n\
+         \x20 %hq_more = icmp ult i32 %hq_next, %hq_end\n\
+         \x20 br i1 %hq_more, label %hq_loop, label %store_reduced\n\n\
+         store_reduced:\n\
+         \x20 %vdk = shufflevector <4 x float> %nxt_dk_lo, <4 x float> %nxt_dk_hi, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 %vdv = shufflevector <4 x float> %nxt_dv_lo, <4 x float> %nxt_dv_hi, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n\
+         \x20 call void @__amda_store_vec8_or_tail(ptr addrspace(1) %dk_ptr, i64 %dk_rb, i32 %dbase, i32 %head_dim, <8 x float> %vdk, i1 %is_f16)\n\
+         \x20 call void @__amda_store_vec8_or_tail(ptr addrspace(1) %dv_ptr, i64 %dv_rb, i32 %dbase, i32 %head_dim, <8 x float> %vdv, i1 %is_f16)\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2275,10 +2401,10 @@ mod tests {
             FLASH_ATTN_BWD_MODULE_SENTINEL.as_bytes()
         ));
         assert!(is_flash_attn_bwd_module_request(
-            b"  ; AMDA_FA2_BWD_MODULE v2\0"
+            b"  ; AMDA_FA2_BWD_MODULE v4\0"
         ));
         assert!(is_flash_attn_bwd_module_request(
-            b"; AMDA_FLASH_ATTN_BWD_MODULE v2\0"
+            b"; AMDA_FLASH_ATTN_BWD_MODULE v4\0"
         ));
         assert!(!crate::is_flash_attn_module_request(
             FLASH_ATTN_BWD_MODULE_SENTINEL.as_bytes()
@@ -2298,16 +2424,18 @@ mod tests {
             IsaTarget::Gfx1030,
         ] {
             let ir = emit_flash_attn_bwd_llvm_ir(target);
-            assert!(ir.contains("@llvm.amdgcn.ds.bpermute("));
+            assert!(ir.contains("@llvm.amdgcn.update.dpp.i32("));
+            assert!(ir.contains("@llvm.amdgcn.ds.swizzle("));
             assert!(ir.contains("@__amda_bperm_sum16("));
             assert!(ir.contains("@__amda_bperm_sum32("));
+            assert!(ir.contains("load <4 x float>, ptr addrspace(3)"));
             assert!(ir.contains("load <8 x half>, ptr addrspace(1)"));
             assert!(ir.contains("load <8 x i16>, ptr addrspace(1)"));
             assert!(ir.contains("store <8 x half>"));
             assert!(ir.contains("store <8 x i16>"));
             assert!(
                 !ir.contains("atomicrmw"),
-                "v2 two-pass FA2 backward IR must contain zero global or LDS atomics"
+                "v4 two-pass FA2 backward IR must contain zero global or LDS atomics"
             );
         }
     }
@@ -2377,6 +2505,7 @@ mod tests {
                     FA2_BWD_POST_KERNEL_NAME,
                     FA2_FWD_TRAIN_D128_KERNEL_NAME,
                     FA2_FWD_TRAIN_D256_KERNEL_NAME,
+                    FA2_BWD_GQA_REDUCE_KERNEL_NAME,
                 ] {
                     assert!(disasm.contains(kname), "missing {kname} in {target} HSACO");
                 }
@@ -2402,7 +2531,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_cache);
         let compiler = Compiler::with_cache_dir(Some(tmp_cache.clone()));
 
-        let req = b"; AMDA_FA2_BWD_MODULE v2\0";
+        let req = b"; AMDA_FA2_BWD_MODULE v4\0";
         let art1 = compiler
             .compile_module_artifact(req, IsaTarget::Gfx942)
             .expect("cold Tier-1 compile of FA2 backward module");
