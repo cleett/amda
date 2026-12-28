@@ -4,6 +4,7 @@
 
 pub mod aten_blas;
 pub mod bnb_train;
+pub mod fa2_bwd;
 pub mod fast_kernels;
 pub mod kernels;
 mod tune_table;
@@ -11,6 +12,7 @@ pub mod wheel_ops;
 
 pub use aten_blas::*;
 pub use bnb_train::*;
+pub use fa2_bwd::*;
 pub use wheel_ops::*;
 
 use crate::kernels::GEMM_KERNELS_PTX;

@@ -4,6 +4,7 @@
 
 pub mod aot;
 pub mod attention;
+pub mod attention_bwd;
 pub mod backend;
 pub mod cache;
 pub mod cdna3_asm_gemm;
@@ -69,6 +70,7 @@ pub use attention::{
     GGML_FATTN_WMMA_D256_LDS_BYTES, GGML_FATTN_WMMA_D256_THREADS, GGML_FATTN_WMMA_F16,
     GGML_FATTN_WMMA_F16_D256, GGML_FATTN_WMMA_LDS_BYTES, GGML_FATTN_WMMA_THREADS,
 };
+pub use attention_bwd::*;
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
     DecodedInst, Divergence, KernelAllocation, NativeKernelCode, NativeModuleCode, PhysReg,
@@ -1206,6 +1208,9 @@ impl Compiler {
         if is_tile_gemm_module_request(data) {
             return self.compile_tile_gemm_module(target);
         }
+        if is_flash_attn_bwd_module_request(data) {
+            return self.compile_flash_attn_bwd_module(target);
+        }
         if is_flash_attn_module_request(data) {
             return self.compile_flash_attn_module(target);
         }
@@ -1926,6 +1931,64 @@ impl Compiler {
                     }
                 };
                 let mut metas = flash_attn_module_kernel_metadata_list_for_target(target);
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: Some(llvm),
+                    native_asm: None,
+                    regalloc,
+                    ir: empty_ir(),
+                    cache_hit: false,
+                })
+            },
+        )
+    }
+
+    /// Compiles the on-demand Tier-1 FlashAttention-2 backward module (`; AMDA_FA2_BWD_MODULE v1`)
+    /// into `~/.cache/amda` with zero embedded AOT lookup or bloat (`+0 KiB` `core_builtin.amda-aot`).
+    pub fn compile_flash_attn_bwd_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key =
+            ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, FA2_BWD_CACHE_TAG);
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == FA2_BWD_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "FA2 backward native module requires external LLVM (llc + ld.lld)"
+                            .to_owned(),
+                    ));
+                }
+                let llvm = emit_flash_attn_bwd_llvm_ir(target);
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let mut metas = flash_attn_bwd_module_kernel_metadata_list(target);
                 let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
                 let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
                     .unwrap_or(llvm_hsaco);
