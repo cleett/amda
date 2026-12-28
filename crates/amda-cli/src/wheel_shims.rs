@@ -1264,6 +1264,7 @@ def _patch_torch_nn_functional(mod):
             or nhkv <= 0
             or (nhq % nhkv) != 0
             or (nhq != nhkv and not enable_gqa)
+            or (bool(is_causal) and sq != skv)
         ):
             return orig_sdpa(
                 query,
@@ -1298,7 +1299,7 @@ def _patch_torch_nn_functional(mod):
             out, _lse = _sdpa_bhsd_fwd_impl(query, key, value, sc, bool(is_causal))
             return out
 
-        if d > 128 or (is_causal and sq != skv):
+        if d > 128:
             out, _lse = _sdpa_bhsd_fwd_impl(query, key, value, sc, bool(is_causal))
             return out
 

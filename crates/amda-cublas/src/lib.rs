@@ -8889,7 +8889,7 @@ pub extern "C" fn amdaGemvQ4_0F32(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use amda_compiler::{
         compile_llvm_ir_to_hsaco, compile_tier0_native, disassemble_hsaco_with_objdump,
@@ -8899,7 +8899,7 @@ mod tests {
     use amda_cuda::{cudaFree, cudaMalloc, cudaMemcpy, cudaSetDevice, CudaErrorT, CudaMemcpyKind};
     use amda_elf::IsaTarget;
 
-    static BLAS_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static BLAS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]

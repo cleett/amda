@@ -2373,6 +2373,10 @@ mod tests {
             "nvrtcCompileProgram",
             "nvmlInit_v2",
             "nvtxRangePushA",
+            "cuMemPrefetchAsync",
+            "cuMemAdvise",
+            "cudaMemPrefetchAsync",
+            "cudaMemAdvise",
         ] {
             assert!(
                 is_cuda_ecosystem_symbol(valid),
@@ -2424,6 +2428,22 @@ mod tests {
             "nvrtcCompileProgram",
             "nvmlInit_v2",
             "nvtxRangePushA",
+            "amdaWheelFlashAttnBwd",
+            "amdaWheelFlashAttnVarlenBwd",
+            "cquantize_blockwise_bf16_nf4",
+            "cquantize_blockwise_bf16_nf4_i64",
+            "cdequantize_blockwise_bf16_nf4_i64",
+            "cadam_8bit_blockwise_grad_bf16",
+            "coptimizer8bit_blockwise_grad_bf16",
+            "cadam32bit_grad_bf16",
+            "cgemm_4bit_bf16",
+            "cgemm_4bit_inference_naive_bf16",
+            "cget_managed_ptr",
+            "cprefetch",
+            "cuMemPrefetchAsync",
+            "cuMemAdvise",
+            "cudaMemPrefetchAsync",
+            "cudaMemAdvise",
         ] {
             assert!(set.contains(required), "missing builtin export '{required}'");
         }

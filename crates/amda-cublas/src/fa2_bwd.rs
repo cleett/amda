@@ -3826,6 +3826,7 @@ mod tests {
 
     #[test]
     fn fa2_bwd_fp16_and_bf16_d64_d128_d256_causal_and_noncausal() {
+        let _guard = crate::tests::BLAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run_4d_bwd_case(
             "f16_d64_causal",
             2,
@@ -3915,6 +3916,7 @@ mod tests {
 
     #[test]
     fn fa2_bwd_rectangular_window_softcap_masked_dim_and_bhsd_sdpa_strides() {
+        let _guard = crate::tests::BLAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run_4d_bwd_case(
             "rect_sq7_sk13_win_softcap",
             2,
@@ -3970,6 +3972,7 @@ mod tests {
 
     #[test]
     fn fa2_varlen_bwd_ragged_gqa_softcap_and_zero_tensors() {
+        let _guard = crate::tests::BLAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cu_q: [i32; 4] = [0, 5, 14, 18];
         let cu_k: [i32; 4] = [0, 7, 13, 21];
         let (b, tq, tk, msq, msk) = (3usize, 20usize, 23usize, 9usize, 8usize);

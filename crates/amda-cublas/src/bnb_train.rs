@@ -3337,7 +3337,7 @@ mod tests {
     };
     use amda_elf::IsaTarget;
 
-    static BNB_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::tests::BLAS_TEST_LOCK as BNB_TEST_LOCK;
 
     const NF4_LUT: [f32; 16] = [
         f32::from_bits(0xBF80_0000),

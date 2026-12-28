@@ -139,6 +139,12 @@ fn main() {
             extract_ident_list_macro(&src, "cudnn_not_supported!(", false, &mut syms);
             extract_ident_list_macro(&src, "compat_status_stubs!(", true, &mut syms);
             extract_leading_arg_macros(&src, "bnb_dequant_c_alias", 1, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_dequant_i64_c_alias", 1, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_quant_c_alias", 2, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_adam8bit_c_alias", 2, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_adam32bit_c_alias", 1, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_gemm_4bit_naive_c_alias", 1, &mut syms);
+            extract_leading_arg_macros(&src, "bnb_gemm_4bit_c_alias", 1, &mut syms);
             extract_leading_arg_macros(&src, "fixed", 4, &mut syms);
             for single in ["many", "xt", "exec_pair", "exec_real"] {
                 extract_leading_arg_macros(&src, single, 1, &mut syms);
