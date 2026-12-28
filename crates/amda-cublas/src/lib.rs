@@ -3,12 +3,14 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod aten_blas;
+pub mod bnb_train;
 pub mod fast_kernels;
 pub mod kernels;
 mod tune_table;
 pub mod wheel_ops;
 
 pub use aten_blas::*;
+pub use bnb_train::*;
 pub use wheel_ops::*;
 
 use crate::kernels::GEMM_KERNELS_PTX;

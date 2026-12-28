@@ -11,8 +11,9 @@ use crate::driver::{
     cuGraphCreate, cuGraphDestroy, cuGraphExecDestroy, cuGraphExecUpdate_v2,
     cuGraphInstantiateWithFlags, cuGraphLaunch, cuInit, cuIpcCloseMemHandle,
     cuIpcGetEventHandle, cuIpcGetMemHandle, cuIpcOpenEventHandle, cuIpcOpenMemHandle,
-    cuLaunchKernel, cuMemAllocAsync, cuMemAllocManaged, cuMemAlloc_v2, cuMemFreeAsync, cuMemFree_v2,
-    cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoD_v2, cuMemcpyDtoHAsync_v2, cuMemcpyDtoH_v2,
+    cuLaunchKernel, cuMemAdvise, cuMemAdvise_v2, cuMemAllocAsync, cuMemAllocManaged, cuMemAlloc_v2,
+    cuMemFreeAsync, cuMemFree_v2, cuMemGetInfo_v2, cuMemPrefetchAsync, cuMemPrefetchAsync_v2,
+    cuMemcpyDtoDAsync_v2, cuMemcpyDtoD_v2, cuMemcpyDtoHAsync_v2, cuMemcpyDtoH_v2,
     cuMemcpyHtoDAsync_v2, cuMemcpyHtoD_v2, cuMemcpyHtoHAsync_internal, cuMemsetD8Async,
     cuModuleGetFunction, cuModuleUnload, cuStreamBeginCapture_v2, cuStreamCreate,
     cuStreamCreateWithPriority, cuStreamDestroy_v2, cuStreamEndCapture, cuStreamIsCapturing,
@@ -31,7 +32,8 @@ use crate::driver::{
 };
 use crate::types::{
     cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
-    CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUgraphNode, CUmemoryPool, CUmodule,
+    CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUgraphNode, CUmemLocation,
+    CUmemLocationType, CUmemoryPool, CUmodule,
     CUresult, CUstream, CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp,
     CudaDeviceProp13, CudaErrorT, CudaEventT, CudaFuncAttribute, CudaFuncAttributes, CudaFuncCache,
     CudaGraphExecT, CudaGraphExecUpdateResult, CudaGraphExecUpdateResultInfo, CudaGraphNodeT,
@@ -1097,6 +1099,175 @@ pub extern "C" fn cudaMallocManaged(
             *devPtr = dptr as *mut c_void;
         }
         CudaErrorT::CudaSuccess
+    })
+}
+
+fn validate_runtime_managed_device(dev: c_int) -> Result<(), CudaErrorT> {
+    if dev == -1 {
+        return Ok(());
+    }
+    if dev < 0 {
+        return Err(CudaErrorT::CudaErrorInvalidDevice);
+    }
+    let rt = get_or_init_runtime().map_err(map_cu_result)?;
+    if (dev as usize) < rt.devices().len() {
+        Ok(())
+    } else {
+        Err(CudaErrorT::CudaErrorInvalidDevice)
+    }
+}
+
+fn validate_runtime_managed_location(loc: CUmemLocation) -> Result<(), CudaErrorT> {
+    match loc.type_ {
+        CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE => {
+            if loc.id < 0 {
+                return Err(CudaErrorT::CudaErrorInvalidDevice);
+            }
+            let rt = get_or_init_runtime().map_err(map_cu_result)?;
+            if (loc.id as usize) < rt.devices().len() {
+                Ok(())
+            } else {
+                Err(CudaErrorT::CudaErrorInvalidDevice)
+            }
+        }
+        CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST
+        | CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA
+        | CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT => {
+            if loc.id < -1 {
+                Err(CudaErrorT::CudaErrorInvalidValue)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(CudaErrorT::CudaErrorInvalidValue),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemPrefetchAsync(
+    devPtr: *const c_void,
+    count: usize,
+    dstDevice: c_int,
+    stream: CudaStreamT,
+) -> CudaErrorT {
+    rt_try(|| {
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if let Err(e) = validate_stream(stream as CUstream) {
+            return map_cu_result(e);
+        }
+        if let Err(e) = validate_runtime_managed_device(dstDevice) {
+            return e;
+        }
+        if count == 0 {
+            return CudaErrorT::CudaSuccess;
+        }
+        if devPtr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        map_cu_result(cuMemPrefetchAsync(
+            devPtr as CUdeviceptr,
+            count,
+            dstDevice,
+            stream as CUstream,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemPrefetchAsync_v2(
+    devPtr: *const c_void,
+    count: usize,
+    location: CUmemLocation,
+    flags: c_uint,
+    stream: CudaStreamT,
+) -> CudaErrorT {
+    rt_try(|| {
+        if flags != 0 {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if let Err(e) = validate_stream(stream as CUstream) {
+            return map_cu_result(e);
+        }
+        if let Err(e) = validate_runtime_managed_location(location) {
+            return e;
+        }
+        if count == 0 {
+            return CudaErrorT::CudaSuccess;
+        }
+        if devPtr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        map_cu_result(cuMemPrefetchAsync_v2(
+            devPtr as CUdeviceptr,
+            count,
+            location,
+            flags,
+            stream as CUstream,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemAdvise(
+    devPtr: *const c_void,
+    count: usize,
+    advice: c_int,
+    device: c_int,
+) -> CudaErrorT {
+    rt_try(|| {
+        if !(1..=6).contains(&advice) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if let Err(e) = validate_runtime_managed_device(device) {
+            return e;
+        }
+        if count == 0 {
+            return CudaErrorT::CudaSuccess;
+        }
+        if devPtr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        map_cu_result(cuMemAdvise(devPtr as CUdeviceptr, count, advice, device))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemAdvise_v2(
+    devPtr: *const c_void,
+    count: usize,
+    advice: c_int,
+    location: CUmemLocation,
+) -> CudaErrorT {
+    rt_try(|| {
+        if !(1..=6).contains(&advice) {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        if let Err(e) = validate_runtime_managed_location(location) {
+            return e;
+        }
+        if count == 0 {
+            return CudaErrorT::CudaSuccess;
+        }
+        if devPtr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        map_cu_result(cuMemAdvise_v2(
+            devPtr as CUdeviceptr,
+            count,
+            advice,
+            location,
+        ))
     })
 }
 
@@ -5215,6 +5386,90 @@ mod tests {
         assert_eq!(sym_size, 64);
 
         __cudaUnregisterFatBinary(handle);
+    }
+
+    #[test]
+    fn issue238_runtime_managed_prefetch_and_advise_validate_end_to_end() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+        let mut u_ptr: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cudaMallocManaged(&mut u_ptr, 2048, 1), CudaErrorT::CudaSuccess);
+        assert!(!u_ptr.is_null());
+
+        // Direct CPU read/write remains coherent across prefetch & advise hints.
+        unsafe {
+            *(u_ptr as *mut u64) = 0xCAFE_BABE_1234_5678;
+        }
+
+        let mut stream: CudaStreamT = core::ptr::null_mut();
+        assert_eq!(crate::runtime::cudaStreamCreate(&mut stream), CudaErrorT::CudaSuccess);
+
+        assert_eq!(
+            cudaMemPrefetchAsync(core::ptr::null(), 0, 0, core::ptr::null_mut()),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync(core::ptr::null(), 64, 0, core::ptr::null_mut()),
+            CudaErrorT::CudaErrorInvalidValue
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync(u_ptr, 2048, 0, stream),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync(u_ptr, 2048, -1, core::ptr::null_mut()),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync(u_ptr, 2048, 99, core::ptr::null_mut()),
+            CudaErrorT::CudaErrorInvalidDevice
+        );
+
+        let loc_dev = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 0,
+        };
+        let loc_host = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST,
+            id: 0,
+        };
+        let loc_bad = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 99,
+        };
+        assert_eq!(
+            cudaMemPrefetchAsync_v2(u_ptr, 2048, loc_dev, 0, stream),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync_v2(u_ptr, 2048, loc_host, 0, core::ptr::null_mut()),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemPrefetchAsync_v2(u_ptr, 2048, loc_bad, 0, stream),
+            CudaErrorT::CudaErrorInvalidDevice
+        );
+
+        for adv in 1..=6 {
+            assert_eq!(cudaMemAdvise(u_ptr, 2048, adv, 0), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMemAdvise(u_ptr, 2048, adv, -1), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMemAdvise_v2(u_ptr, 2048, adv, loc_dev), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMemAdvise_v2(u_ptr, 2048, adv, loc_host), CudaErrorT::CudaSuccess);
+        }
+        assert_eq!(
+            cudaMemAdvise(u_ptr, 2048, 0, 0),
+            CudaErrorT::CudaErrorInvalidValue
+        );
+        assert_eq!(
+            cudaMemAdvise(u_ptr, 2048, 1, 99),
+            CudaErrorT::CudaErrorInvalidDevice
+        );
+
+        assert_eq!(unsafe { *(u_ptr as *const u64) }, 0xCAFE_BABE_1234_5678);
+        assert_eq!(crate::runtime::cudaStreamDestroy(stream), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaFree(u_ptr), CudaErrorT::CudaSuccess);
+        let _ = cudaGetLastError();
     }
 }
 

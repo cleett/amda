@@ -2215,6 +2215,136 @@ pub extern "C" fn cuMemAllocManaged(
     })
 }
 
+fn validate_managed_target_device(dev: CUdevice) -> Result<(), CUresult> {
+    if dev == -1 {
+        return Ok(());
+    }
+    if dev < 0 {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let rt = get_or_init_runtime()?;
+    if (dev as usize) < rt.devices().len() {
+        Ok(())
+    } else {
+        Err(CUresult::CUDA_ERROR_INVALID_VALUE)
+    }
+}
+
+fn validate_managed_target_location(loc: CUmemLocation) -> Result<(), CUresult> {
+    match loc.type_ {
+        CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE => {
+            if loc.id < 0 {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            let rt = get_or_init_runtime()?;
+            if (loc.id as usize) < rt.devices().len() {
+                Ok(())
+            } else {
+                Err(CUresult::CUDA_ERROR_INVALID_VALUE)
+            }
+        }
+        CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST
+        | CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA
+        | CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT => {
+            if loc.id < -1 {
+                Err(CUresult::CUDA_ERROR_INVALID_VALUE)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPrefetchAsync(
+    dptr: CUdeviceptr,
+    count: usize,
+    dstDevice: CUdevice,
+    hStream: CUstream,
+) -> CUresult {
+    ffi_try(|| {
+        validate_stream(hStream)?;
+        validate_managed_target_device(dstDevice)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if dptr == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        // AMDA managed allocations use 1:1 SVM `USERPTR` coherent mappings, so prefetch succeeds without data migration.
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPrefetchAsync_v2(
+    dptr: CUdeviceptr,
+    count: usize,
+    location: CUmemLocation,
+    flags: c_uint,
+    hStream: CUstream,
+) -> CUresult {
+    ffi_try(|| {
+        if flags != 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        validate_stream(hStream)?;
+        validate_managed_target_location(location)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if dptr == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAdvise(
+    dptr: CUdeviceptr,
+    count: usize,
+    advice: c_int,
+    device: CUdevice,
+) -> CUresult {
+    ffi_try(|| {
+        if !(1..=6).contains(&advice) {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        validate_managed_target_device(device)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if dptr == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAdvise_v2(
+    dptr: CUdeviceptr,
+    count: usize,
+    advice: c_int,
+    location: CUmemLocation,
+) -> CUresult {
+    ffi_try(|| {
+        if !(1..=6).contains(&advice) {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        validate_managed_target_location(location)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if dptr == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn cuMemHostAlloc(
     pp: *mut *mut c_void,
@@ -5766,6 +5896,10 @@ fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
         "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const c_void,
         "cuMemFree" | "cuMemFree_v2" => cuMemFree_v2 as *const c_void,
         "cuMemAllocManaged" => cuMemAllocManaged as *const c_void,
+        "cuMemPrefetchAsync" => cuMemPrefetchAsync as *const c_void,
+        "cuMemPrefetchAsync_v2" => cuMemPrefetchAsync_v2 as *const c_void,
+        "cuMemAdvise" => cuMemAdvise as *const c_void,
+        "cuMemAdvise_v2" => cuMemAdvise_v2 as *const c_void,
         "cuMemHostAlloc" => cuMemHostAlloc as *const c_void,
         "cuMemAllocHost" | "cuMemAllocHost_v2" => cuMemAllocHost_v2 as *const c_void,
         "cuMemFreeHost" => cuMemFreeHost as *const c_void,
@@ -7166,6 +7300,120 @@ mod tests {
         assert_eq!(cuEventDestroy_v2(ev), CUresult::CUDA_SUCCESS);
         assert_eq!(cuStreamDestroy_v2(stream), CUresult::CUDA_SUCCESS);
         assert_eq!(cuGreenCtxDestroy(gctx), CUresult::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn issue238_driver_managed_prefetch_and_advise_validate_and_resolve() {
+        use super::*;
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev: CUdevice = 0;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, dev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUresult::CUDA_SUCCESS);
+
+        for (sym, expected) in [
+            ("cuMemPrefetchAsync", cuMemPrefetchAsync as *const c_void),
+            ("cuMemPrefetchAsync_ptsz", cuMemPrefetchAsync as *const c_void),
+            ("cuMemPrefetchAsync_v2", cuMemPrefetchAsync_v2 as *const c_void),
+            ("cuMemPrefetchAsync_v2_ptsz", cuMemPrefetchAsync_v2 as *const c_void),
+            ("cuMemAdvise", cuMemAdvise as *const c_void),
+            ("cuMemAdvise_v2", cuMemAdvise_v2 as *const c_void),
+        ] {
+            let cs = CString::new(sym).unwrap();
+            let mut pfn: *mut c_void = core::ptr::null_mut();
+            let mut status: c_int = -1;
+            assert_eq!(
+                cuGetProcAddress_v2(cs.as_ptr(), &mut pfn, 12080, 0, &mut status),
+                CUresult::CUDA_SUCCESS,
+                "failed to resolve {sym}"
+            );
+            assert_eq!(pfn as *const c_void, expected, "wrong target for {sym}");
+            assert_eq!(status, 0);
+        }
+
+        let mut dptr: CUdeviceptr = 0;
+        assert_eq!(cuMemAllocManaged(&mut dptr, 4096, 1), CUresult::CUDA_SUCCESS);
+        assert_ne!(dptr, 0);
+
+        let mut stream: CUstream = core::ptr::null_mut();
+        assert_eq!(cuStreamCreate(&mut stream, 0), CUresult::CUDA_SUCCESS);
+
+        // Zero count succeeds even with null pointer; non-zero count rejects null pointer.
+        assert_eq!(cuMemPrefetchAsync(0, 0, dev, core::ptr::null_mut()), CUresult::CUDA_SUCCESS);
+        assert_eq!(
+            cuMemPrefetchAsync(0, 64, dev, core::ptr::null_mut()),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        // Valid GPU ordinal and CPU (-1) succeed on default and explicit streams.
+        assert_eq!(cuMemPrefetchAsync(dptr, 4096, dev, stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemPrefetchAsync(dptr, 4096, -1, core::ptr::null_mut()), CUresult::CUDA_SUCCESS);
+        // Invalid device ordinal and bogus stream handle fail cleanly.
+        assert_eq!(
+            cuMemPrefetchAsync(dptr, 4096, 99, core::ptr::null_mut()),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            cuMemPrefetchAsync(dptr, 4096, -2, core::ptr::null_mut()),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            cuMemPrefetchAsync(dptr, 4096, dev, 0xDEAD_BEEFusize as CUstream),
+            CUresult::CUDA_ERROR_INVALID_HANDLE
+        );
+
+        // v2 location variants (DEVICE, HOST, HOST_NUMA)
+        let loc_dev = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: dev,
+        };
+        let loc_host = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST,
+            id: 0,
+        };
+        let loc_numa = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA,
+            id: 0,
+        };
+        let loc_bad = CUmemLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 99,
+        };
+        assert_eq!(cuMemPrefetchAsync_v2(dptr, 4096, loc_dev, 0, stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(
+            cuMemPrefetchAsync_v2(dptr, 4096, loc_host, 0, core::ptr::null_mut()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuMemPrefetchAsync_v2(dptr, 4096, loc_numa, 0, core::ptr::null_mut()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuMemPrefetchAsync_v2(dptr, 4096, loc_dev, 1, stream),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            cuMemPrefetchAsync_v2(dptr, 4096, loc_bad, 0, stream),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+
+        // cuMemAdvise / cuMemAdvise_v2 (advice 1..=6)
+        for adv in 1..=6 {
+            assert_eq!(cuMemAdvise(dptr, 4096, adv, dev), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAdvise(dptr, 4096, adv, -1), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAdvise_v2(dptr, 4096, adv, loc_dev), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAdvise_v2(dptr, 4096, adv, loc_numa), CUresult::CUDA_SUCCESS);
+        }
+        assert_eq!(cuMemAdvise(0, 0, 1, dev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemAdvise(0, 64, 1, dev), CUresult::CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(cuMemAdvise(dptr, 64, 0, dev), CUresult::CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(cuMemAdvise(dptr, 64, 7, dev), CUresult::CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(cuMemAdvise_v2(dptr, 64, 7, loc_dev), CUresult::CUDA_ERROR_INVALID_VALUE);
+
+        assert_eq!(cuStreamDestroy_v2(stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemFree_v2(dptr), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(dev), CUresult::CUDA_SUCCESS);
     }
 }
 
