@@ -279,7 +279,8 @@ jobs:
           download_and_extract_pkg "peft"
           download_and_extract_pkg "trl"
           download_and_extract_pkg "liger-kernel"
-          download_and_extract_pkg "torch" --pre --index-url https://download.pytorch.org/whl/nightly/cu130
+          download_and_extract_pkg "torch" --pre --index-url https://download.pytorch.org/whl/nightly/cu134 || \
+            download_and_extract_pkg "torch" --pre --index-url https://download.pytorch.org/whl/nightly/cu130
 
           ./target/release/amda python-setup --venv "${VENV_DIR}" --lib-dir "$(pwd)/dist/lib"
 

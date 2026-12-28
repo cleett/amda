@@ -98,7 +98,8 @@ fn main() {
                 // unversioned
             } else if sym.starts_with("cusparse") {
                 asm_lines.push_str(&format!(
-                    "    \".symver {sym}, {sym}@@libcusparse.so.12, remove\",\n"
+                    "    \".symver {sym}, {sym}@libcusparse.so.13\",\n\
+                     \x20   \".symver {sym}, {sym}@@libcusparse.so.12, remove\",\n"
                 ));
             } else if sym.starts_with("cusolver") {
                 asm_lines.push_str(&format!(
@@ -138,6 +139,7 @@ fn main() {
                 "libcurand.so.10 {};\n",
                 "libcudnn.so.9 {};\n",
                 "libcusparse.so.12 {};\n",
+                "libcusparse.so.13 {};\n",
                 "libcusolver.so.11 {};\n",
                 "libcusolver.so.12 {};\n",
                 "libcufft.so.11 {};\n",

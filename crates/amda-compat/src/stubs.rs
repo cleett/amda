@@ -43,6 +43,23 @@ pub extern "C" fn cusparseGetErrorString(status: c_int) -> *const c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn cusparseGetProperty(prop_type: c_int, value: *mut c_int) -> c_int {
+    if value.is_null() {
+        return 3; // CUSPARSE_STATUS_INVALID_VALUE
+    }
+    let v = match prop_type {
+        0 => 12,
+        1 => 5,
+        2 => 0,
+        _ => return 3,
+    };
+    unsafe {
+        *value = v;
+    }
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn cusolverDnCreate(handle: *mut *mut c_void) -> c_int {
     if handle.is_null() {
         return 3;
@@ -203,6 +220,7 @@ compat_status_stubs!(
     cusparseCreateBsrsm2Info,
     cusparseCreateBsrsv2Info,
     cusparseCreateCoo,
+    cusparseCooSetStridedBatch,
     cusparseCreateCsr,
     cusparseCreateDnMat,
     cusparseCreateDnVec,
@@ -269,6 +287,7 @@ compat_status_stubs!(
     cusparseXbsrsm2_zeroPivot,
     cusparseXbsrsv2_zeroPivot,
     cusparseXcoo2csr,
+    cusparseXcsr2coo,
     cusparseXcoosortByRow,
     cusparseXcoosort_bufferSizeExt,
     cusparseXcsrgeam2Nnz,
@@ -493,7 +512,9 @@ compat_status_stubs!(
     cuFileHandleDeregister,
     cuFileHandleRegister,
     cuFileRead,
+    cuFileReadAsync,
     cuFileWrite,
+    cuFileWriteAsync,
     nvshmem_barrier_all,
     nvshmem_free,
     nvshmem_malloc,

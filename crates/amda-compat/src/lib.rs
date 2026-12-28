@@ -195,6 +195,13 @@ mod tests {
         assert_eq!(stubs::cusparseCreate(&mut sp), 0);
         assert_eq!(stubs::cusparseDestroy(sp), 0);
         assert_eq!(stubs::cusparseSpMM(), 6); // CUSPARSE_STATUS_NOT_SUPPORTED
+        assert_eq!(stubs::cusparseCooSetStridedBatch(), 6);
+        assert_eq!(stubs::cusparseXcsr2coo(), 6);
+        let mut sp_maj: c_int = 0;
+        assert_eq!(stubs::cusparseGetProperty(0, &mut sp_maj), 0);
+        assert_eq!(sp_maj, 12);
+        assert_eq!(stubs::cuFileReadAsync(), 7);
+        assert_eq!(stubs::cuFileWriteAsync(), 7);
 
         let mut maj = 0 as c_int;
         let mut min = 0 as c_int;

@@ -3437,6 +3437,34 @@ pub extern "C" fn cudaFuncGetAttributes(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn cudaGetFuncBySymbol(
+    function_ptr: *mut CUfunction,
+    symbol_ptr: *const c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if function_ptr.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        if symbol_ptr.is_null() {
+            return CudaErrorT::CudaErrorInvalidDeviceFunction;
+        }
+        let ctx = match ensure_runtime_ctx_arc() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        match resolve_runtime_function(symbol_ptr, ctx.device_index()) {
+            Ok(hfunc) => {
+                unsafe {
+                    *function_ptr = hfunc;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => e,
+        }
+    })
+}
+
 fn resolve_or_alloc_symbol(symbol: *const c_void) -> Result<(u64, usize), CudaErrorT> {
     if symbol.is_null() {
         return Err(CudaErrorT::CudaErrorInvalidValue);

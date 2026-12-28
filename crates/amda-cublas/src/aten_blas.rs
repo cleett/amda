@@ -4611,4 +4611,5 @@ cublas_not_supported!(
     cublasXtZsyrkx,
     cublasXtZtrmm,
     cublasXtZtrsm,
+    cublasLtGroupedMatrixLayoutCreate,
 );

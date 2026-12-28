@@ -900,6 +900,7 @@ cudaError_t cudaMemcpy2DAsync(
 );
 cudaError_t cudaFuncSetAttribute(const void *func, cudaFuncAttribute attr, int value);
 cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr, const void *func);
+cudaError_t cudaGetFuncBySymbol(CUfunction *functionPtr, const void *symbolPtr);
 cudaError_t cudaGetSymbolAddress(void **devPtr, const void *symbol);
 cudaError_t cudaGetSymbolSize(size_t *size, const void *symbol);
 cudaError_t cudaMemcpyToSymbol(

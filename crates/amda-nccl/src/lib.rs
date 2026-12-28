@@ -4054,6 +4054,11 @@ pub extern "C" fn ncclWaitSignal() -> NcclResultT {
     NcclResultT::ncclInvalidUsage
 }
 
+#[no_mangle]
+pub extern "C" fn ncclSetEncryption() -> NcclResultT {
+    NcclResultT::ncclSuccess
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

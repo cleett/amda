@@ -137,7 +137,7 @@ done
         for soname in \
             libcurand.so libcurand.so.10 \
             libcudnn.so libcudnn.so.9 \
-            libcusparse.so libcusparse.so.12 \
+            libcusparse.so libcusparse.so.12 libcusparse.so.13 \
             libcusparseLt.so libcusparseLt.so.0 \
             libcusolver.so libcusolver.so.11 libcusolver.so.12 \
             libcufft.so libcufft.so.11 libcufft.so.12 \
