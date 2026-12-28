@@ -328,11 +328,33 @@ fn append_cdna_family_meta(
 }
 
 /// Appends metadata entries for M8/M8.6 `tile256`, `skinny`, `persist_sk`, `streamk`, and Pass-2 kernels.
+/// On RDNA4 (`gfx12`), emits Wave32 metadata for [`TILE_SPLITK_REDUCE_FLAT`] and [`TILE_TRANSPOSE_U16`].
 pub fn append_m8_tile_kernel_metadata(
     out: &mut Vec<KernelMetadata>,
     target: IsaTarget,
     bf16: Option<Bf16OperandAbi>,
 ) {
+    if target.is_gfx12_family() {
+        let mut red = make_m8_meta(
+            TILE_SPLITK_REDUCE_FLAT,
+            TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES,
+            0,
+            256,
+            tile_splitk_reduce_flat_kernel_args(),
+        );
+        red.wavefront_size = 32;
+        out.push(red);
+        let mut tr = make_m8_meta(
+            TILE_TRANSPOSE_U16,
+            TILE_TRANSPOSE_U16_KERNARG_BYTES,
+            TILE_TRANSPOSE_U16_LDS_BYTES,
+            256,
+            tile_transpose_u16_kernel_args(),
+        );
+        tr.wavefront_size = 32;
+        out.push(tr);
+        return;
+    }
     if !tile_pingpong_supported(target) {
         return;
     }
@@ -493,6 +515,11 @@ pub fn emit_m8_cdna_kernels(
     target: IsaTarget,
     bf16: Option<Bf16OperandAbi>,
 ) {
+    if target.is_gfx12_family() {
+        emit_splitk_reduce_flat_kernel(out, TILE_SPLITK_REDUCE_FLAT);
+        emit_tile_transpose_u16_kernel(out, TILE_TRANSPOSE_U16, true);
+        return;
+    }
     if !tile_pingpong_supported(target) {
         return;
     }
@@ -506,7 +533,7 @@ pub fn emit_m8_cdna_kernels(
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE, false);
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE_LT, true);
     emit_splitk_reduce_flat_kernel(out, TILE_SPLITK_REDUCE_FLAT);
-    emit_tile_transpose_u16_kernel(out, TILE_TRANSPOSE_U16);
+    emit_tile_transpose_u16_kernel(out, TILE_TRANSPOSE_U16, false);
     emit_q4_0_f32_mfma_kernel(out, TILE_Q4_0_F32_MFMA_GEMM);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_128_MFMA_GEMM, false);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_256_MFMA_GEMM, true);
@@ -2936,7 +2963,7 @@ fn emit_splitk_reduce_kernel(out: &mut String, name: &str, is_lt: bool) {
 /// column-major `(cols, rows)` with leading dimension `cols` (`dst[r * cols + c] = src[c * ld_src + r]`).
 /// Fast path uses coalesced 128B `<4 x i16>` loads/stores on interior aligned `64x64` tiles;
 /// boundary or unaligned tiles fall back to predicated scalar `i16` loads/stores.
-fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str) {
+fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str, pure_lds_barrier: bool) {
     let lds_sym = format!("@{name}_lds");
     let _ = write!(
         out,
@@ -3011,12 +3038,18 @@ fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str) {
             );
         }
     }
-    out.push_str(
+    let barrier = if pure_lds_barrier {
+        crate::tile::LDS_FENCED_BARRIER
+    } else {
         "  fence syncscope(\"workgroup\") release\n\
          \x20 call void @llvm.amdgcn.s.barrier()\n\
-         \x20 fence syncscope(\"workgroup\") acquire\n\
+         \x20 fence syncscope(\"workgroup\") acquire\n"
+    };
+    let _ = write!(
+        out,
+        "{barrier}\
          \x20 %fc2 = add i32 %by64, %tx4\n\
-         \x20 %fc2_64 = zext i32 %fc2 to i64\n",
+         \x20 %fc2_64 = zext i32 %fc2 to i64\n"
     );
     for s in 0..4u32 {
         let _ = write!(
@@ -3083,11 +3116,7 @@ fn emit_tile_transpose_u16_kernel(out: &mut String, name: &str) {
             );
         }
     }
-    out.push_str(
-        "  fence syncscope(\"workgroup\") release\n\
-         \x20 call void @llvm.amdgcn.s.barrier()\n\
-         \x20 fence syncscope(\"workgroup\") acquire\n",
-    );
+    out.push_str(barrier);
     for sm in 0..2u32 {
         let _ = write!(
             out,

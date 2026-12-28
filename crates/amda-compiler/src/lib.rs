@@ -8,6 +8,7 @@ pub mod backend;
 pub mod cache;
 pub mod cdna3_asm_gemm;
 pub mod cdna4_asm_gemm;
+pub mod rdna4_asm_gemm;
 pub mod clang;
 pub mod conv_igemm;
 pub mod deflate;
@@ -86,6 +87,12 @@ pub use cdna3_asm_gemm::{
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
     CDNA4_ASM_GEMM_VARIANTS,
+};
+pub use rdna4_asm_gemm::{
+    emit_rdna4_asm_gemm_module, emit_rdna4_asm_gemm_module_for_target,
+    rdna4_asm_gemm_kernel_metadata_list, rdna4_asm_gemm_kernel_name, rdna4_bk_bytes,
+    rdna4_lds_bytes, rdna4_lds_stage_bytes, rdna4_threads, rdna4_wave_grid,
+    RDNA4_ASM_GEMM_VARIANTS,
 };
 pub use conv_igemm::{
     conv_igemm_kernel_args, conv_igemm_module_kernel_metadata_list, conv_igemm_supported,
@@ -1682,6 +1689,7 @@ impl Compiler {
                 let has_asm_tools = LlvmToolchain::discover().has_asm_tools();
                 let use_cdna3_asm = target == IsaTarget::Gfx942 && has_asm_tools;
                 let use_cdna4_asm = target == IsaTarget::Gfx950 && has_asm_tools;
+                let use_rdna4_asm = target.is_gfx12_family() && has_asm_tools;
                 for &bf16 in variants {
                     let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
                         continue;
@@ -1692,6 +1700,9 @@ impl Compiler {
                     } else if use_cdna4_asm {
                         let asm = emit_cdna4_asm_gemm_module();
                         compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna4_asm_gemm", &asm)], target)
+                    } else if use_rdna4_asm {
+                        let asm = emit_rdna4_asm_gemm_module_for_target(target);
+                        compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("rdna4_asm_gemm", &asm)], target)
                     } else {
                         compile_llvm_ir_to_hsaco(&llvm, target)
                     };
@@ -1707,6 +1718,8 @@ impl Compiler {
                         metas.extend(cdna3_asm_gemm_kernel_metadata_list());
                     } else if use_cdna4_asm {
                         metas.extend(cdna4_asm_gemm_kernel_metadata_list());
+                    } else if use_rdna4_asm {
+                        metas.extend(rdna4_asm_gemm_kernel_metadata_list());
                     }
                     let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
                     let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)

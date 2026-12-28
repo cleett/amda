@@ -34,12 +34,18 @@ pub const TILE_GEMM_MODULE_SENTINEL: &str = "; AMDA_TILE_GEMM_MODULE";
 /// Original cache tag for targets whose Tile GEMM module has not changed.
 pub const TILE_GEMM_AOT_TAG: &[u8] = b"; AMDA_TILE_GEMM_MODULE v25";
 
+/// Barrier that orders LDS only: keeps `s_wait_dscnt 0` before it without a `global_inv` after it.
+pub(crate) const LDS_FENCED_BARRIER: &str =
+    "  fence syncscope(\"workgroup\") release, !mmra !{!\"amdgpu-synchronize-as\", !\"local\"}\n  \
+     call void @llvm.amdgcn.s.barrier()\n  \
+     fence syncscope(\"workgroup\") acquire, !mmra !{!\"amdgpu-synchronize-as\", !\"local\"}\n";
+
 /// Preserve existing AOT entries on targets whose generated module did not change.
 pub fn tile_gemm_aot_tag(target: IsaTarget) -> &'static [u8] {
     match target {
         IsaTarget::Gfx942 => b"; AMDA_TILE_GEMM_MODULE v27",
         IsaTarget::Gfx950 => b"; AMDA_TILE_GEMM_MODULE v27",
-        IsaTarget::Gfx1201 => b"; AMDA_TILE_GEMM_MODULE v26",
+        IsaTarget::Gfx1201 => b"; AMDA_TILE_GEMM_MODULE v28",
         _ => TILE_GEMM_AOT_TAG,
     }
 }
@@ -458,12 +464,22 @@ pub fn tile_skinny_128x64_rdna_kernel_metadata(name: &str) -> KernelMetadata {
     )
 }
 
-/// Baseline metadata for a 21-arg RDNA4 `32 KiB` XOR-swizzled double-buffered FP8 128x128x64 `cublasLt` kernel.
+/// Baseline metadata for a 21-arg RDNA4 `32 KiB` XOR-swizzled double-buffered `128x128` `cublasLt` kernel.
 pub fn tile128_db_lt_gemm_kernel_metadata(name: &str) -> KernelMetadata {
     make_tile_meta(
         name,
         TILE_LT_GEMM_KERNARG_BYTES,
         TILE128_DB_GEMM_LDS_BYTES,
+        tile_lt_gemm_kernel_args(),
+    )
+}
+
+/// Baseline metadata for a 21-arg RDNA4 `24 KiB` XOR-swizzled double-buffered `128x64x64` FP8 `cublasLt` kernel.
+pub fn tile_skinny_128x64_rdna_lt_kernel_metadata(name: &str) -> KernelMetadata {
+    make_tile_meta(
+        name,
+        TILE_LT_GEMM_KERNARG_BYTES,
+        TILE_SKINNY_128X64_RDNA_LDS_BYTES,
         tile_lt_gemm_kernel_args(),
     )
 }
@@ -526,10 +542,21 @@ pub fn tile_module_kernel_metadata_list_for_target(
         }
     }
     if crate::tile_m8::tile_fp8_wmma_supported(target) {
+        out.push(tile128_db_lt_gemm_kernel_metadata(&tile128_db_lt_kernel_name(
+            "f16", "f16",
+        )));
+        if bf16.is_some() {
+            out.push(tile128_db_lt_gemm_kernel_metadata(&tile128_db_lt_kernel_name(
+                "bf16", "bf16",
+            )));
+        }
         for &(_, _, a_elem, b_elem) in &LT_TILE_PAIRS {
             if let (Some(asfx), Some(bsfx)) = (fp8_elem_suffix(a_elem), fp8_elem_suffix(b_elem)) {
                 out.push(tile128_db_lt_gemm_kernel_metadata(
                     &tile128_db_lt_kernel_name(asfx, bsfx),
+                ));
+                out.push(tile_skinny_128x64_rdna_lt_kernel_metadata(
+                    &crate::tile_m8::tile_skinny_128x64_lt_kernel_name(asfx, bsfx),
                 ));
             }
         }
@@ -644,7 +671,8 @@ pub fn emit_tile_gemm_module_llvm_ir(
         }
         MatrixArch::Gfx12Wmma => {
             out.push_str(
-                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n",
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n\
+                 declare void @llvm.amdgcn.sched.barrier(i32 immarg) #2\n",
             );
             if crate::tile_m8::tile_fp8_wmma_supported(target) {
                 out.push_str(
@@ -684,7 +712,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
             tile_mn,
         );
     }
-    emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_F16, GlobalElem::F16);
+    emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_F16, GlobalElem::F16, arch == MatrixArch::Gfx12Wmma);
 
     if let Some(abi) = bf16 {
         for (name, tile_mn) in [(TILE_GEMM_BF16, 64), (TILE128_GEMM_BF16, 128)] {
@@ -703,7 +731,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 tile_mn,
             );
         }
-        emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_BF16, GlobalElem::Bf16);
+        emit_gemv_tn_kernel(&mut out, TILE_GEMV_TN_BF16, GlobalElem::Bf16, arch == MatrixArch::Gfx12Wmma);
     }
     if matches!(arch, MatrixArch::Gfx11Wmma | MatrixArch::Gfx12Wmma) {
         emit_tile128_db_rdna_kernel(
@@ -713,6 +741,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
             128,
             GlobalElem::F16,
             MfmaKind::F16,
+            false,
         );
         emit_tile128_db_rdna_kernel(
             &mut out,
@@ -721,6 +750,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
             64,
             GlobalElem::F16,
             MfmaKind::F16,
+            false,
         );
         if let Some(abi) = bf16 {
             emit_tile128_db_rdna_kernel(
@@ -730,6 +760,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 128,
                 GlobalElem::Bf16,
                 MfmaKind::Bf16(abi),
+                false,
             );
             emit_tile128_db_rdna_kernel(
                 &mut out,
@@ -738,14 +769,37 @@ pub fn emit_tile_gemm_module_llvm_ir(
                 64,
                 GlobalElem::Bf16,
                 MfmaKind::Bf16(abi),
+                false,
             );
         }
     }
     if arch == MatrixArch::Gfx12Wmma {
+        emit_tile128_db_rdna_kernel(
+            &mut out,
+            &tile128_db_lt_kernel_name("f16", "f16"),
+            arch,
+            128,
+            GlobalElem::F16,
+            MfmaKind::F16,
+            true,
+        );
+        if let Some(abi) = bf16 {
+            emit_tile128_db_rdna_kernel(
+                &mut out,
+                &tile128_db_lt_kernel_name("bf16", "bf16"),
+                arch,
+                128,
+                GlobalElem::Bf16,
+                MfmaKind::Bf16(abi),
+                true,
+            );
+        }
         for &(_, _, a_elem, b_elem) in &LT_TILE_PAIRS {
             if let (Some(asfx), Some(bsfx)) = (fp8_elem_suffix(a_elem), fp8_elem_suffix(b_elem)) {
                 let db_name = tile128_db_lt_kernel_name(asfx, bsfx);
-                emit_tile128_db_rdna_fp8_lt_kernel(&mut out, &db_name, a_elem, b_elem);
+                emit_tile128_db_rdna_fp8_lt_kernel(&mut out, &db_name, 128, a_elem, b_elem);
+                let sk_name = crate::tile_m8::tile_skinny_128x64_lt_kernel_name(asfx, bsfx);
+                emit_tile128_db_rdna_fp8_lt_kernel(&mut out, &sk_name, 64, a_elem, b_elem);
             }
         }
     }
@@ -1489,8 +1543,12 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
             }
         }
     };
-    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
-                   fence syncscope(\"workgroup\") acquire\n";
+    let barrier = if arch == MatrixArch::Gfx12Wmma {
+        LDS_FENCED_BARRIER
+    } else {
+        "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+         fence syncscope(\"workgroup\") acquire\n"
+    };
 
     emit_stage(out, "p", "0");
     emit_lds_store(out, "p", "0");
@@ -1728,6 +1786,7 @@ fn emit_tile128_db_rdna_kernel(
     bn: u32,
     elem: GlobalElem,
     mfma: MfmaKind,
+    is_lt: bool,
 ) {
     debug_assert!(matches!(arch, MatrixArch::Gfx11Wmma | MatrixArch::Gfx12Wmma));
     debug_assert!(bn == 128 || bn == 64);
@@ -1749,13 +1808,26 @@ fn emit_tile128_db_rdna_kernel(
     let _ = writeln!(
         out,
         "@{name}.lds_a = internal addrspace(3) global [{lds_a} x {st}] undef, align 16\n\
-         @{name}.lds_b = internal addrspace(3) global [{lds_b} x {st}] undef, align 16\n\
-         define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
-         i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
-         i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_f32) #0 {{",
+         @{name}.lds_b = internal addrspace(3) global [{lds_b} x {st}] undef, align 16",
         lds_a = 2 * lds_a_elems,
         lds_b = 2 * lds_b_elems
     );
+    if is_lt {
+        let _ = writeln!(
+            out,
+            "define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
+             i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
+             i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_kind, ptr addrspace(1) %bias_ptr, \
+             ptr addrspace(1) %a_scale_ptr, ptr addrspace(1) %b_scale_ptr, i32 %flags) #0 {{"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
+             i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
+             i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_f32) #0 {{"
+        );
+    }
 
     // Entry: guard empty M/N, WGM=8 L2 swizzle over [ceil(m/128), ceil(n/bn), batch].
     let _ = write!(
@@ -1798,9 +1870,35 @@ fn emit_tile128_db_rdna_kernel(
          \x20 %tb_z = icmp eq i32 %tb, 0\n\
          \x20 %lda64 = zext i32 %lda to i64\n\
          \x20 %ldb64 = zext i32 %ldb to i64\n\
-         \x20 %ldc64 = zext i32 %ldc to i64\n\
-         \x20 %alpha = fadd float %alpha_in, 0.0\n\
-         \x20 %a_pi = ptrtoint ptr addrspace(1) %A to i64\n\
+         \x20 %ldc64 = zext i32 %ldc to i64\n"
+    );
+    if is_lt {
+        out.push_str(
+            "  %as_i = ptrtoint ptr addrspace(1) %a_scale_ptr to i64\n\
+             \x20 %as_nz = icmp ne i64 %as_i, 0\n\
+             \x20 br i1 %as_nz, label %as_ld, label %bs_chk\n\
+             as_ld:\n\
+             \x20 %as_v = load float, ptr addrspace(1) %a_scale_ptr, align 4\n\
+             \x20 %al_a = fmul float %alpha_in, %as_v\n\
+             \x20 br label %bs_chk\n\
+             bs_chk:\n\
+             \x20 %al1 = phi float [ %alpha_in, %entry_ok ], [ %al_a, %as_ld ]\n\
+             \x20 %bs_i = ptrtoint ptr addrspace(1) %b_scale_ptr to i64\n\
+             \x20 %bs_nz = icmp ne i64 %bs_i, 0\n\
+             \x20 br i1 %bs_nz, label %bs_ld, label %sc_done\n\
+             bs_ld:\n\
+             \x20 %bs_v = load float, ptr addrspace(1) %b_scale_ptr, align 4\n\
+             \x20 %al_b = fmul float %al1, %bs_v\n\
+             \x20 br label %sc_done\n\
+             sc_done:\n\
+             \x20 %alpha0 = phi float [ %al1, %bs_chk ], [ %al_b, %bs_ld ]\n\
+             \x20 %alpha = fadd float %alpha0, 0.0\n",
+        );
+    } else {
+        out.push_str("  %alpha = fadd float %alpha_in, 0.0\n");
+    }
+    out.push_str(
+        "  %a_pi = ptrtoint ptr addrspace(1) %A to i64\n\
          \x20 %a_pm = and i64 %a_pi, 15\n\
          \x20 %a_pok = icmp eq i64 %a_pm, 0\n\
          \x20 %a_ldm = and i32 %lda, 7\n\
@@ -1935,8 +2033,12 @@ fn emit_tile128_db_rdna_kernel(
         (MatrixArch::CdnaMfma, _) => unreachable!(),
     };
     let is_bfloat = matches!(mfma, MfmaKind::Bf16(Bf16OperandAbi::Bfloat));
-    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
-                   fence syncscope(\"workgroup\") acquire\n";
+    let barrier = if arch == MatrixArch::Gfx12Wmma {
+        LDS_FENCED_BARRIER
+    } else {
+        "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+         fence syncscope(\"workgroup\") acquire\n"
+    };
 
     let emit_wmma_slab = |out: &mut String,
                           pfx: &str,
@@ -2006,6 +2108,9 @@ fn emit_tile128_db_rdna_kernel(
                     );
                     cur[slot] = dst;
                 }
+            }
+            if ks == 0 && arch == MatrixArch::Gfx12Wmma {
+                out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
             }
         }
     };
@@ -2090,7 +2195,13 @@ fn emit_tile128_db_rdna_kernel(
     let f_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%fn{mi}{ni}")))
         .collect();
+    if arch == MatrixArch::Gfx12Wmma {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+    }
     emit_wmma_slab(out, "fs", "%fbuf_a_off", "%fbuf_b_off", &f_in, &f_out);
+    if arch == MatrixArch::Gfx12Wmma {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+    }
     let _ = writeln!(
         out,
         "  %fbufn = xor i32 %fbuf, 1\n\
@@ -2300,11 +2411,12 @@ fn emit_tile128_db_rdna_kernel(
 
     // Epilogue: merge zero-K, fast-path, and general-path accumulators.
     out.push_str("epi:\n");
+    let zero_k_pred = if is_lt { "%sc_done" } else { "%entry_ok" };
     for mi in 0..sub_m {
         for ni in 0..sub_n {
             let _ = writeln!(
                 out,
-                "  %f{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %entry_ok ], [ %flast{mi}{ni}, %fk_last ], [ %gacc{mi}{ni}, %gkloop ]"
+                "  %f{mi}{ni} = phi <{acc_lanes} x float> [ zeroinitializer, {zero_k_pred} ], [ %flast{mi}{ni}, %fk_last ], [ %gacc{mi}{ni}, %gkloop ]"
             );
         }
     }
@@ -2319,11 +2431,34 @@ fn emit_tile128_db_rdna_kernel(
         "  %beta_nz = fcmp une float %beta, 0.0\n\
          \x20 %row_w = add i32 %row_base, %wm\n\
          \x20 %col_w = add i32 %col_base, %wn\n\
-         \x20 %lrow_off = shl i32 %lg, {lane_row_shift}\n\
-         \x20 %of32 = icmp ne i32 %out_f32, 0\n\
-         \x20 %obf16 = icmp eq i32 %out_f32, {}\n",
-        if is_bf16 { "0" } else { "2" }
+         \x20 %lrow_off = shl i32 %lg, {lane_row_shift}\n"
     );
+    if is_lt {
+        out.push_str(
+            "  %of32 = icmp eq i32 %out_kind, 1\n\
+             \x20 %obf16 = icmp eq i32 %out_kind, 2\n\
+             \x20 %fl_bi = and i32 %flags, 16\n\
+             \x20 %bp_i = ptrtoint ptr addrspace(1) %bias_ptr to i64\n\
+             \x20 %bp_nz = icmp ne i64 %bp_i, 0\n\
+             \x20 %fl_bi_nz = icmp ne i32 %fl_bi, 0\n\
+             \x20 %has_bias = and i1 %fl_bi_nz, %bp_nz\n\
+             \x20 %bty_s = lshr i32 %flags, 5\n\
+             \x20 %bty = and i32 %bty_s, 3\n\
+             \x20 %bi_16 = icmp ne i32 %bty, 0\n\
+             \x20 %bi_bf16 = icmp eq i32 %bty, 2\n\
+             \x20 %fl_bc = and i32 %flags, 128\n\
+             \x20 %bi_col = icmp ne i32 %fl_bc, 0\n\
+             \x20 %act = and i32 %flags, 15\n\
+             \x20 %is_relu = icmp eq i32 %act, 1\n\
+             \x20 %is_gelu = icmp eq i32 %act, 2\n",
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  %of32 = icmp ne i32 %out_f32, 0\n  %obf16 = icmp eq i32 %out_f32, {}",
+            if is_bf16 { "0" } else { "2" }
+        );
+    }
     let mut first = true;
     let mut prev_next = String::new();
     for mi in 0..sub_m {
@@ -2342,7 +2477,7 @@ fn emit_tile128_db_rdna_kernel(
                     MatrixArch::Gfx12Wmma => tm + e,
                     MatrixArch::CdnaMfma => unreachable!(),
                 };
-                emit_epilogue_elem(out, &t, &acc, acc_lanes, e, elem_row_off, tn, false);
+                emit_epilogue_elem(out, &t, &acc, acc_lanes, e, elem_row_off, tn, is_lt);
                 prev_next = format!("nx{t}");
             }
         }
@@ -2361,15 +2496,23 @@ fn emit_tile128_db_rdna_kernel(
 fn emit_tile128_db_rdna_fp8_lt_kernel(
     out: &mut String,
     name: &str,
+    bn: u32,
     a_elem: GlobalElem,
     b_elem: GlobalElem,
 ) {
     debug_assert!(a_elem.is_fp8() && b_elem.is_fp8());
+    debug_assert!(bn == 128 || bn == 64);
     let acc_lanes = 8u32;
     let sub_m = 2u32;
-    let sub_n = 4u32;
-    let chunks = 2u32;
-    let lds_buf_elems = 128u32 * 32u32; // 4096 i16 = 8192 B per operand per stage (32 KiB total)
+    let sub_n = (bn / 2) / 16;
+    let bn_shift = if bn == 128 { 7u32 } else { 6u32 };
+    let bn_mask = bn - 1;
+    let a_chunks = 2u32;
+    let b_chunks = bn / 64;
+    let lds_a_elems = 128u32 * 32u32; // 4096 i16 = 8192 B per stage
+    let lds_b_elems = bn * 32u32; // 4096 (128) or 2048 (64) i16 per stage
+    let lds_b_shift = if bn == 128 { 12u32 } else { 11u32 };
+    let wn_shift = bn_shift - 1;
     let intr = format!(
         "llvm.amdgcn.wmma.f32.16x16x16.{}.{}.v8f32.v2i32",
         crate::tile_m8::fp8_intr_fmt(a_elem),
@@ -2377,16 +2520,18 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
     );
     let _ = writeln!(
         out,
-        "@{name}.lds_a = internal addrspace(3) global [{lds} x i16] undef, align 16\n\
-         @{name}.lds_b = internal addrspace(3) global [{lds} x i16] undef, align 16\n\
+        "@{name}.lds_a = internal addrspace(3) global [{lds_a} x i16] undef, align 16\n\
+         @{name}.lds_b = internal addrspace(3) global [{lds_b} x i16] undef, align 16\n\
          define amdgpu_kernel void @{name}(ptr addrspace(1) %A, ptr addrspace(1) %B, ptr addrspace(1) %C, \
          i32 %m, i32 %n, i32 %k, i32 %lda, i32 %ldb, i32 %ldc, i64 %sa, i64 %sb, i64 %sc, \
          i32 %ta, i32 %tb, float %alpha_in, float %beta, i32 %out_kind, ptr addrspace(1) %bias_ptr, \
          ptr addrspace(1) %a_scale_ptr, ptr addrspace(1) %b_scale_ptr, i32 %flags) #0 {{",
-        lds = 2 * lds_buf_elems
+        lds_a = 2 * lds_a_elems,
+        lds_b = 2 * lds_b_elems
     );
 
-    out.push_str(
+    let _ = write!(
+        out,
         "entry:\n\
          \x20 %m_z = icmp eq i32 %m, 0\n\
          \x20 %n_z = icmp eq i32 %n, 0\n\
@@ -2401,8 +2546,8 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
          \x20 %grid_m0 = add i32 %m, 127\n\
          \x20 %grid_m = lshr i32 %grid_m0, 7\n\
-         \x20 %grid_n0 = add i32 %n, 127\n\
-         \x20 %grid_n = lshr i32 %grid_n0, 7\n\
+         \x20 %grid_n0 = add i32 %n, {bn_mask}\n\
+         \x20 %grid_n = lshr i32 %grid_n0, {bn_shift}\n\
          \x20 %pid0 = mul i32 %by, %grid_m\n\
          \x20 %pid = add i32 %pid0, %bx\n\
          \x20 %grp_sz = shl i32 %grid_n, 3\n\
@@ -2415,8 +2560,10 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          \x20 %tn_id = udiv i32 %grp_rem, %grp_m\n\
          \x20 %tm_id = add i32 %first_m, %tm_off\n\
          \x20 %row_base = shl i32 %tm_id, 7\n\
-         \x20 %col_base = shl i32 %tn_id, 7\n\
-         \x20 %bz64 = zext i32 %bz to i64\n\
+         \x20 %col_base = shl i32 %tn_id, {bn_shift}\n",
+    );
+    out.push_str(
+        "  %bz64 = zext i32 %bz to i64\n\
          \x20 %a_off = mul i64 %bz64, %sa\n\
          \x20 %b_off = mul i64 %bz64, %sb\n\
          \x20 %c_off = mul i64 %bz64, %sc\n\
@@ -2466,7 +2613,11 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          \x20 %b_kq64 = zext i32 %b_kq to i64\n",
     );
 
-    for c in 0..chunks {
+    // 8B-granule XOR swizzle eliminates 2-way bank conflicts on `ds_load_b64` (`<4 x i16>`):
+    //   swz = (row >> 1) & 7  (3 bits -> covers all 16 bank-pairs across 16 rows)
+    //   swz_hi = swz & 6      (16B-aligned store base)
+    //   swap = (swz & 1) != 0 (swap the two 64-bit halves of `<8 x i16>` before `ds_store_b128`)
+    for c in 0..a_chunks {
         let line_off = c * 64;
         let _ = write!(
             out,
@@ -2479,12 +2630,21 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
              \x20 %a{c}_vic0 = add i64 %a{c}_row_ld, %a_off\n\
              \x20 %a{c}_vic_base = add i64 %a{c}_vic0, %a_kq64\n\
              \x20 %a{c}_wrs1 = lshr i32 %a{c}_row, 1\n\
-             \x20 %a{c}_wrm3 = and i32 %a{c}_wrs1, 3\n\
-             \x20 %a{c}_wswzm = shl i32 %a{c}_wrm3, 3\n\
+             \x20 %a{c}_wrm7 = and i32 %a{c}_wrs1, 7\n\
+             \x20 %a{c}_wswb = and i32 %a{c}_wrm7, 1\n\
+             \x20 %a{c}_wswap = icmp ne i32 %a{c}_wswb, 0\n\
+             \x20 %a{c}_wrm6 = and i32 %a{c}_wrm7, 6\n\
+             \x20 %a{c}_wswzm = shl i32 %a{c}_wrm6, 2\n\
              \x20 %a{c}_wswzk = xor i32 %a_lkq, %a{c}_wswzm\n\
              \x20 %a{c}_st_r = shl i32 %a{c}_row, 5\n\
-             \x20 %a{c}_st_idx = or i32 %a{c}_st_r, %a{c}_wswzk\n\
-             \x20 %b{c}_col = add i32 %b_col0, {line_off}\n\
+             \x20 %a{c}_st_idx = or i32 %a{c}_st_r, %a{c}_wswzk\n"
+        );
+    }
+    for c in 0..b_chunks {
+        let line_off = c * 64;
+        let _ = write!(
+            out,
+            "  %b{c}_col = add i32 %b_col0, {line_off}\n\
              \x20 %b{c}_col_g = add i32 %col_base, %b{c}_col\n\
              \x20 %b{c}_col_ok = icmp ult i32 %b{c}_col_g, %n\n\
              \x20 %b{c}_vbase_ok = and i1 %b_vec_cfg, %b{c}_col_ok\n\
@@ -2493,15 +2653,29 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
              \x20 %b{c}_vic0 = add i64 %b{c}_col_ld, %b_off\n\
              \x20 %b{c}_vic_base = add i64 %b{c}_vic0, %b_kq64\n\
              \x20 %b{c}_wcs1 = lshr i32 %b{c}_col, 1\n\
-             \x20 %b{c}_wcm3 = and i32 %b{c}_wcs1, 3\n\
-             \x20 %b{c}_wswzm = shl i32 %b{c}_wcm3, 3\n\
+             \x20 %b{c}_wcm7 = and i32 %b{c}_wcs1, 7\n\
+             \x20 %b{c}_wswb = and i32 %b{c}_wcm7, 1\n\
+             \x20 %b{c}_wswap = icmp ne i32 %b{c}_wswb, 0\n\
+             \x20 %b{c}_wcm6 = and i32 %b{c}_wcm7, 6\n\
+             \x20 %b{c}_wswzm = shl i32 %b{c}_wcm6, 2\n\
              \x20 %b{c}_wswzk = xor i32 %b_lkq, %b{c}_wswzm\n\
              \x20 %b{c}_st_r = shl i32 %b{c}_col, 5\n\
              \x20 %b{c}_st_idx = or i32 %b{c}_st_r, %b{c}_wswzk\n"
         );
     }
 
-    emit_tile_lane_mapping(out, MatrixArch::Gfx12Wmma, 128, true);
+    let _ = write!(
+        out,
+        "  %wave = lshr i32 %tid, 5\n\
+         \x20 %lane = and i32 %tid, 31\n\
+         \x20 %l16 = and i32 %lane, 15\n\
+         \x20 %lg = lshr i32 %lane, 4\n\
+         \x20 %lk = shl i32 %lg, 2\n\
+         \x20 %w_m = and i32 %wave, 3\n\
+         \x20 %wm = shl i32 %w_m, 5\n\
+         \x20 %w_n = lshr i32 %wave, 2\n\
+         \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+    );
     for (op, count, base_reg) in [("a", sub_m, "%wm"), ("b", sub_n, "%wn")] {
         for idx in 0..count {
             let off = idx * 16;
@@ -2511,8 +2685,8 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
                 "  %{tag}_r0 = add i32 {base_reg}, %l16\n\
                  \x20 %{tag}_r = add i32 %{tag}_r0, {off}\n\
                  \x20 %{tag}_rs1 = lshr i32 %{tag}_r, 1\n\
-                 \x20 %{tag}_rm3 = and i32 %{tag}_rs1, 3\n\
-                 \x20 %{tag}_swzm = shl i32 %{tag}_rm3, 3\n\
+                 \x20 %{tag}_rm7 = and i32 %{tag}_rs1, 7\n\
+                 \x20 %{tag}_swzm = shl i32 %{tag}_rm7, 2\n\
                  \x20 %{tag}_sr32 = shl i32 %{tag}_r, 5\n\
                  \x20 %{tag}_kbase = xor i32 %lk, %{tag}_swzm\n\
                  \x20 %{tag}_idx = or i32 %{tag}_sr32, %{tag}_kbase\n"
@@ -2520,7 +2694,8 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
         }
     }
 
-    out.push_str(
+    let _ = write!(
+        out,
         "  %as_i = ptrtoint ptr addrspace(1) %a_scale_ptr to i64\n\
          \x20 %as_nz = icmp ne i64 %as_i, 0\n\
          \x20 br i1 %as_nz, label %as_ld, label %bs_chk\n\
@@ -2544,7 +2719,7 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          \x20 br i1 %k_zero, label %epi, label %path_chk\n\n\
          path_chk:\n\
          \x20 %row_end = add i32 %row_base, 128\n\
-         \x20 %col_end = add i32 %col_base, 128\n\
+         \x20 %col_end = add i32 %col_base, {bn}\n\
          \x20 %m_full = icmp ule i32 %row_end, %m\n\
          \x20 %n_full = icmp ule i32 %col_end, %n\n\
          \x20 %k_rem = and i32 %k, 63\n\
@@ -2557,15 +2732,26 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          fast_pro:\n",
     );
 
-    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
-                   fence syncscope(\"workgroup\") acquire\n";
+    let barrier = LDS_FENCED_BARRIER;
+
+    let emit_swz_store = |out: &mut String, tag: &str, op: &str, c: u32, si_expr: &str| {
+        let _ = write!(
+            out,
+            "  %{tag}_q = bitcast <8 x i16> %{tag}_v to <2 x i64>\n\
+             \x20 %{tag}_qs = shufflevector <2 x i64> %{tag}_q, <2 x i64> poison, <2 x i32> <i32 1, i32 0>\n\
+             \x20 %{tag}_qf = select i1 %{op}{c}_wswap, <2 x i64> %{tag}_qs, <2 x i64> %{tag}_q\n\
+             \x20 %{tag}_vs = bitcast <2 x i64> %{tag}_qf to <8 x i16>\n\
+             \x20 %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 {si_expr}\n\
+             \x20 store <8 x i16> %{tag}_vs, ptr addrspace(3) %{tag}_sp, align 16\n"
+        );
+    };
 
     let emit_fp8_wmma_slab =
-        |out: &mut String, pfx: &str, buf_off: &str, init_accs: &[String], out_accs: &[String]| {
+        |out: &mut String, pfx: &str, buf_a_off: &str, buf_b_off: &str, init_accs: &[String], out_accs: &[String]| {
             let mut cur = init_accs.to_vec();
             for ks in 0..4u32 {
                 let k_xor = ks * 8;
-                for (op, count) in [("a", sub_m), ("b", sub_n)] {
+                for (op, count, buf_off) in [("a", sub_m, buf_a_off), ("b", sub_n, buf_b_off)] {
                     for idx in 0..count {
                         let tag = format!("{op}{idx}");
                         let f = format!("{pfx}_{tag}k{ks}");
@@ -2595,11 +2781,14 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
                         cur[slot] = dst;
                     }
                 }
+                if ks < 3 {
+                    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+                }
             }
         };
 
-    // Fast path prologue: 4 unpredicated 16B loads -> bitcast <8 x i16> -> ds_write_b128 into buf 0.
-    for (op, base) in [("a", "%A"), ("b", "%B")] {
+    // Fast path prologue: unpredicated 16B loads -> bitcast <8 x i16> -> swizzled ds_store_b128.
+    for (op, base, chunks) in [("a", "%A", a_chunks), ("b", "%B", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("fp_{op}{c}");
             let _ = write!(
@@ -2610,14 +2799,11 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
             );
         }
     }
-    for op in ["a", "b"] {
+    for (op, chunks) in [("a", a_chunks), ("b", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("fp_{op}{c}");
-            let _ = write!(
-                out,
-                "  %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{op}{c}_st_idx\n\
-                 \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
-            );
+            let si = format!("%{op}{c}_st_idx");
+            emit_swz_store(out, &tag, op, c, &si);
         }
     }
     out.push_str(barrier);
@@ -2637,7 +2823,7 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
         }
     }
     out.push_str("  %fk0n = add i32 %fk0, 64\n  %fk0n64 = zext i32 %fk0n to i64\n");
-    for (op, base) in [("a", "%A"), ("b", "%B")] {
+    for (op, base, chunks) in [("a", "%A", a_chunks), ("b", "%B", b_chunks)] {
         for c in 0..chunks {
             let tag = format!("pf_{op}{c}");
             let _ = write!(
@@ -2649,24 +2835,32 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
             );
         }
     }
-    out.push_str("  %fbuf_off = shl i32 %fbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %fbuf_a_off = shl i32 %fbuf, 12\n\
+         \x20 %fbuf_b_off = shl i32 %fbuf, {lds_b_shift}\n\
+         \x20 call void @llvm.amdgcn.sched.barrier(i32 0)"
+    );
     let f_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%facc{mi}{ni}")))
         .collect();
     let f_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%fn{mi}{ni}")))
         .collect();
-    emit_fp8_wmma_slab(out, "fs", "%fbuf_off", &f_in, &f_out);
-    out.push_str("  %fbufn = xor i32 %fbuf, 1\n  %fnbuf_off = shl i32 %fbufn, 12\n");
-    for op in ["a", "b"] {
+    emit_fp8_wmma_slab(out, "fs", "%fbuf_a_off", "%fbuf_b_off", &f_in, &f_out);
+    let _ = writeln!(
+        out,
+        "  call void @llvm.amdgcn.sched.barrier(i32 0)\n\
+         \x20 %fbufn = xor i32 %fbuf, 1\n\
+         \x20 %fnbuf_a_off = shl i32 %fbufn, 12\n\
+         \x20 %fnbuf_b_off = shl i32 %fbufn, {lds_b_shift}"
+    );
+    for (op, chunks, nbuf_off) in [("a", a_chunks, "%fnbuf_a_off"), ("b", b_chunks, "%fnbuf_b_off")] {
         for c in 0..chunks {
             let tag = format!("pf_{op}{c}");
-            let _ = write!(
-                out,
-                "  %{tag}_si = add i32 %{op}{c}_st_idx, %fnbuf_off\n\
-                 \x20 %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{tag}_si\n\
-                 \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
-            );
+            let _ = writeln!(out, "  %{tag}_si = add i32 %{op}{c}_st_idx, {nbuf_off}");
+            let si = format!("%{tag}_si");
+            emit_swz_store(out, &tag, op, c, &si);
         }
     }
     out.push_str(barrier);
@@ -2685,23 +2879,27 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
             );
         }
     }
-    out.push_str("  %lbuf_off = shl i32 %lbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %lbuf_a_off = shl i32 %lbuf, 12\n\
+         \x20 %lbuf_b_off = shl i32 %lbuf, {lds_b_shift}"
+    );
     let l_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%lacc{mi}{ni}")))
         .collect();
     let l_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%flast{mi}{ni}")))
         .collect();
-    emit_fp8_wmma_slab(out, "fl", "%lbuf_off", &l_in, &l_out);
+    emit_fp8_wmma_slab(out, "fl", "%lbuf_a_off", "%lbuf_b_off", &l_in, &l_out);
     out.push_str("  br label %epi\n\n");
 
     // General path (handles NN/NT/TN/TT, unaligned pointers/strides, and ragged M/N/K tiles).
     let emit_gen_stage = |out: &mut String, pfx: &str, kbase: &str| {
         let _ = writeln!(out, "  br label %{pfx}_s0\n{pfx}_s0:");
         let mut cur_lbl = format!("{pfx}_s0");
-        for (op, base, off, kq, tr) in [
-            ("a", "%A", "%a_off", "%a_kq", "%ta_nz"),
-            ("b", "%B", "%b_off", "%b_kq", "%tb_nz"),
+        for (op, base, off, kq, tr, chunks) in [
+            ("a", "%A", "%a_off", "%a_kq", "%ta_nz", a_chunks),
+            ("b", "%B", "%b_off", "%b_kq", "%tb_nz", b_chunks),
         ] {
             let ld = if op == "a" { "%lda64" } else { "%ldb64" };
             for c in 0..chunks {
@@ -2793,23 +2991,20 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
             }
         }
     };
-    let emit_gen_store = |out: &mut String, pfx: &str, buf_off: &str| {
-        for op in ["a", "b"] {
+    let emit_gen_store = |out: &mut String, pfx: &str, buf_a_off: &str, buf_b_off: &str| {
+        for (op, chunks, buf_off) in [("a", a_chunks, buf_a_off), ("b", b_chunks, buf_b_off)] {
             for c in 0..chunks {
                 let tag = format!("{pfx}{op}c{c}");
-                let _ = write!(
-                    out,
-                    "  %{tag}_si = add i32 %{op}{c}_st_idx, {buf_off}\n\
-                     \x20 %{tag}_sp = getelementptr inbounds i16, ptr addrspace(3) @{name}.lds_{op}, i32 %{tag}_si\n\
-                     \x20 store <8 x i16> %{tag}_v, ptr addrspace(3) %{tag}_sp, align 16\n"
-                );
+                let _ = writeln!(out, "  %{tag}_si = add i32 %{op}{c}_st_idx, {buf_off}");
+                let si = format!("%{tag}_si");
+                emit_swz_store(out, &tag, op, c, &si);
             }
         }
     };
 
     out.push_str("gen_pro:\n");
     emit_gen_stage(out, "gp", "0");
-    emit_gen_store(out, "gp", "0");
+    emit_gen_store(out, "gp", "0", "0");
     out.push_str(barrier);
     out.push_str(
         "  br label %gen_pro_end\n\ngen_pro_end:\n  br label %gkloop\n\n\
@@ -2832,16 +3027,25 @@ fn emit_tile128_db_rdna_fp8_lt_kernel(
          \x20 %gk0n = add i32 %gk0, 64\n",
     );
     emit_gen_stage(out, "gn", "%gk0n");
-    out.push_str("  %gbuf_off = shl i32 %gbuf, 12\n");
+    let _ = writeln!(
+        out,
+        "  %gbuf_a_off = shl i32 %gbuf, 12\n\
+         \x20 %gbuf_b_off = shl i32 %gbuf, {lds_b_shift}"
+    );
     let g_in: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gacc{mi}{ni}")))
         .collect();
     let g_out: Vec<String> = (0..sub_m)
         .flat_map(|mi| (0..sub_n).map(move |ni| format!("%gn{mi}{ni}")))
         .collect();
-    emit_fp8_wmma_slab(out, "gs", "%gbuf_off", &g_in, &g_out);
-    out.push_str("  %gbufn = xor i32 %gbuf, 1\n  %gnbuf_off = shl i32 %gbufn, 12\n");
-    emit_gen_store(out, "gn", "%gnbuf_off");
+    emit_fp8_wmma_slab(out, "gs", "%gbuf_a_off", "%gbuf_b_off", &g_in, &g_out);
+    let _ = writeln!(
+        out,
+        "  %gbufn = xor i32 %gbuf, 1\n\
+         \x20 %gnbuf_a_off = shl i32 %gbufn, 12\n\
+         \x20 %gnbuf_b_off = shl i32 %gbufn, {lds_b_shift}"
+    );
+    emit_gen_store(out, "gn", "%gnbuf_a_off", "%gnbuf_b_off");
     out.push_str(barrier);
     out.push_str("  br label %gkbody_end\n\ngkbody_end:\n  br label %gkloop\n\n");
 
@@ -2975,7 +3179,7 @@ fn emit_epilogue_elem(
 }
 
 /// Emits a CDNA Wave64 vectorized GEMV (`OP_T x OP_N`, `n <= 8`, 4 Wave64s = 4 rows/workgroup).
-fn emit_gemv_tn_kernel(out: &mut String, name: &str, elem: GlobalElem) {
+fn emit_gemv_tn_kernel(out: &mut String, name: &str, elem: GlobalElem, pure_lds_barrier: bool) {
     debug_assert!(matches!(elem, GlobalElem::F16 | GlobalElem::Bf16));
     let gt = elem.global_ty();
     let is_bf16 = elem == GlobalElem::Bf16;
@@ -3174,12 +3378,17 @@ fn emit_gemv_tn_kernel(out: &mut String, name: &str, elem: GlobalElem) {
              store float %rs{j}_1, ptr addrspace(3) %lwp{j}, align 4\n"
         );
     }
+    let barrier = if pure_lds_barrier {
+        LDS_FENCED_BARRIER
+    } else {
+        "  fence syncscope(\"workgroup\") release\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 fence syncscope(\"workgroup\") acquire\n"
+    };
     let _ = write!(
         out,
         "  br label %lds_sync\n\nlds_sync:\n\
-         \x20 fence syncscope(\"workgroup\") release\n\
-         \x20 call void @llvm.amdgcn.s.barrier()\n\
-         \x20 fence syncscope(\"workgroup\") acquire\n\
+         {barrier}\
          \x20 %is_l0 = icmp eq i32 %lane, 0\n\
          \x20 %do_st = and i1 %is_l0, %row_ok\n\
          \x20 br i1 %do_st, label %out_pre, label %exit\n\nout_pre:\n\
@@ -3404,7 +3613,8 @@ pub fn emit_tile_spec_llvm_ir(
         }
         MatrixArch::Gfx12Wmma => {
             out.push_str(
-                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n",
+                "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #3\n\
+                 declare void @llvm.amdgcn.sched.barrier(i32 immarg) #2\n",
             );
             if crate::tile_m8::tile_fp8_wmma_supported(target) {
                 out.push_str(
@@ -3468,7 +3678,7 @@ pub fn emit_tile_spec_llvm_ir(
             128,
         ),
         TileShape::GemvWave => {
-            emit_gemv_tn_kernel(&mut out, &spec.name, spec.a_elem.to_global_elem());
+            emit_gemv_tn_kernel(&mut out, &spec.name, spec.a_elem.to_global_elem(), arch == MatrixArch::Gfx12Wmma);
         }
     }
 
@@ -3580,6 +3790,8 @@ mod tests {
             }
             let fp8_db_expected = rdna_target == IsaTarget::Gfx1201;
             for (a_s, b_s) in [
+                ("f16", "f16"),
+                ("bf16", "bf16"),
                 ("e4m3", "e4m3"),
                 ("e4m3", "e5m2"),
                 ("e5m2", "e4m3"),
@@ -3589,12 +3801,33 @@ mod tests {
                 assert_eq!(
                     w_ir.contains(&format!("define amdgpu_kernel void @{db_name}(")),
                     fp8_db_expected,
-                    "{rdna_target} fp8 db presence mismatch for {db_name}"
+                    "{rdna_target} db lt presence mismatch for {db_name}"
                 );
                 assert_eq!(metas.iter().any(|m| m.name == db_name), fp8_db_expected);
                 if fp8_db_expected {
                     let meta = metas.iter().find(|m| m.name == db_name).unwrap();
                     assert_eq!(meta.group_segment_fixed_size, 32_768);
+                    assert_eq!(meta.kernarg_segment_size, TILE_LT_GEMM_KERNARG_BYTES);
+                    assert_eq!(meta.wavefront_size, 32);
+                    assert_eq!(meta.max_flat_workgroup_size, 256);
+                }
+            }
+            for (a_s, b_s) in [
+                ("e4m3", "e4m3"),
+                ("e4m3", "e5m2"),
+                ("e5m2", "e4m3"),
+                ("e5m2", "e5m2"),
+            ] {
+                let sk_name = crate::tile_m8::tile_skinny_128x64_lt_kernel_name(a_s, b_s);
+                assert_eq!(
+                    w_ir.contains(&format!("define amdgpu_kernel void @{sk_name}(")),
+                    fp8_db_expected,
+                    "{rdna_target} skinny_128x64_lt presence mismatch for {sk_name}"
+                );
+                assert_eq!(metas.iter().any(|m| m.name == sk_name), fp8_db_expected);
+                if fp8_db_expected {
+                    let meta = metas.iter().find(|m| m.name == sk_name).unwrap();
+                    assert_eq!(meta.group_segment_fixed_size, 24_576);
                     assert_eq!(meta.kernarg_segment_size, TILE_LT_GEMM_KERNARG_BYTES);
                     assert_eq!(meta.wavefront_size, 32);
                     assert_eq!(meta.max_flat_workgroup_size, 256);
@@ -3604,6 +3837,20 @@ mod tests {
                         if b_s == "e4m3" { "fp8" } else { "bf8" }
                     )));
                 }
+            }
+            if rdna_target == IsaTarget::Gfx1201 {
+                let mut fence_count = 0usize;
+                for line in w_ir.lines() {
+                    if line.contains("fence syncscope(\"workgroup\")") {
+                        fence_count += 1;
+                        assert!(
+                            line.contains("!mmra !{!\"amdgpu-synchronize-as\", !\"local\"}"),
+                            "gfx1201 workgroup fence must be LDS-scoped via !mmra: {line}"
+                        );
+                    }
+                }
+                assert!(fence_count > 0, "gfx1201 must emit LDS-scoped !mmra barrier fences");
+                assert!(w_ir.contains("@llvm.amdgcn.sched.barrier(i32 0)"));
             }
             // Verify XOR-swizzled 32 KiB LDS and WGM=8 + branchless fast-path loop.
             assert!(w_ir.contains("global [8192 x half] undef, align 16"));

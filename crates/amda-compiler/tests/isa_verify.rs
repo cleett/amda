@@ -1083,9 +1083,15 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         } else if amda_compiler::tile_pingpong_supported(target) {
             68
         } else if target == IsaTarget::Gfx1201 {
-            28
+            if tc.has_asm_tools() { 56 } else { 36 }
         } else if target == IsaTarget::Gfx1200 {
-            26
+            if tile_art.cache_hit {
+                26
+            } else if tc.has_asm_tools() {
+                54
+            } else {
+                34
+            }
         } else {
             22
         };
@@ -2792,5 +2798,163 @@ fn cdna_wave64_mma_cluster_npair_fusion_ssa_and_lds_spill() {
             dis.matches("buffer_load_").count(),
             dis.matches("flat_load_").count(),
         );
+    }
+}
+
+#[test]
+fn gfx1201_rdna4_asm_gemm_and_tile128_db_isa_verify() {
+    use amda_compiler::{
+        emit_rdna4_asm_gemm_module_for_target, emit_tile_gemm_module_llvm_ir,
+        rdna4_asm_gemm_kernel_metadata_list, rdna4_asm_gemm_kernel_name,
+        tile128_db_lt_kernel_name, AsmGemmDtype, AsmGemmShape, Bf16OperandAbi,
+        LlvmToolchain,
+    };
+
+    let _env_lock = amda_compiler::llvm_toolchain::read_external_llvm_env_lock();
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1") {
+        return;
+    }
+
+    let asm = emit_rdna4_asm_gemm_module_for_target(IsaTarget::Gfx1201);
+    assert!(!asm.contains("global_inv"), "rdna4_asm_gemm.s must contain zero global_inv");
+    assert!(asm.contains(".amdhsa_wavefront_size32 1"));
+    assert!(asm.contains(".amdhsa_workgroup_processor_mode 1"));
+    assert!(asm.contains("s_barrier_signal -1"));
+    assert!(asm.contains("s_barrier_wait -1"));
+
+    // Verify exact GFX12 workgroup ID prologue (ttmp9/ttmp7), VGPR budgets, LDS sizes, zero spills, and FP8 ds_load_b128.
+    for meta in rdna4_asm_gemm_kernel_metadata_list() {
+        assert_eq!(meta.private_segment_fixed_size, 0, "{} spilled", meta.name);
+        assert_eq!(meta.wavefront_size, 32, "{} must be wave32", meta.name);
+        let kstart = asm.find(&format!("\n{}:\n", meta.name)).expect("kernel start");
+        let kend = asm[kstart..].find(".end_amdhsa_kernel").expect("kernel end") + kstart;
+        let body = &asm[kstart..kend];
+        for req in [
+            "s_mov_b32 s2, ttmp9",
+            "s_and_b32 s3, ttmp7, 0xffff",
+            "s_lshr_b32 s4, ttmp7, 16",
+        ] {
+            assert!(
+                body.contains(req),
+                "{} missing GFX12 workgroup ID copy '{req}'",
+                meta.name
+            );
+        }
+        let vgprs: u32 = body
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(".amdhsa_next_free_vgpr "))
+            .and_then(|v| v.parse().ok())
+            .expect("vgpr directive");
+        if meta.name.contains("_256x128_") {
+            assert!(vgprs <= 240, "{} exceeded 240 VGPRs: {vgprs}", meta.name);
+        } else if meta.name.contains("_128x128_") {
+            assert!(vgprs <= 192, "{} exceeded 192 VGPRs: {vgprs}", meta.name);
+        } else if meta.name.contains("_128x64_") {
+            assert!(vgprs <= 144, "{} exceeded 144 VGPRs: {vgprs}", meta.name);
+        }
+        if meta.name.contains("e4m3") || meta.name.contains("e5m2") {
+            assert!(body.contains("ds_load_b128"), "{} missing ds_load_b128", meta.name);
+            assert!(body.contains("ds_store_2addr_b64"), "{} missing ds_store_2addr_b64", meta.name);
+        }
+    }
+
+    // Verify exact WMMA mnemonics.
+    for (shape, dtype, mnem) in [
+        (AsmGemmShape::Tile256x128, AsmGemmDtype::F16, "v_wmma_f32_16x16x16_f16"),
+        (AsmGemmShape::Tile256x128, AsmGemmDtype::Bf16, "v_wmma_f32_16x16x16_bf16"),
+        (AsmGemmShape::Tile128x128, AsmGemmDtype::E4m3E4m3, "v_wmma_f32_16x16x16_fp8_fp8"),
+        (AsmGemmShape::Tile128x128, AsmGemmDtype::E4m3E5m2, "v_wmma_f32_16x16x16_fp8_bf8"),
+        (AsmGemmShape::Tile128x64, AsmGemmDtype::E5m2E4m3, "v_wmma_f32_16x16x16_bf8_fp8"),
+        (AsmGemmShape::Tile128x64, AsmGemmDtype::E5m2E5m2, "v_wmma_f32_16x16x16_bf8_bf8"),
+    ] {
+        let kname = rdna4_asm_gemm_kernel_name(shape, dtype);
+        let kstart = asm.find(&format!("\n{kname}:\n")).expect("kernel start");
+        let kend = asm[kstart..].find(".end_amdhsa_kernel").expect("kernel end") + kstart;
+        assert!(asm[kstart..kend].contains(mnem), "{kname} missing {mnem}");
+    }
+
+    // Verify LDS-scoped !mmra barrier metadata in both tile.rs and tile_m8.rs transpose IR.
+    let llvm_ir = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx1201, Some(Bf16OperandAbi::I16))
+        .expect("gfx1201 llvm ir");
+    for sym in [
+        "amda_tile_gemm_f16",
+        amda_compiler::TILE128_DB_GEMM_F16,
+        &tile128_db_lt_kernel_name("e4m3", "e4m3"),
+        amda_compiler::tile_m8::TILE_TRANSPOSE_U16,
+    ] {
+        let s = llvm_ir
+            .find(&format!("define amdgpu_kernel void @{sym}("))
+            .unwrap_or_else(|| panic!("missing {sym} in gfx1201 LLVM IR"));
+        let e = llvm_ir[s..].find("\n}\n").map_or(llvm_ir.len(), |off| s + off);
+        assert!(
+            llvm_ir[s..e].contains("!mmra !{!\"amdgpu-synchronize-as\", !\"local\"}"),
+            "{sym} missing LDS-scoped !mmra barrier fence"
+        );
+    }
+
+    // Verify full linked HSACO disassembly when full toolchain (llc + ld.lld + llvm-mc) is present.
+    let tc = LlvmToolchain::discover();
+    if tc.has_codegen_tools() && tc.has_asm_tools() {
+        let hsaco = amda_compiler::llvm_toolchain::compile_llvm_ir_and_asm_to_hsaco(
+            &llvm_ir,
+            &[("rdna4_asm_gemm", &asm)],
+            IsaTarget::Gfx1201,
+        )
+        .expect("gfx1201 compile_llvm_ir_and_asm_to_hsaco");
+        let mut metas = amda_compiler::tile_module_kernel_metadata_list_for_target(
+            IsaTarget::Gfx1201,
+            Some(Bf16OperandAbi::I16),
+        );
+        metas.extend(rdna4_asm_gemm_kernel_metadata_list());
+        let linked = amda_elf::append_amda_sections_to_hsaco(&hsaco, &metas, None)
+            .expect("append metadata");
+        let img = amda_elf::parse_hsaco(&linked).expect("parse gfx1201 HSACO");
+        for k in &img.kernels {
+            assert_eq!(k.private_segment_fixed_size, 0, "kernel {} spilled on gfx1201", k.name);
+        }
+        if let Some(dis) =
+            disassemble_hsaco_with_objdump(&linked, IsaTarget::Gfx1201).expect("objdump")
+        {
+            for sym in [
+                "amda_asm_gemm_256x128_f16",
+                "amda_asm_gemm_128x128_e4m3_e4m3",
+                "amda_asm_gemm_128x64_e4m3_e4m3",
+                amda_compiler::TILE128_DB_GEMM_F16,
+                &tile128_db_lt_kernel_name("e4m3", "e4m3"),
+                amda_compiler::tile_m8::TILE_TRANSPOSE_U16,
+            ] {
+                let header = format!("<{sym}>:");
+                let Some(s) = dis.find(&header) else {
+                    panic!("missing {header} in gfx1201 disassembly");
+                };
+                let body_start = s + header.len();
+                let e = dis[body_start..]
+                    .find(">:\n")
+                    .and_then(|off| dis[..body_start + off].rfind('\n'))
+                    .unwrap_or(dis.len());
+                let body = &dis[s..e];
+                assert!(
+                    !body.contains("global_inv"),
+                    "unexpected global_inv in {sym} on gfx1201"
+                );
+                if matches!(
+                    sym,
+                    s if s == amda_compiler::TILE128_DB_GEMM_F16
+                        || s == amda_compiler::tile_m8::TILE_TRANSPOSE_U16
+                ) {
+                    let bar_pos = body
+                        .find("s_barrier_signal")
+                        .unwrap_or_else(|| panic!("{sym} missing s_barrier_signal"));
+                    let wait_pos = body[..bar_pos].rfind("s_wait_dscnt 0x0");
+                    assert!(
+                        wait_pos.is_some(),
+                        "{sym} missing s_wait_dscnt 0x0 before s_barrier_signal:\n{body}"
+                    );
+                }
+            }
+            assert!(dis.contains("v_wmma_f32_16x16x16_f16"));
+            assert!(dis.contains("v_wmma_f32_16x16x16_fp8_fp8"));
+            assert!(dis.contains("ds_load_b128"));
+        }
     }
 }

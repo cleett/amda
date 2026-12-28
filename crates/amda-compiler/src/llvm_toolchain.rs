@@ -198,8 +198,12 @@ fn assemble_amdgpu_asm_with_tool(
         .map_err(|e| CompileError::CacheIo(format!("write temp AMDGPU asm: {e}")))?;
 
     let mcpu = format!("-mcpu={}", target.as_str());
-    let out = Command::new(llvm_mc)
-        .args(["-triple=amdgcn-amd-amdhsa", &mcpu, "-filetype=obj"])
+    let mut cmd = Command::new(llvm_mc);
+    cmd.args(["-triple=amdgcn-amd-amdhsa", &mcpu, "-filetype=obj"]);
+    if target.is_gfx12_family() {
+        cmd.arg("-mattr=+real-true16");
+    }
+    let out = cmd
         .arg(&asm_path)
         .arg("-o")
         .arg(out_obj)

@@ -871,9 +871,9 @@ pub(crate) fn lookup_curated_sku_strategy(
             None
         }
         "gfx1201" | "gfx1200" => {
-            // RDNA4 Radeon AI PRO R9700 / RX 9070 XT (64 CUs):
-            // Prefer Tile256 / Skinny128x64 / Tile128 on 4096^3 and LLM prefill shapes where
-            // the 304-CU `tiles >= 256` threshold previously dropped 64-240-WG grids to Tile64.
+            // RDNA4 Radeon AI PRO R9700 / RX 9070 XT (64 CUs / 32 WGPs, Wave32 WGP mode):
+            // Prefer native `.s` double-buffered WMMA microkernels (256x128 / 128x128 / 128x64 / 64x64)
+            // ahead of LLVM IR fallbacks.
             let cu_goal = u64::from(key.cu_count.max(32)) / 2;
             let tiles_128x64 = u64::from(m.div_ceil(128))
                 .saturating_mul(u64::from(n.div_ceil(64)))
@@ -881,6 +881,9 @@ pub(crate) fn lookup_curated_sku_strategy(
             if m >= 1024 && n >= 1024 && k >= 128 {
                 return pick_first_supported(
                     &[
+                        GemmStrategy::Asm256x128,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Asm128x64,
                         GemmStrategy::Tile256,
                         GemmStrategy::Tile128,
                         GemmStrategy::Skinny128x64,
@@ -895,6 +898,9 @@ pub(crate) fn lookup_curated_sku_strategy(
             if m >= 128 && (64..=512).contains(&n) && k >= 256 && tiles_128x64 >= cu_goal {
                 return pick_first_supported(
                     &[
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Asm128x128,
                         GemmStrategy::Skinny128x64,
                         GemmStrategy::Tile128,
                         GemmStrategy::Tile256,
@@ -909,9 +915,29 @@ pub(crate) fn lookup_curated_sku_strategy(
             if m >= 128 && n > 512 && k >= 256 && tiles_128 >= cu_goal {
                 return pick_first_supported(
                     &[
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Asm256x128,
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::Asm64x64,
                         GemmStrategy::Tile128,
                         GemmStrategy::Skinny128x64,
                         GemmStrategy::Tile256,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
+            if m >= 64 && n >= 64 && k >= 64 {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Tile128,
+                        GemmStrategy::Tile64,
                     ],
                     m,
                     n,

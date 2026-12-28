@@ -1991,7 +1991,11 @@ impl FastKernels {
             AsmShapeIdx::S64x64,
         ] {
             let dtypes: &[AsmDtypeIdx] = match shape {
-                AsmShapeIdx::S256x256 | AsmShapeIdx::S256x224 | AsmShapeIdx::S128x128 => &[
+                AsmShapeIdx::S256x256
+                | AsmShapeIdx::S256x224
+                | AsmShapeIdx::S256x128
+                | AsmShapeIdx::S128x128
+                | AsmShapeIdx::S128x64 => &[
                     AsmDtypeIdx::F16,
                     AsmDtypeIdx::Bf16,
                     AsmDtypeIdx::E4m3E4m3,
@@ -12341,6 +12345,67 @@ mod tests {
         assert_eq!(cublasLtMatmulDescDestroy(mdesc), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasLtDestroy(lt), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn rdna4_asm_gemm_params_and_tile_selection() {
+        // RDNA4 (gfx1201) has 64 KiB LDS/CU like CDNA3 but uses OCP FP8 (alpha must NOT be * 4).
+        assert!(!is_fnuz_fp8_for_device(65_536, "gfx1201"));
+        assert!(!is_fnuz_fp8_for_device(65_536, "gfx1200"));
+        assert!(!is_fnuz_fp8_for_device(163_840, "gfx950"));
+        assert!(is_fnuz_fp8_for_device(65_536, "gfx942"));
+
+        assert_eq!(AsmShapeIdx::S256x128.threads(AsmArch::Rdna4), 256);
+        assert_eq!(AsmShapeIdx::S128x128.threads(AsmArch::Rdna4), 128);
+        assert_eq!(AsmShapeIdx::S128x64.threads(AsmArch::Rdna4), 128);
+        assert_eq!(AsmShapeIdx::S64x64.threads(AsmArch::Rdna4), 128);
+        assert_eq!(AsmShapeIdx::S256x128.threads(AsmArch::Cdna4), 512);
+        assert_eq!(AsmShapeIdx::S128x64.threads(AsmArch::Cdna3), 256);
+        assert_eq!(AsmShapeIdx::S128x128.bk_bytes(AsmArch::Rdna4), 64);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(AsmArch::Rdna4), 64);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(AsmArch::Cdna4), 128);
+        assert_eq!(AsmShapeIdx::S128x64.bk_bytes(AsmArch::Cdna3), 128);
+        assert_eq!(AsmShapeIdx::S256x128.wgs_per_cu(AsmArch::Rdna4), 1);
+        assert_eq!(AsmShapeIdx::S128x128.wgs_per_cu(AsmArch::Rdna4), 2);
+        assert_eq!(AsmShapeIdx::S64x64.wgs_per_cu(AsmArch::Rdna4), 4);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E4m3E4m3, 1.5, false), 1.5);
+
+        let caps = GemmKernelCaps {
+            has_asm_256x128: true,
+            has_asm_128: true,
+            has_asm_128x64: true,
+            has_asm_64x64: true,
+            has_128: true,
+            ..GemmKernelCaps::default()
+        };
+        let key_4k = AutotuneKey {
+            isa_tag: "gfx1201",
+            cu_count: 64,
+            prec_tag: 1,
+            ta: 1,
+            tb: 0,
+            m_bucket: tune_table::canonical_m_bucket(4096),
+            n: 4096,
+            k: 4096,
+        };
+        assert_eq!(
+            select_tuned_gemm_strategy(key_4k, 64 * 1024, 4096, 4096, 4096, 1, caps, true),
+            GemmStrategy::Asm256x128
+        );
+        let key_skinny = AutotuneKey {
+            isa_tag: "gfx1201",
+            cu_count: 64,
+            prec_tag: 1,
+            ta: 1,
+            tb: 0,
+            m_bucket: tune_table::canonical_m_bucket(2048),
+            n: 256,
+            k: 4096,
+        };
+        assert_eq!(
+            select_tuned_gemm_strategy(key_skinny, 64 * 1024, 2048, 256, 4096, 1, caps, true),
+            GemmStrategy::Asm128x64
+        );
     }
 
     #[test]
