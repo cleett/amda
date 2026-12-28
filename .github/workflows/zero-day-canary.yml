@@ -275,6 +275,10 @@ jobs:
           download_and_extract_pkg "vllm"
           download_and_extract_pkg "sgl-kernel"
           download_and_extract_pkg "flash-attn"
+          download_and_extract_pkg "bitsandbytes"
+          download_and_extract_pkg "peft"
+          download_and_extract_pkg "trl"
+          download_and_extract_pkg "liger-kernel"
           download_and_extract_pkg "torch" --pre --index-url https://download.pytorch.org/whl/nightly/cu130
 
           ./target/release/amda python-setup --venv "${VENV_DIR}" --lib-dir "$(pwd)/dist/lib"
@@ -337,7 +341,7 @@ jobs:
           import glob, json, os, sys
           run_url, targets, res_llama, res_py = sys.argv[1:5]
           lines = [
-              "## Automated M12 `0-day-radar` Compatibility Canary Report",
+              "## Automated M12/M13 `0-day-radar` Compatibility Canary Report",
               "",
               f"- **Workflow Run**: {run_url}",
               f"- **Audited ISA Targets**: `{targets}`",

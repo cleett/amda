@@ -50,7 +50,7 @@ impl WheelShimFamily {
     pub const fn routed_ops_summary(self) -> &'static str {
         match self {
             Self::FlashAttn => {
-                "fwd, varlen_fwd, fwd_kvcache, flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache"
+                "fwd, bwd, varlen_fwd, varlen_bwd, fwd_kvcache, flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache"
             }
             Self::VllmC => {
                 "rms_norm, fused_add_rms_norm, rotary_embedding, silu_and_mul, gelu_and_mul, gelu_tanh_and_mul, reshape_and_cache_flash, topk_softmax, moe_align_block_size, per_token_quant_fp8, per_token_group_quant_fp8, cutlass_scaled_mm"
@@ -59,7 +59,9 @@ impl WheelShimFamily {
                 "rmsnorm, fused_add_rmsnorm, silu_and_mul, gelu_and_mul, gelu_tanh_and_mul, apply_rope_pos_ids_cos_sin_cache, topk_softmax, sgl_per_token_group_quant_fp8, fp8_scaled_mm, bmm_fp8"
             }
             Self::Xformers => "memory_efficient_attention_forward",
-            Self::BitsAndBytes => "igemmlt, dequantize_blockwise (nf4/fp4/int8), get_col_row_stats",
+            Self::BitsAndBytes => {
+                "igemmlt, quantize_blockwise, dequantize_blockwise (nf4/fp4/int8), quantize_4bit, AdamW8bit, PagedAdamW8bit, get_col_row_stats"
+            }
         }
     }
 }
@@ -834,8 +836,93 @@ def _configure_signatures(lib):
     ]
     lib.amdaWheelFlashAttnKvcacheFwd.restype = ci
 
+    if hasattr(lib, "amdaWheelFlashAttnBwd"):
+        lib.amdaWheelFlashAttnBwd.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+            ci, ci, ci, ci, ci, ci,
+            cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl,
+            cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl,
+            cf, ci, ci, ci, cf, ci, vp,
+        ]
+        lib.amdaWheelFlashAttnBwd.restype = ci
+
+    if hasattr(lib, "amdaWheelFlashAttnVarlenBwd"):
+        lib.amdaWheelFlashAttnVarlenBwd.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+            ci, ci, ci, ci, ci, ci, ci, ci,
+            cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl, cl,
+            cf, ci, ci, ci, ci, cf, ci, vp,
+        ]
+        lib.amdaWheelFlashAttnVarlenBwd.restype = ci
+
     lib.amdaBnbDequantizeBlockwise.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, vp]
     lib.amdaBnbDequantizeBlockwise.restype = ci
+
+    if hasattr(lib, "amdaBnbQuantizeBlockwise"):
+        lib.amdaBnbQuantizeBlockwise.argtypes = [vp, vp, vp, vp, ci, cl, ci, ci, vp]
+        lib.amdaBnbQuantizeBlockwise.restype = ci
+
+    if hasattr(lib, "amdaBnbAdamW8bitBlockwise"):
+        lib.amdaBnbAdamW8bitBlockwise.argtypes = [
+            vp, vp, vp, vp,
+            cf, cf, cf, cf, cf, ci, cf,
+            vp, vp, vp, vp,
+            cf, cf, ci, ci, ci, vp,
+        ]
+        lib.amdaBnbAdamW8bitBlockwise.restype = ci
+
+    for _dt in ("fp32", "bf16", "fp16"):
+        for _qt in ("", "_fp4", "_nf4"):
+            _qsym = f"cquantize_blockwise_{_dt}{_qt}"
+            if hasattr(lib, _qsym):
+                getattr(lib, _qsym).argtypes = [vp, vp, vp, vp, ci, cl]
+                getattr(lib, _qsym).restype = None
+            _dq64 = f"cdequantize_blockwise_{_dt}{_qt}_i64"
+            if hasattr(lib, _dq64):
+                getattr(lib, _dq64).argtypes = [vp, vp, vp, vp, ci, cl, vp]
+                getattr(lib, _dq64).restype = None
+        _asym = f"cadam_8bit_blockwise_grad_{_dt}"
+        if hasattr(lib, _asym):
+            getattr(lib, _asym).argtypes = [
+                vp, vp, vp, vp,
+                cf, cf, cf, cf, cf, ci, cf,
+                vp, vp, vp, vp,
+                cf, cf, ctypes.c_bool, ci,
+            ]
+            getattr(lib, _asym).restype = None
+        _a32sym = f"cadam32bit_grad_{_dt}"
+        if hasattr(lib, _a32sym):
+            getattr(lib, _a32sym).argtypes = [
+                vp, vp, vp, vp, vp,
+                cf, cf, cf, cf, cf, cf, cf, cf, ci, cf, cf,
+                ctypes.c_bool, ci,
+            ]
+            getattr(lib, _a32sym).restype = None
+        _g4sym = f"cgemm_4bit_{_dt}"
+        if hasattr(lib, _g4sym):
+            getattr(lib, _g4sym).argtypes = [
+                vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp
+            ]
+            getattr(lib, _g4sym).restype = None
+        _gv4sym = f"cgemm_4bit_inference_naive_{_dt}"
+        if hasattr(lib, _gv4sym):
+            getattr(lib, _gv4sym).argtypes = [
+                ci, ci, ci, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp
+            ]
+            getattr(lib, _gv4sym).restype = None
+
+    if hasattr(lib, "cget_managed_ptr"):
+        lib.cget_managed_ptr.argtypes = [ctypes.c_size_t]
+        lib.cget_managed_ptr.restype = vp
+    if hasattr(lib, "cprefetch"):
+        lib.cprefetch.argtypes = [vp, ctypes.c_size_t, ci]
+        lib.cprefetch.restype = None
+    if hasattr(lib, "cfill_fp32"):
+        lib.cfill_fp32.argtypes = [vp, vp, cf, cl]
+        lib.cfill_fp32.restype = None
+    if hasattr(lib, "cfill_uint8"):
+        lib.cfill_uint8.argtypes = [vp, vp, ctypes.c_uint8, cl]
+        lib.cfill_uint8.restype = None
 
     lib.amdaBnbIgemmLt.argtypes = [ci, ci, ci, vp, vp, vp, ci, ci, ci, ci, vp]
     lib.amdaBnbIgemmLt.restype = ci
@@ -964,6 +1051,154 @@ def _get_cublas_handle(torch_mod, device_idx):
     return h
 
 
+_SDPA_CUSTOM_OPS_REGISTERED = False
+_SDPA_AUTOGRAD_FN = None
+
+
+def _sdpa_bhsd_fwd_impl(q, k, v, scale, is_causal):
+    import torch
+    q = _ensure_last_dim_contiguous(q)
+    k = _ensure_last_dim_contiguous(k)
+    v = _ensure_last_dim_contiguous(v)
+    b, nhq, sq, d = q.shape
+    nhkv, skv = k.shape[1], k.shape[2]
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    lse = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
+    dt = _torch_dtype_code(torch, q.dtype)
+    rc = get_amda_cublas_lib().amdaWheelFlashAttnFwd(
+        _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse), ctypes.c_void_p(0),
+        int(b), int(sq), int(skv), int(nhq), int(nhkv), int(d),
+        int(q.stride(0)), int(q.stride(2)), int(q.stride(1)),
+        int(k.stride(0)), int(k.stride(2)), int(k.stride(1)),
+        int(v.stride(0)), int(v.stride(2)), int(v.stride(1)),
+        int(out.stride(0)), int(out.stride(2)), int(out.stride(1)),
+        0, float(scale), 1 if is_causal else 0,
+        -1, -1, 0.0, int(dt), _stream_ptr(torch, q),
+    )
+    _check_status(rc, "amda::sdpa_fwd")
+    return out, lse
+
+
+def _sdpa_bhsd_bwd_impl(dout, q, k, v, out, lse, scale, is_causal):
+    import torch
+    dout = _ensure_last_dim_contiguous(dout)
+    q = _ensure_last_dim_contiguous(q)
+    k = _ensure_last_dim_contiguous(k)
+    v = _ensure_last_dim_contiguous(v)
+    out = _ensure_last_dim_contiguous(out)
+    lse_c = lse.contiguous()
+    b, nhq, sq, d = q.shape
+    nhkv, skv = k.shape[1], k.shape[2]
+    dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+    dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+    softmax_d = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
+    dq_accum = torch.empty((b, sq, nhq, d), dtype=torch.float32, device=q.device)
+    dt = _torch_dtype_code(torch, q.dtype)
+    rc = get_amda_cublas_lib().amdaWheelFlashAttnBwd(
+        _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse_c),
+        _ptr(dq), _ptr(dk), _ptr(dv), _ptr(softmax_d), _ptr(dq_accum),
+        int(b), int(sq), int(skv), int(nhq), int(nhkv), int(d),
+        int(dout.stride(0)), int(dout.stride(2)), int(dout.stride(1)),
+        int(q.stride(0)), int(q.stride(2)), int(q.stride(1)),
+        int(k.stride(0)), int(k.stride(2)), int(k.stride(1)),
+        int(v.stride(0)), int(v.stride(2)), int(v.stride(1)),
+        int(out.stride(0)), int(out.stride(2)), int(out.stride(1)),
+        int(dq.stride(0)), int(dq.stride(2)), int(dq.stride(1)),
+        int(dk.stride(0)), int(dk.stride(2)), int(dk.stride(1)),
+        int(dv.stride(0)), int(dv.stride(2)), int(dv.stride(1)),
+        float(scale), 1 if is_causal else 0, -1, -1, 0.0,
+        int(dt), _stream_ptr(torch, q),
+    )
+    _check_status(rc, "amda::sdpa_bwd")
+    return dq, dk, dv
+
+
+def _ensure_sdpa_autograd_registered(torch_mod):
+    global _SDPA_CUSTOM_OPS_REGISTERED, _SDPA_AUTOGRAD_FN
+    if _SDPA_CUSTOM_OPS_REGISTERED or _SDPA_AUTOGRAD_FN is not None:
+        return
+
+    lib_mod = getattr(torch_mod, "library", None)
+    if lib_mod is not None and hasattr(lib_mod, "custom_op") and hasattr(lib_mod, "register_autograd"):
+        try:
+            Tensor = torch_mod.Tensor
+
+            @lib_mod.custom_op("amda::sdpa_fwd", mutates_args=())
+            def _sdpa_fwd_op(
+                q: Tensor, k: Tensor, v: Tensor, scale: float, is_causal: bool
+            ) -> tuple[Tensor, Tensor]:
+                return _sdpa_bhsd_fwd_impl(q, k, v, scale, is_causal)
+
+            @_sdpa_fwd_op.register_fake
+            def _(q, k, v, scale, is_causal):
+                b, nhq, sq, _ = q.shape
+                return (
+                    torch_mod.empty(q.shape, dtype=q.dtype, device=q.device),
+                    torch_mod.empty((b, nhq, sq), dtype=torch_mod.float32, device=q.device),
+                )
+
+            @lib_mod.custom_op("amda::sdpa_bwd", mutates_args=())
+            def _sdpa_bwd_op(
+                dout: Tensor, q: Tensor, k: Tensor, v: Tensor, out: Tensor, lse: Tensor,
+                scale: float, is_causal: bool
+            ) -> tuple[Tensor, Tensor, Tensor]:
+                return _sdpa_bhsd_bwd_impl(dout, q, k, v, out, lse, scale, is_causal)
+
+            @_sdpa_bwd_op.register_fake
+            def _(dout, q, k, v, out, lse, scale, is_causal):
+                return (
+                    torch_mod.empty(q.shape, dtype=q.dtype, device=q.device),
+                    torch_mod.empty(k.shape, dtype=k.dtype, device=k.device),
+                    torch_mod.empty(v.shape, dtype=v.dtype, device=v.device),
+                )
+
+            def _sdpa_setup_ctx(ctx, inputs, output):
+                q, k, v, scale, is_causal = inputs
+                out, lse = output
+                ctx.save_for_backward(q, k, v, out, lse)
+                ctx.scale = float(scale)
+                ctx.is_causal = bool(is_causal)
+
+            def _sdpa_backward(ctx, grad_out, _grad_lse):
+                q, k, v, out, lse = ctx.saved_tensors
+                dq, dk, dv = torch_mod.ops.amda.sdpa_bwd(
+                    grad_out, q, k, v, out, lse, ctx.scale, ctx.is_causal
+                )
+                return dq, dk, dv, None, None
+
+            lib_mod.register_autograd(
+                "amda::sdpa_fwd", _sdpa_backward, setup_context=_sdpa_setup_ctx
+            )
+            _SDPA_CUSTOM_OPS_REGISTERED = True
+            _trace("registered torch.ops.amda.{sdpa_fwd, sdpa_bwd} custom_op + autograd")
+            return
+        except Exception as exc:
+            _trace(f"torch.library.custom_op unavailable ({exc}); using autograd.Function")
+
+    autograd_mod = getattr(torch_mod, "autograd", None)
+    base_fn = getattr(autograd_mod, "Function", None) if autograd_mod is not None else None
+    if base_fn is not None:
+        class _AmdaSdpaAutogradFn(base_fn):
+            @staticmethod
+            def forward(ctx, q, k, v, scale, is_causal):
+                out, lse = _sdpa_bhsd_fwd_impl(q, k, v, scale, is_causal)
+                ctx.save_for_backward(q, k, v, out, lse)
+                ctx.scale = float(scale)
+                ctx.is_causal = bool(is_causal)
+                return out
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                q, k, v, out, lse = ctx.saved_tensors
+                dq, dk, dv = _sdpa_bhsd_bwd_impl(
+                    grad_out, q, k, v, out, lse, ctx.scale, ctx.is_causal
+                )
+                return dq, dk, dv, None, None
+
+        _SDPA_AUTOGRAD_FN = _AmdaSdpaAutogradFn
+
+
 def _patch_torch_nn_functional(mod):
     if getattr(mod, "__amda_sdpa_shimmed__", False):
         return mod
@@ -996,10 +1231,6 @@ def _patch_torch_nn_functional(mod):
             or query.dtype not in (torch.float16, torch.bfloat16)
             or key.dtype != query.dtype
             or value.dtype != query.dtype
-            or (
-                torch.is_grad_enabled()
-                and (query.requires_grad or key.requires_grad or value.requires_grad)
-            )
         ):
             return orig_sdpa(
                 query,
@@ -1028,12 +1259,11 @@ def _patch_torch_nn_functional(mod):
             or sq <= 0
             or skv <= 0
             or d <= 0
-            or d > 128
+            or d > 256
             or nhq <= 0
             or nhkv <= 0
             or (nhq % nhkv) != 0
             or (nhq != nhkv and not enable_gqa)
-            or (is_causal and sq != skv)
         ):
             return orig_sdpa(
                 query,
@@ -1046,7 +1276,32 @@ def _patch_torch_nn_functional(mod):
                 enable_gqa=enable_gqa,
             )
 
+        sc = float(scale) if scale is not None else (1.0 / math.sqrt(float(d)))
+        is_grad = getattr(torch, "is_grad_enabled", lambda: False)() and (
+            getattr(query, "requires_grad", False)
+            or getattr(key, "requires_grad", False)
+            or getattr(value, "requires_grad", False)
+        )
         lib = get_amda_cublas_lib()
+        if is_grad:
+            if not hasattr(lib, "amdaWheelFlashAttnBwd"):
+                return orig_sdpa(
+                    query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+                    is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+                )
+            _ensure_sdpa_autograd_registered(torch)
+            if _SDPA_CUSTOM_OPS_REGISTERED:
+                out, _lse = torch.ops.amda.sdpa_fwd(query, key, value, sc, bool(is_causal))
+                return out
+            if _SDPA_AUTOGRAD_FN is not None:
+                return _SDPA_AUTOGRAD_FN.apply(query, key, value, sc, bool(is_causal))
+            out, _lse = _sdpa_bhsd_fwd_impl(query, key, value, sc, bool(is_causal))
+            return out
+
+        if d > 128 or (is_causal and sq != skv):
+            out, _lse = _sdpa_bhsd_fwd_impl(query, key, value, sc, bool(is_causal))
+            return out
+
         qc = query.contiguous()
         kc = key.contiguous()
         vc = value.contiguous()
@@ -1765,12 +2020,281 @@ def flash_attn_fwd_kvcache(
     return [out, lse]
 
 
+def _alibi_math_bwd_fallback(
+    dout, q, k, v, alibi_slopes, softmax_scale, is_causal, wl, wr, softcap
+):
+    import torch
+    b, sq, nhq, d = q.shape
+    sk = k.shape[1]
+    nhkv = k.shape[2]
+    gqa = nhq // nhkv
+    with torch.enable_grad():
+        qf = q.detach().to(torch.float32).requires_grad_(True)
+        kf = k.detach().to(torch.float32).requires_grad_(True)
+        vf = v.detach().to(torch.float32).requires_grad_(True)
+        ke = kf.repeat_interleave(gqa, dim=2) if gqa > 1 else kf
+        ve = vf.repeat_interleave(gqa, dim=2) if gqa > 1 else vf
+        scores = torch.einsum("bshd,bthd->bhst", qf, ke) * float(softmax_scale)
+        if softcap and softcap > 0.0:
+            scores = float(softcap) * torch.tanh(scores / float(softcap))
+        q_idx = torch.arange(sq, device=q.device).unsqueeze(1)
+        k_idx = torch.arange(sk, device=q.device).unsqueeze(0)
+        row_shift = sk - sq
+        if alibi_slopes is not None:
+            sl = alibi_slopes.to(torch.float32)
+            sl_view = sl.view(1, nhq, 1, 1) if sl.ndim == 1 else sl.view(b, nhq, 1, 1)
+            scores = scores - sl_view * (q_idx + row_shift - k_idx).abs().to(torch.float32)
+        mask = torch.ones((sq, sk), dtype=torch.bool, device=q.device)
+        if is_causal:
+            mask = mask & (k_idx <= (q_idx + row_shift))
+        if wl >= 0:
+            mask = mask & (k_idx >= (q_idx + row_shift - wl))
+        if wr >= 0:
+            mask = mask & (k_idx <= (q_idx + row_shift + wr))
+        scores = scores.masked_fill(~mask.view(1, 1, sq, sk), float("-inf"))
+        probs = torch.softmax(scores, dim=-1).nan_to_num(0.0)
+        out_ref = torch.einsum("bhst,bthd->bshd", probs, ve)
+        gq, gk, gv = torch.autograd.grad(out_ref, (qf, kf, vf), dout.to(torch.float32))
+        d_sum = (dout.to(torch.float32) * out_ref).sum(dim=-1).permute(0, 2, 1).contiguous()
+    return gq.to(q.dtype), gk.to(k.dtype), gv.to(v.dtype), d_sum
+
+
+def flash_attn_bwd(*args, **kwargs):
+    import torch
+    names = [
+        "dout", "q", "k", "v", "out", "softmax_lse", "dq", "dk", "dv",
+        "alibi_slopes", "p_dropout", "softmax_scale", "is_causal",
+        "window_size_left", "window_size_right", "softcap", "deterministic",
+        "gen_", "rng_state",
+    ]
+    bound = {
+        "dq": None, "dk": None, "dv": None, "alibi_slopes": None, "p_dropout": 0.0,
+        "softmax_scale": None, "is_causal": False, "window_size_left": -1,
+        "window_size_right": -1, "softcap": 0.0, "deterministic": False,
+        "gen_": None, "rng_state": None,
+    }
+    for k_name, val in zip(names, args):
+        bound[k_name] = val
+    bound.update(kwargs)
+    dout = _ensure_last_dim_contiguous(bound["dout"])
+    q = _ensure_last_dim_contiguous(bound["q"])
+    k = _ensure_last_dim_contiguous(bound["k"])
+    v = _ensure_last_dim_contiguous(bound["v"])
+    out = _ensure_last_dim_contiguous(bound["out"])
+    lse = bound["softmax_lse"].to(torch.float32).contiguous()
+    dq, dk, dv = bound["dq"], bound["dk"], bound["dv"]
+    alibi_slopes = bound["alibi_slopes"]
+    softmax_scale = bound["softmax_scale"]
+    is_causal = bool(bound["is_causal"])
+    wl = int(bound["window_size_left"])
+    wr = int(bound["window_size_right"])
+    softcap = float(bound["softcap"] or 0.0)
+
+    b, sq, nhq, d = q.shape
+    sk = k.shape[1]
+    nhkv = k.shape[2]
+    if softmax_scale is None or softmax_scale == 0.0:
+        softmax_scale = 1.0 / math.sqrt(float(d))
+
+    if alibi_slopes is not None:
+        gq, gk, gv, d_sum = _alibi_math_bwd_fallback(
+            dout, q, k, v, alibi_slopes, softmax_scale, is_causal, wl, wr, softcap
+        )
+        if dq is not None:
+            dq.copy_(gq)
+        else:
+            dq = gq
+        if dk is not None:
+            dk.copy_(gk)
+        else:
+            dk = gk
+        if dv is not None:
+            dv.copy_(gv)
+        else:
+            dv = gv
+        return [dq, dk, dv, d_sum]
+
+    dq_w = dq if (dq is not None and dq.stride(-1) == 1) else torch.empty_like(q)
+    dk_w = dk if (dk is not None and dk.stride(-1) == 1) else torch.empty_like(k)
+    dv_w = dv if (dv is not None and dv.stride(-1) == 1) else torch.empty_like(v)
+    softmax_d = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
+    dq_accum = torch.empty((b, sq, nhq, d), dtype=torch.float32, device=q.device)
+    dt = _torch_dtype_code(torch, q.dtype)
+    rc = get_amda_cublas_lib().amdaWheelFlashAttnBwd(
+        _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse),
+        _ptr(dq_w), _ptr(dk_w), _ptr(dv_w), _ptr(softmax_d), _ptr(dq_accum),
+        int(b), int(sq), int(sk), int(nhq), int(nhkv), int(d),
+        int(dout.stride(0)), int(dout.stride(1)), int(dout.stride(2)),
+        int(q.stride(0)), int(q.stride(1)), int(q.stride(2)),
+        int(k.stride(0)), int(k.stride(1)), int(k.stride(2)),
+        int(v.stride(0)), int(v.stride(1)), int(v.stride(2)),
+        int(out.stride(0)), int(out.stride(1)), int(out.stride(2)),
+        int(dq_w.stride(0)), int(dq_w.stride(1)), int(dq_w.stride(2)),
+        int(dk_w.stride(0)), int(dk_w.stride(1)), int(dk_w.stride(2)),
+        int(dv_w.stride(0)), int(dv_w.stride(1)), int(dv_w.stride(2)),
+        float(softmax_scale), 1 if is_causal else 0, int(wl), int(wr), float(softcap),
+        int(dt), _stream_ptr(torch, q),
+    )
+    _check_status(rc, "flash_attn_2_cuda.bwd")
+    if dq is not None and dq_w is not dq:
+        dq.copy_(dq_w)
+    else:
+        dq = dq_w
+    if dk is not None and dk_w is not dk:
+        dk.copy_(dk_w)
+    else:
+        dk = dk_w
+    if dv is not None and dv_w is not dv:
+        dv.copy_(dv_w)
+    else:
+        dv = dv_w
+    return [dq, dk, dv, softmax_d]
+
+
+def flash_attn_varlen_bwd(*args, **kwargs):
+    import torch
+    names = [
+        "dout", "q", "k", "v", "out", "softmax_lse", "dq", "dk", "dv",
+        "cu_seqlens_q", "cu_seqlens_k", "alibi_slopes", "max_seqlen_q", "max_seqlen_k",
+        "p_dropout", "softmax_scale", "zero_tensors", "is_causal",
+        "window_size_left", "window_size_right", "softcap", "deterministic",
+        "gen_", "rng_state",
+    ]
+    bound = {
+        "dq": None, "dk": None, "dv": None, "alibi_slopes": None, "max_seqlen_q": 0,
+        "max_seqlen_k": 0, "p_dropout": 0.0, "softmax_scale": None, "zero_tensors": False,
+        "is_causal": False, "window_size_left": -1, "window_size_right": -1,
+        "softcap": 0.0, "deterministic": False, "gen_": None, "rng_state": None,
+    }
+    for k_name, val in zip(names, args):
+        bound[k_name] = val
+    bound.update(kwargs)
+    dout = _ensure_last_dim_contiguous(bound["dout"])
+    q = _ensure_last_dim_contiguous(bound["q"])
+    k = _ensure_last_dim_contiguous(bound["k"])
+    v = _ensure_last_dim_contiguous(bound["v"])
+    out = _ensure_last_dim_contiguous(bound["out"])
+    lse = bound["softmax_lse"].to(torch.float32).contiguous()
+    cu_q = bound["cu_seqlens_q"].to(torch.int32).contiguous()
+    cu_k = bound["cu_seqlens_k"].to(torch.int32).contiguous()
+    dq, dk, dv = bound["dq"], bound["dk"], bound["dv"]
+    max_seqlen_q = int(bound["max_seqlen_q"])
+    max_seqlen_k = int(bound["max_seqlen_k"])
+    softmax_scale = bound["softmax_scale"]
+    zero_tensors = bool(bound["zero_tensors"])
+    is_causal = bool(bound["is_causal"])
+    wl = int(bound["window_size_left"])
+    wr = int(bound["window_size_right"])
+    softcap = float(bound["softcap"] or 0.0)
+
+    total_q, nhq, d = q.shape
+    total_k, nhkv = k.shape[0], k.shape[1]
+    b = cu_q.numel() - 1
+    if softmax_scale is None or softmax_scale == 0.0:
+        softmax_scale = 1.0 / math.sqrt(float(d))
+
+    if dq is None:
+        dq_w = torch.zeros_like(q) if zero_tensors else torch.empty_like(q)
+    elif dq.stride(-1) == 1:
+        dq_w = dq
+        if zero_tensors:
+            dq_w.zero_()
+    else:
+        dq_w = torch.zeros_like(q) if zero_tensors else torch.empty_like(q)
+
+    if dk is None:
+        dk_w = torch.zeros_like(k) if zero_tensors else torch.empty_like(k)
+    elif dk.stride(-1) == 1:
+        dk_w = dk
+        if zero_tensors:
+            dk_w.zero_()
+    else:
+        dk_w = torch.zeros_like(k) if zero_tensors else torch.empty_like(k)
+
+    if dv is None:
+        dv_w = torch.zeros_like(v) if zero_tensors else torch.empty_like(v)
+    elif dv.stride(-1) == 1:
+        dv_w = dv
+        if zero_tensors:
+            dv_w.zero_()
+    else:
+        dv_w = torch.zeros_like(v) if zero_tensors else torch.empty_like(v)
+
+    softmax_d = torch.empty((nhq, total_q), dtype=torch.float32, device=q.device)
+    dq_accum = torch.empty((total_q, nhq, d), dtype=torch.float32, device=q.device)
+    dt = _torch_dtype_code(torch, q.dtype)
+    rc = get_amda_cublas_lib().amdaWheelFlashAttnVarlenBwd(
+        _ptr(dout), _ptr(q), _ptr(k), _ptr(v), _ptr(out), _ptr(lse),
+        _ptr(dq_w), _ptr(dk_w), _ptr(dv_w), _ptr(cu_q), _ptr(cu_k),
+        _ptr(softmax_d), _ptr(dq_accum),
+        int(b), int(total_q), int(total_k), int(max_seqlen_q), int(max_seqlen_k),
+        int(nhq), int(nhkv), int(d),
+        int(dout.stride(0)), int(dout.stride(1)),
+        int(q.stride(0)), int(q.stride(1)),
+        int(k.stride(0)), int(k.stride(1)),
+        int(v.stride(0)), int(v.stride(1)),
+        int(out.stride(0)), int(out.stride(1)),
+        int(dq_w.stride(0)), int(dq_w.stride(1)),
+        int(dk_w.stride(0)), int(dk_w.stride(1)),
+        int(dv_w.stride(0)), int(dv_w.stride(1)),
+        float(softmax_scale), 1 if zero_tensors else 0, 1 if is_causal else 0,
+        int(wl), int(wr), float(softcap), int(dt), _stream_ptr(torch, q),
+    )
+    _check_status(rc, "flash_attn_2_cuda.varlen_bwd")
+    if dq is not None and dq_w is not dq:
+        dq.copy_(dq_w)
+    else:
+        dq = dq_w
+    if dk is not None and dk_w is not dk:
+        dk.copy_(dk_w)
+    else:
+        dk = dk_w
+    if dv is not None and dv_w is not dv:
+        dv.copy_(dv_w)
+    else:
+        dv = dv_w
+    return [dq, dk, dv, softmax_d]
+
+
 def fa3_flash_attn_func(
     q, k, v, softmax_scale=None, causal=False, qv=None, q_descale=None, k_descale=None, v_descale=None,
     window_size=(-1, -1), softcap=0.0, num_splits=1, pack_gqa=None, deterministic=False, sm_margin=0,
     return_attn_probs=False, alibi_slopes=None, dropout_p=0.0
 ):
+    import torch
     wl, wr = window_size if window_size is not None else (-1, -1)
+    need_grad = getattr(torch, "is_grad_enabled", lambda: False)() and (
+        getattr(q, "requires_grad", False)
+        or getattr(k, "requires_grad", False)
+        or getattr(v, "requires_grad", False)
+    )
+    autograd_mod = getattr(torch, "autograd", None)
+    base_fn = getattr(autograd_mod, "Function", None) if autograd_mod is not None else None
+    if need_grad and base_fn is not None:
+        class _FaFunc(base_fn):
+            @staticmethod
+            def forward(ctx, q_t, k_t, v_t):
+                out_t, lse_t, _, _ = flash_attn_fwd(
+                    q_t, k_t, v_t, alibi_slopes=alibi_slopes, p_dropout=dropout_p,
+                    softmax_scale=softmax_scale, is_causal=causal,
+                    window_size_left=wl, window_size_right=wr, softcap=softcap,
+                )
+                ctx.save_for_backward(q_t, k_t, v_t, out_t, lse_t)
+                return (out_t, lse_t) if return_attn_probs else out_t
+
+            @staticmethod
+            def backward(ctx, *grads):
+                grad_out = grads[0]
+                q_t, k_t, v_t, out_t, lse_t = ctx.saved_tensors
+                dq_t, dk_t, dv_t, _ = flash_attn_bwd(
+                    grad_out, q_t, k_t, v_t, out_t, lse_t, None, None, None,
+                    alibi_slopes, dropout_p, softmax_scale, causal,
+                    wl, wr, softcap, deterministic, None, None,
+                )
+                return dq_t, dk_t, dv_t
+
+        return _FaFunc.apply(q, k, v)
+
     out, lse, _, _ = flash_attn_fwd(
         q, k, v, alibi_slopes=alibi_slopes, p_dropout=dropout_p, softmax_scale=softmax_scale,
         is_causal=causal, window_size_left=wl, window_size_right=wr, softcap=softcap,
@@ -1784,7 +2308,44 @@ def fa3_flash_attn_varlen_func(
     alibi_slopes=None, deterministic=False, return_attn_probs=False, block_table=None,
     leftpad_k=None, seqused_q=None, seqused_k=None, **kwargs
 ):
+    import torch
     wl, wr = window_size if window_size is not None else (-1, -1)
+    need_grad = getattr(torch, "is_grad_enabled", lambda: False)() and (
+        getattr(q, "requires_grad", False)
+        or getattr(k, "requires_grad", False)
+        or getattr(v, "requires_grad", False)
+    )
+    autograd_mod = getattr(torch, "autograd", None)
+    base_fn = getattr(autograd_mod, "Function", None) if autograd_mod is not None else None
+    if need_grad and base_fn is not None and block_table is None:
+        class _FaVarlenFunc(base_fn):
+            @staticmethod
+            def forward(ctx, q_t, k_t, v_t):
+                out_t, lse_t, _, _ = flash_attn_varlen_fwd(
+                    q=q_t, k=k_t, v=v_t, out=kwargs.get("out"),
+                    cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+                    seqused_k=seqused_k, leftpad_k=leftpad_k, block_table=None,
+                    alibi_slopes=alibi_slopes, max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+                    p_dropout=dropout_p, softmax_scale=softmax_scale, is_causal=causal,
+                    window_size_left=wl, window_size_right=wr, softcap=softcap,
+                )
+                ctx.save_for_backward(q_t, k_t, v_t, out_t, lse_t)
+                return (out_t, lse_t) if return_attn_probs else out_t
+
+            @staticmethod
+            def backward(ctx, *grads):
+                grad_out = grads[0]
+                q_t, k_t, v_t, out_t, lse_t = ctx.saved_tensors
+                dq_t, dk_t, dv_t, _ = flash_attn_varlen_bwd(
+                    grad_out, q_t, k_t, v_t, out_t, lse_t, None, None, None,
+                    cu_seqlens_q, cu_seqlens_k, alibi_slopes,
+                    max_seqlen_q, max_seqlen_k, dropout_p, softmax_scale,
+                    False, causal, wl, wr, softcap, deterministic, None, None,
+                )
+                return dq_t, dk_t, dv_t
+
+        return _FaVarlenFunc.apply(q, k, v)
+
     out, lse, _, _ = flash_attn_varlen_fwd(
         q=q, k=k, v=v, out=kwargs.get("out"),
         cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
@@ -2000,16 +2561,229 @@ def bnb_igemmlt(A, B, SA=None, SB=None, out=None, sout=None, dtype=None):
     return out
 
 
+class _AmdaQuantState:
+    def __init__(
+        self, absmax, shape=None, code=None, blocksize=None, quant_type=None,
+        dtype=None, offset=None, state2=None
+    ):
+        self.absmax = absmax
+        self.shape = shape
+        self.code = code
+        self.blocksize = blocksize
+        self.quant_type = quant_type
+        self.dtype = dtype
+        self.offset = offset
+        self.state2 = state2
+        self.nested = state2 is not None
+
+
+_BNB_DYNAMIC_MAP_CACHE = {}
+_BNB_4BIT_CODE_CACHE = {}
+_BNB_NF4_LEVELS = (
+    -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
+    -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
+    0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
+    0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0,
+)
+_BNB_FP4_LEVELS = (
+    0.0, 0.0052083333, 0.16666667, 0.25, 0.33333334, 0.5, 0.6666667, 1.0,
+    -0.0, -0.0052083333, -0.16666667, -0.25, -0.33333334, -0.5, -0.6666667, -1.0,
+)
+
+
+def _bnb_create_dynamic_map_vals(signed=True):
+    vals = []
+    non_sign_bits = 7 if signed else 8
+    max_exp = 7
+    for i in range(max_exp):
+        frac_bits = non_sign_bits - i - 1 if i < max_exp - 1 else non_sign_bits - i - 1
+        frac_bits = max(frac_bits, 0)
+        n_frac = 1 << frac_bits
+        base = 10.0 ** (-(i)) if False else (2.0 ** (-i))
+        # Standard dynamic exponent-fraction grid in [0, 1]
+        for j in range(n_frac):
+            v = (2.0 ** (-(i + 1))) * (1.0 + (j / float(max(n_frac, 1))))
+            vals.append(v)
+            if signed:
+                vals.append(-v)
+    vals.append(0.0)
+    vals.append(1.0)
+    if signed:
+        vals.append(-1.0)
+    vals = sorted(set(vals))
+    while len(vals) < 256:
+        vals.append(0.0)
+    vals = sorted(vals[:256])
+    m = max(abs(x) for x in vals) or 1.0
+    return [x / m for x in vals]
+
+
+def _get_bnb_dynamic_code(torch_mod, device, bnb_func_mod=None):
+    key = str(device)
+    cached = _BNB_DYNAMIC_MAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if bnb_func_mod is not None and hasattr(bnb_func_mod, "create_dynamic_map"):
+        code = bnb_func_mod.create_dynamic_map().to(device=device, dtype=torch_mod.float32).contiguous()
+    elif hasattr(torch_mod, "tensor"):
+        code = torch_mod.tensor(_bnb_create_dynamic_map_vals(True), dtype=torch_mod.float32, device=device).contiguous()
+    else:
+        code = torch_mod.empty((256,), dtype=torch_mod.float32, device=device)
+    _BNB_DYNAMIC_MAP_CACHE[key] = code
+    return code
+
+
+def _get_bnb_4bit_code(torch_mod, device, quant_type):
+    key = (str(device), quant_type)
+    cached = _BNB_4BIT_CODE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    levels = _BNB_NF4_LEVELS if quant_type == "nf4" else _BNB_FP4_LEVELS
+    if hasattr(torch_mod, "tensor"):
+        code = torch_mod.tensor(levels, dtype=torch_mod.float32, device=device).contiguous()
+    else:
+        code = torch_mod.empty((16,), dtype=torch_mod.float32, device=device)
+    _BNB_4BIT_CODE_CACHE[key] = code
+    return code
+
+
+def _make_bnb_quant_state(bnb_func_mod, **kw):
+    qs_cls = getattr(bnb_func_mod, "QuantState", None) if bnb_func_mod is not None else None
+    if qs_cls is not None:
+        try:
+            return qs_cls(**kw)
+        except Exception:
+            pass
+    return _AmdaQuantState(**kw)
+
+
+def bnb_quantize_blockwise(A, code=None, absmax=None, out=None, blocksize=4096, nested=False):
+    import torch
+    bnb_fn = sys.modules.get("bitsandbytes.functional")
+    a_c = A.contiguous()
+    n = int(a_c.numel())
+    blocks = (n + int(blocksize) - 1) // int(blocksize)
+    if code is None:
+        code_c = _get_bnb_dynamic_code(torch, a_c.device, bnb_fn)
+    else:
+        code_c = code.to(dtype=torch.float32, device=a_c.device).contiguous()
+    if absmax is None:
+        absmax = torch.empty((blocks,), dtype=torch.float32, device=a_c.device)
+    if out is None:
+        out = torch.empty(a_c.shape, dtype=torch.uint8, device=a_c.device)
+    dt = _torch_dtype_code(torch, a_c.dtype)
+    rc = get_amda_cublas_lib().amdaBnbQuantizeBlockwise(
+        _ptr(code_c), _ptr(a_c), _ptr(absmax), _ptr(out),
+        int(blocksize), int(n), _BNB_8BIT, int(dt), _stream_ptr(torch, a_c),
+    )
+    _check_status(rc, "bitsandbytes.quantize_blockwise")
+    if nested:
+        offset = absmax.mean()
+        absmax_shifted = (absmax - offset).contiguous()
+        qabsmax, state2 = bnb_quantize_blockwise(absmax_shifted, blocksize=256, nested=False)
+        qs = _make_bnb_quant_state(
+            bnb_fn, absmax=qabsmax, code=code_c, blocksize=int(blocksize),
+            dtype=a_c.dtype, shape=a_c.shape, offset=offset, state2=state2,
+        )
+    else:
+        qs = _make_bnb_quant_state(
+            bnb_fn, absmax=absmax, code=code_c, blocksize=int(blocksize),
+            dtype=a_c.dtype, shape=a_c.shape,
+        )
+    return out, qs
+
+
+def bnb_quantize_4bit(
+    A, absmax=None, out=None, blocksize=64, compress_statistics=False,
+    quant_type="fp4", quant_storage=None
+):
+    import torch
+    bnb_fn = sys.modules.get("bitsandbytes.functional")
+    if blocksize is None:
+        blocksize = 64
+    if quant_storage is None:
+        quant_storage = torch.uint8
+    a_c = A.contiguous()
+    n = int(a_c.numel())
+    blocks = (n + int(blocksize) - 1) // int(blocksize)
+    packed_bytes = (n + 1) // 2
+    itemsize = getattr(quant_storage, "itemsize", 1)
+    if absmax is None:
+        absmax = torch.empty((blocks,), dtype=torch.float32, device=a_c.device)
+    if out is None:
+        out = torch.empty(((packed_bytes + itemsize - 1) // itemsize, 1), dtype=quant_storage, device=a_c.device)
+    qmode = _BNB_NF4 if quant_type == "nf4" else _BNB_FP4
+    dt = _torch_dtype_code(torch, a_c.dtype)
+    rc = get_amda_cublas_lib().amdaBnbQuantizeBlockwise(
+        ctypes.c_void_p(0), _ptr(a_c), _ptr(absmax), _ptr(out),
+        int(blocksize), int(n), int(qmode), int(dt), _stream_ptr(torch, a_c),
+    )
+    _check_status(rc, "bitsandbytes.quantize_4bit")
+    code_4 = _get_bnb_4bit_code(torch, a_c.device, quant_type)
+    if compress_statistics:
+        offset = absmax.mean()
+        absmax_shifted = (absmax - offset).contiguous()
+        qabsmax, state2 = bnb_quantize_blockwise(absmax_shifted, blocksize=256, nested=False)
+        qs = _make_bnb_quant_state(
+            bnb_fn, absmax=qabsmax, shape=a_c.shape, dtype=a_c.dtype,
+            blocksize=int(blocksize), code=code_4, quant_type=quant_type,
+            offset=offset, state2=state2,
+        )
+    else:
+        qs = _make_bnb_quant_state(
+            bnb_fn, absmax=absmax, shape=a_c.shape, dtype=a_c.dtype,
+            blocksize=int(blocksize), code=code_4, quant_type=quant_type,
+        )
+    return out, qs
+
+
+def bnb_optimizer_update_8bit_blockwise(
+    optimizer_name, g, p, state1, state2, beta1, beta2, beta3, alpha, eps, step, lr,
+    qmap1, qmap2, absmax1, absmax2, weight_decay=0.0, gnorm_scale=1.0, skip_zeros=False
+):
+    import torch
+    if optimizer_name != "adam":
+        raise NotImplementedError(f"AMDA bitsandbytes 8-bit optimizer supports 'adam' (AdamW8bit/PagedAdamW8bit), got {optimizer_name!r}")
+    g_c = g.contiguous()
+    dt = _torch_dtype_code(torch, g_c.dtype)
+    lib = get_amda_cublas_lib()
+    if hasattr(lib, "amdaBnbAdamW8bitBlockwise"):
+        rc = lib.amdaBnbAdamW8bitBlockwise(
+            _ptr(p), _ptr(g_c), _ptr(state1), _ptr(state2),
+            float(beta1), float(beta2), float(beta3), float(alpha), float(eps),
+            int(step), float(lr),
+            _ptr(qmap1), _ptr(qmap2), _ptr(absmax1), _ptr(absmax2),
+            float(weight_decay), float(gnorm_scale), 1 if skip_zeros else 0,
+            int(g_c.numel()), int(dt), _stream_ptr(torch, g_c),
+        )
+        _check_status(rc, "bitsandbytes.optimizer_update_8bit_blockwise")
+        return
+    fn_name = {
+        _DTYPE_F32: "cadam_8bit_blockwise_grad_fp32",
+        _DTYPE_F16: "cadam_8bit_blockwise_grad_fp16",
+        _DTYPE_BF16: "cadam_8bit_blockwise_grad_bf16",
+    }[dt]
+    getattr(lib, fn_name)(
+        _ptr(p), _ptr(g_c), _ptr(state1), _ptr(state2),
+        float(beta1), float(beta2), float(beta3), float(alpha), float(eps),
+        int(step), float(lr),
+        _ptr(qmap1), _ptr(qmap2), _ptr(absmax1), _ptr(absmax2),
+        float(weight_decay), float(gnorm_scale), bool(skip_zeros), int(g_c.numel()),
+    )
+
+
 # ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
 
 def _patch_flash_attn_2_cuda(mod):
     mod.fwd = flash_attn_fwd
+    mod.bwd = flash_attn_bwd
     mod.varlen_fwd = flash_attn_varlen_fwd
+    mod.varlen_bwd = flash_attn_varlen_bwd
     mod.fwd_kvcache = flash_attn_fwd_kvcache
     mod.__amda_shimmed__ = True
-    _trace(f"patched {mod.__name__}.{{fwd, varlen_fwd, fwd_kvcache}}")
+    _trace(f"patched {mod.__name__}.{{fwd, bwd, varlen_fwd, varlen_bwd, fwd_kvcache}}")
     return mod
 
 
@@ -2137,19 +2911,24 @@ def _patch_bitsandbytes_cext(mod):
         return mod
     target = getattr(mod, "lib", None)
     if target is not None:
-        for sym in (
-            "cdequantize_blockwise_fp16",
-            "cdequantize_blockwise_fp16_nf4",
-            "cdequantize_blockwise_fp16_fp4",
-            "cdequantize_blockwise_bf16",
-            "cdequantize_blockwise_bf16_nf4",
-            "cdequantize_blockwise_bf16_fp4",
-            "cdequantize_blockwise_fp32",
-            "cdequantize_blockwise_fp32_nf4",
-            "cdequantize_blockwise_fp32_fp4",
+        syms = [
             "cget_col_row_stats",
             "cdequant_mm_int32_fp16",
-        ):
+            "cget_managed_ptr",
+            "cprefetch",
+            "cfill_fp32",
+            "cfill_uint8",
+        ]
+        for _dt in ("fp16", "bf16", "fp32"):
+            for _qt in ("", "_nf4", "_fp4"):
+                syms.append(f"cdequantize_blockwise_{_dt}{_qt}")
+                syms.append(f"cdequantize_blockwise_{_dt}{_qt}_i64")
+                syms.append(f"cquantize_blockwise_{_dt}{_qt}")
+            syms.append(f"cadam_8bit_blockwise_grad_{_dt}")
+            syms.append(f"cadam32bit_grad_{_dt}")
+            syms.append(f"cgemm_4bit_{_dt}")
+            syms.append(f"cgemm_4bit_inference_naive_{_dt}")
+        for sym in syms:
             if hasattr(amda_lib, sym):
                 try:
                     setattr(target, sym, getattr(amda_lib, sym))
@@ -2160,13 +2939,24 @@ def _patch_bitsandbytes_cext(mod):
     except Exception:
         pass
     mod.__amda_shimmed__ = True
-    _trace("patched bitsandbytes.cextension C-ABI symbols")
+    _trace("patched bitsandbytes.cextension C-ABI symbols (quant + dequant + AdamW8bit + Paged)")
     return mod
 
 
 def _patch_bitsandbytes_functional(mod):
     mod.dequantize_blockwise = bnb_dequantize_blockwise
     mod.dequantize_4bit = bnb_dequantize_4bit
+    mod.quantize_blockwise = bnb_quantize_blockwise
+    mod.quantize_4bit = bnb_quantize_4bit
+    mod.quantize_nf4 = lambda A, absmax=None, out=None, blocksize=64, compress_statistics=False, quant_storage=None: bnb_quantize_4bit(
+        A, absmax=absmax, out=out, blocksize=blocksize,
+        compress_statistics=compress_statistics, quant_type="nf4", quant_storage=quant_storage
+    )
+    mod.quantize_fp4 = lambda A, absmax=None, out=None, blocksize=64, compress_statistics=False, quant_storage=None: bnb_quantize_4bit(
+        A, absmax=absmax, out=out, blocksize=blocksize,
+        compress_statistics=compress_statistics, quant_type="fp4", quant_storage=quant_storage
+    )
+    mod.optimizer_update_8bit_blockwise = bnb_optimizer_update_8bit_blockwise
     mod.igemmlt = bnb_igemmlt
     if hasattr(mod, "dequantize_nf4"):
         mod.dequantize_nf4 = lambda A, quant_state=None, absmax=None, out=None, blocksize=64: bnb_dequantize_4bit(
@@ -2177,7 +2967,41 @@ def _patch_bitsandbytes_functional(mod):
             A, quant_state=quant_state, absmax=absmax, out=out, blocksize=blocksize, quant_type="fp4"
         )
     mod.__amda_shimmed__ = True
-    _trace("patched bitsandbytes.functional.{dequantize_blockwise, dequantize_4bit, igemmlt}")
+    _trace("patched bitsandbytes.functional.{quantize_*, dequantize_*, optimizer_update_8bit_blockwise, igemmlt}")
+    return mod
+
+
+def _patch_bitsandbytes_cuda_ops(mod):
+    try:
+        amda_lib = get_amda_cublas_lib()
+    except Exception:
+        return mod
+    lib_obj = getattr(mod, "lib", None)
+    if lib_obj is not None:
+        _patch_bitsandbytes_cext(types.SimpleNamespace(lib=lib_obj))
+    s8 = getattr(mod, "str2optimizer8bit_blockwise", None)
+    if isinstance(s8, dict) and all(
+        hasattr(amda_lib, f"cadam_8bit_blockwise_grad_{d}") for d in ("fp32", "fp16", "bf16")
+    ):
+        s8["adam"] = (
+            amda_lib.cadam_8bit_blockwise_grad_fp32,
+            amda_lib.cadam_8bit_blockwise_grad_fp16,
+            amda_lib.cadam_8bit_blockwise_grad_bf16,
+        )
+    s32 = getattr(mod, "str2optimizer32bit", None)
+    if isinstance(s32, dict) and all(
+        hasattr(amda_lib, f"cadam32bit_grad_{d}") for d in ("fp32", "fp16", "bf16")
+    ):
+        s32["adam"] = (
+            amda_lib.cadam32bit_grad_fp32,
+            amda_lib.cadam32bit_grad_fp16,
+            amda_lib.cadam32bit_grad_bf16,
+        )
+    # Route M >= 5 QLoRA Linear4bit forward through dequantize_4bit + AMDA's native MFMA/WMMA cuBLAS GEMM
+    if hasattr(mod, "_gemm_4bit_use_custom_cuda"):
+        mod._gemm_4bit_use_custom_cuda = lambda *a, **kw: False
+    mod.__amda_shimmed__ = True
+    _trace("patched bitsandbytes.backends.cuda.ops")
     return mod
 
 
@@ -2221,7 +3045,7 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
         if fullname in ("flash_attn_2_cuda", "flash_attn_3_cuda") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_2_cuda
             fallback = True
-        elif fullname in ("flash_attn_interface", "vllm.vllm_flash_attn", "vllm.vllm_flash_attn.flash_attn_interface") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        elif fullname in ("flash_attn_interface", "flash_attn.flash_attn_interface", "vllm.vllm_flash_attn", "vllm.vllm_flash_attn.flash_attn_interface") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_interface
             fallback = True
         elif fullname in ("vllm._C", "vllm._moe_C", "vllm.vllm_flash_attn._vllm_fa2_C", "vllm.vllm_flash_attn._vllm_fa3_C") and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
@@ -2239,6 +3063,8 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_bitsandbytes_cext
         elif fullname == "bitsandbytes.functional" and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
             hook = _patch_bitsandbytes_functional
+        elif fullname == "bitsandbytes.backends.cuda.ops" and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
+            hook = _patch_bitsandbytes_cuda_ops
         elif fullname == "torch.nn.functional" and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
             hook = _patch_torch_nn_functional
 
@@ -2283,8 +3109,9 @@ def install():
     for fa_mod in ("flash_attn_2_cuda", "flash_attn_3_cuda"):
         if fa_mod in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             _patch_flash_attn_2_cuda(sys.modules[fa_mod])
-    if "flash_attn_interface" in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
-        _patch_flash_attn_interface(sys.modules["flash_attn_interface"])
+    for fa_iface in ("flash_attn_interface", "flash_attn.flash_attn_interface"):
+        if fa_iface in sys.modules and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+            _patch_flash_attn_interface(sys.modules[fa_iface])
     for vc_mod in ("vllm._C", "vllm._moe_C"):
         if vc_mod in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
             _install_vllm_torch_ops(sys.modules[vc_mod])
@@ -2299,6 +3126,8 @@ def install():
         _patch_bitsandbytes_cext(sys.modules["bitsandbytes.cextension"])
     if "bitsandbytes.functional" in sys.modules and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
         _patch_bitsandbytes_functional(sys.modules["bitsandbytes.functional"])
+    if "bitsandbytes.backends.cuda.ops" in sys.modules and os.environ.get("AMDA_DISABLE_BITSANDBYTES_SHIM") != "1":
+        _patch_bitsandbytes_cuda_ops(sys.modules["bitsandbytes.backends.cuda.ops"])
     if "torch.nn.functional" in sys.modules and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
         _patch_torch_nn_functional(sys.modules["torch.nn.functional"])
     return True
@@ -2606,8 +3435,13 @@ ws._AMDA_LIB = types.SimpleNamespace(
     amda_wheel_per_token_group_quant_fp8=mk_c("ptg_fp8", 13),
     amda_wheel_scaled_mm_fp8=mk_c("mm_fp8", 23),
     amdaWheelFlashAttnFwd=mk_c("fa_fwd", 32),
+    amdaWheelFlashAttnBwd=mk_c("fa_bwd", 48),
     amdaWheelFlashAttnVarlenFwd=mk_c("fa_varlen", 37),
+    amdaWheelFlashAttnVarlenBwd=mk_c("fa_varlen_bwd", 45),
     amdaWheelFlashAttnKvcacheFwd=mk_c("fa_kv", 48),
+    amdaBnbQuantizeBlockwise=mk_c("bnb_q", 9),
+    amdaBnbDequantizeBlockwise=mk_c("bnb_dq", 9),
+    amdaBnbAdamW8bitBlockwise=mk_c("bnb_adam8", 21),
 )
 
 import sgl_kernel, flash_attn_interface, vllm._C as vc, xformers.ops.fmha as fmha
@@ -2636,6 +3470,46 @@ class BlockDiagonalCausalMask:
         self.k_seqinfo = types.SimpleNamespace(seqstart=FakeTensor((3,), "i32"), max_seqlen=8)
 assert fmha.memory_efficient_attention_forward(FakeTensor((1, 12, 4, 16)), FakeTensor((1, 12, 2, 16)), FakeTensor((1, 12, 2, 16)), attn_bias=BlockDiagonalCausalMask()).shape == (1, 12, 4, 16)
 assert len(recorded) == 18, recorded
+
+# Verify M13 backward & bitsandbytes training wrappers (`flash_attn_2_cuda.{bwd,varlen_bwd}`, SDPA grad, bnb NF4 + AdamW8bit)
+import flash_attn_2_cuda as fa2c
+dq, dk, dv, sd = fa2c.bwd(
+    FakeTensor((2, 8, 4, 16)), FakeTensor((2, 8, 4, 16)), FakeTensor((2, 8, 2, 16)),
+    FakeTensor((2, 8, 2, 16)), FakeTensor((2, 8, 4, 16)), FakeTensor((2, 4, 8), "f32"),
+    None, None, None, None, 0.0, None, True, -1, -1, 0.0, False, None, None
+)
+assert dq.shape == (2, 8, 4, 16) and dk.shape == (2, 8, 2, 16) and dv.shape == (2, 8, 2, 16) and sd.shape == (2, 4, 8)
+vdq, vdk, vdv, vsd = fa2c.varlen_bwd(
+    FakeTensor((12, 4, 16)), FakeTensor((12, 4, 16)), FakeTensor((12, 2, 16)),
+    FakeTensor((12, 2, 16)), FakeTensor((12, 4, 16)), FakeTensor((4, 12), "f32"),
+    None, None, None, FakeTensor((3,), "i32"), FakeTensor((3,), "i32"), None,
+    8, 8, 0.0, None, True, True, -1, -1, 0.0, False, None, None
+)
+assert vdq.shape == (12, 4, 16) and vdk.shape == (12, 2, 16) and vsd.shape == (4, 12)
+
+tmod.is_grad_enabled = lambda: True
+fn_mod = types.ModuleType("torch.nn.functional")
+fn_mod.scaled_dot_product_attention = lambda *a, **kw: "fallback_orig"
+ws._patch_torch_nn_functional(fn_mod)
+q_grad = FakeTensor((2, 4, 8, 128), "bf16")
+q_grad.requires_grad = True
+sdpa_out = fn_mod.scaled_dot_product_attention(
+    q_grad, FakeTensor((2, 2, 8, 128), "bf16"), FakeTensor((2, 2, 8, 128), "bf16"),
+    is_causal=True, enable_gqa=True
+)
+assert hasattr(sdpa_out, "shape") and sdpa_out.shape == (2, 4, 8, 128)
+
+q4_packed, qs_nf4 = ws.bnb_quantize_4bit(FakeTensor((128, 64), "bf16"), blocksize=64, compress_statistics=False, quant_type="nf4")
+assert qs_nf4.quant_type == "nf4" and qs_nf4.blocksize == 64
+ws.bnb_optimizer_update_8bit_blockwise(
+    "adam", FakeTensor((4096,), "bf16"), FakeTensor((4096,), "bf16"),
+    FakeTensor((4096,), "u8"), FakeTensor((4096,), "u8"),
+    0.9, 0.999, 0.0, 0.0, 1e-8, 1, 1e-4,
+    FakeTensor((256,), "f32"), FakeTensor((256,), "f32"),
+    FakeTensor((16,), "f32"), FakeTensor((16,), "f32"),
+    weight_decay=0.01
+)
+assert "fa_bwd" in recorded and "fa_varlen_bwd" in recorded and "bnb_q" in recorded and "bnb_adam8" in recorded, recorded
 "#,
                 ])
                 .output()

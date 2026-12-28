@@ -16103,6 +16103,235 @@ mod tests {
             CublasStatusT::CUBLAS_STATUS_SUCCESS
         );
     }
+
+    #[test]
+    fn m13_gemm_beta_one_gradient_accumulation_all_transpose_layouts() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+
+        // Confirm `can_transpose_to_asm_tn` declines `beta != 0.0` so gradient accumulation
+        // (`C = alpha * op(A) * op(B) + 1.0 * C`) routes to the beta-accumulating Tile GEMM kernel.
+        for (ta, tb) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(
+                can_transpose_to_asm_tn(
+                    true, true, ta, tb, 2048, 2048, 2048, 2048, 0x1000, 1, 1.0, 0, 0
+                ),
+                None,
+                "beta=1.0 must bypass beta=0-only transpose-to-ASM TN fastpath ({ta}, {tb})"
+            );
+        }
+
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(
+            cublasCreate_v2(&mut handle),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+
+        let (m, n, k) = (256usize, 256usize, 128usize);
+        let alpha: f32 = 0.75;
+        let beta: f32 = 1.0;
+
+        for (ta_op, tb_op) in [
+            (CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N),
+            (CublasOperationT::CUBLAS_OP_T, CublasOperationT::CUBLAS_OP_N),
+            (CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_T),
+            (CublasOperationT::CUBLAS_OP_T, CublasOperationT::CUBLAS_OP_T),
+        ] {
+            let a_trans = ta_op == CublasOperationT::CUBLAS_OP_T;
+            let b_trans = tb_op == CublasOperationT::CUBLAS_OP_T;
+            let lda = if a_trans { k } else { m };
+            let ldb = if b_trans { n } else { k };
+            let ldc = m;
+
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.125)
+                .collect();
+            let b_f32: Vec<f32> = (0..k * n)
+                .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.125)
+                .collect();
+            let c_init_f32: Vec<f32> = (0..m * n)
+                .map(|i| (((i * 13 + 1) % 17) as f32 - 8.0) * 0.5)
+                .collect();
+
+            for dt in [
+                CudaDataTypeT::CUDA_R_16F,
+                CudaDataTypeT::CUDA_R_16BF,
+                CudaDataTypeT::CUDA_R_32F,
+            ] {
+                let quant_val = |v: f32| -> f32 {
+                    match dt {
+                        CudaDataTypeT::CUDA_R_16F => f16_bits_to_f32(f32_to_f16_bits(v)),
+                        CudaDataTypeT::CUDA_R_16BF => bf16_bits_to_f32(f32_to_bf16_bits(v)),
+                        _ => v,
+                    }
+                };
+                let aq: Vec<f32> = a_f32.iter().copied().map(quant_val).collect();
+                let bq: Vec<f32> = b_f32.iter().copied().map(quant_val).collect();
+                let cq: Vec<f32> = c_init_f32.iter().copied().map(quant_val).collect();
+
+                let mut ref_c = vec![0.0f64; m * n];
+                for col in 0..n {
+                    for row in 0..m {
+                        let mut acc = 0.0f64;
+                        for p in 0..k {
+                            let av = if a_trans {
+                                aq[row * lda + p]
+                            } else {
+                                aq[p * lda + row]
+                            };
+                            let bv = if b_trans {
+                                bq[p * ldb + col]
+                            } else {
+                                bq[col * ldb + p]
+                            };
+                            acc += f64::from(av) * f64::from(bv);
+                        }
+                        ref_c[col * ldc + row] =
+                            f64::from(alpha) * acc + f64::from(beta) * f64::from(cq[col * ldc + row]);
+                    }
+                }
+
+                let elem_bytes = if dt == CudaDataTypeT::CUDA_R_32F { 4 } else { 2 };
+                let mut d_a: *mut c_void = core::ptr::null_mut();
+                let mut d_b: *mut c_void = core::ptr::null_mut();
+                let mut d_c: *mut c_void = core::ptr::null_mut();
+                assert_eq!(cudaMalloc(&mut d_a, aq.len() * elem_bytes), CudaErrorT::CudaSuccess);
+                assert_eq!(cudaMalloc(&mut d_b, bq.len() * elem_bytes), CudaErrorT::CudaSuccess);
+                assert_eq!(cudaMalloc(&mut d_c, cq.len() * elem_bytes), CudaErrorT::CudaSuccess);
+
+                let upload = |dst: *mut c_void, src: &[f32]| {
+                    match dt {
+                        CudaDataTypeT::CUDA_R_16F => {
+                            let bits: Vec<u16> = src.iter().copied().map(f32_to_f16_bits).collect();
+                            assert_eq!(
+                                cudaMemcpy(
+                                    dst,
+                                    bits.as_ptr().cast(),
+                                    bits.len() * 2,
+                                    CudaMemcpyKind::HostToDevice
+                                ),
+                                CudaErrorT::CudaSuccess
+                            );
+                        }
+                        CudaDataTypeT::CUDA_R_16BF => {
+                            let bits: Vec<u16> = src.iter().copied().map(f32_to_bf16_bits).collect();
+                            assert_eq!(
+                                cudaMemcpy(
+                                    dst,
+                                    bits.as_ptr().cast(),
+                                    bits.len() * 2,
+                                    CudaMemcpyKind::HostToDevice
+                                ),
+                                CudaErrorT::CudaSuccess
+                            );
+                        }
+                        _ => {
+                            assert_eq!(
+                                cudaMemcpy(
+                                    dst,
+                                    src.as_ptr().cast(),
+                                    src.len() * 4,
+                                    CudaMemcpyKind::HostToDevice
+                                ),
+                                CudaErrorT::CudaSuccess
+                            );
+                        }
+                    }
+                };
+                upload(d_a, &aq);
+                upload(d_b, &bq);
+                upload(d_c, &cq);
+
+                assert_eq!(
+                    cublasGemmEx(
+                        handle,
+                        ta_op,
+                        tb_op,
+                        m as c_int,
+                        n as c_int,
+                        k as c_int,
+                        (&alpha as *const f32).cast(),
+                        d_a,
+                        dt,
+                        lda as c_int,
+                        d_b,
+                        dt,
+                        ldb as c_int,
+                        (&beta as *const f32).cast(),
+                        d_c,
+                        dt,
+                        ldc as c_int,
+                        CublasComputeTypeT::CUBLAS_COMPUTE_32F,
+                        CublasGemmAlgoT::CUBLAS_GEMM_DEFAULT,
+                    ),
+                    CublasStatusT::CUBLAS_STATUS_SUCCESS
+                );
+
+                let got_f32: Vec<f32> = match dt {
+                    CudaDataTypeT::CUDA_R_16F => {
+                        let mut raw = vec![0u16; m * n];
+                        assert_eq!(
+                            cudaMemcpy(
+                                raw.as_mut_ptr().cast(),
+                                d_c,
+                                raw.len() * 2,
+                                CudaMemcpyKind::DeviceToHost
+                            ),
+                            CudaErrorT::CudaSuccess
+                        );
+                        raw.into_iter().map(f16_bits_to_f32).collect()
+                    }
+                    CudaDataTypeT::CUDA_R_16BF => {
+                        let mut raw = vec![0u16; m * n];
+                        assert_eq!(
+                            cudaMemcpy(
+                                raw.as_mut_ptr().cast(),
+                                d_c,
+                                raw.len() * 2,
+                                CudaMemcpyKind::DeviceToHost
+                            ),
+                            CudaErrorT::CudaSuccess
+                        );
+                        raw.into_iter().map(bf16_bits_to_f32).collect()
+                    }
+                    _ => {
+                        let mut raw = vec![0.0f32; m * n];
+                        assert_eq!(
+                            cudaMemcpy(
+                                raw.as_mut_ptr().cast(),
+                                d_c,
+                                raw.len() * 4,
+                                CudaMemcpyKind::DeviceToHost
+                            ),
+                            CudaErrorT::CudaSuccess
+                        );
+                        raw
+                    }
+                };
+
+                let tol = match dt {
+                    CudaDataTypeT::CUDA_R_16BF => 0.5,
+                    CudaDataTypeT::CUDA_R_16F => 0.08,
+                    _ => 1e-3,
+                };
+                for (idx, (&got, &want)) in got_f32.iter().zip(ref_c.iter()).enumerate() {
+                    let err = (f64::from(got) - want).abs();
+                    assert!(
+                        err <= tol,
+                        "beta=1.0 GEMM mismatch dt={dt:?} layout=({ta_op:?},{tb_op:?}) idx={idx}: got={got}, want={want}, err={err}"
+                    );
+                }
+
+                for ptr in [d_a, d_b, d_c] {
+                    assert_eq!(cudaFree(ptr), CudaErrorT::CudaSuccess);
+                }
+            }
+        }
+        assert_eq!(
+            cublasDestroy_v2(handle),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
