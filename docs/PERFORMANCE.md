@@ -4,7 +4,7 @@ This page is the single up-to-date snapshot of AMDA's verified silicon performan
 
 For historical milestones and reproducible microbenchmarks (`amda bench`), see [BENCHMARKS.md](BENCHMARKS.md). For raw run logs and methodology, see [docs/hardware_reports/](hardware_reports/README.md).
 
-> **Last updated:** December 28, 2026 (`main` @ `0f005b8`, release `261228.237`, incorporating PRs `#205`, `#207`, `#208`, `#209`, `#210`, `#229`, `#231`, `#232`, `#234`).
+> **Last updated:** December 28, 2026 (`main` @ `0f005b8`, release `261228.238`, incorporating PRs `#205`, `#207`, `#208`, `#209`, `#210`, `#229`, `#231`, `#232`, `#234`).
 
 ---
 
@@ -26,7 +26,7 @@ For historical milestones and reproducible microbenchmarks (`amda bench`), see [
 | **Small GEMM** | `1024³` FP16 (`autotune`) | `1× MI300X` VF | `251.65 TF/s` | `234.83 TF/s` (`hipBLASLt`) | **`1.07×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
 | **CDNA4 GEMM** | `4096³` FP16 / FP8 (`gfx950` DB-LDS) | `1× MI355X` OAM | `1,435.9` / `2,769.6 TF/s` | `1,750.6` / `2,898.1 TF/s` (`ROCm 10.2`) | `0.82×` / **`0.96×`** (`#207` merged) | [`#46`](https://github.com/cleett/amda/pull/46), [`#207`](https://github.com/cleett/amda/pull/207) |
 | **RDNA4 GEMM** | `4096³` FP16 | `1× R9700` (`gfx1201`) | `92.3 TF/s` *(pre-`#210`)* | `151.7 TF/s` (`ROCm 10.1`) | `0.61×` (`#210` `v28` merged) | [`gfx1201`](hardware_reports/gfx1201-20261221-9780160.md), [`#210`](https://github.com/cleett/amda/pull/210) |
-| **Core Package** | `amda-core-linux-x86_64.tar.gz` / `.deb` | Linux `x86_64` | **`~15.5` / `~7 MiB`** (`< 20 MiB`) | `10–25 GB` (`/opt/rocm`) | `54` HSACOs (`11.16 MiB` LZ4) | [`261228.237`](https://github.com/cleett/amda/releases/tag/261228.237) |
+| **Core Package** | `amda-core-linux-x86_64.tar.gz` / `.deb` | Linux `x86_64` | **`15.59` / `9.41 MiB`** (`< 20 MiB`) | `10–25 GB` (`/opt/rocm`) | `54` HSACOs (`11.16 MiB` LZ4) | [`261228.238`](https://github.com/cleett/amda/releases/tag/261228.238) |
 
 ---
 

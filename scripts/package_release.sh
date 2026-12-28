@@ -91,6 +91,10 @@ done
         ln -sf libamda_cuda.dylib libcudart.dylib
         ln -sf libamda_cublas.dylib libcublas.dylib
         ln -sf libamda_cublas.dylib libcublasLt.dylib
+        ln -sf libamda_cublas.dylib libnvblas.dylib
+        ln -sf libamda_cublas.dylib libnvblas.11.dylib
+        ln -sf libamda_cublas.dylib libnvblas.12.dylib
+        ln -sf libamda_cublas.dylib libnvblas.13.dylib
         ln -sf libamda_nccl.dylib libnccl.dylib
         ln -sf libamda_nccl.dylib libnccl.2.dylib
         ln -sf libamda_nvml.dylib libnvidia-ml.dylib
@@ -105,15 +109,23 @@ done
     else
         ln -sf libamda_cuda.so libcuda.so.1
         ln -sf libcuda.so.1 libcuda.so
+        ln -sf libamda_cuda.so libcudart.so.11
+        ln -sf libamda_cuda.so libcudart.so.11.0
         ln -sf libamda_cuda.so libcudart.so.12
         ln -sf libamda_cuda.so libcudart.so.13
         ln -sf libcudart.so.12 libcudart.so
+        ln -sf libamda_cublas.so libcublas.so.11
         ln -sf libamda_cublas.so libcublas.so.12
         ln -sf libamda_cublas.so libcublas.so.13
         ln -sf libcublas.so.12 libcublas.so
+        ln -sf libamda_cublas.so libcublasLt.so.11
         ln -sf libamda_cublas.so libcublasLt.so.12
         ln -sf libamda_cublas.so libcublasLt.so.13
         ln -sf libcublasLt.so.12 libcublasLt.so
+        ln -sf libamda_cublas.so libnvblas.so.11
+        ln -sf libamda_cublas.so libnvblas.so.12
+        ln -sf libamda_cublas.so libnvblas.so.13
+        ln -sf libnvblas.so.12 libnvblas.so
         ln -sf libamda_nccl.so libnccl.so.2
         ln -sf libnccl.so.2 libnccl.so
         ln -sf libamda_nvml.so libnvidia-ml.so.1

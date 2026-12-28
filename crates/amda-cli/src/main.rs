@@ -4692,4 +4692,52 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn package_release_symlinks_match_install_dropin_shims() {
+        let scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let install = fs::read_to_string(scripts_dir.join("install_dropin_shims.sh"))
+            .expect("read install_dropin_shims.sh");
+        let package = fs::read_to_string(scripts_dir.join("package_release.sh"))
+            .expect("read package_release.sh");
+
+        let mut expected = std::collections::BTreeSet::new();
+        for line in install.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("link_shim ") {
+                if let Some(quoted) = rest.split('"').nth(3) {
+                    if quoted.starts_with("lib")
+                        && quoted.contains(".so")
+                        && !quoted.starts_with("libamda_")
+                    {
+                        expected.insert(quoted.to_owned());
+                    }
+                }
+            } else {
+                for tok in trimmed.split_whitespace() {
+                    let clean = tok.trim_end_matches(';');
+                    if clean.starts_with("lib")
+                        && clean.contains(".so")
+                        && !clean.starts_with("libamda_")
+                    {
+                        expected.insert(clean.to_owned());
+                    }
+                }
+            }
+        }
+        assert!(expected.contains("libnvblas.so.12"));
+        assert!(expected.contains("libnvblas.so.13"));
+        assert!(expected.contains("libcudart.so.11"));
+        assert!(expected.contains("libcublas.so.11"));
+        assert!(expected.contains("libcublasLt.so.11"));
+
+        let missing: Vec<&String> = expected
+            .iter()
+            .filter(|name| !package.contains(name.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "scripts/package_release.sh is missing Linux shim symlinks from install_dropin_shims.sh: {missing:?}"
+        );
+    }
 }
