@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v2\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v3\0";
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
 const FA2_BWD_BC: u32 = 8;
@@ -1636,9 +1636,20 @@ struct Fa2BwdModule {
     fn_dq_d128: usize,
     fn_dq: usize,
     fn_post: usize,
+    fn_fwd_d128: usize,
+    fn_fwd_d256: usize,
 }
 
 impl Fa2BwdModule {
+    #[inline]
+    fn select_fwd(&self, head_dim: u32) -> (usize, u32) {
+        if head_dim <= 128 && self.fn_fwd_d128 != 0 {
+            (self.fn_fwd_d128, FA2_BWD_TILE_D128)
+        } else {
+            (self.fn_fwd_d256, FA2_BWD_BR)
+        }
+    }
+
     #[inline]
     fn select_dkv(&self, head_dim: u32) -> (usize, u32) {
         if head_dim <= 128 && self.fn_dkv_d128 != 0 {
@@ -1749,6 +1760,16 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
                 get(c"amda_fa2_bwd_dq_ptx")?
             },
             fn_post: get(c"amda_fa2_bwd_post")?,
+            fn_fwd_d128: if loaded_tier1 {
+                get(c"amda_fa2_fwd_train_d128")?
+            } else {
+                0
+            },
+            fn_fwd_d256: if loaded_tier1 {
+                get(c"amda_fa2_fwd_train_d256")?
+            } else {
+                0
+            },
         })
     })();
     match res {
@@ -1827,6 +1848,153 @@ fn ensure_fa2_bwd_scratch(
     }
 
     Ok(entry.d_ptr)
+}
+
+/// Dispatches strided 4D or packed-varlen training FlashAttention-2 forward (`+ softmax_lse`)
+/// through the zero-AOT-bloat Tier-1 vectorized tiled module (`; AMDA_FA2_BWD_MODULE v3`) when
+/// running on `/dev/kfd` hardware. Returns `None` on `MockBackend` or when external `llc` is
+/// disabled so callers fall back seamlessly to `amda_wheel_fa2_unified`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_launch_tier1_fa2_train_fwd(
+    api: &CudaDispatchTable,
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    out: CUdeviceptr,
+    lse: CUdeviceptr,
+    cu_seqlens_q: CUdeviceptr,
+    cu_seqlens_k: CUdeviceptr,
+    q_s0: u64,
+    q_s1: u64,
+    q_s2: u64,
+    k_s0: u64,
+    k_s1: u64,
+    k_s2: u64,
+    v_s0: u64,
+    v_s1: u64,
+    v_s2: u64,
+    o_s0: u64,
+    o_s1: u64,
+    o_s2: u64,
+    batch_size: u32,
+    total_q: u32,
+    seqlen_q_const: u32,
+    seqlen_k_const: u32,
+    num_heads_q: u32,
+    num_heads_kv: u32,
+    head_dim: u32,
+    softmax_scale: f32,
+    is_causal: u32,
+    window_left: i32,
+    window_right: i32,
+    softcap: f32,
+    dtype: u32,
+    max_seqlen_q: u32,
+    stream: CudaStreamT,
+) -> Option<Result<(), CublasStatusT>> {
+    if !query_is_hardware_backend()
+        || std::env::var("AMDA_FA2_BWD_FORCE_PTX").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let m = load_fa2_bwd_module(api).ok()?;
+    let (func, tile_br) = m.select_fwd(head_dim);
+    if func == 0 {
+        return None;
+    }
+    if batch_size == 0 || max_seqlen_q == 0 || num_heads_q == 0 {
+        return Some(Ok(()));
+    }
+    let gx = max_seqlen_q.div_ceil(tile_br);
+    let mut d_q = q;
+    let mut d_k = k;
+    let mut d_v = v;
+    let mut d_o = out;
+    let mut d_lse = lse;
+    let mut d_cuq = cu_seqlens_q;
+    let mut d_cuk = cu_seqlens_k;
+    let mut qs0 = q_s0;
+    let mut qs1 = q_s1;
+    let mut qs2 = q_s2;
+    let mut ks0 = k_s0;
+    let mut ks1 = k_s1;
+    let mut ks2 = k_s2;
+    let mut vs0 = v_s0;
+    let mut vs1 = v_s1;
+    let mut vs2 = v_s2;
+    let mut os0 = o_s0;
+    let mut os1 = o_s1;
+    let mut os2 = o_s2;
+    let mut tq = total_q;
+    let mut sqc = seqlen_q_const;
+    let mut skc = seqlen_k_const;
+    let mut nhq = num_heads_q;
+    let mut nhkv = num_heads_kv;
+    let mut hd = head_dim;
+    let mut sc = softmax_scale;
+    let mut caus = is_causal;
+    let mut wl = window_left;
+    let mut wr = window_right;
+    let mut scap = softcap;
+    let mut dt = dtype;
+
+    let mut done = 0u32;
+    while done < batch_size {
+        let chunk = (batch_size - done).min(MAX_GRID_Z_U32);
+        let mut boff = done;
+        let mut params: [*mut c_void; 32] = [
+            (&mut d_q as *mut CUdeviceptr).cast(),
+            (&mut d_k as *mut CUdeviceptr).cast(),
+            (&mut d_v as *mut CUdeviceptr).cast(),
+            (&mut d_o as *mut CUdeviceptr).cast(),
+            (&mut d_lse as *mut CUdeviceptr).cast(),
+            (&mut d_cuq as *mut CUdeviceptr).cast(),
+            (&mut d_cuk as *mut CUdeviceptr).cast(),
+            (&mut qs0 as *mut u64).cast(),
+            (&mut qs1 as *mut u64).cast(),
+            (&mut qs2 as *mut u64).cast(),
+            (&mut ks0 as *mut u64).cast(),
+            (&mut ks1 as *mut u64).cast(),
+            (&mut ks2 as *mut u64).cast(),
+            (&mut vs0 as *mut u64).cast(),
+            (&mut vs1 as *mut u64).cast(),
+            (&mut vs2 as *mut u64).cast(),
+            (&mut os0 as *mut u64).cast(),
+            (&mut os1 as *mut u64).cast(),
+            (&mut os2 as *mut u64).cast(),
+            (&mut boff as *mut u32).cast(),
+            (&mut tq as *mut u32).cast(),
+            (&mut sqc as *mut u32).cast(),
+            (&mut skc as *mut u32).cast(),
+            (&mut nhq as *mut u32).cast(),
+            (&mut nhkv as *mut u32).cast(),
+            (&mut hd as *mut u32).cast(),
+            (&mut sc as *mut f32).cast(),
+            (&mut caus as *mut u32).cast(),
+            (&mut wl as *mut i32).cast(),
+            (&mut wr as *mut i32).cast(),
+            (&mut scap as *mut f32).cast(),
+            (&mut dt as *mut u32).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            func as CUfunction,
+            gx,
+            num_heads_q,
+            chunk,
+            FA2_BWD_BLOCK_THREADS,
+            1,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc != CUDA_SUCCESS {
+            return Some(Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED));
+        }
+        done += chunk;
+    }
+    Some(Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]

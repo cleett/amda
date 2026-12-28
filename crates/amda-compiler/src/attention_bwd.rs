@@ -27,14 +27,14 @@
 use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
-/// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 backward module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v2";
+/// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v3";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v2";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v3";
 
 /// Kernel 1: `D = rowsum(dO * O)` (`256` threads, `0 B` LDS).
 pub const FA2_BWD_PREP_KERNEL_NAME: &str = "amda_fa2_bwd_prep";
@@ -48,6 +48,10 @@ pub const FA2_BWD_DQ_D128_KERNEL_NAME: &str = "amda_fa2_bwd_dq_d128";
 pub const FA2_BWD_DQ_KERNEL_NAME: &str = "amda_fa2_bwd_dq";
 /// Kernel 6: Strided zero-fill / `f32` -> `f16`/`bf16` helper (`256` threads, `0 B` LDS).
 pub const FA2_BWD_POST_KERNEL_NAME: &str = "amda_fa2_bwd_post";
+/// Kernel 7: `16 × 16` vectorized tiled training forward + `softmax_lse` for `head_dim <= 128` (`18,432 B` LDS).
+pub const FA2_FWD_TRAIN_D128_KERNEL_NAME: &str = "amda_fa2_fwd_train_d128";
+/// Kernel 8: `8 × 8` vectorized tiled training forward + `softmax_lse` for `128 < head_dim <= 256` (`16,384 B` LDS).
+pub const FA2_FWD_TRAIN_D256_KERNEL_NAME: &str = "amda_fa2_fwd_train_d256";
 
 /// Threads per workgroup for all FA2 backward kernels.
 pub const FA2_BWD_BLOCK_THREADS: u32 = 256;
@@ -73,8 +77,10 @@ pub const FA2_BWD_MAIN_KERNARG_BYTES: u32 = 284;
 pub const FA2_BWD_DQ_KERNARG_BYTES: u32 = 244;
 /// Unpadded kernarg bytes for [`FA2_BWD_POST_KERNEL_NAME`] (`6 × 8 + 5 × 4 = 68 B`).
 pub const FA2_BWD_POST_KERNARG_BYTES: u32 = 68;
+/// Unpadded kernarg bytes for [`FA2_FWD_TRAIN_D128_KERNEL_NAME`] & [`FA2_FWD_TRAIN_D256_KERNEL_NAME`] (`19 × 8 + 13 × 4 = 204 B`).
+pub const FA2_FWD_TRAIN_KERNARG_BYTES: u32 = 204;
 /// Number of kernels exported by [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_KERNEL_COUNT: usize = 6;
+pub const FA2_BWD_KERNEL_COUNT: usize = 8;
 
 const ATTN_BWD_DATALAYOUT: &str = concat!(
     "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-",
@@ -306,6 +312,64 @@ pub fn flash_attn_bwd_module_kernel_metadata_list(target: IsaTarget) -> Vec<Kern
             max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
             args: flash_attn_bwd_post_kernel_args(),
         },
+        KernelMetadata {
+            name: FA2_FWD_TRAIN_D128_KERNEL_NAME.to_owned(),
+            symbol: format!("{FA2_FWD_TRAIN_D128_KERNEL_NAME}.kd"),
+            kernarg_segment_size: FA2_FWD_TRAIN_KERNARG_BYTES,
+            group_segment_fixed_size: FA2_BWD_DQ_D128_LDS_BYTES,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+            args: flash_attn_fwd_train_kernel_args(),
+        },
+        KernelMetadata {
+            name: FA2_FWD_TRAIN_D256_KERNEL_NAME.to_owned(),
+            symbol: format!("{FA2_FWD_TRAIN_D256_KERNEL_NAME}.kd"),
+            kernarg_segment_size: FA2_FWD_TRAIN_KERNARG_BYTES,
+            group_segment_fixed_size: FA2_BWD_DQ_LDS_BYTES,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+            args: flash_attn_fwd_train_kernel_args(),
+        },
+    ]
+}
+
+/// Kernel argument layout for [`FA2_FWD_TRAIN_D128_KERNEL_NAME`] & [`FA2_FWD_TRAIN_D256_KERNEL_NAME`] (`204 B`).
+pub fn flash_attn_fwd_train_kernel_args() -> Vec<KernelArgMetadata> {
+    vec![
+        ptr_arg("q_ptr", 0),
+        ptr_arg("k_ptr", 8),
+        ptr_arg("v_ptr", 16),
+        ptr_arg("out_ptr", 24),
+        ptr_arg("lse_ptr", 32),
+        ptr_arg("cu_seqlens_q_ptr", 40),
+        ptr_arg("cu_seqlens_k_ptr", 48),
+        val_arg("q_s0", 56, 8),
+        val_arg("q_s1", 64, 8),
+        val_arg("q_s2", 72, 8),
+        val_arg("k_s0", 80, 8),
+        val_arg("k_s1", 88, 8),
+        val_arg("k_s2", 96, 8),
+        val_arg("v_s0", 104, 8),
+        val_arg("v_s1", 112, 8),
+        val_arg("v_s2", 120, 8),
+        val_arg("o_s0", 128, 8),
+        val_arg("o_s1", 136, 8),
+        val_arg("o_s2", 144, 8),
+        val_arg("batch_offset", 152, 4),
+        val_arg("total_q", 156, 4),
+        val_arg("seqlen_q_const", 160, 4),
+        val_arg("seqlen_k_const", 164, 4),
+        val_arg("num_heads_q", 168, 4),
+        val_arg("num_heads_kv", 172, 4),
+        val_arg("head_dim", 176, 4),
+        val_arg("softmax_scale", 180, 4),
+        val_arg("is_causal", 184, 4),
+        val_arg("window_left", 188, 4),
+        val_arg("window_right", 192, 4),
+        val_arg("softcap", 196, 4),
+        val_arg("dtype", 200, 4),
     ]
 }
 
@@ -338,6 +402,8 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
          declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #4\n\
          declare float @llvm.fma.f32(float, float, float) #2\n\
          declare float @llvm.exp2.f32(float) #2\n\
+         declare float @llvm.log2.f32(float) #2\n\
+         declare float @llvm.maxnum.f32(float, float) #2\n\
          declare float @llvm.fabs.f32(float) #2\n\
          declare i32 @llvm.umin.i32(i32, i32) #2\n\
          declare i32 @llvm.smax.i32(i32, i32) #2\n\
@@ -375,6 +441,20 @@ pub fn emit_flash_attn_bwd_llvm_ir(target: IsaTarget) -> String {
         FA2_BWD_BR,
     );
     emit_bwd_post_kernel(&mut out);
+    emit_fa2_fwd_train_kernel(
+        &mut out,
+        FA2_FWD_TRAIN_D128_KERNEL_NAME,
+        wave_mask,
+        &log2_e,
+        FA2_BWD_TILE_D128,
+    );
+    emit_fa2_fwd_train_kernel(
+        &mut out,
+        FA2_FWD_TRAIN_D256_KERNEL_NAME,
+        wave_mask,
+        &log2_e,
+        FA2_BWD_BR,
+    );
 
     let cpu = target.as_str();
     let _ = writeln!(
@@ -1793,6 +1873,393 @@ fn emit_bwd_post_kernel(out: &mut String) {
     );
 }
 
+fn emit_fa2_fwd_train_kernel(
+    out: &mut String,
+    name: &str,
+    wave_mask: u32,
+    log2_e: &str,
+    tile_n: u32,
+) {
+    let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
+    let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
+    let dlane_mask = dlanes - 1;
+    let tile_shift = if tile_n == 16 { 4u32 } else { 3u32 };
+    let lds_stride = if tile_n == 16 { 144u32 } else { 256u32 };
+    let lds_elems = tile_n * lds_stride;
+    let bperm_fn = if dlanes == 16 {
+        "@__amda_bperm_sum16"
+    } else {
+        "@__amda_bperm_sum32"
+    };
+    let neg_init = llvm_f32_hex(0xF19D_F47C);
+    let neg_128 = llvm_f32_hex(0xC300_0000);
+    let pos_inf = llvm_f32_hex(0x7F80_0000);
+    let ln_2 = llvm_f32_hex(0x3F31_7218);
+    let barrier = "  fence syncscope(\"workgroup\") release\n\
+                   \x20 call void @llvm.amdgcn.s.barrier()\n\
+                   \x20 fence syncscope(\"workgroup\") acquire\n";
+
+    let _ = write!(
+        out,
+        "@{name}.lds_k = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\
+         @{name}.lds_v = internal addrspace(3) global [{lds_elems} x float] undef, align 16\n\n\
+         define amdgpu_kernel void @{name}(\n\
+         \x20 ptr addrspace(1) %q_ptr,\n\
+         \x20 ptr addrspace(1) %k_ptr,\n\
+         \x20 ptr addrspace(1) %v_ptr,\n\
+         \x20 ptr addrspace(1) %out_ptr,\n\
+         \x20 ptr addrspace(1) %lse_ptr,\n\
+         \x20 ptr addrspace(1) %cu_seqlens_q_ptr,\n\
+         \x20 ptr addrspace(1) %cu_seqlens_k_ptr,\n\
+         \x20 i64 %q_s0, i64 %q_s1, i64 %q_s2,\n\
+         \x20 i64 %k_s0, i64 %k_s1, i64 %k_s2,\n\
+         \x20 i64 %v_s0, i64 %v_s1, i64 %v_s2,\n\
+         \x20 i64 %o_s0, i64 %o_s1, i64 %o_s2,\n\
+         \x20 i32 %batch_offset, i32 %total_q, i32 %seqlen_q_const, i32 %seqlen_k_const,\n\
+         \x20 i32 %num_heads_q, i32 %num_heads_kv, i32 %head_dim,\n\
+         \x20 float %softmax_scale, i32 %is_causal, i32 %window_left, i32 %window_right,\n\
+         \x20 float %softcap, i32 %dtype) #1 {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %b = add i32 %wgz, %batch_offset\n\
+         \x20 %sub = lshr i32 %tid, {dlane_shift}\n\
+         \x20 %dlane = and i32 %tid, {dlane_mask}\n\
+         \x20 %dbase = shl nuw i32 %dlane, 3\n\
+         \x20 %q_tile_start = shl i32 %wgx, {tile_shift}\n\
+         \x20 %q_row = add i32 %q_tile_start, %sub\n\
+         \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %b64 = zext i32 %b to i64\n\
+         \x20 %hq64 = zext i32 %hq to i64\n\
+         \x20 %nhq64 = zext i32 %num_heads_q to i64\n\
+         \x20 %tq64 = zext i32 %total_q to i64\n\
+         \x20 %sqc64 = zext i32 %seqlen_q_const to i64\n\
+         \x20 %cuq_i = ptrtoint ptr addrspace(1) %cu_seqlens_q_ptr to i64\n\
+         \x20 %is_vq = icmp ne i64 %cuq_i, 0\n\
+         \x20 br i1 %is_vq, label %ld_cuq, label %const_q\n\n\
+         ld_cuq:\n\
+         \x20 %cuq_p0 = getelementptr inbounds i32, ptr addrspace(1) %cu_seqlens_q_ptr, i64 %b64\n\
+         \x20 %qs_v = load i32, ptr addrspace(1) %cuq_p0, align 4\n\
+         \x20 %cuq_p1 = getelementptr inbounds i32, ptr addrspace(1) %cuq_p0, i64 1\n\
+         \x20 %qe_v = load i32, ptr addrspace(1) %cuq_p1, align 4\n\
+         \x20 %sql_v = sub i32 %qe_v, %qs_v\n\
+         \x20 br label %q_bounds\n\n\
+         const_q:\n\
+         \x20 br label %q_bounds\n\n\
+         q_bounds:\n\
+         \x20 %q_start = phi i32 [ %qs_v, %ld_cuq ], [ 0, %const_q ]\n\
+         \x20 %seqlen_q_b = phi i32 [ %sql_v, %ld_cuq ], [ %seqlen_q_const, %const_q ]\n\
+         \x20 %tile_oob = icmp uge i32 %q_tile_start, %seqlen_q_b\n\
+         \x20 br i1 %tile_oob, label %exit, label %k_resolve\n\n\
+         k_resolve:\n\
+         \x20 %q_valid = icmp ult i32 %q_row, %seqlen_q_b\n\
+         \x20 %qg32 = add i32 %q_start, %q_row\n\
+         \x20 %qg64 = zext i32 %qg32 to i64\n\
+         \x20 %qr64 = zext i32 %q_row to i64\n\
+         \x20 %lse_v1 = mul i64 %hq64, %tq64\n\
+         \x20 %lse_idx_vq = add i64 %lse_v1, %qg64\n\
+         \x20 %lse_b0 = mul i64 %b64, %nhq64\n\
+         \x20 %lse_b1 = add i64 %lse_b0, %hq64\n\
+         \x20 %lse_b2 = mul i64 %lse_b1, %sqc64\n\
+         \x20 %lse_idx_4d = add i64 %lse_b2, %qr64\n\
+         \x20 %lse_idx = select i1 %is_vq, i64 %lse_idx_vq, i64 %lse_idx_4d\n\
+         \x20 %cuk_i = ptrtoint ptr addrspace(1) %cu_seqlens_k_ptr to i64\n\
+         \x20 %is_vk = icmp ne i64 %cuk_i, 0\n\
+         \x20 br i1 %is_vk, label %ld_cuk, label %const_k\n\n\
+         ld_cuk:\n\
+         \x20 %cuk_p0 = getelementptr inbounds i32, ptr addrspace(1) %cu_seqlens_k_ptr, i64 %b64\n\
+         \x20 %ks_v = load i32, ptr addrspace(1) %cuk_p0, align 4\n\
+         \x20 %cuk_p1 = getelementptr inbounds i32, ptr addrspace(1) %cuk_p0, i64 1\n\
+         \x20 %ke_v = load i32, ptr addrspace(1) %cuk_p1, align 4\n\
+         \x20 %skl_v = sub i32 %ke_v, %ks_v\n\
+         \x20 br label %k_bounds\n\n\
+         const_k:\n\
+         \x20 br label %k_bounds\n\n\
+         k_bounds:\n\
+         \x20 %k_start = phi i32 [ %ks_v, %ld_cuk ], [ 0, %const_k ]\n\
+         \x20 %seqlen_k_b = phi i32 [ %skl_v, %ld_cuk ], [ %seqlen_k_const, %const_k ]\n\
+         \x20 %sk_zero = icmp eq i32 %seqlen_k_b, 0\n\
+         \x20 br i1 %sk_zero, label %store_out_zero, label %calc_k_window\n\n\
+         calc_k_window:\n\
+         \x20 %qt_end_cand = add i32 %q_tile_start, {tile_n}\n\
+         \x20 %qt_end = call i32 @llvm.umin.i32(i32 %qt_end_cand, i32 %seqlen_q_b)\n\
+         \x20 %i_max = sub i32 %qt_end, 1\n\
+         \x20 %delta_sk_sq = sub i32 %seqlen_k_b, %seqlen_q_b\n\
+         \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
+         \x20 %eff_wr = select i1 %caus_nz, i32 0, i32 %window_right\n\
+         \x20 %wl_ge0 = icmp sge i32 %window_left, 0\n\
+         \x20 %km_t1 = add i32 %q_tile_start, %delta_sk_sq\n\
+         \x20 %km_t2 = sub i32 %km_t1, %window_left\n\
+         \x20 %km_clamped = call i32 @llvm.smax.i32(i32 %km_t2, i32 0)\n\
+         \x20 %k_min = select i1 %wl_ge0, i32 %km_clamped, i32 0\n\
+         \x20 %sk_m1 = sub i32 %seqlen_k_b, 1\n\
+         \x20 %wr_ge0 = icmp sge i32 %eff_wr, 0\n\
+         \x20 %kx_t1 = add i32 %i_max, %delta_sk_sq\n\
+         \x20 %kx_t2 = add i32 %kx_t1, %eff_wr\n\
+         \x20 %kx_clamped = call i32 @llvm.smin.i32(i32 %kx_t2, i32 %sk_m1)\n\
+         \x20 %k_max = select i1 %wr_ge0, i32 %kx_clamped, i32 %sk_m1\n\
+         \x20 %k_nonempty = icmp sle i32 %k_min, %k_max\n\
+         \x20 br i1 %k_nonempty, label %load_q_regs, label %store_out_zero\n\n\
+         load_q_regs:\n"
+    );
+
+    let bperm_args = emit_bperm_addrs(out, wave_mask, dlanes);
+    let _ = write!(
+        out,
+        "  %center_i = add i32 %q_row, %delta_sk_sq\n\
+         \x20 %cmin_raw = sub i32 %center_i, %window_left\n\
+         \x20 %cmin_cl = call i32 @llvm.smax.i32(i32 %cmin_raw, i32 0)\n\
+         \x20 %c_min = select i1 %wl_ge0, i32 %cmin_cl, i32 0\n\
+         \x20 %cmax_raw = add i32 %center_i, %eff_wr\n\
+         \x20 %cmax_cl = call i32 @llvm.smin.i32(i32 %cmax_raw, i32 %sk_m1)\n\
+         \x20 %c_max = select i1 %wr_ge0, i32 %cmax_cl, i32 %sk_m1\n\
+         \x20 %has_scap = fcmp ogt float %softcap, 0.0\n\
+         \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
+         \x20 %hkv = udiv i32 %hq, %gqa_ratio\n\
+         \x20 %hkv64 = zext i32 %hkv to i64\n\
+         \x20 %q_v1 = mul i64 %qg64, %q_s1\n\
+         \x20 %q_vh = mul i64 %hq64, %q_s2\n\
+         \x20 %q_rb_vq = add i64 %q_v1, %q_vh\n\
+         \x20 %q_b0 = mul i64 %b64, %q_s0\n\
+         \x20 %q_b1 = mul i64 %qr64, %q_s1\n\
+         \x20 %q_b01 = add i64 %q_b0, %q_b1\n\
+         \x20 %q_rb_4d = add i64 %q_b01, %q_vh\n\
+         \x20 %q_rb = select i1 %is_vq, i64 %q_rb_vq, i64 %q_rb_4d\n\
+         \x20 %vq_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %q_ptr, i64 %q_rb, i32 %dbase, i32 %head_dim, i1 %q_valid, i1 %is_f16)\n\
+         \x20 %sub_stride = mul nuw i32 %sub, {lds_stride}\n"
+    );
+
+    for s in 0..8u32 {
+        let _ = writeln!(out, "  %q_{s} = extractelement <8 x float> %vq_vec, i32 {s}");
+    }
+
+    let _ = write!(
+        out,
+        "  br label %kt_loop\n\n\
+         kt_loop:\n\
+         \x20 %k_tile_base = phi i32 [ %k_min, %load_q_regs ], [ %kt_next, %kt_latch ]\n\
+         \x20 %m_kt = phi float [ {neg_init}, %load_q_regs ], [ %m_cdone, %kt_latch ]\n\
+         \x20 %l_kt = phi float [ 0.0, %load_q_regs ], [ %l_cdone, %kt_latch ]\n"
+    );
+    for s in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %o_kt_{s} = phi float [ 0.0, %load_q_regs ], [ %o_cdone_{s}, %kt_latch ]"
+        );
+    }
+
+    let _ = write!(
+        out,
+        "  %k_col_ld = add i32 %k_tile_base, %sub\n\
+         \x20 %k_ld_ok = icmp sle i32 %k_col_ld, %k_max\n\
+         \x20 %kg_ld32 = add i32 %k_start, %k_col_ld\n\
+         \x20 %kg_ld64 = zext i32 %kg_ld32 to i64\n\
+         \x20 %kc_ld64 = zext i32 %k_col_ld to i64\n\
+         \x20 %k_v1 = mul i64 %kg_ld64, %k_s1\n\
+         \x20 %k_vh = mul i64 %hkv64, %k_s2\n\
+         \x20 %k_rb_vk = add i64 %k_v1, %k_vh\n\
+         \x20 %k_b0 = mul i64 %b64, %k_s0\n\
+         \x20 %k_b1 = mul i64 %kc_ld64, %k_s1\n\
+         \x20 %k_b01 = add i64 %k_b0, %k_b1\n\
+         \x20 %k_rb_4d = add i64 %k_b01, %k_vh\n\
+         \x20 %k_rb = select i1 %is_vk, i64 %k_rb_vk, i64 %k_rb_4d\n\
+         \x20 %v_v1 = mul i64 %kg_ld64, %v_s1\n\
+         \x20 %v_vh = mul i64 %hkv64, %v_s2\n\
+         \x20 %v_rb_vk = add i64 %v_v1, %v_vh\n\
+         \x20 %v_b0 = mul i64 %b64, %v_s0\n\
+         \x20 %v_b1 = mul i64 %kc_ld64, %v_s1\n\
+         \x20 %v_b01 = add i64 %v_b0, %v_b1\n\
+         \x20 %v_rb_4d = add i64 %v_b01, %v_vh\n\
+         \x20 %v_rb = select i1 %is_vk, i64 %v_rb_vk, i64 %v_rb_4d\n\
+         \x20 %vk_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %k_ptr, i64 %k_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n\
+         \x20 %vv_vec = call <8 x float> @__amda_load_vec8_or_tail(ptr addrspace(1) %v_ptr, i64 %v_rb, i32 %dbase, i32 %head_dim, i1 %k_ld_ok, i1 %is_f16)\n"
+    );
+
+    for s in 0..8u32 {
+        let s_dl = s * dlanes;
+        let _ = write!(
+            out,
+            "  %kf_{s} = extractelement <8 x float> %vk_vec, i32 {s}\n\
+             \x20 %vf_{s} = extractelement <8 x float> %vv_vec, i32 {s}\n\
+             \x20 %lk_o1_{s} = add nuw i32 %sub_stride, {s_dl}\n\
+             \x20 %lk_idx_{s} = add nuw i32 %lk_o1_{s}, %dlane\n\
+             \x20 %lk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %lk_idx_{s}\n\
+             \x20 store float %kf_{s}, ptr addrspace(3) %lk_p_{s}, align 4\n\
+             \x20 %lv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %lk_idx_{s}\n\
+             \x20 store float %vf_{s}, ptr addrspace(3) %lv_p_{s}, align 4\n"
+        );
+    }
+
+    let _ = write!(
+        out,
+        "{barrier}\
+         \x20 br label %c_loop\n\n\
+         c_loop:\n\
+         \x20 %c = phi i32 [ 0, %kt_loop ], [ %c_next, %c_latch ]\n\
+         \x20 %m_c = phi float [ %m_kt, %kt_loop ], [ %m_cn, %c_latch ]\n\
+         \x20 %l_c = phi float [ %l_kt, %kt_loop ], [ %l_cn, %c_latch ]\n"
+    );
+    for s in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %o_c_{s} = phi float [ %o_kt_{s}, %kt_loop ], [ %o_cn_{s}, %c_latch ]"
+        );
+    }
+
+    let _ = writeln!(out, "  %c_stride = mul nuw i32 %c, {lds_stride}");
+    for s in 0..8u32 {
+        let s_dl = s * dlanes;
+        let qk_prev = if s == 0 {
+            "0.0".to_owned()
+        } else {
+            format!("%qk_p_{}", s - 1)
+        };
+        let _ = write!(
+            out,
+            "  %co1_{s} = add nuw i32 %c_stride, {s_dl}\n\
+             \x20 %cidx_{s} = add nuw i32 %co1_{s}, %dlane\n\
+             \x20 %rk_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_k, i32 0, i32 %cidx_{s}\n\
+             \x20 %rk_{s} = load float, ptr addrspace(3) %rk_p_{s}, align 4\n\
+             \x20 %rv_p_{s} = getelementptr inbounds [{lds_elems} x float], ptr addrspace(3) @{name}.lds_v, i32 0, i32 %cidx_{s}\n\
+             \x20 %rv_{s} = load float, ptr addrspace(3) %rv_p_{s}, align 4\n\
+             \x20 %qk_p_{s} = call float @llvm.fma.f32(float %q_{s}, float %rk_{s}, float {qk_prev})\n"
+        );
+    }
+
+    let _ = write!(
+        out,
+        "  %dot_qk = call float {bperm_fn}(float %qk_p_7, {bperm_args})\n\
+         \x20 %j_col = add i32 %k_tile_base, %c\n\
+         \x20 %j_ok = icmp sle i32 %j_col, %k_max\n\
+         \x20 %ge_cmin = icmp sge i32 %j_col, %c_min\n\
+         \x20 %le_cmax = icmp sle i32 %j_col, %c_max\n\
+         \x20 %in_win = and i1 %ge_cmin, %le_cmax\n\
+         \x20 %qj_ok = and i1 %q_valid, %j_ok\n\
+         \x20 %valid_ij = and i1 %qj_ok, %in_win\n\
+         \x20 %u_ij = fmul float %dot_qk, %softmax_scale\n\
+         \x20 br i1 %has_scap, label %apply_scap, label %no_scap\n\n\
+         apply_scap:\n\
+         \x20 %sc_arg = fdiv float %u_ij, %softcap\n\
+         \x20 %t_ij = call float @__amda_tanh_f32(float %sc_arg)\n\
+         \x20 %s_cap = fmul float %t_ij, %softcap\n\
+         \x20 br label %score_done\n\n\
+         no_scap:\n\
+         \x20 br label %score_done\n\n\
+         score_done:\n\
+         \x20 %s_ij = phi float [ %s_cap, %apply_scap ], [ %u_ij, %no_scap ]\n\
+         \x20 %m_cand = call float @llvm.maxnum.f32(float %m_c, float %s_ij)\n\
+         \x20 %m_cn = select i1 %valid_ij, float %m_cand, float %m_c\n\
+         \x20 %mdiff_raw = fsub float %m_c, %m_cn\n\
+         \x20 %mdiff_safe = select i1 %valid_ij, float %mdiff_raw, float 0.0\n\
+         \x20 %mdiff_lg2 = fmul float %mdiff_safe, {log2_e}\n\
+         \x20 %alpha_exp = call float @llvm.exp2.f32(float %mdiff_lg2)\n\
+         \x20 %alpha = select i1 %valid_ij, float %alpha_exp, float 1.0\n\
+         \x20 %sdiff_raw = fsub float %s_ij, %m_cn\n\
+         \x20 %sdiff_safe = select i1 %valid_ij, float %sdiff_raw, float {neg_128}\n\
+         \x20 %sdiff_lg2 = fmul float %sdiff_safe, {log2_e}\n\
+         \x20 %p_exp = call float @llvm.exp2.f32(float %sdiff_lg2)\n\
+         \x20 %p_ij = select i1 %valid_ij, float %p_exp, float 0.0\n\
+         \x20 %l_scaled = fmul float %l_c, %alpha\n\
+         \x20 %l_cn = fadd float %l_scaled, %p_ij\n"
+    );
+
+    for s in 0..8u32 {
+        let _ = write!(
+            out,
+            "  %o_sc_{s} = fmul float %o_c_{s}, %alpha\n\
+             \x20 %o_cn_{s} = call float @llvm.fma.f32(float %p_ij, float %rv_{s}, float %o_sc_{s})\n"
+        );
+    }
+
+    let _ = write!(
+        out,
+        "  br label %c_latch\n\n\
+         c_latch:\n\
+         \x20 %c_next = add nuw i32 %c, 1\n\
+         \x20 %c_more = icmp ult i32 %c_next, {tile_n}\n\
+         \x20 br i1 %c_more, label %c_loop, label %c_done, !llvm.loop !1\n\n\
+         c_done:\n\
+         \x20 %m_cdone = phi float [ %m_cn, %c_latch ]\n\
+         \x20 %l_cdone = phi float [ %l_cn, %c_latch ]\n"
+    );
+    for s in 0..8u32 {
+        let _ = writeln!(out, "  %o_cdone_{s} = phi float [ %o_cn_{s}, %c_latch ]");
+    }
+
+    let _ = write!(
+        out,
+        "{barrier}\
+         \x20 br label %kt_latch\n\n\
+         kt_latch:\n\
+         \x20 %kt_next = add i32 %k_tile_base, {tile_n}\n\
+         \x20 %kt_more = icmp sle i32 %kt_next, %k_max\n\
+         \x20 br i1 %kt_more, label %kt_loop, label %store_out_done\n\n\
+         store_out_zero:\n\
+         \x20 br label %store_out\n\n\
+         store_out_done:\n\
+         \x20 br label %store_out\n\n\
+         store_out:\n\
+         \x20 %m_fin = phi float [ {neg_init}, %store_out_zero ], [ %m_cdone, %store_out_done ]\n\
+         \x20 %l_fin = phi float [ 0.0, %store_out_zero ], [ %l_cdone, %store_out_done ]\n"
+    );
+    for s in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %o_raw_{s} = phi float [ 0.0, %store_out_zero ], [ %o_cdone_{s}, %store_out_done ]"
+        );
+    }
+
+    out.push_str(
+        "  br i1 %q_valid, label %do_store_out, label %exit\n\n\
+         do_store_out:\n\
+         \x20 %has_l = fcmp ogt float %l_fin, 0.0\n\
+         \x20 %l_safe = select i1 %has_l, float %l_fin, float 1.0\n\
+         \x20 %inv_l_raw = fdiv float 1.0, %l_safe\n\
+         \x20 %inv_l = select i1 %has_l, float %inv_l_raw, float 0.0\n\
+         \x20 %o_v1 = mul i64 %qg64, %o_s1\n\
+         \x20 %o_vh = mul i64 %hq64, %o_s2\n\
+         \x20 %o_rb_vq = add i64 %o_v1, %o_vh\n\
+         \x20 %o_b0 = mul i64 %b64, %o_s0\n\
+         \x20 %o_b1 = mul i64 %qr64, %o_s1\n\
+         \x20 %o_b01 = add i64 %o_b0, %o_b1\n\
+         \x20 %o_rb_4d = add i64 %o_b01, %o_vh\n\
+         \x20 %o_rb = select i1 %is_vq, i64 %o_rb_vq, i64 %o_rb_4d\n",
+    );
+    for s in 0..8u32 {
+        let prev_o = if s == 0 {
+            "undef".to_owned()
+        } else {
+            format!("%vo_{}", s - 1)
+        };
+        let _ = write!(
+            out,
+            "  %on_{s} = fmul float %o_raw_{s}, %inv_l\n\
+             \x20 %vo_{s} = insertelement <8 x float> {prev_o}, float %on_{s}, i32 {s}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  call void @__amda_store_vec8_or_tail(ptr addrspace(1) %out_ptr, i64 %o_rb, i32 %dbase, i32 %head_dim, <8 x float> %vo_7, i1 %is_f16)\n\
+         \x20 %lse_pi = ptrtoint ptr addrspace(1) %lse_ptr to i64\n\
+         \x20 %has_lse = icmp ne i64 %lse_pi, 0\n\
+         \x20 %is_l0 = icmp eq i32 %dlane, 0\n\
+         \x20 %do_lse = and i1 %has_lse, %is_l0\n\
+         \x20 br i1 %do_lse, label %st_lse, label %exit\n\n\
+         st_lse:\n\
+         \x20 %lg2_l = call float @llvm.log2.f32(float %l_safe)\n\
+         \x20 %lse_calc = call float @llvm.fma.f32(float %lg2_l, float {ln_2}, float %m_fin)\n\
+         \x20 %lse_out = select i1 %has_l, float %lse_calc, float {pos_inf}\n\
+         \x20 %lse_gp = getelementptr inbounds float, ptr addrspace(1) %lse_ptr, i64 %lse_idx\n\
+         \x20 store float %lse_out, ptr addrspace(1) %lse_gp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1908,6 +2375,8 @@ mod tests {
                     FA2_BWD_DQ_D128_KERNEL_NAME,
                     FA2_BWD_DQ_KERNEL_NAME,
                     FA2_BWD_POST_KERNEL_NAME,
+                    FA2_FWD_TRAIN_D128_KERNEL_NAME,
+                    FA2_FWD_TRAIN_D256_KERNEL_NAME,
                 ] {
                     assert!(disasm.contains(kname), "missing {kname} in {target} HSACO");
                 }

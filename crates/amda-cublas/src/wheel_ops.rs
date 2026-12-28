@@ -4060,6 +4060,51 @@ pub extern "C" fn amdaWheelFlashAttnFwd(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
+        if alibi_slopes.is_null() {
+            if let Some(res) = crate::fa2_bwd::try_launch_tier1_fa2_train_fwd(
+                api,
+                q as CUdeviceptr,
+                k as CUdeviceptr,
+                v as CUdeviceptr,
+                out as CUdeviceptr,
+                if softmax_lse.is_null() {
+                    0
+                } else {
+                    softmax_lse as CUdeviceptr
+                },
+                0,
+                0,
+                q_stride_b as u64,
+                q_stride_s as u64,
+                q_stride_h as u64,
+                k_stride_b as u64,
+                k_stride_s as u64,
+                k_stride_h as u64,
+                v_stride_b as u64,
+                v_stride_s as u64,
+                v_stride_h as u64,
+                o_stride_b as u64,
+                o_stride_s as u64,
+                o_stride_h as u64,
+                batch_size as u32,
+                0,
+                seqlen_q as u32,
+                seqlen_k as u32,
+                num_heads_q as u32,
+                num_heads_kv as u32,
+                head_dim as u32,
+                softmax_scale,
+                u32::from(is_causal != 0),
+                window_left,
+                window_right,
+                softcap,
+                dtype as u32,
+                seqlen_q as u32,
+                stream,
+            ) {
+                return res;
+            }
+        }
         let m = load_wheel_ops_module(api)?;
         launch_fa2_unified_chunked(
             api,
@@ -4189,6 +4234,56 @@ pub extern "C" fn amdaWheelFlashAttnVarlenFwd(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
+        if !cu_seqlens_k.is_null()
+            && seqused_k.is_null()
+            && leftpad_k.is_null()
+            && block_table.is_null()
+            && alibi_slopes.is_null()
+        {
+            if let Some(res) = crate::fa2_bwd::try_launch_tier1_fa2_train_fwd(
+                api,
+                q as CUdeviceptr,
+                k as CUdeviceptr,
+                v as CUdeviceptr,
+                out as CUdeviceptr,
+                if softmax_lse.is_null() {
+                    0
+                } else {
+                    softmax_lse as CUdeviceptr
+                },
+                cu_seqlens_q as CUdeviceptr,
+                cu_seqlens_k as CUdeviceptr,
+                0,
+                q_stride_t as u64,
+                q_stride_h as u64,
+                k_s0 as u64,
+                k_s1 as u64,
+                k_s2 as u64,
+                v_s0 as u64,
+                v_s1 as u64,
+                v_s2 as u64,
+                0,
+                o_stride_t as u64,
+                o_stride_h as u64,
+                batch_size as u32,
+                total_q as u32,
+                max_seqlen_q as u32,
+                0,
+                num_heads_q as u32,
+                num_heads_kv as u32,
+                head_dim as u32,
+                softmax_scale,
+                u32::from(is_causal != 0),
+                window_left,
+                window_right,
+                softcap,
+                dtype as u32,
+                max_seqlen_q as u32,
+                stream,
+            ) {
+                return res;
+            }
+        }
         let m = load_wheel_ops_module(api)?;
         launch_fa2_unified_chunked(
             api,

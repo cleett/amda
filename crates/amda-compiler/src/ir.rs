@@ -3145,16 +3145,20 @@ fn lower_instruction_body(
         _ => {}
     }
 
-    // Handle multi-instruction lowering cases (`mov` pack/unpack, `f16x2`, `mul.hi`, carry-chain,
+    // Handle multi-instruction lowering cases (`mov` pack/unpack, `f16x2`/`bf16x2`, `mul.hi`, carry-chain,
     // `lop3`, `clz`/`popc`/`brev`, `sad`, `not`/`cnot`, `cvt` round/sat/f16x2, `setp` combiner)
     let is_f16x2 = inst.modifiers.iter().any(|m| m == "f16x2");
-    if is_f16x2
+    let is_bf16x2 = inst
+        .modifiers
+        .iter()
+        .any(|m| matches!(m.as_str(), "bf16x2" | "bfloat16x2"));
+    if (is_f16x2 || is_bf16x2)
         && matches!(
             inst.opcode.as_str(),
-            "add" | "sub" | "mul" | "fma" | "mad" | "neg" | "abs" | "min" | "max"
+            "add" | "sub" | "mul" | "fma" | "mad" | "neg" | "abs" | "min" | "max" | "ex2" | "tanh"
         )
     {
-        return lower_f16x2_inst(inst, pred, ctx, out);
+        return lower_packed16x2_inst(inst, is_bf16x2, pred, ctx, out);
     }
 
     match inst.opcode.as_str() {
@@ -3923,6 +3927,200 @@ fn lower_instruction_body(
                         inst.modifiers
                     ))
                 })?;
+
+            let is_packed_f16x2 = inst.modifiers.iter().any(|m| m == "f16x2");
+            let is_packed_bf16x2 = inst
+                .modifiers
+                .iter()
+                .any(|m| matches!(m.as_str(), "bf16x2" | "bfloat16x2"));
+            if aop == AtomicOp::Add && (is_packed_f16x2 || is_packed_bf16x2) {
+                let elem_ty = if is_packed_bf16x2 {
+                    IrType::Bf16
+                } else {
+                    IrType::F16
+                };
+                let (want_dst, mem_idx) = match inst.operands.first() {
+                    Some(PtxOperand::Mem { .. }) => (None, 0usize),
+                    Some(PtxOperand::Ident(s)) if s == "_" => (None, 1usize),
+                    Some(PtxOperand::Reg(d)) if d == "_" => (None, 1usize),
+                    Some(PtxOperand::Reg(d)) => {
+                        (Some(resolve_reg(ctx.reg_map, ctx.reg_types, d, IrType::U32)), 1usize)
+                    }
+                    _ => {
+                        return Err(CompileError::LoweringError(
+                            "atom/red missing target or address".to_owned(),
+                        ))
+                    }
+                };
+                let (base_name, offset) = expect_mem_operand(&inst.operands, mem_idx, "atom mem")?;
+                let explicit_space = space_from_modifiers(&inst.modifiers);
+                let (base, inferred_space) = resolve_addr_base(
+                    base_name,
+                    ctx.reg_map,
+                    ctx.reg_types,
+                    ctx.reg_spaces,
+                    ctx.shared_offsets,
+                    ctx.const_offsets,
+                    ctx.global_sym_map,
+                    ctx.local_offsets,
+                )?;
+                let space = explicit_space.unwrap_or(inferred_space);
+                let val_raw = inst.operands.get(mem_idx + 1).ok_or_else(|| {
+                    CompileError::LoweringError("atom/red missing value operand".to_owned())
+                })?;
+                let packed_val = lower_op_ctx(val_raw, pred, ctx, out, IrType::U32)?;
+                let raw32 = alloc_anon_reg(ctx, IrType::U32);
+                let hi_sh = alloc_anon_reg(ctx, IrType::U32);
+                let lo_u16 = alloc_anon_reg(ctx, IrType::U16);
+                let hi_u16 = alloc_anon_reg(ctx, IrType::U16);
+                let lo_h = alloc_anon_reg(ctx, elem_ty);
+                let hi_h = alloc_anon_reg(ctx, elem_ty);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Mov {
+                        dst: raw32,
+                        ty: IrType::U32,
+                        src: packed_val,
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: BinOp::Shr,
+                        dst: hi_sh,
+                        ty: IrType::U32,
+                        lhs: IrOperand::Reg(raw32),
+                        rhs: IrOperand::ImmU64(16),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Cvt {
+                        dst: lo_u16,
+                        dst_ty: IrType::U16,
+                        src_ty: IrType::U32,
+                        src: IrOperand::Reg(raw32),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Cvt {
+                        dst: hi_u16,
+                        dst_ty: IrType::U16,
+                        src_ty: IrType::U32,
+                        src: IrOperand::Reg(hi_sh),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Mov {
+                        dst: lo_h,
+                        ty: elem_ty,
+                        src: IrOperand::Reg(lo_u16),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Mov {
+                        dst: hi_h,
+                        ty: elem_ty,
+                        src: IrOperand::Reg(hi_u16),
+                    },
+                });
+                let old_lo = want_dst.map(|_| alloc_anon_reg(ctx, elem_ty));
+                let old_hi = want_dst.map(|_| alloc_anon_reg(ctx, elem_ty));
+                let mode_bits = encode_ptx_atomic_mode(&inst.modifiers, space);
+                ctx.atomic_modes.push((out.len() as u32, mode_bits));
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Atomic {
+                        op: AtomicOp::Add,
+                        dst: old_lo,
+                        ty: elem_ty,
+                        space,
+                        base: base.clone(),
+                        offset,
+                        val: IrOperand::Reg(lo_h),
+                        cmp: None,
+                    },
+                });
+                ctx.atomic_modes.push((out.len() as u32, mode_bits));
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Atomic {
+                        op: AtomicOp::Add,
+                        dst: old_hi,
+                        ty: elem_ty,
+                        space,
+                        base,
+                        offset: offset + 2,
+                        val: IrOperand::Reg(hi_h),
+                        cmp: None,
+                    },
+                });
+                if let (Some(d), Some(olo), Some(ohi)) = (want_dst, old_lo, old_hi) {
+                    let olo_u16 = alloc_anon_reg(ctx, IrType::U16);
+                    let ohi_u16 = alloc_anon_reg(ctx, IrType::U16);
+                    let olo_u32 = alloc_anon_reg(ctx, IrType::U32);
+                    let ohi_u32 = alloc_anon_reg(ctx, IrType::U32);
+                    let ohi_sh = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Mov {
+                            dst: olo_u16,
+                            ty: IrType::U16,
+                            src: IrOperand::Reg(olo),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Mov {
+                            dst: ohi_u16,
+                            ty: IrType::U16,
+                            src: IrOperand::Reg(ohi),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Cvt {
+                            dst: olo_u32,
+                            dst_ty: IrType::U32,
+                            src_ty: IrType::U16,
+                            src: IrOperand::Reg(olo_u16),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Cvt {
+                            dst: ohi_u32,
+                            dst_ty: IrType::U32,
+                            src_ty: IrType::U16,
+                            src: IrOperand::Reg(ohi_u16),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Shl,
+                            dst: ohi_sh,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(ohi_u32),
+                            rhs: IrOperand::ImmU64(16),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Or,
+                            dst: d,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(olo_u32),
+                            rhs: IrOperand::Reg(ohi_sh),
+                        },
+                    });
+                }
+                return Ok(());
+            }
 
             let (dst, mem_idx) = match inst.operands.first() {
                 Some(PtxOperand::Mem { .. }) => (None, 0usize),
@@ -6608,12 +6806,51 @@ fn unpack_f16x2_lanes_f32(
     (lo_f, hi_f)
 }
 
-fn lower_f16x2_inst(
+fn lower_packed16x2_inst(
     inst: &PtxInstruction,
+    is_bf16x2: bool,
     pred: Option<IrPredGuard>,
     ctx: &mut LowerCtx<'_>,
     out: &mut Vec<IrInst>,
 ) -> Result<(), CompileError> {
+    let elem_ty = if is_bf16x2 { IrType::Bf16 } else { IrType::F16 };
+    let sat = inst.modifiers.iter().any(|m| m == "sat");
+    let relu = inst.modifiers.iter().any(|m| m == "relu");
+    let dst_name = expect_reg_operand(&inst.operands, 0, "f16x2/bf16x2 dst")?;
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U32)?;
+
+    if matches!(inst.opcode.as_str(), "ex2" | "tanh") {
+        let uop = if inst.opcode == "ex2" {
+            UnaryMathOp::Ex2
+        } else {
+            UnaryMathOp::Tanh
+        };
+        let (alo, ahi) = if is_bf16x2 {
+            unpack_bf16x2_lanes_f32(&a, pred, ctx, out)
+        } else {
+            unpack_f16x2_lanes_f32(&a, pred, ctx, out)
+        };
+        let rlo = alloc_anon_reg(ctx, IrType::F32);
+        let rhi = alloc_anon_reg(ctx, IrType::F32);
+        for (r_lane, a_lane) in [(rlo, alo), (rhi, ahi)] {
+            out.push(IrInst {
+                pred,
+                op: IrOp::UnaryMath {
+                    op: uop,
+                    dst: r_lane,
+                    ty: IrType::F32,
+                    src: IrOperand::Reg(a_lane),
+                },
+            });
+            if sat {
+                emit_clamp_f32_unit(r_lane, pred, out);
+            }
+        }
+        pack_f32_lanes_to_u32(dst, rlo, rhi, elem_ty, pred, ctx, out);
+        return Ok(());
+    }
+
     let fop = match inst.opcode.as_str() {
         "add" => F16x2Op::Add,
         "sub" => F16x2Op::Sub,
@@ -6625,15 +6862,11 @@ fn lower_f16x2_inst(
         "max" => F16x2Op::Max,
         _ => unreachable!(),
     };
-    let sat = inst.modifiers.iter().any(|m| m == "sat");
-    let dst_name = expect_reg_operand(&inst.operands, 0, "f16x2 dst")?;
-    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
-    let a = lower_op_ctx(&inst.operands[1], pred, ctx, out, IrType::U32)?;
     let b = match fop {
         F16x2Op::Neg | F16x2Op::Abs => None,
         _ => Some(lower_op_ctx(
             inst.operands.get(2).ok_or_else(|| {
-                CompileError::LoweringError("f16x2 op missing operand b".to_owned())
+                CompileError::LoweringError("f16x2/bf16x2 op missing operand b".to_owned())
             })?,
             pred,
             ctx,
@@ -6644,7 +6877,7 @@ fn lower_f16x2_inst(
     let c = if fop == F16x2Op::Fma {
         Some(lower_op_ctx(
             inst.operands.get(3).ok_or_else(|| {
-                CompileError::LoweringError("fma.f16x2 missing operand c".to_owned())
+                CompileError::LoweringError("fma.f16x2/bf16x2 missing operand c".to_owned())
             })?,
             pred,
             ctx,
@@ -6656,13 +6889,16 @@ fn lower_f16x2_inst(
     };
 
     let start_pc = out.len() as u32;
-    let (alo, ahi) = unpack_f16x2_lanes_f32(&a, pred, ctx, out);
-    let b_lanes = b
-        .as_ref()
-        .map(|bv| unpack_f16x2_lanes_f32(bv, pred, ctx, out));
-    let c_lanes = c
-        .as_ref()
-        .map(|cv| unpack_f16x2_lanes_f32(cv, pred, ctx, out));
+    let unpack = |op_ref: &IrOperand, ctx: &mut LowerCtx<'_>, out: &mut Vec<IrInst>| {
+        if is_bf16x2 {
+            unpack_bf16x2_lanes_f32(op_ref, pred, ctx, out)
+        } else {
+            unpack_f16x2_lanes_f32(op_ref, pred, ctx, out)
+        }
+    };
+    let (alo, ahi) = unpack(&a, ctx, out);
+    let b_lanes = b.as_ref().map(|bv| unpack(bv, ctx, out));
+    let c_lanes = c.as_ref().map(|cv| unpack(cv, ctx, out));
 
     let rlo = alloc_anon_reg(ctx, IrType::F32);
     let rhi = alloc_anon_reg(ctx, IrType::F32);
@@ -6719,11 +6955,51 @@ fn lower_f16x2_inst(
         out.push(IrInst { pred, op });
         if sat {
             emit_clamp_f32_unit(r_lane, pred, out);
+        } else if relu {
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Max,
+                    dst: r_lane,
+                    ty: IrType::F32,
+                    lhs: IrOperand::Reg(r_lane),
+                    rhs: IrOperand::ImmF64(0.0),
+                },
+            });
         }
     }
 
-    let olo_h = alloc_anon_reg(ctx, IrType::F16);
-    let ohi_h = alloc_anon_reg(ctx, IrType::F16);
+    pack_f32_lanes_to_u32(dst, rlo, rhi, elem_ty, pred, ctx, out);
+    let end_pc = (out.len() - 1) as u32;
+
+    if !is_bf16x2 && !relu && pred.is_none() {
+        ctx.llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op: LlvmCustomOp::F16x2 {
+                op: fop,
+                sat,
+                dst,
+                a,
+                b,
+                c,
+            },
+        });
+    }
+    Ok(())
+}
+
+fn pack_f32_lanes_to_u32(
+    dst: u32,
+    rlo: u32,
+    rhi: u32,
+    elem_ty: IrType,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) {
+    let olo_h = alloc_anon_reg(ctx, elem_ty);
+    let ohi_h = alloc_anon_reg(ctx, elem_ty);
     let olo_u16 = alloc_anon_reg(ctx, IrType::U16);
     let ohi_u16 = alloc_anon_reg(ctx, IrType::U16);
     let olo_u32 = alloc_anon_reg(ctx, IrType::U32);
@@ -6733,7 +7009,7 @@ fn lower_f16x2_inst(
         pred,
         op: IrOp::Cvt {
             dst: olo_h,
-            dst_ty: IrType::F16,
+            dst_ty: elem_ty,
             src_ty: IrType::F32,
             src: IrOperand::Reg(rlo),
         },
@@ -6742,7 +7018,7 @@ fn lower_f16x2_inst(
         pred,
         op: IrOp::Cvt {
             dst: ohi_h,
-            dst_ty: IrType::F16,
+            dst_ty: elem_ty,
             src_ty: IrType::F32,
             src: IrOperand::Reg(rhi),
         },
@@ -6801,23 +7077,6 @@ fn lower_f16x2_inst(
             rhs: IrOperand::Reg(ohi_sh),
         },
     });
-    let end_pc = (out.len() - 1) as u32;
-
-    if pred.is_none() {
-        ctx.llvm_spans.push(LlvmSpan {
-            start_pc,
-            end_pc,
-            op: LlvmCustomOp::F16x2 {
-                op: fop,
-                sat,
-                dst,
-                a,
-                b,
-                c,
-            },
-        });
-    }
-    Ok(())
 }
 
 fn lower_lop3(
@@ -10021,6 +10280,71 @@ fn lower_setp_extended(
         _ => None,
     });
 
+    let is_f16x2_setp = inst.modifiers.iter().any(|m| m == "f16x2");
+    let is_bf16x2_setp = inst
+        .modifiers
+        .iter()
+        .any(|m| matches!(m.as_str(), "bf16x2" | "bfloat16x2"));
+    if is_f16x2_setp || is_bf16x2_setp {
+        let lhs_u32 = lower_op_ctx(lhs_op, pred, ctx, out, IrType::U32)?;
+        let rhs_u32 = lower_op_ctx(rhs_op, pred, ctx, out, IrType::U32)?;
+        let (alo, ahi, blo, bhi) = if is_bf16x2_setp {
+            let (alo, ahi) = unpack_bf16x2_lanes_f32(&lhs_u32, pred, ctx, out);
+            let (blo, bhi) = unpack_bf16x2_lanes_f32(&rhs_u32, pred, ctx, out);
+            (alo, ahi, blo, bhi)
+        } else {
+            let (alo, ahi) = unpack_f16x2_lanes_f32(&lhs_u32, pred, ctx, out);
+            let (blo, bhi) = unpack_f16x2_lanes_f32(&rhs_u32, pred, ctx, out);
+            (alo, ahi, blo, bhi)
+        };
+        let plo = eval_cmp_predicate(
+            &inst.modifiers,
+            pred,
+            IrType::F32,
+            IrOperand::Reg(alo),
+            IrOperand::Reg(blo),
+            ctx,
+            out,
+        )?;
+        let phi = eval_cmp_predicate(
+            &inst.modifiers,
+            pred,
+            IrType::F32,
+            IrOperand::Reg(ahi),
+            IrOperand::Reg(bhi),
+            ctx,
+            out,
+        )?;
+        let c_pred = lower_optional_set_c_pred(inst, pred, bool_comb, ctx, out)?;
+        for (d_opt, lane_p) in [(dst1_name, plo), (dst2_name, phi)] {
+            if let Some(d_str) = d_opt {
+                let d_reg = resolve_reg(ctx.reg_map, ctx.reg_types, d_str, IrType::Pred);
+                if let (Some(bop), Some(ref cp)) = (bool_comb, &c_pred) {
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: bop,
+                            dst: d_reg,
+                            ty: IrType::Pred,
+                            lhs: IrOperand::Reg(lane_p),
+                            rhs: cp.clone(),
+                        },
+                    });
+                } else {
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Mov {
+                            dst: d_reg,
+                            ty: IrType::Pred,
+                            src: IrOperand::Reg(lane_p),
+                        },
+                    });
+                }
+            }
+        }
+        return Ok(());
+    }
+
     // Fast single-instruction path for ordinary 3-operand ordered `setp`
     if dst2_name.is_none()
         && bool_comb.is_none()
@@ -12453,7 +12777,7 @@ impl<'a> LlvmEmitter<'a> {
                     let fast_fp_enabled =
                         std::env::var("AMDA_DISABLE_FAST_FP_ATOMICS").as_deref() != Ok("1");
                     let cdna_fast_fp = *op == AtomicOp::Add
-                        && matches!(ty, IrType::F64 | IrType::F32)
+                        && matches!(ty, IrType::F64 | IrType::F32 | IrType::F16 | IrType::Bf16)
                         && *space == AddressSpace::Global
                         && scope <= ATOMIC_SCOPE_AGENT
                         && ord == ATOMIC_ORD_MONOTONIC
@@ -21111,6 +21435,63 @@ O_ZERO:
                     km.name, km.private_segment_fixed_size
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bf16x2_arith_setp_and_atomic_add_emit_float_ops_and_avoid_int32_mul() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry triton_bf16x2_k(.param .u64 out_p, .param .u32 a_p, .param .u32 b_p) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<3>;
+    ld.param.u64 %rd1, [out_p];
+    ld.param.u32 %r1, [a_p];
+    ld.param.u32 %r2, [b_p];
+    cvta.to.global.u64 %rd2, %rd1;
+    mul.rn.bf16x2 %r3, %r1, %r2;
+    add.rn.bf16x2 %r4, %r3, %r1;
+    fma.rn.bf16x2 %r5, %r4, %r2, %r1;
+    setp.lt.bf16x2 %p1|%p2, %r1, %r2;
+    selp.b32 %r6, %r5, %r4, %p1;
+    red.global.add.noftz.bf16x2 [%rd2], %r6;
+    st.global.u32 [%rd2+4], %r5;
+    ret;
+}
+"#;
+        let parsed = crate::ptx::parse_ptx(ptx).expect("parse bf16x2 PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower bf16x2 PTX");
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        let kernel_body = llvm
+            .split("define amdgpu_kernel")
+            .nth(1)
+            .expect("kernel body");
+        assert!(
+            !kernel_body.contains(" = mul i32 "),
+            "bf16x2 mul must not lower to integer mul i32:\n{kernel_body}"
+        );
+        assert!(
+            !kernel_body.contains("atomicrmw add "),
+            "bf16x2 atomic add must not lower to integer atomicrmw add:\n{kernel_body}"
+        );
+        assert!(
+            kernel_body.contains("fmul float")
+                && kernel_body.contains("fptrunc float")
+                && kernel_body.contains(" to bfloat"),
+            "expected float BF16 arithmetic and rounding:\n{kernel_body}"
+        );
+        assert!(
+            kernel_body.contains("atomicrmw fadd") && kernel_body.contains("bfloat"),
+            "expected bfloat atomicrmw fadd:\n{kernel_body}"
+        );
+        validate_llvm_ir(&llvm).expect("validate bf16x2 LLVM IR");
+        if crate::cache::tier1_has_external_llvm() {
+            let hsaco = crate::llvm_toolchain::compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942)
+                .expect("compile bf16x2 LLVM IR to gfx942 HSACO");
+            assert!(!hsaco.is_empty());
         }
     }
 }
