@@ -399,7 +399,7 @@ pub struct Context {
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
     retired_signals: Mutex<Vec<RetiredSignal>>,
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
-    promoted_kernels: Mutex<HashMap<KernelHandle, PromotedKernel>>,
+    promoted_kernels: Mutex<HashMap<KernelHandle, Arc<PromotedKernel>>>,
     has_promoted_kernels: AtomicBool,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
@@ -2110,7 +2110,9 @@ impl Context {
         }
 
         let target_stream = stream.unwrap_or_else(|| self.default_stream());
-        let promoted = if self.has_promoted_kernels.load(Ordering::Acquire) {
+        let promoted = if func.tier == CompileTier::Tier0Fast
+            && self.has_promoted_kernels.load(Ordering::Acquire)
+        {
             self.promoted_kernels
                 .lock()
                 .expect("promoted kernels lock")
@@ -2120,7 +2122,7 @@ impl Context {
             None
         };
         let eager_wg256 = if promoted.is_none() {
-            func.wg256_companion(&*self.backend)
+            func.wg256_companion_arc(&*self.backend)
         } else {
             None
         };
@@ -2136,7 +2138,7 @@ impl Context {
                 func.handle,
                 func.warp_packed_handle,
                 func.warp_packed_lds_bytes,
-                eager_wg256.as_ref().map(|(h, m)| (*h, m)),
+                eager_wg256.as_deref().map(|(h, m)| (*h, m)),
                 &func.metadata,
             ),
         };
@@ -3199,7 +3201,7 @@ impl Context {
                     let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
                     if let Some(kt_entry) = kt.get_mut(&func.handle) {
                         if let Entry::Vacant(slot) = pk.entry(func.handle) {
-                            slot.insert(PromotedKernel {
+                            slot.insert(Arc::new(PromotedKernel {
                                 handle: new_handle,
                                 warp_packed_handle: new_wp_handle,
                                 warp_packed_lds_bytes: new_wp_lds,
@@ -3207,7 +3209,7 @@ impl Context {
                                 wg256_meta: new_wg256_meta,
                                 metadata: new_meta,
                                 code_object: code_obj,
-                            });
+                            }));
                             kt_entry.1 = CompileTier::Tier1Optimizing;
                             true
                         } else {
@@ -3303,7 +3305,7 @@ impl Context {
             ) in resolved
             {
                 if let Entry::Vacant(slot) = pk.entry(orig_handle) {
-                    slot.insert(PromotedKernel {
+                    slot.insert(Arc::new(PromotedKernel {
                         handle: new_handle,
                         warp_packed_handle: new_wp_handle,
                         warp_packed_lds_bytes: new_wp_lds,
@@ -3311,7 +3313,7 @@ impl Context {
                         wg256_meta: new_wg256_meta,
                         metadata: new_meta,
                         code_object: code_obj,
-                    });
+                    }));
                     kt.entry(orig_handle)
                         .and_modify(|e| e.1 = CompileTier::Tier1Optimizing)
                         .or_insert((1, CompileTier::Tier1Optimizing));

@@ -49,7 +49,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-type Wg256CompanionMap = HashMap<(usize, KernelHandle), (KernelHandle, KernelMetadata)>;
+type Wg256CompanionMap = HashMap<(usize, KernelHandle), Arc<(KernelHandle, KernelMetadata)>>;
 
 static WG256_COMPANION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -73,7 +73,7 @@ pub(crate) fn set_wg256_companion(
             let mut map = wg256_companion_registry()
                 .write()
                 .expect("wg256_companion_registry write lock");
-            if map.insert(key, pair).is_none() {
+            if map.insert(key, Arc::new(pair)).is_none() {
                 WG256_COMPANION_COUNT.fetch_add(1, Ordering::Release);
             }
         }
@@ -509,11 +509,13 @@ pub struct KernelFunction {
 impl KernelFunction {
     /// Looks up the optional Wave64 `"1,256"` companion kernel (`__amda_wg256`) registered for
     /// `self.handle` on `backend`.
-    pub fn wg256_companion(
+    pub(crate) fn wg256_companion_arc(
         &self,
         backend: &dyn DeviceBackend,
-    ) -> Option<(KernelHandle, KernelMetadata)> {
-        if WG256_COMPANION_COUNT.load(Ordering::Acquire) == 0 {
+    ) -> Option<Arc<(KernelHandle, KernelMetadata)>> {
+        if self.metadata.max_flat_workgroup_size <= 256
+            || WG256_COMPANION_COUNT.load(Ordering::Acquire) == 0
+        {
             return None;
         }
         wg256_companion_registry()
@@ -521,6 +523,14 @@ impl KernelFunction {
             .expect("wg256_companion_registry read lock")
             .get(&(backend_data_addr(backend), self.handle))
             .cloned()
+    }
+
+    pub fn wg256_companion(
+        &self,
+        backend: &dyn DeviceBackend,
+    ) -> Option<(KernelHandle, KernelMetadata)> {
+        self.wg256_companion_arc(backend)
+            .map(|arc| (arc.0, arc.1.clone()))
     }
 
     /// A standalone spilled kernel entry without native replacement tags.
