@@ -288,6 +288,8 @@ struct DeferredStreamFusion {
 }
 
 static DEFERRED_FUSION: OnceLock<Mutex<HashMap<usize, DeferredStreamFusion>>> = OnceLock::new();
+static HAS_PENDING_DEFERRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn deferred_fusion_map() -> &'static Mutex<HashMap<usize, DeferredStreamFusion>> {
     DEFERRED_FUSION.get_or_init(|| Mutex::new(HashMap::new()))
@@ -534,6 +536,9 @@ fn replay_pending_q4_gemm(p: PendingQ4GemmLaunch) -> Result<(), CUresult> {
 }
 
 fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
+    if !HAS_PENDING_DEFERRED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let key = canonical_stream_key(hStream);
     let (q4, deq, f32_f16) = {
         let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
@@ -559,8 +564,12 @@ fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
 }
 
 fn flush_all_deferred_streams() -> Result<(), CUresult> {
+    if !HAS_PENDING_DEFERRED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let drained: Vec<DeferredStreamFusion> = {
         let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        HAS_PENDING_DEFERRED.store(false, Ordering::Release);
         if map.is_empty() {
             return Ok(());
         }
@@ -694,6 +703,7 @@ pub extern "C" fn amda_submit_deferred_q4_0_gemm(
     }
     let prev = {
         let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        HAS_PENDING_DEFERRED.store(true, Ordering::Release);
         let entry = map.entry(canonical_stream_key(stream)).or_default();
         entry.pending_q4_gemm.replace(PendingQ4GemmLaunch {
             func: fn_handle as usize,
@@ -3913,6 +3923,7 @@ pub extern "C" fn cuLaunchKernel(
                     if nb_blocks > 0 {
                         let (prev_q4, prev_deq) = {
                             let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+                            HAS_PENDING_DEFERRED.store(true, Ordering::Release);
                             let entry = map.entry(skey).or_default();
                             (
                                 entry.pending_q4_gemm.take(),
@@ -3949,6 +3960,7 @@ pub extern "C" fn cuLaunchKernel(
                     if n_vec4 > 0 {
                         let (prev_q4, prev_conv) = {
                             let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+                            HAS_PENDING_DEFERRED.store(true, Ordering::Release);
                             let entry = map.entry(skey).or_default();
                             (
                                 entry.pending_q4_gemm.take(),

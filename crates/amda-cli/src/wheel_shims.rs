@@ -1055,6 +1055,16 @@ _SDPA_CUSTOM_OPS_REGISTERED = False
 _SDPA_AUTOGRAD_FN = None
 
 
+def _alloc_like_bhsd_view(torch_mod, t):
+    b, h, s, d = t.shape
+    st = t.stride()
+    # Preserve BSHD-backed non-overlapping strides (e.g. `q_bshd.transpose(1, 2)`) so downstream
+    # `.transpose(1, 2).contiguous()` and LinearBackward propagation elide 3D transpose copies.
+    if d <= 1 or (st[3] == 1 and st[1] == d and st[2] >= h * d and st[0] >= s * st[2]):
+        return torch_mod.empty_strided((b, h, s, d), st, dtype=t.dtype, device=t.device)
+    return torch_mod.empty((b, h, s, d), dtype=t.dtype, device=t.device)
+
+
 def _sdpa_bhsd_fwd_impl(q, k, v, scale, is_causal):
     import torch
     q = _ensure_last_dim_contiguous(q)
@@ -1062,7 +1072,7 @@ def _sdpa_bhsd_fwd_impl(q, k, v, scale, is_causal):
     v = _ensure_last_dim_contiguous(v)
     b, nhq, sq, d = q.shape
     nhkv, skv = k.shape[1], k.shape[2]
-    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    out = _alloc_like_bhsd_view(torch, q)
     lse = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
     dt = _torch_dtype_code(torch, q.dtype)
     rc = get_amda_cublas_lib().amdaWheelFlashAttnFwd(
@@ -1089,9 +1099,9 @@ def _sdpa_bhsd_bwd_impl(dout, q, k, v, out, lse, scale, is_causal):
     lse_c = lse.contiguous()
     b, nhq, sq, d = q.shape
     nhkv, skv = k.shape[1], k.shape[2]
-    dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
-    dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+    dq = _alloc_like_bhsd_view(torch, q)
+    dk = _alloc_like_bhsd_view(torch, k)
+    dv = _alloc_like_bhsd_view(torch, v)
     softmax_d = torch.empty((b, nhq, sq), dtype=torch.float32, device=q.device)
     dt = _torch_dtype_code(torch, q.dtype)
     rc = get_amda_cublas_lib().amdaWheelFlashAttnBwd(
@@ -1131,10 +1141,11 @@ def _ensure_sdpa_autograd_registered(torch_mod):
 
             @_sdpa_fwd_op.register_fake
             def _(q, k, v, scale, is_causal):
-                b, nhq, sq, _ = q.shape
+                qc = _ensure_last_dim_contiguous(q)
+                b, nhq, sq, _ = qc.shape
                 return (
-                    torch_mod.empty(q.shape, dtype=q.dtype, device=q.device),
-                    torch_mod.empty((b, nhq, sq), dtype=torch_mod.float32, device=q.device),
+                    _alloc_like_bhsd_view(torch_mod, qc),
+                    torch_mod.empty((b, nhq, sq), dtype=torch_mod.float32, device=qc.device),
                 )
 
             @lib_mod.custom_op("amda::sdpa_bwd", mutates_args=())
@@ -1146,10 +1157,13 @@ def _ensure_sdpa_autograd_registered(torch_mod):
 
             @_sdpa_bwd_op.register_fake
             def _(dout, q, k, v, out, lse, scale, is_causal):
+                qc = _ensure_last_dim_contiguous(q)
+                kc = _ensure_last_dim_contiguous(k)
+                vc = _ensure_last_dim_contiguous(v)
                 return (
-                    torch_mod.empty(q.shape, dtype=q.dtype, device=q.device),
-                    torch_mod.empty(k.shape, dtype=k.dtype, device=k.device),
-                    torch_mod.empty(v.shape, dtype=v.dtype, device=v.device),
+                    _alloc_like_bhsd_view(torch_mod, qc),
+                    _alloc_like_bhsd_view(torch_mod, kc),
+                    _alloc_like_bhsd_view(torch_mod, vc),
                 )
 
             def _sdpa_setup_ctx(ctx, inputs, output):

@@ -783,7 +783,7 @@ struct FastKernels {
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
-const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v3\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v4\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -4473,21 +4473,29 @@ fn dispatch_gemm(
             (fast.f32_mfma_splitk, 64u32, 64u32)
         };
         let n_tiles = (m as u32).div_ceil(tm) * (n as u32).div_ceil(tn);
+        let tile_bytes = (tm as usize) * (tn as usize) * 4;
         let mut chosen_sk: u32 = 1;
         let mut chosen_ws: u64 = 0;
-        if (m as u32).is_multiple_of(4)
-            && fast.f32_splitk_reduce_flat != 0
-            && n_tiles < cu_count.max(1)
-            && (k as u32) >= 128
-        {
+        let mut chosen_flags: u64 = 0;
+        if n_tiles < cu_count.max(1) && (k as u32) >= 128 {
             let sk_ws_opt =
                 cached_sk_ws.or_else(|| ensure_streamk_workspace(ctx.handle_id, ext, cu_count));
-            if let Some((ws_p, _, nwgs)) = sk_ws_opt {
+            if let Some((ws_p, ws_f, nwgs)) = sk_ws_opt {
                 let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4).max(ASM_SPLITK_WS_BYTES);
-                let mn_bytes = (m as usize) * (n as usize) * 4;
-                if mn_bytes > 0 {
-                    let max_sk_ws = (ws_bytes / mn_bytes).min(32) as u32;
-                    let max_sk = ((k as u32) / 64).min(max_sk_ws);
+                let can_sp = ws_f != 0 && n_tiles <= PERSIST_SK_MAX_TILES;
+                let can_tp =
+                    (m as u32).is_multiple_of(4) && fast.f32_splitk_reduce_flat != 0;
+                let per_split_bytes = if can_sp {
+                    (n_tiles as usize).saturating_mul(tile_bytes)
+                } else {
+                    (m as usize).saturating_mul(n as usize).saturating_mul(4)
+                };
+                if (can_sp || can_tp) && per_split_bytes > 0 {
+                    let max_sk_ws = (ws_bytes / per_split_bytes).min(16) as u32;
+                    // Guarantee `k_per_split >= 128` (`>= 8` pipelined slabs) so every split WG
+                    // is populated (`has_work = true` across all `0..chosen_sk`) and single-pass
+                    // atomic tile counters always receive all `chosen_sk` arrivals.
+                    let max_sk = ((k as u32) / 128).min(max_sk_ws);
                     let raw_sk = ((cu_count + n_tiles / 2) / n_tiles.max(1)).min(max_sk);
                     let q_sk = if raw_sk >= 12 && max_sk >= 16 {
                         16
@@ -4503,13 +4511,18 @@ fn dispatch_gemm(
                     if q_sk > 1 {
                         chosen_sk = q_sk;
                         chosen_ws = ws_p;
+                        if can_sp {
+                            chosen_flags = ws_f;
+                        }
                     }
                 }
             }
         }
         let mut da_ptr = d_a as u64;
         let mut db_ptr = d_b as u64;
-        let mut out_ptr = if chosen_sk > 1 { chosen_ws } else { d_c as u64 };
+        let mut dc_ptr = d_c as u64;
+        let mut ws_ptr = chosen_ws;
+        let mut flags_ptr = chosen_flags;
         let mut sk_m = m as u32;
         let mut sk_n = n as u32;
         let mut sk_k = k as u32;
@@ -4521,10 +4534,12 @@ fn dispatch_gemm(
         let mut sk_split_k = chosen_sk;
         let mut sk_alpha = alpha;
         let mut sk_beta = beta;
-        let mut sk_params: [*mut c_void; 14] = [
+        let mut sk_params: [*mut c_void; 16] = [
             (&mut da_ptr as *mut u64).cast(),
             (&mut db_ptr as *mut u64).cast(),
-            (&mut out_ptr as *mut u64).cast(),
+            (&mut dc_ptr as *mut u64).cast(),
+            (&mut ws_ptr as *mut u64).cast(),
+            (&mut flags_ptr as *mut u64).cast(),
             (&mut sk_m as *mut u32).cast(),
             (&mut sk_n as *mut u32).cast(),
             (&mut sk_k as *mut u32).cast(),
@@ -4553,10 +4568,9 @@ fn dispatch_gemm(
         if rc1 != CUDA_SUCCESS {
             return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
         }
-        if chosen_sk == 1 {
+        if chosen_sk == 1 || flags_ptr != 0 {
             return Ok(());
         }
-        let mut dc_ptr = d_c as u64;
         let mut red_m = m as u32;
         let mut red_n = n as u32;
         let mut red_ldc = ldc as u32;
@@ -4565,7 +4579,7 @@ fn dispatch_gemm(
         let mut red_beta = beta;
         let red_gx = ((red_m / 4) * red_n).div_ceil(64).max(1);
         let mut red_params: [*mut c_void; 8] = [
-            (&mut out_ptr as *mut u64).cast(),
+            (&mut ws_ptr as *mut u64).cast(),
             (&mut dc_ptr as *mut u64).cast(),
             (&mut red_m as *mut u32).cast(),
             (&mut red_n as *mut u32).cast(),

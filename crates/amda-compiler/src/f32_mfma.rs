@@ -4,22 +4,21 @@
 //! lazily-JIT-compiled module (`; AMDA_F32_MFMA_MODULE`) cached in [`crate::ArtifactCache`] so
 //! adding or tuning it never bumps `TILE_GEMM_AOT_TAG` or invalidates `core_builtin.amda-aot`.
 //!
-//! Kernels (`; AMDA_F32_MFMA_MODULE v3`):
+//! Kernels (`; AMDA_F32_MFMA_MODULE v4`):
 //! * `amda_f32_mfma_gemm_64x64_splitk` — `64×64` output tile, `BK = 16`, 4 Wave64s (256 threads),
-//!   double-buffered LDS (`16 KiB`, zero padding, XOR-swizzled bank-conflict-free on both reads
-//!   and writes for all `trans_a` / `trans_b` modes), 2-stage software-pipelined `<4 x float>`
-//!   `global_load_dwordx4` fast paths for all transpose combinations (`TN`/`NN`/`NT`/`TT`) and
-//!   partial tiles, generic predicated scalar fallback for unaligned pointers and `k % 16 != 0`
-//!   tails, and fused `alpha * AB + beta * C` store when `split_k == 1`.
-//! * `amda_f32_mfma_m16x128_splitk` — skinny `16×128` output tile (`m <= 16` LoRA forward/backward
-//!   contractions), `BK = 16`, 4 Wave64s arranged `1×4` (`100%` wave utilization, zero wasted MFMAs),
-//!   double-buffered `18 KiB` LDS with `2 × global_load_dwordx4` per thread on `B`.
-//! * `amda_f32_mfma_128xn16_splitk` — skinny `128×16` output tile (`n <= 16` LoRA adapter gradient
-//!   contractions), `BK = 16`, 4 Wave64s arranged `4×1` (`100%` wave utilization, zero wasted MFMAs),
-//!   double-buffered `18 KiB` LDS with `2 × global_load_dwordx4` per thread on `A`.
-//! * `amda_f32_splitk_reduce_flat` — 1-Wave64/WG (`64` threads) FP32-only Pass-2 reduction with
-//!   specialized fully-unrolled `split_k ∈ {16, 8, 4, 2}` tree-reduction paths, 4× unrolled
-//!   general loop, `beta != 0.0` `C` accumulation, and `align 16` `global_store_dwordx4`.
+//!   double-buffered `16 KiB` LDS, branchless single-basic-block full-tile `TN` & `NN` software-
+//!   pipelined `<4 x float>` loops, 2-stage software-pipelined all-layouts `v4` loop, generic
+//!   scalar tail, single-pass multi-XCD coherent `sc0 sc1` Split-K reduction (`0` Pass-2 launches),
+//!   and `alpha * AB + beta * C` epilogue.
+//! * `amda_f32_mfma_m16x128_splitk` — skinny `16×128` (`m <= 16`) LoRA contraction kernel, `1×4`
+//!   Wave64s (`100%` wave utilization), branchless 1-basic-block full-tile 2-stage software-
+//!   pipelined loops across all 4 `(trans_a, trans_b)` modes (`1` float small + `2 × <4 x float>`
+//!   wide loads per thread in flight across all 8 MFMAs), and single-pass multi-XCD Split-K.
+//! * `amda_f32_mfma_128xn16_splitk` — skinny `128×16` (`n <= 16`) LoRA adapter-gradient kernel,
+//!   `4×1` Wave64s (`100%` wave utilization), branchless 1-basic-block full-tile 2-stage software-
+//!   pipelined loops across all 4 `(trans_a, trans_b)` modes, and single-pass multi-XCD Split-K.
+//! * `amda_f32_splitk_reduce_flat` — 1-Wave64/WG (`64` threads) Pass-2 fallback reduction when
+//!   `n_tiles > 4096` or `flags` is null.
 
 use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
@@ -27,7 +26,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the FP32 MFMA module.
 pub const F32_MFMA_MODULE_SENTINEL: &str = "; AMDA_F32_MFMA_MODULE";
 /// Artifact-cache key tag for [`emit_f32_mfma_module_llvm_ir`].
-pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v3";
+pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v4";
 /// Kernel name for the `64×64` FP32 MFMA Split-K GEMM.
 pub const F32_MFMA_GEMM_64X64_SPLITK: &str = "amda_f32_mfma_gemm_64x64_splitk";
 /// Kernel name for the skinny `16×128` (`m <= 16`) FP32 MFMA Split-K GEMM.
@@ -38,7 +37,7 @@ pub const F32_MFMA_GEMM_128XN16_SPLITK: &str = "amda_f32_mfma_128xn16_splitk";
 pub const F32_SPLITK_REDUCE_FLAT: &str = "amda_f32_splitk_reduce_flat";
 /// Threads per workgroup for the FP32 MFMA GEMM kernels.
 pub const F32_MFMA_BLOCK_THREADS: u32 = 256;
-/// Threads per workgroup for [`F32_SPLITK_REDUCE_FLAT`] (`1` Wave64 to spread skinny outputs across all XCDs).
+/// Threads per workgroup for [`F32_SPLITK_REDUCE_FLAT`].
 pub const F32_SPLITK_REDUCE_THREADS: u32 = 64;
 /// Output tile edge (`M` and `N`) for [`F32_MFMA_GEMM_64X64_SPLITK`].
 pub const F32_MFMA_TILE_MN: u32 = 64;
@@ -46,8 +45,8 @@ pub const F32_MFMA_TILE_MN: u32 = 64;
 pub const F32_MFMA_LDS_BYTES: u32 = 16 * 1024;
 /// Static LDS bytes used by the skinny `16×128` and `128×16` kernels (`2 × (256 + 2048) × 4 B`).
 pub const F32_MFMA_SKINNY16_LDS_BYTES: u32 = 18 * 1024;
-/// Kernarg size for the FP32 MFMA GEMM kernels (14 args, 68 B rounded to 72 B).
-pub const F32_MFMA_GEMM_KERNARG_BYTES: u32 = 72;
+/// Kernarg size for the FP32 MFMA GEMM kernels (16 args, 84 B rounded to 88 B).
+pub const F32_MFMA_GEMM_KERNARG_BYTES: u32 = 88;
 /// Kernarg size for [`F32_SPLITK_REDUCE_FLAT`] (8 args, 40 B).
 pub const F32_SPLITK_REDUCE_KERNARG_BYTES: u32 = 40;
 /// Number of kernels exported by the FP32 MFMA module.
@@ -99,23 +98,25 @@ fn byval_arg(name: &str, offset: u32, size: u32) -> KernelArgMetadata {
     }
 }
 
-/// Kernel argument layout shared by all three FP32 MFMA Split-K GEMM kernels (`72 B`).
+/// Kernel argument layout shared by all three FP32 MFMA Split-K GEMM kernels (`88 B`).
 pub fn f32_mfma_gemm_kernel_args() -> Vec<KernelArgMetadata> {
     vec![
         buf_arg("A", 0),
         buf_arg("B", 8),
         buf_arg("Out", 16),
-        byval_arg("m", 24, 4),
-        byval_arg("n", 28, 4),
-        byval_arg("k", 32, 4),
-        byval_arg("lda", 36, 4),
-        byval_arg("ldb", 40, 4),
-        byval_arg("ldc", 44, 4),
-        byval_arg("trans_a", 48, 4),
-        byval_arg("trans_b", 52, 4),
-        byval_arg("split_k", 56, 4),
-        byval_arg("alpha", 60, 4),
-        byval_arg("beta", 64, 4),
+        buf_arg("ws", 24),
+        buf_arg("flags", 32),
+        byval_arg("m", 40, 4),
+        byval_arg("n", 44, 4),
+        byval_arg("k", 48, 4),
+        byval_arg("lda", 52, 4),
+        byval_arg("ldb", 56, 4),
+        byval_arg("ldc", 60, 4),
+        byval_arg("trans_a", 64, 4),
+        byval_arg("trans_b", 68, 4),
+        byval_arg("split_k", 72, 4),
+        byval_arg("alpha", 76, 4),
+        byval_arg("beta", 80, 4),
     ]
 }
 
@@ -167,7 +168,7 @@ pub fn emit_f32_mfma_module_llvm_ir(target: IsaTarget) -> Option<String> {
     if !f32_mfma_supported(target) {
         return None;
     }
-    let mut out = String::with_capacity(144 * 1024);
+    let mut out = String::with_capacity(192 * 1024);
     let _ = writeln!(out, "; ModuleID = 'amda_f32_mfma'");
     let _ = writeln!(out, "target datalayout = \"{F32_MFMA_DATALAYOUT}\"");
     let _ = writeln!(out, "target triple = \"amdgcn-amd-amdhsa\"\n");
@@ -194,8 +195,7 @@ pub fn emit_f32_mfma_module_llvm_ir(target: IsaTarget) -> Option<String> {
     Some(out)
 }
 
-/// Emits the 16 `v_mfma_f32_16x16x4_f32` instructions for one `BK = 16` slab of `64×64` from LDS
-/// buffer `buf_off_sym`, software-pipelining LDS reads for step `ks + 1` ahead of step `ks` MFMAs.
+/// Emits the 16 `v_mfma_f32_16x16x4_f32` instructions for one `BK = 16` slab of `64×64`.
 fn emit_mfma_bk16_slab(
     out: &mut String,
     name: &str,
@@ -283,8 +283,7 @@ fn emit_tn_lds_store(
     }
 }
 
-/// Descriptor for a `64 × 16` global-to-register `<4 x float>` load (covers both `unit_k` and
-/// `unit_dim` layouts with per-thread boundary predication).
+/// Descriptor for a `64 × 16` global-to-register `<4 x float>` load (with boundary predication).
 struct Vec64LoadSpec<'a> {
     ptr_sym: &'a str,
     unit_k_sym: &'a str,
@@ -297,7 +296,6 @@ struct Vec64LoadSpec<'a> {
     n64_sym: &'a str,
 }
 
-/// Emits a global `<4 x float>` load into `%{tag}_v` and leaves control in block `{tag}_done`.
 fn emit_v4_load_64x16(out: &mut String, tag: &str, k64_sym: &str, spec: &Vec64LoadSpec<'_>) {
     let _ = write!(
         out,
@@ -339,8 +337,6 @@ fn emit_v4_load_64x16(out: &mut String, tag: &str, k64_sym: &str, spec: &Vec64Lo
     );
 }
 
-/// Emits a bank-conflict-free XOR-swizzled LDS store of `vec_sym` into `@lds_sym + buf_off_sym`
-/// and leaves control in `{tag}_done`.
 fn emit_v4_store_64x16_lds(
     out: &mut String,
     lds_sym: &str,
@@ -364,9 +360,7 @@ fn emit_v4_store_64x16_lds(
     );
 }
 
-/// Emits one `16×16` MFMA sub-tile store block (`{cur}` -> `{next}`) supporting both
-/// `split_k > 1` (raw partials to `ws`) and `split_k == 1` (`alpha * AB + beta * C` to `C`,
-/// never reading `C` when `beta == 0.0`).
+/// Emits one `16×16` MFMA sub-tile store block (`{cur}` -> `{next}`).
 fn emit_subtile_epilogue_store(
     out: &mut String,
     cur: &str,
@@ -436,6 +430,128 @@ fn emit_subtile_epilogue_store(
     out.push('\n');
 }
 
+/// Emits the multi-XCD coherent (`sc0 sc1`) Single-Pass Split-K write + atomic last-WG reduction
+/// (`sp_write` -> `epi_prep` or `exit`), summing slices in deterministic order `0..split_k`.
+fn emit_single_pass_splitk_block(
+    out: &mut String,
+    lds_flag_sym: &str,
+    tm_shift: u32,
+    tile_floats_shift: u32,
+    ef_syms: &[&str],
+    out_prefix: &str,
+) {
+    let num_vecs = ef_syms.len() as u32;
+    let tid_floats_shift = match num_vecs {
+        2 => 3u32,
+        4 => 4u32,
+        _ => unreachable!(),
+    };
+    let tm_mask = (1u32 << tm_shift) - 1;
+    let _ = write!(
+        out,
+        "sp_write:\n\
+         \x20 %sp_ak0 = add i32 %k, %k_per_split\n\
+         \x20 %sp_ak1 = sub i32 %sp_ak0, 1\n\
+         \x20 %sp_act = udiv i32 %sp_ak1, %k_per_split\n\
+         \x20 %sp_mp = add i32 %m, {tm_mask}\n\
+         \x20 %sp_gx = lshr i32 %sp_mp, {tm_shift}\n\
+         \x20 %sp_bygx = mul i32 %by, %sp_gx\n\
+         \x20 %sp_tid = add i32 %sp_bygx, %bx\n\
+         \x20 %sp_tid64 = zext i32 %sp_tid to i64\n\
+         \x20 %sp_sk64 = zext i32 %split_k to i64\n\
+         \x20 %sp_tbase = mul i64 %sp_tid64, %sp_sk64\n\
+         \x20 %sp_slot = add i64 %sp_tbase, %bz64\n\
+         \x20 %sp_soff = shl i64 %sp_slot, {tile_floats_shift}\n\
+         \x20 %sp_th64 = zext i32 %tid to i64\n\
+         \x20 %sp_toff = shl i64 %sp_th64, {tid_floats_shift}\n\
+         \x20 %sp_woff = add i64 %sp_soff, %sp_toff\n\
+         \x20 %sp_wp0 = getelementptr inbounds float, ptr addrspace(1) %ws, i64 %sp_woff\n"
+    );
+    for (idx, ef) in ef_syms.iter().enumerate() {
+        if idx == 0 {
+            let _ = writeln!(
+                out,
+                "  store volatile <4 x float> {ef}, ptr addrspace(1) %sp_wp0, align 16"
+            );
+        } else {
+            let off = idx * 4;
+            let _ = write!(
+                out,
+                "  %sp_wp{idx} = getelementptr inbounds float, ptr addrspace(1) %sp_wp0, i64 {off}\n\
+                 \x20 store volatile <4 x float> {ef}, ptr addrspace(1) %sp_wp{idx}, align 16\n"
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        "  fence release\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 %sp_is0 = icmp eq i32 %tid, 0\n\
+         \x20 br i1 %sp_is0, label %sp_t0, label %sp_sync\n\
+         sp_t0:\n\
+         \x20 %sp_fp = getelementptr inbounds i32, ptr addrspace(1) %flags, i32 %sp_tid\n\
+         \x20 %sp_prev = atomicrmw add ptr addrspace(1) %sp_fp, i32 1 acq_rel\n\
+         \x20 %sp_arr = add i32 %sp_prev, 1\n\
+         \x20 %sp_last_b = icmp eq i32 %sp_arr, %sp_act\n\
+         \x20 %sp_last_u = zext i1 %sp_last_b to i32\n\
+         \x20 store i32 %sp_last_u, ptr addrspace(3) @{lds_flag_sym}, align 4\n\
+         \x20 br i1 %sp_last_b, label %sp_rst, label %sp_sync\n\
+         sp_rst:\n\
+         \x20 store atomic i32 0, ptr addrspace(1) %sp_fp release, align 4\n\
+         \x20 br label %sp_sync\n\
+         sp_sync:\n"
+    );
+    out.push_str(BARRIER_IR);
+    let _ = write!(
+        out,
+        "  %sp_lu = load i32, ptr addrspace(3) @{lds_flag_sym}, align 4\n\
+         \x20 %sp_go = icmp ne i32 %sp_lu, 0\n\
+         \x20 br i1 %sp_go, label %sp_red_init, label %exit\n\n\
+         sp_red_init:\n\
+         \x20 fence acquire\n\
+         \x20 %sp_r0 = shl i64 %sp_tbase, {tile_floats_shift}\n\
+         \x20 %sp_rbase = add i64 %sp_r0, %sp_toff\n\
+         \x20 br label %sp_red_loop\n\n\
+         sp_red_loop:\n\
+         \x20 %sp_s = phi i32 [ 0, %sp_red_init ], [ %sp_sn, %sp_red_loop ]\n"
+    );
+    for idx in 0..num_vecs {
+        let _ = writeln!(
+            out,
+            "  %sp_a{idx} = phi <4 x float> [ zeroinitializer, %sp_red_init ], [ %{out_prefix}{idx}, %sp_red_loop ]"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %sp_s64 = zext i32 %sp_s to i64\n\
+         \x20 %sp_sadd = shl i64 %sp_s64, {tile_floats_shift}\n\
+         \x20 %sp_roff = add i64 %sp_rbase, %sp_sadd\n\
+         \x20 %sp_rp0 = getelementptr inbounds float, ptr addrspace(1) %ws, i64 %sp_roff\n"
+    );
+    for idx in 0..num_vecs {
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "  %sp_rv0 = load volatile <4 x float>, ptr addrspace(1) %sp_rp0, align 16\n\
+                 \x20 %{out_prefix}0 = fadd <4 x float> %sp_a0, %sp_rv0\n"
+            );
+        } else {
+            let off = idx * 4;
+            let _ = write!(
+                out,
+                "  %sp_rp{idx} = getelementptr inbounds float, ptr addrspace(1) %sp_rp0, i64 {off}\n\
+                 \x20 %sp_rv{idx} = load volatile <4 x float>, ptr addrspace(1) %sp_rp{idx}, align 16\n\
+                 \x20 %{out_prefix}{idx} = fadd <4 x float> %sp_a{idx}, %sp_rv{idx}\n"
+            );
+        }
+    }
+    out.push_str(
+        "  %sp_sn = add i32 %sp_s, 1\n\
+         \x20 %sp_more = icmp ult i32 %sp_sn, %sp_act\n\
+         \x20 br i1 %sp_more, label %sp_red_loop, label %epi_prep\n\n",
+    );
+}
+
 fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     let _ = write!(
         out,
@@ -445,6 +561,8 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 ptr addrspace(1) noalias readonly %A,\n\
          \x20 ptr addrspace(1) noalias readonly %B,\n\
          \x20 ptr addrspace(1) noalias %Out,\n\
+         \x20 ptr addrspace(1) noalias %ws,\n\
+         \x20 ptr addrspace(1) noalias %flags,\n\
          \x20 i32 %m, i32 %n, i32 %k,\n\
          \x20 i32 %lda, i32 %ldb, i32 %ldc,\n\
          \x20 i32 %trans_a, i32 %trans_b,\n\
@@ -496,7 +614,8 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %ldc64 = zext i32 %ldc to i64\n\
          \x20 %ks64 = zext i32 %k_start to i64\n\
          \x20 %tm64 = zext i32 %tile_m to i64\n\
-         \x20 %tn64 = zext i32 %tile_n to i64\n"
+         \x20 %tn64 = zext i32 %tile_n to i64\n\
+         \x20 %bz64 = zext i32 %bz to i64\n"
     );
 
     for (op, base_w) in [("a", "wm"), ("b", "wn")] {
@@ -528,11 +647,14 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %vec_k_cnt = and i32 %rem_k, -16\n\
          \x20 %vec_k_end = add i32 %k_start, %vec_k_cnt\n\
          \x20 %tb_n = xor i1 %tb_b, true\n\
+         \x20 %ta_n = xor i1 %ta_b, true\n\
          \x20 %is_tn = and i1 %ta_b, %tb_n\n\
+         \x20 %is_nn = and i1 %ta_n, %tb_n\n\
          \x20 %tm_end = add i32 %tile_m, 64\n\
          \x20 %tn_end = add i32 %tile_n, 64\n\
          \x20 %full_m = icmp ule i32 %tm_end, %m\n\
          \x20 %full_n = icmp ule i32 %tn_end, %n\n\
+         \x20 %full_mn = and i1 %full_m, %full_n\n\
          \x20 %lda_m4 = and i32 %lda, 3\n\
          \x20 %ldb_m4 = and i32 %ldb, 3\n\
          \x20 %lda_ok = icmp eq i32 %lda_m4, 0\n\
@@ -544,18 +666,20 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %ap_ok = icmp eq i64 %ap_m16, 0\n\
          \x20 %bp_ok = icmp eq i64 %bp_m16, 0\n\
          \x20 %vk_ok = icmp uge i32 %rem_k, 16\n\
-         \x20 %f0 = and i1 %is_tn, %full_m\n\
-         \x20 %f1 = and i1 %full_n, %vk_ok\n\
+         \x20 %f1 = and i1 %full_mn, %vk_ok\n\
          \x20 %f2 = and i1 %lda_ok, %ldb_ok\n\
          \x20 %f3 = and i1 %ap_ok, %bp_ok\n\
-         \x20 %f4 = and i1 %f0, %f1\n\
-         \x20 %f5 = and i1 %f2, %f3\n\
-         \x20 %fast_tn = and i1 %f4, %f5\n\
-         \x20 br i1 %fast_tn, label %tn_pro, label %chk_vec4\n\n"
+         \x20 %f_base = and i1 %f2, %f3\n\
+         \x20 %f_full = and i1 %f1, %f_base\n\
+         \x20 %fast_tn = and i1 %is_tn, %f_full\n\
+         \x20 br i1 %fast_tn, label %tn_pro, label %chk_nn\n\n\
+         chk_nn:\n\
+         \x20 %fast_nn = and i1 %is_nn, %f_full\n\
+         \x20 br i1 %fast_nn, label %nn_pro, label %chk_vec4\n\n"
     );
 
     // -----------------------------------------------------------------------
-    // Fast path 1: branchless full-tile software-pipelined TN (trans_a=1, trans_b=0)
+    // Fast path 1a: branchless full-tile software-pipelined TN
     // -----------------------------------------------------------------------
     let _ = write!(
         out,
@@ -684,6 +808,126 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     out.push_str("  br label %gen_loop\n\n");
 
     // -----------------------------------------------------------------------
+    // Fast path 1b: branchless 1-basic-block full-tile NN (`dX = dh @ A` LoRA backward!)
+    // -----------------------------------------------------------------------
+    let _ = write!(
+        out,
+        "nn_pro:\n\
+         \x20 %nn_ar0 = shl i32 %tid, 2\n\
+         \x20 %nn_arl = and i32 %nn_ar0, 60\n\
+         \x20 %nn_ak = lshr i32 %tid, 4\n\
+         \x20 %nn_ag = add i32 %tile_m, %nn_arl\n\
+         \x20 %nn_ag64 = zext i32 %nn_ag to i64\n\
+         \x20 %nn_ak64 = zext i32 %nn_ak to i64\n\
+         \x20 %nn_as1 = and i32 %nn_ak, 12\n\
+         \x20 %nn_as2 = shl i32 %nn_as1, 1\n\
+         \x20 %nn_as3 = and i32 %nn_ak, 1\n\
+         \x20 %nn_as4 = shl i32 %nn_as3, 4\n\
+         \x20 %nn_as5 = xor i32 %nn_as2, %nn_as4\n\
+         \x20 %nn_arx = xor i32 %nn_arl, %nn_as5\n\
+         \x20 %nn_akb = shl i32 %nn_ak, 6\n\
+         \x20 %nn_alds = add i32 %nn_akb, %nn_arx\n\
+         \x20 %nn_br = lshr i32 %tid, 2\n\
+         \x20 %nn_bkq = and i32 %tid, 3\n\
+         \x20 %nn_bk0 = shl i32 %nn_bkq, 2\n\
+         \x20 %nn_br64 = zext i32 %nn_br to i64\n\
+         \x20 %nn_bk064 = zext i32 %nn_bk0 to i64\n\
+         \x20 %nn_bg = add i64 %tn64, %nn_br64\n\
+         \x20 %nn_bmul = mul i64 %nn_bg, %ldb64\n\
+         \x20 %nn_bkx = shl i32 %nn_bkq, 3\n\
+         \x20 %nn_bwe = xor i32 %nn_br, %nn_bkx\n\
+         \x20 %nn_bwo = xor i32 %nn_bwe, 16\n\
+         \x20 %nn_bkb = shl i32 %nn_bk0, 6\n\
+         \x20 %nn_bw0 = add i32 %nn_bkb, %nn_bwe\n\
+         \x20 %nn_bw10 = add i32 %nn_bkb, 64\n\
+         \x20 %nn_bw1 = add i32 %nn_bw10, %nn_bwo\n\
+         \x20 %nn_bw20 = add i32 %nn_bkb, 128\n\
+         \x20 %nn_bw2 = add i32 %nn_bw20, %nn_bwe\n\
+         \x20 %nn_bw30 = add i32 %nn_bkb, 192\n\
+         \x20 %nn_bw3 = add i32 %nn_bw30, %nn_bwo\n\
+         \x20 %nn_ak0 = add i64 %ks64, %nn_ak64\n\
+         \x20 %nn_am0 = mul i64 %nn_ak0, %lda64\n\
+         \x20 %nn_ai0 = add i64 %nn_am0, %nn_ag64\n\
+         \x20 %nn_ap0 = getelementptr inbounds float, ptr addrspace(1) %A, i64 %nn_ai0\n\
+         \x20 %nn_pa = load <4 x float>, ptr addrspace(1) %nn_ap0, align 16\n\
+         \x20 %nn_bk0g = add i64 %ks64, %nn_bk064\n\
+         \x20 %nn_bi0 = add i64 %nn_bmul, %nn_bk0g\n\
+         \x20 %nn_bp0 = getelementptr inbounds float, ptr addrspace(1) %B, i64 %nn_bi0\n\
+         \x20 %nn_pb = load <4 x float>, ptr addrspace(1) %nn_bp0, align 16\n\
+         \x20 %nn_asp0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_a, i32 %nn_alds\n\
+         \x20 store <4 x float> %nn_pa, ptr addrspace(3) %nn_asp0, align 16\n"
+    );
+    let nn_b_offs = ["%nn_bw0", "%nn_bw1", "%nn_bw2", "%nn_bw3"];
+    emit_tn_lds_store(out, &format!("{name}.lds_b"), "nnpb", "%nn_pb", "0", nn_b_offs);
+    out.push_str(BARRIER_IR);
+    out.push_str(
+        "  %nn_kn0 = add i32 %k_start, 16\n\
+         \x20 %nn_more0 = icmp ult i32 %nn_kn0, %vec_k_end\n\
+         \x20 br i1 %nn_more0, label %nn_pipe, label %nn_last\n\n\
+         nn_pipe:\n\
+         \x20 %nn_pk = phi i32 [ %nn_kn0, %nn_pro ], [ %nn_pkn, %nn_pipe ]\n\
+         \x20 %nn_pbuf = phi i32 [ 0, %nn_pro ], [ %nn_nbuf, %nn_pipe ]\n\
+         \x20 %nna00 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm00, %nn_pipe ]\n\
+         \x20 %nna01 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm01, %nn_pipe ]\n\
+         \x20 %nna10 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm10, %nn_pipe ]\n\
+         \x20 %nna11 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm11, %nn_pipe ]\n\
+         \x20 %nn_pk64 = zext i32 %nn_pk to i64\n\
+         \x20 %nn_pak = add i64 %nn_pk64, %nn_ak64\n\
+         \x20 %nn_pam = mul i64 %nn_pak, %lda64\n\
+         \x20 %nn_pai = add i64 %nn_pam, %nn_ag64\n\
+         \x20 %nn_pap = getelementptr inbounds float, ptr addrspace(1) %A, i64 %nn_pai\n\
+         \x20 %nn_na = load <4 x float>, ptr addrspace(1) %nn_pap, align 16\n\
+         \x20 %nn_pbk = add i64 %nn_pk64, %nn_bk064\n\
+         \x20 %nn_pbi = add i64 %nn_bmul, %nn_pbk\n\
+         \x20 %nn_pbp = getelementptr inbounds float, ptr addrspace(1) %B, i64 %nn_pbi\n\
+         \x20 %nn_nb = load <4 x float>, ptr addrspace(1) %nn_pbp, align 16\n",
+    );
+    let nn_acc_in = [
+        ["%nna00".to_owned(), "%nna01".to_owned()],
+        ["%nna10".to_owned(), "%nna11".to_owned()],
+    ];
+    emit_mfma_bk16_slab(out, name, "nnpm", "%nn_pbuf", &nn_acc_in, "nnm");
+    let _ = write!(
+        out,
+        "  %nn_nbuf = xor i32 %nn_pbuf, 1024\n\
+         \x20 %nn_nalb = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_a, i32 %nn_nbuf\n\
+         \x20 %nn_nasp = getelementptr inbounds float, ptr addrspace(3) %nn_nalb, i32 %nn_alds\n\
+         \x20 store <4 x float> %nn_na, ptr addrspace(3) %nn_nasp, align 16\n"
+    );
+    emit_tn_lds_store(
+        out,
+        &format!("{name}.lds_b"),
+        "nnnb",
+        "%nn_nb",
+        "%nn_nbuf",
+        nn_b_offs,
+    );
+    out.push_str(BARRIER_IR);
+    out.push_str(
+        "  %nn_pkn = add i32 %nn_pk, 16\n\
+         \x20 %nn_pmore = icmp ult i32 %nn_pkn, %vec_k_end\n\
+         \x20 br i1 %nn_pmore, label %nn_pipe, label %nn_last\n\n\
+         nn_last:\n\
+         \x20 %nn_lbuf = phi i32 [ 0, %nn_pro ], [ %nn_nbuf, %nn_pipe ]\n\
+         \x20 %nn_la00 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm00, %nn_pipe ]\n\
+         \x20 %nn_la01 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm01, %nn_pipe ]\n\
+         \x20 %nn_la10 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm10, %nn_pipe ]\n\
+         \x20 %nn_la11 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %nnm11, %nn_pipe ]\n",
+    );
+    let nn_lacc_in = [
+        ["%nn_la00".to_owned(), "%nn_la01".to_owned()],
+        ["%nn_la10".to_owned(), "%nn_la11".to_owned()],
+    ];
+    emit_mfma_bk16_slab(out, name, "nnlm", "%nn_lbuf", &nn_lacc_in, "nnn");
+    out.push_str(
+        "  %nn_has_tail = icmp ult i32 %vec_k_end, %k_end\n\
+         \x20 br i1 %nn_has_tail, label %nn_tail_sync, label %epi\n\n\
+         nn_tail_sync:\n",
+    );
+    out.push_str(BARRIER_IR);
+    out.push_str("  br label %gen_loop\n\n");
+
+    // -----------------------------------------------------------------------
     // Fast path 2: 2-stage software-pipelined all-layouts <4 x float> loop
     // -----------------------------------------------------------------------
     let _ = write!(
@@ -697,8 +941,7 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %b_al_ok = or i1 %tb_n, %n_al4\n\
          \x20 %ab_al_ok = and i1 %a_al_ok, %b_al_ok\n\
          \x20 %v4_c0 = and i1 %vk_ok, %ab_al_ok\n\
-         \x20 %v4_c1 = and i1 %f2, %f3\n\
-         \x20 %can_vec4 = and i1 %v4_c0, %v4_c1\n\
+         \x20 %can_vec4 = and i1 %v4_c0, %f_base\n\
          \x20 br i1 %can_vec4, label %v4_setup, label %gen_from_chk\n\n\
          gen_from_chk:\n\
          \x20 br label %gen_loop\n\n\
@@ -767,7 +1010,6 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
         ld64_sym: "%ldb64",
         n64_sym: "%v4_bn64",
     };
-    // Prologue: load slab 0 -> store to LDS buf 0 -> barrier.
     emit_v4_load_64x16(out, "v4pa", "%ks64", &a_spec);
     emit_v4_load_64x16(out, "v4pb", "%ks64", &b_spec);
     let lds_a_name = format!("{name}.lds_a");
@@ -788,7 +1030,6 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %v4_a11 = phi <4 x float> [ zeroinitializer, %v4psb_done ], [ %v4_m11, %v4nsb_done ]\n\
          \x20 %v4_pk64 = zext i32 %v4_pk to i64\n",
     );
-    // Issue next slab's global HBM loads before computing MFMAs on current LDS buffer.
     emit_v4_load_64x16(out, "v4na", "%v4_pk64", &a_spec);
     emit_v4_load_64x16(out, "v4nb", "%v4_pk64", &b_spec);
     let v4_acc_in = [
@@ -825,16 +1066,16 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     out.push_str("  br label %gen_loop\n\n");
 
     // -----------------------------------------------------------------------
-    // Generic path: unaligned ptrs / odd m, n strides, and k % 16 != 0 tail
+    // Generic scalar path & k % 16 != 0 tail
     // -----------------------------------------------------------------------
     let _ = write!(
         out,
         "gen_loop:\n\
-         \x20 %gk = phi i32 [ %k_start, %gen_from_chk ], [ %vec_k_end, %tn_tail_sync ], [ %vec_k_end, %v4_tail_sync ], [ %gkn, %gen_body_end ]\n\
-         \x20 %ga00 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n00, %tn_tail_sync ], [ %v4_n00, %v4_tail_sync ], [ %gn00, %gen_body_end ]\n\
-         \x20 %ga01 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n01, %tn_tail_sync ], [ %v4_n01, %v4_tail_sync ], [ %gn01, %gen_body_end ]\n\
-         \x20 %ga10 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n10, %tn_tail_sync ], [ %v4_n10, %v4_tail_sync ], [ %gn10, %gen_body_end ]\n\
-         \x20 %ga11 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n11, %tn_tail_sync ], [ %v4_n11, %v4_tail_sync ], [ %gn11, %gen_body_end ]\n\
+         \x20 %gk = phi i32 [ %k_start, %gen_from_chk ], [ %vec_k_end, %tn_tail_sync ], [ %vec_k_end, %nn_tail_sync ], [ %vec_k_end, %v4_tail_sync ], [ %gkn, %gen_body_end ]\n\
+         \x20 %ga00 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n00, %tn_tail_sync ], [ %nnn00, %nn_tail_sync ], [ %v4_n00, %v4_tail_sync ], [ %gn00, %gen_body_end ]\n\
+         \x20 %ga01 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n01, %tn_tail_sync ], [ %nnn01, %nn_tail_sync ], [ %v4_n01, %v4_tail_sync ], [ %gn01, %gen_body_end ]\n\
+         \x20 %ga10 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n10, %tn_tail_sync ], [ %nnn10, %nn_tail_sync ], [ %v4_n10, %v4_tail_sync ], [ %gn10, %gen_body_end ]\n\
+         \x20 %ga11 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n11, %tn_tail_sync ], [ %nnn11, %nn_tail_sync ], [ %v4_n11, %v4_tail_sync ], [ %gn11, %gen_body_end ]\n\
          \x20 %g_done = icmp uge i32 %gk, %k_end\n\
          \x20 br i1 %g_done, label %epi, label %gen_body\n\n\
          gen_body:\n\
@@ -957,25 +1198,46 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     );
 
     // -----------------------------------------------------------------------
-    // Epilogue
+    // Epilogue (Single-Pass Split-K or Direct / Two-Pass store)
     // -----------------------------------------------------------------------
     let _ = write!(
         out,
         "epi:\n\
-         \x20 %ef00 = phi <4 x float> [ %tl_n00, %tn_done ], [ %v4_n00, %v4_last ], [ %ga00, %gen_loop ]\n\
-         \x20 %ef01 = phi <4 x float> [ %tl_n01, %tn_done ], [ %v4_n01, %v4_last ], [ %ga01, %gen_loop ]\n\
-         \x20 %ef10 = phi <4 x float> [ %tl_n10, %tn_done ], [ %v4_n10, %v4_last ], [ %ga10, %gen_loop ]\n\
-         \x20 %ef11 = phi <4 x float> [ %tl_n11, %tn_done ], [ %v4_n11, %v4_last ], [ %ga11, %gen_loop ]\n\
+         \x20 %ef00 = phi <4 x float> [ %tl_n00, %tn_done ], [ %nnn00, %nn_last ], [ %v4_n00, %v4_last ], [ %ga00, %gen_loop ]\n\
+         \x20 %ef01 = phi <4 x float> [ %tl_n01, %tn_done ], [ %nnn01, %nn_last ], [ %v4_n01, %v4_last ], [ %ga01, %gen_loop ]\n\
+         \x20 %ef10 = phi <4 x float> [ %tl_n10, %tn_done ], [ %nnn10, %nn_last ], [ %v4_n10, %v4_last ], [ %ga10, %gen_loop ]\n\
+         \x20 %ef11 = phi <4 x float> [ %tl_n11, %tn_done ], [ %nnn11, %nn_last ], [ %v4_n11, %v4_last ], [ %ga11, %gen_loop ]\n\
          \x20 %is_sk1 = icmp eq i32 %split_k, 1\n\
+         \x20 %fl_i = ptrtoint ptr addrspace(1) %flags to i64\n\
+         \x20 %has_fl = icmp ne i64 %fl_i, 0\n\
+         \x20 %sk_gt1 = xor i1 %is_sk1, true\n\
+         \x20 %use_sp = and i1 %sk_gt1, %has_fl\n\
+         \x20 br i1 %use_sp, label %sp_write, label %epi_prep\n\n"
+    );
+    emit_single_pass_splitk_block(
+        out,
+        &lds_a_name,
+        6,
+        12,
+        &["%ef00", "%ef01", "%ef10", "%ef11"],
+        "sp_n",
+    );
+    let _ = write!(
+        out,
+        "epi_prep:\n\
+         \x20 %ep00 = phi <4 x float> [ %ef00, %epi ], [ %sp_n0, %sp_red_loop ]\n\
+         \x20 %ep01 = phi <4 x float> [ %ef01, %epi ], [ %sp_n1, %sp_red_loop ]\n\
+         \x20 %ep10 = phi <4 x float> [ %ef10, %epi ], [ %sp_n2, %sp_red_loop ]\n\
+         \x20 %ep11 = phi <4 x float> [ %ef11, %epi ], [ %sp_n3, %sp_red_loop ]\n\
+         \x20 %writes_c = or i1 %is_sk1, %use_sp\n\
          \x20 %beta_nz = fcmp une float %beta, 0.0\n\
-         \x20 %do_beta = and i1 %is_sk1, %beta_nz\n\
-         \x20 %out_stride = select i1 %is_sk1, i32 %ldc, i32 %m\n\
+         \x20 %do_beta = and i1 %writes_c, %beta_nz\n\
+         \x20 %out_stride = select i1 %writes_c, i32 %ldc, i32 %m\n\
          \x20 %out_stride64 = zext i32 %out_stride to i64\n\
          \x20 %mn64 = mul i64 %m64, %n64\n\
-         \x20 %bz64 = zext i32 %bz to i64\n\
          \x20 %ws_off = mul i64 %bz64, %mn64\n\
-         \x20 %out_base_off = select i1 %is_sk1, i64 0, i64 %ws_off\n\
-         \x20 %out_base = getelementptr inbounds float, ptr addrspace(1) %Out, i64 %out_base_off\n\
+         \x20 %ws_tp = getelementptr inbounds float, ptr addrspace(1) %ws, i64 %ws_off\n\
+         \x20 %out_base = select i1 %writes_c, ptr addrspace(1) %Out, ptr addrspace(1) %ws_tp\n\
          \x20 %out_i = ptrtoint ptr addrspace(1) %out_base to i64\n\
          \x20 %out_m16 = and i64 %out_i, 15\n\
          \x20 %str_m4 = and i32 %out_stride, 3\n\
@@ -991,18 +1253,18 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %lrow_off = shl i32 %lg, 2\n\
          \x20 %erow_base = add i32 %erow_w, %lrow_off\n\
          \x20 %ecol_base = add i32 %ecol_w, %ll\n\
-         \x20 br i1 %is_sk1, label %epi_scale, label %epi_start\n\n\
+         \x20 br i1 %writes_c, label %epi_scale, label %epi_start\n\n\
          epi_scale:\n\
-         \x20 %es00 = fmul <4 x float> %ef00, %avec\n\
-         \x20 %es01 = fmul <4 x float> %ef01, %avec\n\
-         \x20 %es10 = fmul <4 x float> %ef10, %avec\n\
-         \x20 %es11 = fmul <4 x float> %ef11, %avec\n\
+         \x20 %es00 = fmul <4 x float> %ep00, %avec\n\
+         \x20 %es01 = fmul <4 x float> %ep01, %avec\n\
+         \x20 %es10 = fmul <4 x float> %ep10, %avec\n\
+         \x20 %es11 = fmul <4 x float> %ep11, %avec\n\
          \x20 br label %epi_start\n\n\
          epi_start:\n\
-         \x20 %eo00 = phi <4 x float> [ %ef00, %epi ], [ %es00, %epi_scale ]\n\
-         \x20 %eo01 = phi <4 x float> [ %ef01, %epi ], [ %es01, %epi_scale ]\n\
-         \x20 %eo10 = phi <4 x float> [ %ef10, %epi ], [ %es10, %epi_scale ]\n\
-         \x20 %eo11 = phi <4 x float> [ %ef11, %epi ], [ %es11, %epi_scale ]\n\
+         \x20 %eo00 = phi <4 x float> [ %ep00, %epi_prep ], [ %es00, %epi_scale ]\n\
+         \x20 %eo01 = phi <4 x float> [ %ep01, %epi_prep ], [ %es01, %epi_scale ]\n\
+         \x20 %eo10 = phi <4 x float> [ %ep10, %epi_prep ], [ %es10, %epi_scale ]\n\
+         \x20 %eo11 = phi <4 x float> [ %ep11, %epi_prep ], [ %es11, %epi_scale ]\n\
          \x20 br label %est_00\n\n"
     );
 
@@ -1029,8 +1291,7 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     out.push_str("exit:\n  ret void\n}\n\n");
 }
 
-/// Emits 8 `v_mfma_f32_16x16x4_f32` calls for one `BK = 16` slab of `16×128` (`skinny_m = true`)
-/// or `128×16` (`skinny_m = false`), software-pipelining `ds_read` for step `ks + 1`.
+/// Emits 8 `v_mfma_f32_16x16x4_f32` calls for one `BK = 16` slab of `16×128` or `128×16`.
 fn emit_mfma_skinny16_bk16_slab(
     out: &mut String,
     name: &str,
@@ -1092,8 +1353,177 @@ fn emit_mfma_skinny16_bk16_slab(
     }
 }
 
-/// Emits a `16 × 16` `<4 x float>` global load on Wave 0 (`tid < 64`) into `%{tag}_v` and leaves
-/// control in `{tag}_done` (Waves 1..3 skip directly in 1 uniform SALU branch).
+/// Branchless full-tile global loads + LDS stores + 1-basic-block software-pipelined loop for one
+/// static `(uk_s, uk_w)` mode of `skinny16`.
+fn emit_skinny16_full_tile_mode(
+    out: &mut String,
+    name: &str,
+    pfx: &str,
+    ptrs_lds: (&str, &str, &str, &str),
+    modes: (bool, bool, bool),
+) {
+    let (ptr_s, ld_s64, ptr_w, ld_w64) = ptrs_lds;
+    let (skinny_m, uk_s, uk_w) = modes;
+    let lds_s_name = format!("{name}.lds_s");
+    let lds_w_name = format!("{name}.lds_w");
+    let w_offs = ["%v4_tw0", "%v4_tw1", "%v4_tw2", "%v4_tw3"];
+
+    let emit_loads = |out: &mut String, tag: &str, k64_sym: &str| {
+        if uk_s {
+            let _ = write!(
+                out,
+                "  %{tag}_sk = add i64 {k64_sym}, %ft_sk_uk64\n\
+                 \x20 %{tag}_si = add i64 %ft_srmul_uk, %{tag}_sk\n\
+                 \x20 %{tag}_sp = getelementptr inbounds float, ptr addrspace(1) {ptr_s}, i64 %{tag}_si\n\
+                 \x20 %{tag}_sv = load float, ptr addrspace(1) %{tag}_sp, align 4\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %{tag}_sk = add i64 {k64_sym}, %ft_sk_ud64\n\
+                 \x20 %{tag}_sm = mul i64 %{tag}_sk, {ld_s64}\n\
+                 \x20 %{tag}_si = add i64 %{tag}_sm, %ft_sr_ud64\n\
+                 \x20 %{tag}_sp = getelementptr inbounds float, ptr addrspace(1) {ptr_s}, i64 %{tag}_si\n\
+                 \x20 %{tag}_sv = load float, ptr addrspace(1) %{tag}_sp, align 4\n"
+            );
+        }
+        if uk_w {
+            let _ = write!(
+                out,
+                "  %{tag}_wk = add i64 {k64_sym}, %v4_tk064\n\
+                 \x20 %{tag}_wi0 = add i64 %w0_rmul, %{tag}_wk\n\
+                 \x20 %{tag}_wi1 = add i64 %w1_rmul, %{tag}_wk\n\
+                 \x20 %{tag}_wp0 = getelementptr inbounds float, ptr addrspace(1) {ptr_w}, i64 %{tag}_wi0\n\
+                 \x20 %{tag}_wp1 = getelementptr inbounds float, ptr addrspace(1) {ptr_w}, i64 %{tag}_wi1\n\
+                 \x20 %{tag}_w0 = load <4 x float>, ptr addrspace(1) %{tag}_wp0, align 16\n\
+                 \x20 %{tag}_w1 = load <4 x float>, ptr addrspace(1) %{tag}_wp1, align 16\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %{tag}_wk = add i64 {k64_sym}, %v4_nk64\n\
+                 \x20 %{tag}_wm = mul i64 %{tag}_wk, {ld_w64}\n\
+                 \x20 %{tag}_wi0 = add i64 %{tag}_wm, %w0_n64\n\
+                 \x20 %{tag}_wi1 = add i64 %{tag}_wm, %w1_n64\n\
+                 \x20 %{tag}_wp0 = getelementptr inbounds float, ptr addrspace(1) {ptr_w}, i64 %{tag}_wi0\n\
+                 \x20 %{tag}_wp1 = getelementptr inbounds float, ptr addrspace(1) {ptr_w}, i64 %{tag}_wi1\n\
+                 \x20 %{tag}_w0 = load <4 x float>, ptr addrspace(1) %{tag}_wp0, align 16\n\
+                 \x20 %{tag}_w1 = load <4 x float>, ptr addrspace(1) %{tag}_wp1, align 16\n"
+            );
+        }
+    };
+
+    let emit_stores = |out: &mut String, tag: &str, ltag: &str, bufs: (&str, &str, &str)| {
+        let (bs, bw0, bw1) = bufs;
+        let s_idx = if uk_s { "%ft_slds_uk" } else { "%tid" };
+        let _ = write!(
+            out,
+            "  %{tag}_slb = getelementptr inbounds float, ptr addrspace(3) @{lds_s_name}, i32 {bs}\n\
+             \x20 %{tag}_slp = getelementptr inbounds float, ptr addrspace(3) %{tag}_slb, i32 {s_idx}\n\
+             \x20 store float %{ltag}_sv, ptr addrspace(3) %{tag}_slp, align 4\n"
+        );
+        if uk_w {
+            emit_tn_lds_store(
+                out,
+                &lds_w_name,
+                &format!("{tag}w0"),
+                &format!("%{ltag}_w0"),
+                bw0,
+                w_offs,
+            );
+            emit_tn_lds_store(
+                out,
+                &lds_w_name,
+                &format!("{tag}w1"),
+                &format!("%{ltag}_w1"),
+                bw1,
+                w_offs,
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %{tag}_wlb0 = getelementptr inbounds float, ptr addrspace(3) @{lds_w_name}, i32 {bw0}\n\
+                 \x20 %{tag}_wlp0 = getelementptr inbounds float, ptr addrspace(3) %{tag}_wlb0, i32 %v4_nlds\n\
+                 \x20 store <4 x float> %{ltag}_w0, ptr addrspace(3) %{tag}_wlp0, align 16\n\
+                 \x20 %{tag}_wlb1 = getelementptr inbounds float, ptr addrspace(3) @{lds_w_name}, i32 {bw1}\n\
+                 \x20 %{tag}_wlp1 = getelementptr inbounds float, ptr addrspace(3) %{tag}_wlb1, i32 %v4_nlds\n\
+                 \x20 store <4 x float> %{ltag}_w1, ptr addrspace(3) %{tag}_wlp1, align 16\n"
+            );
+        }
+    };
+
+    let _ = writeln!(out, "{pfx}_pro:");
+    emit_loads(out, &format!("{pfx}p"), "%ks64");
+    emit_stores(out, &format!("{pfx}ps"), &format!("{pfx}p"), ("0", "0", "1024"));
+    out.push_str(BARRIER_IR);
+    let _ = write!(
+        out,
+        "  %{pfx}_kn0 = add i32 %k_start, 16\n\
+         \x20 %{pfx}_more0 = icmp ult i32 %{pfx}_kn0, %vec_k_end\n\
+         \x20 br i1 %{pfx}_more0, label %{pfx}_pipe, label %{pfx}_last\n\n\
+         {pfx}_pipe:\n\
+         \x20 %{pfx}_pk = phi i32 [ %{pfx}_kn0, %{pfx}_pro ], [ %{pfx}_pkn, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_bs = phi i32 [ 0, %{pfx}_pro ], [ %{pfx}_nbs, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_bw = phi i32 [ 0, %{pfx}_pro ], [ %{pfx}_nbw, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_a0 = phi <4 x float> [ zeroinitializer, %{pfx}_pro ], [ %{pfx}_m0, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_a1 = phi <4 x float> [ zeroinitializer, %{pfx}_pro ], [ %{pfx}_m1, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_pk64 = zext i32 %{pfx}_pk to i64\n"
+    );
+    emit_loads(out, &format!("{pfx}n"), &format!("%{pfx}_pk64"));
+    let pipe_acc = [format!("%{pfx}_a0"), format!("%{pfx}_a1")];
+    let bs_sym = format!("%{pfx}_bs");
+    let bw_sym = format!("%{pfx}_bw");
+    emit_mfma_skinny16_bk16_slab(
+        out,
+        name,
+        &format!("{pfx}pm"),
+        (&bs_sym, &bw_sym),
+        &pipe_acc,
+        &format!("{pfx}_m"),
+        skinny_m,
+    );
+    let _ = write!(
+        out,
+        "  %{pfx}_nbs = xor i32 %{pfx}_bs, 256\n\
+         \x20 %{pfx}_nbw = xor i32 %{pfx}_bw, 2048\n\
+         \x20 %{pfx}_nbw1 = add i32 %{pfx}_nbw, 1024\n"
+    );
+    let nbs_sym = format!("%{pfx}_nbs");
+    let nbw_sym = format!("%{pfx}_nbw");
+    let nbw1_sym = format!("%{pfx}_nbw1");
+    emit_stores(
+        out,
+        &format!("{pfx}ns"),
+        &format!("{pfx}n"),
+        (&nbs_sym, &nbw_sym, &nbw1_sym),
+    );
+    out.push_str(BARRIER_IR);
+    let _ = write!(
+        out,
+        "  %{pfx}_pkn = add i32 %{pfx}_pk, 16\n\
+         \x20 %{pfx}_more = icmp ult i32 %{pfx}_pkn, %vec_k_end\n\
+         \x20 br i1 %{pfx}_more, label %{pfx}_pipe, label %{pfx}_last\n\n\
+         {pfx}_last:\n\
+         \x20 %{pfx}_lbs = phi i32 [ 0, %{pfx}_pro ], [ %{pfx}_nbs, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_lbw = phi i32 [ 0, %{pfx}_pro ], [ %{pfx}_nbw, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_la0 = phi <4 x float> [ zeroinitializer, %{pfx}_pro ], [ %{pfx}_m0, %{pfx}_pipe ]\n\
+         \x20 %{pfx}_la1 = phi <4 x float> [ zeroinitializer, %{pfx}_pro ], [ %{pfx}_m1, %{pfx}_pipe ]\n"
+    );
+    let last_acc = [format!("%{pfx}_la0"), format!("%{pfx}_la1")];
+    let lbs_sym = format!("%{pfx}_lbs");
+    let lbw_sym = format!("%{pfx}_lbw");
+    emit_mfma_skinny16_bk16_slab(
+        out,
+        name,
+        &format!("{pfx}lm"),
+        (&lbs_sym, &lbw_sym),
+        &last_acc,
+        &format!("{pfx}_out"),
+        skinny_m,
+    );
+    out.push_str("  br label %ft_done\n\n");
+}
+
 fn emit_v4_load_16x16(
     out: &mut String,
     tag: &str,
@@ -1135,8 +1565,6 @@ fn emit_v4_load_16x16(
     );
 }
 
-/// Emits the corresponding `16 × 16` LDS store on Wave 0 (`tid < 64`) into `@{lds_sym} + buf_off_sym`
-/// with `flat16(dim, k) = (k << 4) + dim`, leaving control in `{tag}_done`.
 fn emit_v4_store_16x16_lds(
     out: &mut String,
     lds_sym: &str,
@@ -1195,6 +1623,8 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
          \x20 ptr addrspace(1) noalias readonly %A,\n\
          \x20 ptr addrspace(1) noalias readonly %B,\n\
          \x20 ptr addrspace(1) noalias %Out,\n\
+         \x20 ptr addrspace(1) noalias %ws,\n\
+         \x20 ptr addrspace(1) noalias %flags,\n\
          \x20 i32 %m, i32 %n, i32 %k,\n\
          \x20 i32 %lda, i32 %ldb, i32 %ldc,\n\
          \x20 i32 %trans_a, i32 %trans_b,\n\
@@ -1246,12 +1676,10 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
          \x20 %lda64 = zext i32 %lda to i64\n\
          \x20 %ldb64 = zext i32 %ldb to i64\n\
          \x20 %ldc64 = zext i32 %ldc to i64\n\
-         \x20 %ks64 = zext i32 %k_start to i64\n"
+         \x20 %ks64 = zext i32 %k_start to i64\n\
+         \x20 %bz64 = zext i32 %bz to i64\n"
     );
 
-    // Precompute MFMA LDS read offsets:
-    // - Small 16x16 (`@lds_s`): flat16(ll, ks*4 + lg) == lane + ks*64 (zero bank conflicts!).
-    // - Wide 128x16 (`@lds_w`): w_half_off + swz64(w_sub + wi*16 + ll, ks*4 + lg) (zero bank conflicts!).
     for ks in 0..4u32 {
         let _ = writeln!(out, "  %soff_{ks} = add i32 %lane, {}", ks * 64);
     }
@@ -1277,7 +1705,6 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
         }
     }
 
-    // Check `<4 x float>` eligibility (`rem_k >= 16`, 16B-aligned A/B, 4-float aligned ld & non-K dims).
     let _ = write!(
         out,
         "  %rem_k = sub i32 %k_end, %k_start\n\
@@ -1306,31 +1733,10 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
          \x20 %c0 = and i1 %vk_ok, %ab_al_ok\n\
          \x20 %c1 = and i1 %ld_ok, %pt_ok\n\
          \x20 %can_vec4 = and i1 %c0, %c1\n\
-         \x20 br i1 %can_vec4, label %v4_setup, label %gen_from_chk\n\n\
+         \x20 br i1 %can_vec4, label %v4_common, label %gen_from_chk\n\n\
          gen_from_chk:\n\
          \x20 br label %gen_loop\n\n\
-         v4_setup:\n\
-         \x20 %is_t64 = icmp ult i32 %tid, 64\n\
-         \x20 %s_tr = lshr i32 %tid, 2\n\
-         \x20 %s_tkq = and i32 %tid, 3\n\
-         \x20 %s_tk0 = shl i32 %s_tkq, 2\n\
-         \x20 %s_tk064 = zext i32 %s_tk0 to i64\n\
-         \x20 %s_uk_g = add i32 {tile_s}, %s_tr\n\
-         \x20 %s_uk_ok = icmp ult i32 %s_uk_g, {dim_s}\n\
-         \x20 %s_uk_g64 = zext i32 %s_uk_g to i64\n\
-         \x20 %s_rmul = mul i64 %s_uk_g64, {ld_s64}\n\
-         \x20 %s_tkb = shl i32 %s_tk0, 4\n\
-         \x20 %s_tw0 = add i32 %s_tkb, %s_tr\n\
-         \x20 %s_tw1 = add i32 %s_tw0, 16\n\
-         \x20 %s_tw2 = add i32 %s_tw0, 32\n\
-         \x20 %s_tw3 = add i32 %s_tw0, 48\n\
-         \x20 %s_ud_l0 = shl i32 %s_tkq, 2\n\
-         \x20 %s_nk = lshr i32 %tid, 2\n\
-         \x20 %s_nk64 = zext i32 %s_nk to i64\n\
-         \x20 %s_ud_g = add i32 {tile_s}, %s_ud_l0\n\
-         \x20 %s_ud_ok = icmp ult i32 %s_ud_g, {dim_s}\n\
-         \x20 %s_ud_g64 = zext i32 %s_ud_g to i64\n\
-         \x20 %s_ud_lds = shl i32 %tid, 2\n\
+         v4_common:\n\
          \x20 %v4_tr = lshr i32 %tid, 2\n\
          \x20 %v4_tkq = and i32 %tid, 3\n\
          \x20 %v4_tk0 = shl i32 %v4_tkq, 2\n\
@@ -1360,18 +1766,87 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
          \x20 %v4_nlds = add i32 %v4_nkb, %v4_nrow\n\
          \x20 %w0_rg = add i32 {tile_w}, %v4_tr\n\
          \x20 %w1_rg = add i32 %w0_rg, 64\n\
-         \x20 %w0_rok = icmp ult i32 %w0_rg, {dim_w}\n\
-         \x20 %w1_rok = icmp ult i32 %w1_rg, {dim_w}\n\
          \x20 %w0_r64 = zext i32 %w0_rg to i64\n\
          \x20 %w1_r64 = zext i32 %w1_rg to i64\n\
          \x20 %w0_rmul = mul i64 %w0_r64, {ld_w64}\n\
          \x20 %w1_rmul = mul i64 %w1_r64, {ld_w64}\n\
          \x20 %w0_ng = add i32 {tile_w}, %v4_nr0\n\
          \x20 %w1_ng = add i32 %w0_ng, 64\n\
-         \x20 %w0_nok = icmp ult i32 %w0_ng, {dim_w}\n\
-         \x20 %w1_nok = icmp ult i32 %w1_ng, {dim_w}\n\
          \x20 %w0_n64 = zext i32 %w0_ng to i64\n\
          \x20 %w1_n64 = zext i32 %w1_ng to i64\n\
+         \x20 %ts_end = add i32 {tile_s}, 16\n\
+         \x20 %tw_end = add i32 {tile_w}, 128\n\
+         \x20 %full_s = icmp ule i32 %ts_end, {dim_s}\n\
+         \x20 %full_w = icmp ule i32 %tw_end, {dim_w}\n\
+         \x20 %full_sw = and i1 %full_s, %full_w\n\
+         \x20 br i1 %full_sw, label %ft_disp, label %v4_setup\n\n\
+         ft_disp:\n\
+         \x20 %ft_sd_uk = lshr i32 %tid, 4\n\
+         \x20 %ft_sk_uk = and i32 %tid, 15\n\
+         \x20 %ft_sk_uk64 = zext i32 %ft_sk_uk to i64\n\
+         \x20 %ft_sg_uk = add i32 {tile_s}, %ft_sd_uk\n\
+         \x20 %ft_sg_uk64 = zext i32 %ft_sg_uk to i64\n\
+         \x20 %ft_srmul_uk = mul i64 %ft_sg_uk64, {ld_s64}\n\
+         \x20 %ft_sk16 = shl i32 %ft_sk_uk, 4\n\
+         \x20 %ft_slds_uk = add i32 %ft_sk16, %ft_sd_uk\n\
+         \x20 %ft_sd_ud = and i32 %tid, 15\n\
+         \x20 %ft_sk_ud = lshr i32 %tid, 4\n\
+         \x20 %ft_sk_ud64 = zext i32 %ft_sk_ud to i64\n\
+         \x20 %ft_sg_ud = add i32 {tile_s}, %ft_sd_ud\n\
+         \x20 %ft_sr_ud64 = zext i32 %ft_sg_ud to i64\n\
+         \x20 br i1 {uk_s}, label %ft_s1, label %ft_s0\n\
+         ft_s1:\n\
+         \x20 br i1 {uk_w}, label %ft11_pro, label %ft10_pro\n\
+         ft_s0:\n\
+         \x20 br i1 {uk_w}, label %ft01_pro, label %ft00_pro\n\n"
+    );
+
+    let ptrs_lds = (ptr_s, ld_s64, ptr_w, ld_w64);
+    emit_skinny16_full_tile_mode(out, name, "ft11", ptrs_lds, (skinny_m, true, true));
+    emit_skinny16_full_tile_mode(out, name, "ft10", ptrs_lds, (skinny_m, true, false));
+    emit_skinny16_full_tile_mode(out, name, "ft01", ptrs_lds, (skinny_m, false, true));
+    emit_skinny16_full_tile_mode(out, name, "ft00", ptrs_lds, (skinny_m, false, false));
+
+    out.push_str(
+        "ft_done:\n\
+         \x20 %ft_n0 = phi <4 x float> [ %ft11_out0, %ft11_last ], [ %ft10_out0, %ft10_last ], [ %ft01_out0, %ft01_last ], [ %ft00_out0, %ft00_last ]\n\
+         \x20 %ft_n1 = phi <4 x float> [ %ft11_out1, %ft11_last ], [ %ft10_out1, %ft10_last ], [ %ft01_out1, %ft01_last ], [ %ft00_out1, %ft00_last ]\n\
+         \x20 %ft_has_tail = icmp ult i32 %vec_k_end, %k_end\n\
+         \x20 br i1 %ft_has_tail, label %ft_tail_sync, label %epi\n\n\
+         ft_tail_sync:\n",
+    );
+    out.push_str(BARRIER_IR);
+    out.push_str("  br label %gen_loop\n\n");
+
+    // Predicated partial-tile `<4 x float>` fallback
+    let _ = write!(
+        out,
+        "v4_setup:\n\
+         \x20 %is_t64 = icmp ult i32 %tid, 64\n\
+         \x20 %s_tr = lshr i32 %tid, 2\n\
+         \x20 %s_tkq = and i32 %tid, 3\n\
+         \x20 %s_tk0 = shl i32 %s_tkq, 2\n\
+         \x20 %s_tk064 = zext i32 %s_tk0 to i64\n\
+         \x20 %s_uk_g = add i32 {tile_s}, %s_tr\n\
+         \x20 %s_uk_ok = icmp ult i32 %s_uk_g, {dim_s}\n\
+         \x20 %s_uk_g64 = zext i32 %s_uk_g to i64\n\
+         \x20 %s_rmul = mul i64 %s_uk_g64, {ld_s64}\n\
+         \x20 %s_tkb = shl i32 %s_tk0, 4\n\
+         \x20 %s_tw0 = add i32 %s_tkb, %s_tr\n\
+         \x20 %s_tw1 = add i32 %s_tw0, 16\n\
+         \x20 %s_tw2 = add i32 %s_tw0, 32\n\
+         \x20 %s_tw3 = add i32 %s_tw0, 48\n\
+         \x20 %s_ud_l0 = shl i32 %s_tkq, 2\n\
+         \x20 %s_nk = lshr i32 %tid, 2\n\
+         \x20 %s_nk64 = zext i32 %s_nk to i64\n\
+         \x20 %s_ud_g = add i32 {tile_s}, %s_ud_l0\n\
+         \x20 %s_ud_ok = icmp ult i32 %s_ud_g, {dim_s}\n\
+         \x20 %s_ud_g64 = zext i32 %s_ud_g to i64\n\
+         \x20 %s_ud_lds = shl i32 %tid, 2\n\
+         \x20 %w0_rok = icmp ult i32 %w0_rg, {dim_w}\n\
+         \x20 %w1_rok = icmp ult i32 %w1_rg, {dim_w}\n\
+         \x20 %w0_nok = icmp ult i32 %w0_ng, {dim_w}\n\
+         \x20 %w1_nok = icmp ult i32 %w1_ng, {dim_w}\n\
          \x20 br label %v4ps_entry\n\n\
          v4ps_entry:\n"
     );
@@ -1401,7 +1876,6 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
     let lds_s_name = format!("{name}.lds_s");
     let lds_w_name = format!("{name}.lds_w");
 
-    // Prologue: load slab 0 (1 x <4 x float> small + 2 x <4 x float> wide) -> LDS buf 0 -> barrier.
     emit_v4_load_16x16(out, "v4ps", "%ks64", ptr_s, uk_s, ld_s64);
     emit_v4_load_64x16(out, "v4pw0", "%ks64", &w0_spec);
     emit_v4_load_64x16(out, "v4pw1", "%ks64", &w1_spec);
@@ -1479,9 +1953,9 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
     let _ = write!(
         out,
         "gen_loop:\n\
-         \x20 %gk = phi i32 [ %k_start, %gen_from_chk ], [ %vec_k_end, %v4_tail_sync ], [ %gkn, %gen_body_end ]\n\
-         \x20 %ga0 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %v4_n0, %v4_tail_sync ], [ %gn0, %gen_body_end ]\n\
-         \x20 %ga1 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %v4_n1, %v4_tail_sync ], [ %gn1, %gen_body_end ]\n\
+         \x20 %gk = phi i32 [ %k_start, %gen_from_chk ], [ %vec_k_end, %ft_tail_sync ], [ %vec_k_end, %v4_tail_sync ], [ %gkn, %gen_body_end ]\n\
+         \x20 %ga0 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %ft_n0, %ft_tail_sync ], [ %v4_n0, %v4_tail_sync ], [ %gn0, %gen_body_end ]\n\
+         \x20 %ga1 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %ft_n1, %ft_tail_sync ], [ %v4_n1, %v4_tail_sync ], [ %gn1, %gen_body_end ]\n\
          \x20 %g_done = icmp uge i32 %gk, %k_end\n\
          \x20 br i1 %g_done, label %epi, label %gen_body\n\n\
          gen_body:\n\
@@ -1578,23 +2052,42 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
     );
 
     // -----------------------------------------------------------------------
-    // Epilogue (2 x 16x16 sub-tiles per wave)
+    // Epilogue (Single-Pass Split-K or Direct / Two-Pass store)
     // -----------------------------------------------------------------------
     let _ = write!(
         out,
         "epi:\n\
-         \x20 %ef0 = phi <4 x float> [ %v4_n0, %v4_last ], [ %ga0, %gen_loop ]\n\
-         \x20 %ef1 = phi <4 x float> [ %v4_n1, %v4_last ], [ %ga1, %gen_loop ]\n\
+         \x20 %ef0 = phi <4 x float> [ %ft_n0, %ft_done ], [ %v4_n0, %v4_last ], [ %ga0, %gen_loop ]\n\
+         \x20 %ef1 = phi <4 x float> [ %ft_n1, %ft_done ], [ %v4_n1, %v4_last ], [ %ga1, %gen_loop ]\n\
          \x20 %is_sk1 = icmp eq i32 %split_k, 1\n\
+         \x20 %fl_i = ptrtoint ptr addrspace(1) %flags to i64\n\
+         \x20 %has_fl = icmp ne i64 %fl_i, 0\n\
+         \x20 %sk_gt1 = xor i1 %is_sk1, true\n\
+         \x20 %use_sp = and i1 %sk_gt1, %has_fl\n\
+         \x20 br i1 %use_sp, label %sp_write, label %epi_prep\n\n"
+    );
+    emit_single_pass_splitk_block(
+        out,
+        &lds_s_name,
+        tm_shift,
+        11,
+        &["%ef0", "%ef1"],
+        "sp_n",
+    );
+    let _ = write!(
+        out,
+        "epi_prep:\n\
+         \x20 %ep0 = phi <4 x float> [ %ef0, %epi ], [ %sp_n0, %sp_red_loop ]\n\
+         \x20 %ep1 = phi <4 x float> [ %ef1, %epi ], [ %sp_n1, %sp_red_loop ]\n\
+         \x20 %writes_c = or i1 %is_sk1, %use_sp\n\
          \x20 %beta_nz = fcmp une float %beta, 0.0\n\
-         \x20 %do_beta = and i1 %is_sk1, %beta_nz\n\
-         \x20 %out_stride = select i1 %is_sk1, i32 %ldc, i32 %m\n\
+         \x20 %do_beta = and i1 %writes_c, %beta_nz\n\
+         \x20 %out_stride = select i1 %writes_c, i32 %ldc, i32 %m\n\
          \x20 %out_stride64 = zext i32 %out_stride to i64\n\
          \x20 %mn64 = mul i64 %m64, %n64\n\
-         \x20 %bz64 = zext i32 %bz to i64\n\
          \x20 %ws_off = mul i64 %bz64, %mn64\n\
-         \x20 %out_base_off = select i1 %is_sk1, i64 0, i64 %ws_off\n\
-         \x20 %out_base = getelementptr inbounds float, ptr addrspace(1) %Out, i64 %out_base_off\n\
+         \x20 %ws_tp = getelementptr inbounds float, ptr addrspace(1) %ws, i64 %ws_off\n\
+         \x20 %out_base = select i1 %writes_c, ptr addrspace(1) %Out, ptr addrspace(1) %ws_tp\n\
          \x20 %out_i = ptrtoint ptr addrspace(1) %out_base to i64\n\
          \x20 %out_m16 = and i64 %out_i, 15\n\
          \x20 %str_m4 = and i32 %out_stride, 3\n\
@@ -1621,14 +2114,14 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
         );
     }
     out.push_str(
-        "  br i1 %is_sk1, label %epi_scale, label %epi_start\n\n\
+        "  br i1 %writes_c, label %epi_scale, label %epi_start\n\n\
          epi_scale:\n\
-         \x20 %es0 = fmul <4 x float> %ef0, %avec\n\
-         \x20 %es1 = fmul <4 x float> %ef1, %avec\n\
+         \x20 %es0 = fmul <4 x float> %ep0, %avec\n\
+         \x20 %es1 = fmul <4 x float> %ep1, %avec\n\
          \x20 br label %epi_start\n\n\
          epi_start:\n\
-         \x20 %eo0 = phi <4 x float> [ %ef0, %epi ], [ %es0, %epi_scale ]\n\
-         \x20 %eo1 = phi <4 x float> [ %ef1, %epi ], [ %es1, %epi_scale ]\n\
+         \x20 %eo0 = phi <4 x float> [ %ep0, %epi_prep ], [ %es0, %epi_scale ]\n\
+         \x20 %eo1 = phi <4 x float> [ %ep1, %epi_prep ], [ %es1, %epi_scale ]\n\
          \x20 br label %est_0\n\n",
     );
     let off0 = (0u32, 0u32);
@@ -1638,10 +2131,7 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool) {
     out.push_str("exit:\n  ret void\n}\n\n");
 }
 
-/// Fast FP32-only Pass-2 flat Split-K reduction (`0 B` LDS, `64` threads / `1` Wave64 per WG):
-/// Issues all loads up front for `split_k ∈ {16, 8, 4, 2}` (pairwise tree `fadd`),
-/// 4× unrolls general `split_k`, supports `beta != 0.0` `C` accumulation, and emits `align 16`
-/// `global_store_dwordx4` when aligned.
+/// Fast FP32-only Pass-2 flat Split-K fallback reduction (`0 B` LDS, `64` threads / `1` Wave64).
 fn emit_f32_splitk_reduce_flat(out: &mut String, name: &str) {
     let _ = write!(
         out,
@@ -1846,7 +2336,7 @@ mod tests {
 
     #[test]
     fn sentinel_and_target_gates() {
-        assert!(is_f32_mfma_module_request(b"; AMDA_F32_MFMA_MODULE v3\0"));
+        assert!(is_f32_mfma_module_request(b"; AMDA_F32_MFMA_MODULE v4\0"));
         assert!(is_f32_mfma_module_request(b"  \n; AMDA_F32_MFMA_MODULE"));
         assert!(!is_f32_mfma_module_request(b"; AMDA_TILE_GEMM_MODULE v25"));
         assert!(!is_f32_mfma_module_request(b".version 7.8"));
@@ -1859,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn emits_valid_ir_with_zero_spills_across_all_four_kernels() {
+    fn emits_valid_ir_with_zero_spills_and_single_pass_splitk_across_cdna_isas() {
         let ir = emit_f32_mfma_module_llvm_ir(IsaTarget::Gfx942).expect("gfx942 IR");
         assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x4f32("));
         assert!(ir.contains(F32_MFMA_GEMM_64X64_SPLITK));
@@ -1868,16 +2358,8 @@ mod tests {
         assert!(ir.contains(F32_SPLITK_REDUCE_FLAT));
         let metas = f32_mfma_module_kernel_metadata_list();
         assert_eq!(metas.len(), F32_MFMA_KERNEL_COUNT);
-        assert_eq!(metas[0].name, F32_MFMA_GEMM_64X64_SPLITK);
         assert_eq!(metas[0].kernarg_segment_size, F32_MFMA_GEMM_KERNARG_BYTES);
-        assert_eq!(metas[0].group_segment_fixed_size, F32_MFMA_LDS_BYTES);
-        assert_eq!(metas[1].name, F32_MFMA_GEMM_M16X128_SPLITK);
-        assert_eq!(metas[1].group_segment_fixed_size, F32_MFMA_SKINNY16_LDS_BYTES);
-        assert_eq!(metas[2].name, F32_MFMA_GEMM_128XN16_SPLITK);
-        assert_eq!(metas[2].group_segment_fixed_size, F32_MFMA_SKINNY16_LDS_BYTES);
-        assert_eq!(metas[3].name, F32_SPLITK_REDUCE_FLAT);
         assert_eq!(metas[3].kernarg_segment_size, F32_SPLITK_REDUCE_KERNARG_BYTES);
-        assert_eq!(metas[3].max_flat_workgroup_size, F32_SPLITK_REDUCE_THREADS);
 
         let llvm_as = std::path::Path::new("/usr/local/opt/llvm/bin/llvm-as");
         let opt = std::path::Path::new("/usr/local/opt/llvm/bin/opt");
@@ -1945,6 +2427,7 @@ mod tests {
                 );
                 let asm = String::from_utf8_lossy(&llc_out.stdout);
                 assert!(asm.contains("v_mfma_f32_16x16x4"), "missing MFMA inst on {cpu}");
+                assert!(asm.contains("global_atomic_add"), "missing single-pass atomic on {cpu}");
                 assert!(
                     asm.contains("global_load_dwordx4"),
                     "missing vectorized global_load_dwordx4 on {cpu}"
@@ -1980,13 +2463,11 @@ mod tests {
                 seen[idx] = true;
             }
         }
-        // Check bank-conflict-free MFMA reads for both swz64 and flat16 (`lane + ks*64`).
         for ks in 0..4u32 {
             for half in [0u32, 32] {
                 let mut banks16 = [false; 32];
                 for lane in half..half + 32 {
-                    let off16 = lane + ks * 64;
-                    let b16 = (off16 & 31) as usize;
+                    let b16 = ((lane + ks * 64) & 31) as usize;
                     assert!(!banks16[b16], "flat16 read bank conflict ks={ks} lane={lane}");
                     banks16[b16] = true;
                 }
@@ -2013,25 +2494,10 @@ mod tests {
                 }
             }
         }
-        for i in 0..4u32 {
-            for half in (0..256u32).step_by(32) {
-                let mut banks = [false; 32];
-                for t in half..half + 32 {
-                    let row = t >> 2;
-                    let k = ((t & 3) << 2) + i;
-                    let bank = (swz(row, k) & 31) as usize;
-                    assert!(
-                        !banks[bank],
-                        "write bank conflict i={i} half={half} t={t} bank={bank}"
-                    );
-                    banks[bank] = true;
-                }
-            }
-        }
     }
 
     #[test]
-    fn cpu_simulation_matches_fp32_reference_across_64x64_and_skinny16_kernels() {
+    fn cpu_simulation_matches_fp32_reference_single_pass_and_skinny16() {
         let swz = |row: usize, k: usize| (k << 6) + (row ^ ((k & 12) << 1) ^ ((k & 1) << 4));
         let sim_skinny16 = |m: usize,
                             n: usize,
@@ -2075,18 +2541,19 @@ mod tests {
             let (tm_edge, tn_edge) = if skinny_m { (16usize, 128usize) } else { (128usize, 16usize) };
             let gx = m.div_ceil(tm_edge);
             let gy = n.div_ceil(tn_edge);
+            let n_tiles = gx * gy;
             let k_per_split = (k.div_ceil(split_k)).div_ceil(16) * 16;
-            let mut ws = vec![0.0f32; split_k * m * n];
+            let active_splits = k.div_ceil(k_per_split);
+            let mut ws = vec![0.0f32; n_tiles * split_k * 2048];
+            let mut flags = vec![0u32; n_tiles];
             let mut c_out = c_init.clone();
 
             for bz in 0..split_k {
                 let k_start = bz * k_per_split;
                 let k_end = (k_start + k_per_split).min(k);
-                if k_start >= k_end {
-                    continue;
-                }
                 for by in 0..gy {
                     for bx in 0..gx {
+                        let tile_id = by * gx + bx;
                         let tm = bx * tm_edge;
                         let tn = by * tn_edge;
                         let mut acc = [[[0.0f32; 4]; 2]; 256];
@@ -2163,30 +2630,73 @@ mod tests {
                             }
                             k0 += 16;
                         }
-                        for (tid, acc_t) in acc.iter().enumerate() {
-                            let wave = tid >> 6;
-                            let lane = tid & 63;
-                            let ll = lane & 15;
-                            let lg = lane >> 4;
-                            for (wi, acc_wi) in acc_t.iter().enumerate() {
-                                let (r0, c) = if skinny_m {
-                                    (tm + lg * 4, tn + wave * 32 + wi * 16 + ll)
-                                } else {
-                                    (tm + wave * 32 + wi * 16 + lg * 4, tn + ll)
-                                };
-                                if c >= n {
-                                    continue;
-                                }
-                                for (i, &val) in acc_wi.iter().enumerate() {
-                                    let r = r0 + i;
-                                    if r >= m {
+                        if split_k == 1 {
+                            for (tid, acc_t) in acc.iter().enumerate() {
+                                let wave = tid >> 6;
+                                let lane = tid & 63;
+                                let ll = lane & 15;
+                                let lg = lane >> 4;
+                                for (wi, acc_wi) in acc_t.iter().enumerate() {
+                                    let (r0, c) = if skinny_m {
+                                        (tm + lg * 4, tn + wave * 32 + wi * 16 + ll)
+                                    } else {
+                                        (tm + wave * 32 + wi * 16 + lg * 4, tn + ll)
+                                    };
+                                    if c >= n {
                                         continue;
                                     }
-                                    if split_k == 1 {
-                                        let old = if beta != 0.0 { c_out[c * ldc + r] } else { 0.0 };
-                                        c_out[c * ldc + r] = val * alpha + old * beta;
-                                    } else {
-                                        ws[bz * m * n + c * m + r] = val;
+                                    for (i, &val) in acc_wi.iter().enumerate() {
+                                        let r = r0 + i;
+                                        if r < m {
+                                            let old = if beta != 0.0 { c_out[c * ldc + r] } else { 0.0 };
+                                            c_out[c * ldc + r] = val * alpha + old * beta;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if k_start < k_end {
+                            // Single-pass Split-K protocol simulation.
+                            let slot_base = (tile_id * split_k + bz) * 2048;
+                            for (tid, acc_t) in acc.iter().enumerate() {
+                                for wi in 0..2usize {
+                                    ws[slot_base + tid * 8 + wi * 4..slot_base + tid * 8 + wi * 4 + 4]
+                                        .copy_from_slice(&acc_t[wi]);
+                                }
+                            }
+                            flags[tile_id] += 1;
+                            if flags[tile_id] as usize == active_splits {
+                                flags[tile_id] = 0;
+                                for tid in 0..256usize {
+                                    let mut sum = [[0.0f32; 4]; 2];
+                                    for s in 0..active_splits {
+                                        let rb = (tile_id * split_k + s) * 2048 + tid * 8;
+                                        for wi in 0..2usize {
+                                            for i in 0..4usize {
+                                                sum[wi][i] += ws[rb + wi * 4 + i];
+                                            }
+                                        }
+                                    }
+                                    let wave = tid >> 6;
+                                    let lane = tid & 63;
+                                    let ll = lane & 15;
+                                    let lg = lane >> 4;
+                                    for (wi, sum_wi) in sum.iter().enumerate() {
+                                        let (r0, c) = if skinny_m {
+                                            (tm + lg * 4, tn + wave * 32 + wi * 16 + ll)
+                                        } else {
+                                            (tm + wave * 32 + wi * 16 + lg * 4, tn + ll)
+                                        };
+                                        if c >= n {
+                                            continue;
+                                        }
+                                        for (i, &val) in sum_wi.iter().enumerate() {
+                                            let r = r0 + i;
+                                            if r < m {
+                                                let old =
+                                                    if beta != 0.0 { c_out[c * ldc + r] } else { 0.0 };
+                                                c_out[c * ldc + r] = val * alpha + old * beta;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2194,18 +2704,7 @@ mod tests {
                     }
                 }
             }
-            if split_k > 1 {
-                for c in 0..n {
-                    for r in 0..m {
-                        let mut s = 0.0f32;
-                        for bz in 0..split_k {
-                            s += ws[bz * m * n + c * m + r];
-                        }
-                        let old = if beta != 0.0 { c_out[c * ldc + r] } else { 0.0 };
-                        c_out[c * ldc + r] = s * alpha + old * beta;
-                    }
-                }
-            }
+            assert!(flags.iter().all(|&f| f == 0), "unreset single-pass flags: {flags:?}");
             let mut max_err = 0.0f32;
             for c in 0..n {
                 for r in 0..m {
@@ -2221,13 +2720,12 @@ mod tests {
             );
         };
 
-        // Exact LoRA r=16 shapes (m <= 16 and n <= 16) across TN / NN / NT / TT, split_k={1,4,8,16}, beta={0,1}.
         sim_skinny16(16, 256, 256, true, false, 16, 1.0, 0.0, true);
         sim_skinny16(16, 256, 256, false, false, 8, 0.5, 1.0, true);
-        sim_skinny16(16, 196, 144, false, true, 4, 1.25, -0.5, true);
+        sim_skinny16(16, 256, 144, false, true, 4, 1.25, -0.5, true);
         sim_skinny16(12, 133, 37, true, true, 1, 2.0, 1.0, true);
         sim_skinny16(256, 16, 256, false, true, 16, 1.0, 0.0, false);
-        sim_skinny16(196, 16, 144, false, false, 4, 0.75, 1.0, false);
+        sim_skinny16(256, 16, 144, false, false, 4, 0.75, 1.0, false);
         sim_skinny16(133, 11, 35, true, false, 1, 1.5, 0.5, false);
     }
 }

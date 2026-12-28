@@ -560,6 +560,7 @@ struct FatbinRegistry {
     var_device_ptrs: HashMap<(usize, usize), (u64, Weak<Context>)>,
     loaded_modules: HashMap<(usize, usize), usize>,
     cached_funcs: HashMap<(usize, usize, String), usize>,
+    fast_funcs: HashMap<(usize, usize), (usize, usize)>,
 }
 
 impl FatbinRegistry {
@@ -1029,6 +1030,7 @@ pub extern "C" fn cudaDeviceReset() -> CudaErrorT {
             reg.var_device_ptrs.retain(|&(_, d), _| d != dev);
             reg.loaded_modules.retain(|&(_, d), _| d != dev);
             reg.cached_funcs.retain(|&(_, d, _), _| d != dev);
+            reg.fast_funcs.retain(|&(_, d), _| d != dev);
         }
         match reset_device_contexts(dev) {
             Ok(()) => CudaErrorT::CudaSuccess,
@@ -2816,6 +2818,7 @@ pub extern "C" fn __cudaUnregisterFatBinary(fatCubinHandle: *mut *mut c_void) {
                 }
             }
             reg.cached_funcs.retain(|(fid, _, _), _| *fid != fatbin_id);
+            reg.fast_funcs.retain(|_, (fid, _)| *fid != fatbin_id);
 
             let keys: Vec<(usize, usize)> = reg
                 .loaded_modules
@@ -3103,12 +3106,17 @@ fn resolve_runtime_function(func: *const c_void, dev: usize) -> Result<CUfunctio
     if func.is_null() {
         return Err(CudaErrorT::CudaErrorInvalidDeviceFunction);
     }
+    let func_key = func as usize;
     let (fatbin_id, kernel_name, cached_fn, existing_mod, image_bytes) = {
-        let reg = fatbin_registry().lock().expect("fatbin registry lock");
-        let Some((fid, kname)) = reg.functions.get(&(func as usize)).cloned() else {
+        let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
+        if let Some(&(_, hfunc)) = reg.fast_funcs.get(&(func_key, dev)) {
+            return Ok(hfunc as CUfunction);
+        }
+        let Some((fid, kname)) = reg.functions.get(&func_key).cloned() else {
             return Err(CudaErrorT::CudaErrorInvalidDeviceFunction);
         };
         if let Some(&hfunc) = reg.cached_funcs.get(&(fid, dev, kname.clone())) {
+            reg.fast_funcs.insert((func_key, dev), (fid, hfunc));
             (fid, kname, Some(hfunc as CUfunction), None, None)
         } else if let Some(&hmod) = reg.loaded_modules.get(&(fid, dev)) {
             (fid, kname, None, Some(hmod as CUmodule), None)
@@ -3181,6 +3189,8 @@ fn resolve_runtime_function(func: *const c_void, dev: usize) -> Result<CUfunctio
     }
     reg.cached_funcs
         .insert((fatbin_id, dev, kernel_name), resolved_fn as usize);
+    reg.fast_funcs
+        .insert((func_key, dev), (fatbin_id, resolved_fn as usize));
     Ok(resolved_fn)
 }
 
@@ -3226,13 +3236,15 @@ pub extern "C" fn cudaLaunchKernel(
             Err(e) => return e,
         };
 
-        trace_log(
-            "cuda-runtime",
-            &format!(
-                "cudaLaunchKernel func={:?} grid=({},{},{}) block=({},{},{}) shared={sharedMem}",
-                func, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z
-            ),
-        );
+        if amda_runtime::trace_enabled() {
+            trace_log(
+                "cuda-runtime",
+                &format!(
+                    "cudaLaunchKernel func={:?} grid=({},{},{}) block=({},{},{}) shared={sharedMem}",
+                    func, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z
+                ),
+            );
+        }
         let shared_bytes = u32::try_from(sharedMem).unwrap_or(u32::MAX);
         let rc = cuLaunchKernel(
             hfunc,

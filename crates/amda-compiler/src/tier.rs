@@ -49,7 +49,7 @@ pub enum TierPolicy {
 impl TierPolicy {
     /// Reads `AMDA_TIER` (`auto`, `0`/`tier0`/`fast`, or `1`/`tier1`/`opt`). Defaults to `Auto`.
     pub fn from_env() -> Self {
-        match std::env::var("AMDA_TIER")
+        let parse = || match std::env::var("AMDA_TIER")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -58,17 +58,38 @@ impl TierPolicy {
             "0" | "tier0" | "fast" => Self::ForceTier0,
             "1" | "tier1" | "opt" => Self::ForceTier1,
             _ => Self::Auto,
+        };
+        #[cfg(test)]
+        {
+            parse()
+        }
+        #[cfg(not(test))]
+        {
+            static POLICY: std::sync::OnceLock<TierPolicy> = std::sync::OnceLock::new();
+            *POLICY.get_or_init(parse)
         }
     }
 }
 
 /// Reads `AMDA_PROMOTE_THRESHOLD` (number of launches before Tier 0 promotes to Tier 1;
-/// `0` promotes immediately on first launch when explicitly configured).
+/// defaults to `3` so one-shot initialization kernels stay sub-millisecond on Tier 0 while
+/// repeating steady-state kernels promote to LLVM `-O3` during warmup steps `0..3`).
 pub fn promote_threshold_from_env() -> u64 {
-    std::env::var("AMDA_PROMOTE_THRESHOLD")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(16)
+    let parse = || {
+        std::env::var("AMDA_PROMOTE_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(3)
+    };
+    #[cfg(test)]
+    {
+        parse()
+    }
+    #[cfg(not(test))]
+    {
+        static THRESH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *THRESH.get_or_init(parse)
+    }
 }
 
 /// Maximum IR instruction count kept on Tier 0 before escalating directly to Tier 1.
