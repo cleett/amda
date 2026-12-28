@@ -781,7 +781,7 @@ struct FastKernels {
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
-const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v1\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v2\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -801,7 +801,7 @@ const TILE_GEMV_ROWS: u32 = 4;
 // Detect the active device's canonical AMDGPU ISA tag once when the handle's
 // kernel cache is populated. Keep safe CDNA defaults on lookup errors so
 // SKU-specific paths (`r9700`) never trigger on unrelated hardware.
-fn detect_device_isa_tag(ext: &ExtendedCudaApi, is_fnuz_fp8: bool) -> (&'static str, bool) {
+pub(crate) fn detect_device_isa_tag(ext: &ExtendedCudaApi, is_fnuz_fp8: bool) -> (&'static str, bool) {
     type GetName = extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
     #[allow(unused_mut)]
     let mut get_name = unsafe { resolve_dyn_symbol::<GetName>(c"cuDeviceGetName") };
@@ -4110,8 +4110,8 @@ fn dispatch_gemm(
                         let mut chosen_ws: u64 = 0;
                         if (m as u32).is_multiple_of(4)
                             && fast.f32_splitk_reduce_flat != 0
-                            && n_tiles < (cu_count / 2).max(1)
-                            && (k as u32) >= 512
+                            && n_tiles < cu_count.max(1)
+                            && (k as u32) >= 256
                         {
                             if let Some((ws_p, _, nwgs)) = sk_ws {
                                 let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4)
@@ -4119,10 +4119,11 @@ fn dispatch_gemm(
                                 let mn_bytes = (m as usize) * (n as usize) * 4;
                                 if mn_bytes > 0 {
                                     let max_sk_ws = (ws_bytes / mn_bytes).min(32) as u32;
-                                    // Prefer >=256 K-elements per split for balanced tiles (e.g.
-                                    // split_k=8 -> 256 WGs, exact 256/WG on [256,512]x[2048]).
-                                    let sk = (cu_count / n_tiles.max(1))
-                                        .min((k as u32) / 256)
+                                    // Fill CUs for skinny LoRA shapes (e.g. [16, 5632]x[2048] ->
+                                    // 88 tiles x split_k=4 = 352 WGs hitting the fast sk4 reducer).
+                                    let raw_sk = (cu_count + n_tiles / 2) / n_tiles.max(1);
+                                    let sk = raw_sk
+                                        .min((k as u32) / 128)
                                         .min(max_sk_ws)
                                         .max(1);
                                     if sk > 1 {

@@ -1986,8 +1986,33 @@ impl Compiler {
                             .to_owned(),
                     ));
                 }
-                let llvm = emit_flash_attn_bwd_llvm_ir(target);
-                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let abis: &[Bf16OperandAbi] = if fa2_cdna_mfma64_supported(target) {
+                    &[Bf16OperandAbi::I16, Bf16OperandAbi::Bfloat]
+                } else {
+                    &[Bf16OperandAbi::I16]
+                };
+                let mut compiled = None;
+                let mut last_err = None;
+                for &abi in abis {
+                    let candidate_ir = emit_flash_attn_bwd_llvm_ir_with_bf16(target, abi);
+                    match compile_llvm_ir_to_hsaco(&candidate_ir, target) {
+                        Ok(h) => {
+                            compiled = Some((candidate_ir, h));
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let (llvm, llvm_hsaco) = match compiled {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(last_err.unwrap_or_else(|| {
+                            CompileError::LoweringError(
+                                "failed to compile FA2 backward LLVM IR".to_owned(),
+                            )
+                        }));
+                    }
+                };
                 let mut metas = flash_attn_bwd_module_kernel_metadata_list(target);
                 let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
                 let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)

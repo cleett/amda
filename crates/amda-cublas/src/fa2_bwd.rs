@@ -21,12 +21,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v4\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v5\0";
 const MAX_GQA_SPLIT_WS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
 const FA2_BWD_BC: u32 = 8;
 const FA2_BWD_TILE_D128: u32 = 16;
+const FA2_CDNA_MFMA_TILE: u32 = 64;
 const FA2_BWD_BLOCK_THREADS: u32 = 256;
 const FA2_BWD_INTERNAL_DTYPE_F32: u32 = 2;
 
@@ -1631,6 +1632,7 @@ pub(crate) fn fa2_bwd_ptx_source() -> &'static str {
 #[derive(Clone, Copy)]
 struct Fa2BwdModule {
     _module: usize,
+    is_cdna_mfma64: bool,
     fn_prep: usize,
     fn_dkv_d128: usize,
     fn_main: usize,
@@ -1645,28 +1647,58 @@ struct Fa2BwdModule {
 impl Fa2BwdModule {
     #[inline]
     fn select_fwd(&self, head_dim: u32) -> (usize, u32) {
-        if head_dim <= 128 && self.fn_fwd_d128 != 0 {
-            (self.fn_fwd_d128, FA2_BWD_TILE_D128)
+        let tile_d128 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
         } else {
-            (self.fn_fwd_d256, FA2_BWD_BR)
+            FA2_BWD_TILE_D128
+        };
+        let tile_d256 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
+        } else {
+            FA2_BWD_BR
+        };
+        if head_dim <= 128 && self.fn_fwd_d128 != 0 {
+            (self.fn_fwd_d128, tile_d128)
+        } else {
+            (self.fn_fwd_d256, tile_d256)
         }
     }
 
     #[inline]
     fn select_dkv(&self, head_dim: u32) -> (usize, u32) {
-        if head_dim <= 128 && self.fn_dkv_d128 != 0 {
-            (self.fn_dkv_d128, FA2_BWD_TILE_D128)
+        let tile_d128 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
         } else {
-            (self.fn_main, FA2_BWD_BC)
+            FA2_BWD_TILE_D128
+        };
+        let tile_d256 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
+        } else {
+            FA2_BWD_BC
+        };
+        if head_dim <= 128 && self.fn_dkv_d128 != 0 {
+            (self.fn_dkv_d128, tile_d128)
+        } else {
+            (self.fn_main, tile_d256)
         }
     }
 
     #[inline]
     fn select_dq(&self, head_dim: u32) -> (usize, u32) {
-        if head_dim <= 128 && self.fn_dq_d128 != 0 {
-            (self.fn_dq_d128, FA2_BWD_TILE_D128)
+        let tile_d128 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
         } else {
-            (self.fn_dq, FA2_BWD_BR)
+            FA2_BWD_TILE_D128
+        };
+        let tile_d256 = if self.is_cdna_mfma64 {
+            FA2_CDNA_MFMA_TILE
+        } else {
+            FA2_BWD_BR
+        };
+        if head_dim <= 128 && self.fn_dq_d128 != 0 {
+            (self.fn_dq_d128, tile_d128)
+        } else {
+            (self.fn_dq, tile_d256)
         }
     }
 }
@@ -1744,8 +1776,14 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
         Ok(f as usize)
     };
     let res = (|| -> Result<Fa2BwdModule, CublasStatusT> {
+        let is_cdna_mfma64 = loaded_tier1
+            && matches!(
+                crate::detect_device_isa_tag(resolve_extended_cuda_api(), false).0,
+                "gfx90a" | "gfx942" | "gfx950"
+            );
         Ok(Fa2BwdModule {
             _module: module as usize,
+            is_cdna_mfma64,
             fn_prep: get(c"amda_fa2_bwd_prep")?,
             fn_dkv_d128: if loaded_tier1 {
                 get(c"amda_fa2_bwd_dkv_d128")?

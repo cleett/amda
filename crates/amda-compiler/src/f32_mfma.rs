@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the FP32 MFMA module.
 pub const F32_MFMA_MODULE_SENTINEL: &str = "; AMDA_F32_MFMA_MODULE";
 /// Artifact-cache key tag for [`emit_f32_mfma_module_llvm_ir`].
-pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v1";
+pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v2";
 /// Kernel name for the `64×64` FP32 MFMA Split-K GEMM.
 pub const F32_MFMA_GEMM_64X64_SPLITK: &str = "amda_f32_mfma_gemm_64x64_splitk";
 /// Kernel name for the specialized FP32 flat Split-K reduction.
@@ -381,7 +381,7 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
          \x20 %f4 = and i1 %f0, %f1\n\
          \x20 %f5 = and i1 %f2, %f3\n\
          \x20 %fast_tn = and i1 %f4, %f5\n\
-         \x20 br i1 %fast_tn, label %tn_pro, label %gen_loop\n\n"
+         \x20 br i1 %fast_tn, label %tn_pro, label %chk_vec4\n\n"
     );
 
     // -----------------------------------------------------------------------
@@ -514,16 +514,169 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     out.push_str("  br label %gen_loop\n\n");
 
     // -----------------------------------------------------------------------
-    // Generic path: NN / NT / TT, ragged m/n tiles, unaligned ptrs, and k tail
+    // All-layouts vectorized <4 x float> path (TN / NN / NT / TT + LoRA m/n < 64)
+    // -----------------------------------------------------------------------
+    let _ = write!(
+        out,
+        "chk_vec4:\n\
+         \x20 %m_m4 = and i32 %m, 3\n\
+         \x20 %n_m4 = and i32 %n, 3\n\
+         \x20 %m_al4 = icmp eq i32 %m_m4, 0\n\
+         \x20 %n_al4 = icmp eq i32 %n_m4, 0\n\
+         \x20 %a_al_ok = or i1 %ta_b, %m_al4\n\
+         \x20 %b_al_ok = or i1 %tb_n, %n_al4\n\
+         \x20 %ab_al_ok = and i1 %a_al_ok, %b_al_ok\n\
+         \x20 %v4_c0 = and i1 %vk_ok, %ab_al_ok\n\
+         \x20 %v4_c1 = and i1 %f2, %f3\n\
+         \x20 %can_vec4 = and i1 %v4_c0, %v4_c1\n\
+         \x20 br i1 %can_vec4, label %v4_setup, label %gen_from_chk\n\n\
+         gen_from_chk:\n\
+         \x20 br label %gen_loop\n\n\
+         v4_setup:\n\
+         \x20 %v4_tr = lshr i32 %tid, 2\n\
+         \x20 %v4_tkq = and i32 %tid, 3\n\
+         \x20 %v4_tk0 = shl i32 %v4_tkq, 2\n\
+         \x20 %v4_ar_g = add i32 %tile_m, %v4_tr\n\
+         \x20 %v4_bc_g = add i32 %tile_n, %v4_tr\n\
+         \x20 %v4_ar_ok = icmp ult i32 %v4_ar_g, %m\n\
+         \x20 %v4_bc_ok = icmp ult i32 %v4_bc_g, %n\n\
+         \x20 %v4_ar64 = zext i32 %v4_ar_g to i64\n\
+         \x20 %v4_bc64 = zext i32 %v4_bc_g to i64\n\
+         \x20 %v4_tk064 = zext i32 %v4_tk0 to i64\n\
+         \x20 %v4_ar_mul = mul i64 %v4_ar64, %lda64\n\
+         \x20 %v4_bc_mul = mul i64 %v4_bc64, %ldb64\n\
+         \x20 %v4_tkx = shl i32 %v4_tkq, 3\n\
+         \x20 %v4_twe = xor i32 %v4_tr, %v4_tkx\n\
+         \x20 %v4_two = xor i32 %v4_twe, 16\n\
+         \x20 %v4_tkb = shl i32 %v4_tk0, 6\n\
+         \x20 %v4_tw0 = add i32 %v4_tkb, %v4_twe\n\
+         \x20 %v4_tw10 = add i32 %v4_tkb, 64\n\
+         \x20 %v4_tw1 = add i32 %v4_tw10, %v4_two\n\
+         \x20 %v4_tw20 = add i32 %v4_tkb, 128\n\
+         \x20 %v4_tw2 = add i32 %v4_tw20, %v4_twe\n\
+         \x20 %v4_tw30 = add i32 %v4_tkb, 192\n\
+         \x20 %v4_tw3 = add i32 %v4_tw30, %v4_two\n\
+         \x20 %v4_nrq = and i32 %tid, 15\n\
+         \x20 %v4_nr0 = shl i32 %v4_nrq, 2\n\
+         \x20 %v4_nk = lshr i32 %tid, 4\n\
+         \x20 %v4_an_g = add i32 %tile_m, %v4_nr0\n\
+         \x20 %v4_bn_g = add i32 %tile_n, %v4_nr0\n\
+         \x20 %v4_an_ok = icmp ult i32 %v4_an_g, %m\n\
+         \x20 %v4_bn_ok = icmp ult i32 %v4_bn_g, %n\n\
+         \x20 %v4_an64 = zext i32 %v4_an_g to i64\n\
+         \x20 %v4_bn64 = zext i32 %v4_bn_g to i64\n\
+         \x20 %v4_nk64 = zext i32 %v4_nk to i64\n\
+         \x20 %v4_ns1 = and i32 %v4_nk, 12\n\
+         \x20 %v4_ns2 = shl i32 %v4_ns1, 1\n\
+         \x20 %v4_ns3 = and i32 %v4_nk, 1\n\
+         \x20 %v4_ns4 = shl i32 %v4_ns3, 4\n\
+         \x20 %v4_ns5 = xor i32 %v4_ns2, %v4_ns4\n\
+         \x20 %v4_nrow = xor i32 %v4_nr0, %v4_ns5\n\
+         \x20 %v4_nkb = shl i32 %v4_nk, 6\n\
+         \x20 %v4_nlds = add i32 %v4_nkb, %v4_nrow\n\
+         \x20 br label %v4_loop\n\n\
+         v4_loop:\n\
+         \x20 %v4_k = phi i32 [ %k_start, %v4_setup ], [ %v4_kn, %v4_latch ]\n\
+         \x20 %v4_a00 = phi <4 x float> [ zeroinitializer, %v4_setup ], [ %v4_n00, %v4_latch ]\n\
+         \x20 %v4_a01 = phi <4 x float> [ zeroinitializer, %v4_setup ], [ %v4_n01, %v4_latch ]\n\
+         \x20 %v4_a10 = phi <4 x float> [ zeroinitializer, %v4_setup ], [ %v4_n10, %v4_latch ]\n\
+         \x20 %v4_a11 = phi <4 x float> [ zeroinitializer, %v4_setup ], [ %v4_n11, %v4_latch ]\n\
+         \x20 %v4_k64 = zext i32 %v4_k to i64\n\
+         \x20 br i1 %ta_b, label %v4_a_t, label %v4_a_n\n\n\
+         v4_a_t:\n\
+         \x20 br i1 %v4_ar_ok, label %v4_a_t_ld, label %v4_a_t_st\n\n\
+         v4_a_t_ld:\n\
+         \x20 %v4_atk = add i64 %v4_k64, %v4_tk064\n\
+         \x20 %v4_ati = add i64 %v4_ar_mul, %v4_atk\n\
+         \x20 %v4_atp = getelementptr inbounds float, ptr addrspace(1) %A, i64 %v4_ati\n\
+         \x20 %v4_atlv = load <4 x float>, ptr addrspace(1) %v4_atp, align 16\n\
+         \x20 br label %v4_a_t_st\n\n\
+         v4_a_t_st:\n\
+         \x20 %v4_atv = phi <4 x float> [ zeroinitializer, %v4_a_t ], [ %v4_atlv, %v4_a_t_ld ]\n"
+    );
+    let v4_w_offs = ["%v4_tw0", "%v4_tw1", "%v4_tw2", "%v4_tw3"];
+    emit_tn_lds_store(out, &format!("{name}.lds_a"), "v4at", "%v4_atv", "0", v4_w_offs);
+    let _ = write!(
+        out,
+        "  br label %v4_b_chk\n\n\
+         v4_a_n:\n\
+         \x20 br i1 %v4_an_ok, label %v4_a_n_ld, label %v4_a_n_st\n\n\
+         v4_a_n_ld:\n\
+         \x20 %v4_ank = add i64 %v4_k64, %v4_nk64\n\
+         \x20 %v4_anm = mul i64 %v4_ank, %lda64\n\
+         \x20 %v4_ani = add i64 %v4_anm, %v4_an64\n\
+         \x20 %v4_anp = getelementptr inbounds float, ptr addrspace(1) %A, i64 %v4_ani\n\
+         \x20 %v4_anlv = load <4 x float>, ptr addrspace(1) %v4_anp, align 16\n\
+         \x20 br label %v4_a_n_st\n\n\
+         v4_a_n_st:\n\
+         \x20 %v4_anv = phi <4 x float> [ zeroinitializer, %v4_a_n ], [ %v4_anlv, %v4_a_n_ld ]\n\
+         \x20 %v4_ansp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_a, i32 %v4_nlds\n\
+         \x20 store <4 x float> %v4_anv, ptr addrspace(3) %v4_ansp, align 16\n\
+         \x20 br label %v4_b_chk\n\n\
+         v4_b_chk:\n\
+         \x20 br i1 %tb_b, label %v4_b_t, label %v4_b_n\n\n\
+         v4_b_n:\n\
+         \x20 br i1 %v4_bc_ok, label %v4_b_n_ld, label %v4_b_n_st\n\n\
+         v4_b_n_ld:\n\
+         \x20 %v4_bnk = add i64 %v4_k64, %v4_tk064\n\
+         \x20 %v4_bni = add i64 %v4_bc_mul, %v4_bnk\n\
+         \x20 %v4_bnp = getelementptr inbounds float, ptr addrspace(1) %B, i64 %v4_bni\n\
+         \x20 %v4_bnlv = load <4 x float>, ptr addrspace(1) %v4_bnp, align 16\n\
+         \x20 br label %v4_b_n_st\n\n\
+         v4_b_n_st:\n\
+         \x20 %v4_bnv = phi <4 x float> [ zeroinitializer, %v4_b_n ], [ %v4_bnlv, %v4_b_n_ld ]\n"
+    );
+    emit_tn_lds_store(out, &format!("{name}.lds_b"), "v4bn", "%v4_bnv", "0", v4_w_offs);
+    let _ = write!(
+        out,
+        "  br label %v4_sync\n\n\
+         v4_b_t:\n\
+         \x20 br i1 %v4_bn_ok, label %v4_b_t_ld, label %v4_b_t_st\n\n\
+         v4_b_t_ld:\n\
+         \x20 %v4_btk = add i64 %v4_k64, %v4_nk64\n\
+         \x20 %v4_btm = mul i64 %v4_btk, %ldb64\n\
+         \x20 %v4_bti = add i64 %v4_btm, %v4_bn64\n\
+         \x20 %v4_btp = getelementptr inbounds float, ptr addrspace(1) %B, i64 %v4_bti\n\
+         \x20 %v4_btlv = load <4 x float>, ptr addrspace(1) %v4_btp, align 16\n\
+         \x20 br label %v4_b_t_st\n\n\
+         v4_b_t_st:\n\
+         \x20 %v4_btv = phi <4 x float> [ zeroinitializer, %v4_b_t ], [ %v4_btlv, %v4_b_t_ld ]\n\
+         \x20 %v4_btsp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_b, i32 %v4_nlds\n\
+         \x20 store <4 x float> %v4_btv, ptr addrspace(3) %v4_btsp, align 16\n\
+         \x20 br label %v4_sync\n\n\
+         v4_sync:\n"
+    );
+    out.push_str(barrier);
+    let v4_acc_in = [
+        ["%v4_a00".to_owned(), "%v4_a01".to_owned()],
+        ["%v4_a10".to_owned(), "%v4_a11".to_owned()],
+    ];
+    emit_mfma_bk16_slab(out, name, "v4m", "0", &v4_acc_in, "v4_n");
+    out.push_str(barrier);
+    out.push_str(
+        "  br label %v4_latch\n\n\
+         v4_latch:\n\
+         \x20 %v4_kn = add i32 %v4_k, 16\n\
+         \x20 %v4_more = icmp ult i32 %v4_kn, %vec_k_end\n\
+         \x20 br i1 %v4_more, label %v4_loop, label %v4_done\n\n\
+         v4_done:\n\
+         \x20 %v4_has_tail = icmp ult i32 %vec_k_end, %k_end\n\
+         \x20 br i1 %v4_has_tail, label %v4_tail_sync, label %epi\n\n\
+         v4_tail_sync:\n\
+         \x20 br label %gen_loop\n\n",
+    );
+
+    // -----------------------------------------------------------------------
+    // Generic path: unaligned ptrs / odd m, n strides, and k % 16 != 0 tail
     // -----------------------------------------------------------------------
     let _ = write!(
         out,
         "gen_loop:\n\
-         \x20 %gk = phi i32 [ %k_start, %setup ], [ %vec_k_end, %tn_tail_sync ], [ %gkn, %gen_body_end ]\n\
-         \x20 %ga00 = phi <4 x float> [ zeroinitializer, %setup ], [ %tl_n00, %tn_tail_sync ], [ %gn00, %gen_body_end ]\n\
-         \x20 %ga01 = phi <4 x float> [ zeroinitializer, %setup ], [ %tl_n01, %tn_tail_sync ], [ %gn01, %gen_body_end ]\n\
-         \x20 %ga10 = phi <4 x float> [ zeroinitializer, %setup ], [ %tl_n10, %tn_tail_sync ], [ %gn10, %gen_body_end ]\n\
-         \x20 %ga11 = phi <4 x float> [ zeroinitializer, %setup ], [ %tl_n11, %tn_tail_sync ], [ %gn11, %gen_body_end ]\n\
+         \x20 %gk = phi i32 [ %k_start, %gen_from_chk ], [ %vec_k_end, %tn_tail_sync ], [ %vec_k_end, %v4_tail_sync ], [ %gkn, %gen_body_end ]\n\
+         \x20 %ga00 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n00, %tn_tail_sync ], [ %v4_n00, %v4_tail_sync ], [ %gn00, %gen_body_end ]\n\
+         \x20 %ga01 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n01, %tn_tail_sync ], [ %v4_n01, %v4_tail_sync ], [ %gn01, %gen_body_end ]\n\
+         \x20 %ga10 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n10, %tn_tail_sync ], [ %v4_n10, %v4_tail_sync ], [ %gn10, %gen_body_end ]\n\
+         \x20 %ga11 = phi <4 x float> [ zeroinitializer, %gen_from_chk ], [ %tl_n11, %tn_tail_sync ], [ %v4_n11, %v4_tail_sync ], [ %gn11, %gen_body_end ]\n\
          \x20 %g_done = icmp uge i32 %gk, %k_end\n\
          \x20 br i1 %g_done, label %epi, label %gen_body\n\n\
          gen_body:\n"
@@ -659,10 +812,10 @@ fn emit_f32_mfma_gemm_64x64_splitk(out: &mut String, name: &str) {
     let _ = write!(
         out,
         "epi:\n\
-         \x20 %ef00 = phi <4 x float> [ %tl_n00, %tn_done ], [ %ga00, %gen_loop ]\n\
-         \x20 %ef01 = phi <4 x float> [ %tl_n01, %tn_done ], [ %ga01, %gen_loop ]\n\
-         \x20 %ef10 = phi <4 x float> [ %tl_n10, %tn_done ], [ %ga10, %gen_loop ]\n\
-         \x20 %ef11 = phi <4 x float> [ %tl_n11, %tn_done ], [ %ga11, %gen_loop ]\n\
+         \x20 %ef00 = phi <4 x float> [ %tl_n00, %tn_done ], [ %v4_n00, %v4_done ], [ %ga00, %gen_loop ]\n\
+         \x20 %ef01 = phi <4 x float> [ %tl_n01, %tn_done ], [ %v4_n01, %v4_done ], [ %ga01, %gen_loop ]\n\
+         \x20 %ef10 = phi <4 x float> [ %tl_n10, %tn_done ], [ %v4_n10, %v4_done ], [ %ga10, %gen_loop ]\n\
+         \x20 %ef11 = phi <4 x float> [ %tl_n11, %tn_done ], [ %v4_n11, %v4_done ], [ %ga11, %gen_loop ]\n\
          \x20 %is_sk1 = icmp eq i32 %split_k, 1\n\
          \x20 %out_stride = select i1 %is_sk1, i32 %ldc, i32 %m\n\
          \x20 %out_stride64 = zext i32 %out_stride to i64\n\
