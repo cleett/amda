@@ -766,6 +766,7 @@ impl MockBackend {
                             } = &kernel.insts[t.pc].op
                             {
                                 let val = eval_operand_u64(
+                                    kernel,
                                     src,
                                     t,
                                     cta_id,
@@ -773,6 +774,7 @@ impl MockBackend {
                                     grid_dims,
                                 );
                                 let delta = eval_operand_u64(
+                                    kernel,
                                     lane_delta,
                                     t,
                                     cta_id,
@@ -1071,7 +1073,7 @@ impl MockBackend {
                 base,
                 offset,
             } => {
-                let base_addr = eval_operand_u64(base, t, cta_id, block_dims, grid_dims);
+                let base_addr = eval_operand_u64(kernel, base, t, cta_id, block_dims, grid_dims);
                 let addr = base_addr.wrapping_add_signed(*offset);
                 let size = ty.byte_size() as usize;
                 let val = if *space == AddressSpace::Shared {
@@ -1108,6 +1110,16 @@ impl MockBackend {
                         }
                     })?;
                     decode_le_bits(slice)
+                } else if (addr & KERNARG_TAG_MASK) == KERNARG_TAG {
+                    let start = (addr & !KERNARG_TAG_MASK) as usize;
+                    let slice = kernarg_bytes.get(start..start + size).ok_or_else(|| {
+                        HalError::MemoryAccessFault {
+                            addr,
+                            size,
+                            reason: "kernarg aggregate param load out of bounds".to_owned(),
+                        }
+                    })?;
+                    decode_le_bits(slice)
                 } else if *space == AddressSpace::Private
                     || (*space == AddressSpace::Generic && addr >= LOCAL_TAG)
                 {
@@ -1134,10 +1146,11 @@ impl MockBackend {
                 offset,
                 src,
             } => {
-                let base_addr = eval_operand_u64(base, t, cta_id, block_dims, grid_dims);
+                let base_addr = eval_operand_u64(kernel, base, t, cta_id, block_dims, grid_dims);
                 let addr = base_addr.wrapping_add_signed(*offset);
                 let size = ty.byte_size() as usize;
-                let bits = eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
+                let bits =
+                    eval_operand_typed_bits(kernel, src, *ty, t, cta_id, block_dims, grid_dims);
                 let raw = encode_le_bits(bits, size);
                 if *space == AddressSpace::Shared {
                     if let Some(slot_va) = lds_spill_slot.filter(|_| addr >= u64::from(LDS_SPILL_LIMIT_BYTES)) {
@@ -1163,6 +1176,12 @@ impl MockBackend {
                         })?;
                         slice.copy_from_slice(&raw[..size]);
                     }
+                } else if (addr & KERNARG_TAG_MASK) == KERNARG_TAG {
+                    return Err(HalError::MemoryAccessFault {
+                        addr,
+                        size,
+                        reason: "cannot store to read-only kernarg aggregate param".to_owned(),
+                    });
                 } else if *space == AddressSpace::Private
                     || (*space == AddressSpace::Generic && addr >= LOCAL_TAG)
                 {
@@ -1182,11 +1201,12 @@ impl MockBackend {
                 }
             }
             IrOp::CvtaToGlobal { dst, src } | IrOp::CvtaToShared { dst, src } => {
-                t.regs[*dst as usize] = eval_operand_u64(src, t, cta_id, block_dims, grid_dims);
+                t.regs[*dst as usize] =
+                    eval_operand_u64(kernel, src, t, cta_id, block_dims, grid_dims);
             }
             IrOp::Mov { dst, ty, src } => {
                 t.regs[*dst as usize] =
-                    eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
+                    eval_operand_typed_bits(kernel, src, *ty, t, cta_id, block_dims, grid_dims);
             }
             IrOp::Cvt {
                 dst,
@@ -1194,12 +1214,20 @@ impl MockBackend {
                 src_ty,
                 src,
             } => {
-                let src_bits =
-                    eval_operand_typed_bits(src, *src_ty, t, cta_id, block_dims, grid_dims);
+                let src_bits = eval_operand_typed_bits(
+                    kernel,
+                    src,
+                    *src_ty,
+                    t,
+                    cta_id,
+                    block_dims,
+                    grid_dims,
+                );
                 t.regs[*dst as usize] = convert_value(*src_ty, *dst_ty, src_bits);
             }
             IrOp::Neg { dst, ty, src } => {
-                let bits = eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
+                let bits =
+                    eval_operand_typed_bits(kernel, src, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = match ty {
                     IrType::F32 => u64::from((-f32::from_bits(bits as u32)).to_bits()),
                     IrType::F64 => (-f64::from_bits(bits)).to_bits(),
@@ -1208,7 +1236,8 @@ impl MockBackend {
                 };
             }
             IrOp::Abs { dst, ty, src } => {
-                let bits = eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
+                let bits =
+                    eval_operand_typed_bits(kernel, src, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = match ty {
                     IrType::F32 => u64::from(f32::from_bits(bits as u32).abs().to_bits()),
                     IrType::F64 => f64::from_bits(bits).abs().to_bits(),
@@ -1224,14 +1253,19 @@ impl MockBackend {
                 lhs,
                 rhs,
             } => {
-                let l = eval_operand_typed_bits(lhs, *ty, t, cta_id, block_dims, grid_dims);
-                let r = eval_operand_typed_bits(rhs, *ty, t, cta_id, block_dims, grid_dims);
+                let l =
+                    eval_operand_typed_bits(kernel, lhs, *ty, t, cta_id, block_dims, grid_dims);
+                let r =
+                    eval_operand_typed_bits(kernel, rhs, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = eval_binop(*op, *ty, l, r)?;
             }
             IrOp::Mad { dst, ty, a, b, c } => {
-                let va = eval_operand_typed_bits(a, *ty, t, cta_id, block_dims, grid_dims);
-                let vb = eval_operand_typed_bits(b, *ty, t, cta_id, block_dims, grid_dims);
-                let vc = eval_operand_typed_bits(c, *ty, t, cta_id, block_dims, grid_dims);
+                let va =
+                    eval_operand_typed_bits(kernel, a, *ty, t, cta_id, block_dims, grid_dims);
+                let vb =
+                    eval_operand_typed_bits(kernel, b, *ty, t, cta_id, block_dims, grid_dims);
+                let vc =
+                    eval_operand_typed_bits(kernel, c, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = eval_mad(*ty, va, vb, vc);
             }
             IrOp::Setp {
@@ -1241,8 +1275,10 @@ impl MockBackend {
                 lhs,
                 rhs,
             } => {
-                let l = eval_operand_typed_bits(lhs, *ty, t, cta_id, block_dims, grid_dims);
-                let r = eval_operand_typed_bits(rhs, *ty, t, cta_id, block_dims, grid_dims);
+                let l =
+                    eval_operand_typed_bits(kernel, lhs, *ty, t, cta_id, block_dims, grid_dims);
+                let r =
+                    eval_operand_typed_bits(kernel, rhs, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = u64::from(eval_cmp(*cmp, *ty, l, r));
             }
             IrOp::Selp {
@@ -1255,10 +1291,11 @@ impl MockBackend {
                 let cond = (t.regs[*pred as usize] & 1) != 0;
                 let chosen = if cond { a } else { b };
                 t.regs[*dst as usize] =
-                    eval_operand_typed_bits(chosen, *ty, t, cta_id, block_dims, grid_dims);
+                    eval_operand_typed_bits(kernel, chosen, *ty, t, cta_id, block_dims, grid_dims);
             }
             IrOp::UnaryMath { op, dst, ty, src } => {
-                let bits = eval_operand_typed_bits(src, *ty, t, cta_id, block_dims, grid_dims);
+                let bits =
+                    eval_operand_typed_bits(kernel, src, *ty, t, cta_id, block_dims, grid_dims);
                 t.regs[*dst as usize] = eval_unary_math(*op, *ty, bits);
             }
             IrOp::Bfe {
@@ -1268,9 +1305,11 @@ impl MockBackend {
                 pos,
                 len,
             } => {
-                let s = eval_operand_u64(src, t, cta_id, block_dims, grid_dims);
-                let p = (eval_operand_u64(pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
-                let l = (eval_operand_u64(len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
+                let s = eval_operand_u64(kernel, src, t, cta_id, block_dims, grid_dims);
+                let p =
+                    (eval_operand_u64(kernel, pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
+                let l =
+                    (eval_operand_u64(kernel, len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
                 let bits = kernel.reg_types[*dst as usize].byte_size() * 8;
                 let res = eval_bfe(s, p, l, *signed, bits);
                 t.regs[*dst as usize] = res;
@@ -1282,18 +1321,20 @@ impl MockBackend {
                 pos,
                 len,
             } => {
-                let f = eval_operand_u64(insert, t, cta_id, block_dims, grid_dims);
-                let b = eval_operand_u64(base, t, cta_id, block_dims, grid_dims);
-                let p = (eval_operand_u64(pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
-                let l = (eval_operand_u64(len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
+                let f = eval_operand_u64(kernel, insert, t, cta_id, block_dims, grid_dims);
+                let b = eval_operand_u64(kernel, base, t, cta_id, block_dims, grid_dims);
+                let p =
+                    (eval_operand_u64(kernel, pos, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
+                let l =
+                    (eval_operand_u64(kernel, len, t, cta_id, block_dims, grid_dims) as u32) & 0xFF;
                 let bits = kernel.reg_types[*dst as usize].byte_size() * 8;
                 let res = eval_bfi(f, b, p, l, bits);
                 t.regs[*dst as usize] = res;
             }
             IrOp::Prmt { dst, a, b, sel } => {
-                let va = eval_operand_u64(a, t, cta_id, block_dims, grid_dims) as u32;
-                let vb = eval_operand_u64(b, t, cta_id, block_dims, grid_dims) as u32;
-                let vs = eval_operand_u64(sel, t, cta_id, block_dims, grid_dims) as u32;
+                let va = eval_operand_u64(kernel, a, t, cta_id, block_dims, grid_dims) as u32;
+                let vb = eval_operand_u64(kernel, b, t, cta_id, block_dims, grid_dims) as u32;
+                let vs = eval_operand_u64(kernel, sel, t, cta_id, block_dims, grid_dims) as u32;
                 t.regs[*dst as usize] = u64::from(eval_prmt(va, vb, vs));
             }
             IrOp::Dp4a {
@@ -1304,9 +1345,9 @@ impl MockBackend {
                 b,
                 c,
             } => {
-                let va = eval_operand_u64(a, t, cta_id, block_dims, grid_dims) as u32;
-                let vb = eval_operand_u64(b, t, cta_id, block_dims, grid_dims) as u32;
-                let vc = eval_operand_u64(c, t, cta_id, block_dims, grid_dims) as u32;
+                let va = eval_operand_u64(kernel, a, t, cta_id, block_dims, grid_dims) as u32;
+                let vb = eval_operand_u64(kernel, b, t, cta_id, block_dims, grid_dims) as u32;
+                let vc = eval_operand_u64(kernel, c, t, cta_id, block_dims, grid_dims) as u32;
                 t.regs[*dst as usize] = u64::from(eval_dp4a(va, vb, vc, *a_signed, *b_signed));
             }
             IrOp::Atomic {
@@ -1319,13 +1360,16 @@ impl MockBackend {
                 val,
                 cmp,
             } => {
-                let base_addr = eval_operand_u64(base, t, cta_id, block_dims, grid_dims);
+                let base_addr = eval_operand_u64(kernel, base, t, cta_id, block_dims, grid_dims);
                 let addr = base_addr.wrapping_add_signed(*offset);
                 let size = ty.byte_size() as usize;
-                let vbits = eval_operand_typed_bits(val, *ty, t, cta_id, block_dims, grid_dims);
+                let vbits =
+                    eval_operand_typed_bits(kernel, val, *ty, t, cta_id, block_dims, grid_dims);
                 let cbits = cmp
                     .as_ref()
-                    .map(|c| eval_operand_typed_bits(c, *ty, t, cta_id, block_dims, grid_dims))
+                    .map(|c| {
+                        eval_operand_typed_bits(kernel, c, *ty, t, cta_id, block_dims, grid_dims)
+                    })
                     .unwrap_or(0);
                 let old_bits = if *space == AddressSpace::Shared {
                     if let Some(slot_va) = lds_spill_slot.filter(|_| addr >= u64::from(LDS_SPILL_LIMIT_BYTES)) {
@@ -1376,12 +1420,20 @@ impl MockBackend {
             }
             IrOp::CvtFp8x2 { op, dst, a, b } => {
                 let va = if b.is_some() {
-                    eval_operand_typed_bits(a, IrType::F32, t, cta_id, block_dims, grid_dims)
+                    eval_operand_typed_bits(kernel, a, IrType::F32, t, cta_id, block_dims, grid_dims)
                 } else {
-                    eval_operand_u64(a, t, cta_id, block_dims, grid_dims)
+                    eval_operand_u64(kernel, a, t, cta_id, block_dims, grid_dims)
                 };
                 let vb = b.as_ref().map(|op_b| {
-                    eval_operand_typed_bits(op_b, IrType::F32, t, cta_id, block_dims, grid_dims)
+                    eval_operand_typed_bits(
+                        kernel,
+                        op_b,
+                        IrType::F32,
+                        t,
+                        cta_id,
+                        block_dims,
+                        grid_dims,
+                    )
                 });
                 t.regs[*dst as usize] = u64::from(op.eval(va, vb));
             }
@@ -1455,7 +1507,11 @@ fn eval_special(
     }
 }
 
+const KERNARG_TAG: u64 = 0xffff_fffd_0000_0000;
+const KERNARG_TAG_MASK: u64 = 0xffff_ffff_0000_0000;
+
 fn eval_operand_u64(
+    kernel: &IrKernel,
     op: &IrOperand,
     t: &ThreadState,
     cta_id: [u32; 3],
@@ -1468,13 +1524,21 @@ fn eval_operand_u64(
         IrOperand::ImmI64(v) => *v as u64,
         IrOperand::ImmF64(f) => f.to_bits(),
         IrOperand::Special(sp) => eval_special(*sp, t, cta_id, block_dims, grid_dims),
-        IrOperand::Param(idx) => u64::from(*idx),
+        IrOperand::Param(idx) => kernel
+            .params
+            .get(*idx as usize)
+            .filter(|p| p.size > p.ty.byte_size())
+            .map_or_else(
+                || u64::from(*idx),
+                |p| KERNARG_TAG | u64::from(p.offset),
+            ),
         IrOperand::SharedOffset(off) | IrOperand::LocalOffset(off) => u64::from(*off),
         IrOperand::GlobalSymbol(idx) => u64::from(*idx),
     }
 }
 
 fn eval_operand_typed_bits(
+    kernel: &IrKernel,
     op: &IrOperand,
     ty: IrType,
     t: &ThreadState,
@@ -1510,7 +1574,7 @@ fn eval_operand_typed_bits(
             IrType::U32 | IrType::I32 => u64::from(*v as u32),
             _ => *v,
         },
-        _ => eval_operand_u64(op, t, cta_id, block_dims, grid_dims),
+        _ => eval_operand_u64(kernel, op, t, cta_id, block_dims, grid_dims),
     }
 }
 

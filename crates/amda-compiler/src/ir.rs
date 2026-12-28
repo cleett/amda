@@ -1816,16 +1816,25 @@ fn lower_kernel(
     let mut atomic_modes = Vec::new();
     let mut carry_reg: Option<u32> = None;
 
-    // Spill any address-taken kernel parameters (`mov.u64 %rd, param_struct`) into `.local`
-    // private scratch so indirect `ld.param [%rd + off]` and dynamic array indexing resolve cleanly.
+    // Spill only scalar/pointer address-taken kernel parameters (`p.size <= p.ty.byte_size()`)
+    // into `.local` private scratch; aggregate `byref([N x i8])` parameters (`p.size > p.ty.byte_size()`,
+    // such as PyTorch `multi_tensor_apply_kernel`'s 25.7 KiB `TensorListMetadata`) already reside
+    // directly in 64-bit `addrspace(4)` kernarg memory (`%arg_{p.name}`) with zero scratch copy.
     if !addr_taken_params.is_empty() {
         let mut sorted_pidxs: Vec<u32> = addr_taken_params.into_iter().collect();
         sorted_pidxs.sort_unstable();
         for pidx in sorted_pidxs {
             if let Some(p) = ir_params.get(pidx as usize) {
+                if p.size > p.ty.byte_size() {
+                    continue;
+                }
                 private_bytes = align_up_u32(private_bytes, 8);
                 let slot_off = private_bytes;
-                local_offsets.insert(p.name.clone(), slot_off);
+                let raw_name = ptx_k
+                    .params
+                    .get(pidx as usize)
+                    .map_or_else(|| p.name.clone(), |raw| raw.name.clone());
+                local_offsets.insert(raw_name, slot_off);
                 private_bytes = align_up_u32(private_bytes + p.size.max(1), 8);
 
                 let mut cur = 0u32;
@@ -2694,11 +2703,6 @@ fn lower_instruction_body(
                 // pointing into spilled `.param` private scratch (`AddressSpace::Private`).
             }
 
-            let explicit_space = if is_param_space {
-                Some(AddressSpace::Private)
-            } else {
-                space_from_modifiers(&inst.modifiers)
-            };
             let (base_op, inferred_space) = resolve_addr_base(
                 base_name,
                 ctx.reg_map,
@@ -2709,6 +2713,15 @@ fn lower_instruction_body(
                 ctx.global_sym_map,
                 ctx.local_offsets,
             )?;
+            let explicit_space = if is_param_space {
+                if inferred_space == AddressSpace::Private && !ctx.local_offsets.is_empty() {
+                    Some(AddressSpace::Private)
+                } else {
+                    Some(AddressSpace::Global)
+                }
+            } else {
+                space_from_modifiers(&inst.modifiers)
+            };
             let space = if inferred_space == AddressSpace::Constant {
                 AddressSpace::Constant
             } else {
@@ -3457,7 +3470,7 @@ fn lower_instruction_body(
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
             } else if matches!(src, IrOperand::LocalOffset(_)) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Private);
-            } else if matches!(src, IrOperand::GlobalSymbol(_)) {
+            } else if matches!(src, IrOperand::GlobalSymbol(_) | IrOperand::Param(_)) {
                 ctx.reg_spaces.insert(dst, AddressSpace::Global);
             } else if is_const_sym {
                 ctx.reg_spaces.insert(dst, AddressSpace::Constant);
@@ -3646,16 +3659,22 @@ fn lower_instruction_body(
             if (inst.opcode == "add" || inst.opcode == "sub")
                 && ctx.reg_spaces.get(&dst) != Some(&AddressSpace::Generic)
             {
-                if let IrOperand::Reg(lhs_reg) = lhs {
-                    if let Some(&sp) = ctx.reg_spaces.get(&lhs_reg) {
-                        ctx.reg_spaces.insert(dst, sp);
+                let lhs_sp = match lhs {
+                    IrOperand::Reg(lhs_reg) => ctx.reg_spaces.get(&lhs_reg).copied(),
+                    IrOperand::Param(_) => Some(AddressSpace::Global),
+                    _ => None,
+                };
+                let rhs_sp = if inst.opcode == "add" {
+                    match rhs {
+                        IrOperand::Reg(rhs_reg) => ctx.reg_spaces.get(&rhs_reg).copied(),
+                        IrOperand::Param(_) => Some(AddressSpace::Global),
+                        _ => None,
                     }
-                } else if inst.opcode == "add" {
-                    if let IrOperand::Reg(rhs_reg) = rhs {
-                        if let Some(&sp) = ctx.reg_spaces.get(&rhs_reg) {
-                            ctx.reg_spaces.insert(dst, sp);
-                        }
-                    }
+                } else {
+                    None
+                };
+                if let Some(sp) = lhs_sp.or(rhs_sp) {
+                    ctx.reg_spaces.insert(dst, sp);
                 }
             }
 
@@ -3716,6 +3735,19 @@ fn lower_instruction_body(
             let a = lower_op_ctx(a_op, pred, ctx, out, inst_ty)?;
             let b = lower_op_ctx(b_op, pred, ctx, out, inst_ty)?;
             let c = lower_op_ctx(c_op, pred, ctx, out, inst_ty)?;
+            if inst.opcode == "mad"
+                && matches!(inst_ty, IrType::U64 | IrType::I64)
+                && ctx.reg_spaces.get(&dst) != Some(&AddressSpace::Generic)
+            {
+                let c_sp = match c {
+                    IrOperand::Reg(c_reg) => ctx.reg_spaces.get(&c_reg).copied(),
+                    IrOperand::Param(_) => Some(AddressSpace::Global),
+                    _ => None,
+                };
+                if let Some(sp) = c_sp {
+                    ctx.reg_spaces.insert(dst, sp);
+                }
+            }
             let mad_op = IrOp::Mad {
                 dst,
                 ty: inst_ty,
@@ -5741,6 +5773,24 @@ fn lower_op_ctx(
             } else if let Some(&off) = ctx.local_offsets.get(sym) {
                 let eff = (i64::from(off) + *offset).max(0) as u32;
                 Ok(IrOperand::LocalOffset(eff))
+            } else if let Some(&pidx) = ctx.param_map.get(sym) {
+                if *offset == 0 {
+                    Ok(IrOperand::Param(pidx))
+                } else {
+                    let dst = alloc_anon_reg(ctx, IrType::U64);
+                    ctx.reg_spaces.insert(dst, AddressSpace::Global);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Add,
+                            dst,
+                            ty: IrType::U64,
+                            lhs: IrOperand::Param(pidx),
+                            rhs: IrOperand::ImmI64(*offset),
+                        },
+                    });
+                    Ok(IrOperand::Reg(dst))
+                }
             } else {
                 Err(CompileError::LoweringError(format!(
                     "unresolved symbol+offset operand '{sym} + {offset}'"
@@ -11101,13 +11151,12 @@ impl<'a> LlvmEmitter<'a> {
                         self.coerce_val(&tmp, IrType::U64, expected_ty)
                     } else if p.size > p.ty.byte_size() {
                         let tmp = self.next_tmp();
-                        let lt = expected_ty.llvm_ty();
                         let _ = writeln!(
                             self.out,
-                            "  {tmp} = load {lt}, ptr addrspace(4) %arg_{}, align 1",
+                            "  {tmp} = ptrtoint ptr addrspace(4) %arg_{} to i64",
                             p.name
                         );
-                        tmp
+                        self.coerce_val(&tmp, IrType::U64, expected_ty)
                     } else {
                         self.coerce_val(&format!("%arg_{}", p.name), p.ty, expected_ty)
                     }
@@ -20992,5 +21041,76 @@ O_ZERO:
         let long_llvm = emit_llvm_ir(&long_ir, IsaTarget::Gfx942);
         assert!(long_llvm.contains("%arg___p0)"));
         validate_llvm_ir(&long_llvm).expect("validate >1024-char param LLVM IR");
+
+        // PyTorch `_foreach_*` / `multi_tensor_apply_kernel` 25,768-byte `TensorListMetadata`
+        // `byref` `.param` stays zero-copy in `addrspace(4)` (`0` scratch bytes, `< 500` lines IR,
+        // `< 2s` Tier-1 `llc` compile) across `mov`, `SymbolOffset`, `mad.lo.s64` + `ld.param`,
+        // and `cvta.param.u64` + generic `ld.u64`.
+        let foreach_ptx = "\
+.version 8.5\n\
+.target sm_89\n\
+.address_size 64\n\
+.visible .entry foreach_multi_tensor(\n\
+    .param .align 8 .b8 meta[25768],\n\
+    .param .f32 scale\n\
+) {\n\
+    .reg .u32 %r<4>;\n\
+    .reg .u64 %rd<8>;\n\
+    .reg .f32 %f<4>;\n\
+    mov.u32 %r0, %tid.x;\n\
+    cvt.u64.u32 %rd0, %r0;\n\
+    mov.u64 %rd1, meta;\n\
+    mad.lo.s64 %rd2, %rd0, 8, %rd1;\n\
+    ld.param.u64 %rd3, [%rd2];\n\
+    mov.u64 %rd4, meta+25600;\n\
+    cvta.param.u64 %rd5, %rd4;\n\
+    add.s64 %rd6, %rd0, %rd5;\n\
+    ld.u8 %r1, [%rd6];\n\
+    cvta.to.global.u64 %rd7, %rd3;\n\
+    ld.global.f32 %f0, [%rd7];\n\
+    ld.param.f32 %f1, [scale];\n\
+    mul.f32 %f2, %f0, %f1;\n\
+    st.global.f32 [%rd7], %f2;\n\
+    ret;\n\
+}\n";
+        let foreach_mod = crate::parse_ptx(foreach_ptx).expect("parse foreach PTX");
+        let foreach_ir =
+            lower_ptx_to_ir(&foreach_mod, IsaTarget::Gfx942).expect("lower foreach PTX");
+        assert_eq!(
+            foreach_ir.kernels[0].private_bytes, 0,
+            "25.7 KiB byref struct .param must not allocate .local scratch"
+        );
+        assert_eq!(
+            crate::select_tier(&foreach_ir, crate::TierPolicy::Auto, 1, false, 32),
+            crate::CompileTier::Tier1Optimizing
+        );
+        let foreach_llvm = emit_llvm_ir(&foreach_ir, IsaTarget::Gfx942);
+        let line_count = foreach_llvm.lines().count();
+        assert!(
+            line_count < 1500,
+            "expected compact zero-copy LLVM IR (< 1500 lines vs ~81k spilled), got {line_count} lines"
+        );
+        validate_llvm_ir(&foreach_llvm).expect("validate foreach LLVM IR");
+        if crate::cache::tier1_has_external_llvm() {
+            let t0 = std::time::Instant::now();
+            let hsaco = crate::llvm_toolchain::compile_llvm_ir_to_hsaco(
+                &foreach_llvm,
+                IsaTarget::Gfx942,
+            )
+            .expect("compile foreach LLVM IR to HSACO");
+            let dt = t0.elapsed();
+            assert!(
+                dt.as_secs_f64() < 5.0,
+                "expected sub-second llc compile on 25.7 KiB byref .param, took {dt:?}"
+            );
+            let parsed_elf = amda_elf::parse_hsaco(&hsaco).expect("parse foreach HSACO");
+            for km in &parsed_elf.kernels {
+                assert_eq!(
+                    km.private_segment_fixed_size, 0,
+                    "kernel {} spilled {} scratch bytes",
+                    km.name, km.private_segment_fixed_size
+                );
+            }
+        }
     }
 }

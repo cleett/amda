@@ -3815,13 +3815,20 @@ pub extern "C" fn cuModuleGetFunction(
         let func = match mod_arc.get_function(kname) {
             Ok(f) => f,
             Err(e) => {
-                let isa_str = ctx_opt
-                    .as_ref()
-                    .map_or_else(|| "unknown".to_owned(), |c| c.device_info().isa.to_string());
-                report_invalid_image_diagnostic(
-                    "cuModuleGetFunction",
-                    &format!("kernel={kname} isa={isa_str}: {e}"),
-                );
+                if matches!(
+                    e,
+                    RuntimeError::Compile(_)
+                        | RuntimeError::Elf(_)
+                        | RuntimeError::Hal(HalError::InvalidCodeObject(_))
+                ) {
+                    let isa_str = ctx_opt
+                        .as_ref()
+                        .map_or_else(|| "unknown".to_owned(), |c| c.device_info().isa.to_string());
+                    report_invalid_image_diagnostic(
+                        "cuModuleGetFunction",
+                        &format!("kernel={kname} isa={isa_str}: {e}"),
+                    );
+                }
                 return Err(map_runtime_err(e));
             }
         };

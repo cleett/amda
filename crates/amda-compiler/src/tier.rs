@@ -289,6 +289,52 @@ pub(crate) fn kernel_uses_local_mem(kernel: &IrKernel) -> bool {
     })
 }
 
+fn kernel_uses_param_address(kernel: &IrKernel) -> bool {
+    let is_param = |op: &IrOperand| matches!(op, IrOperand::Param(_));
+    kernel.insts.iter().any(|inst| match &inst.op {
+        IrOp::Load { base, .. } => is_param(base),
+        IrOp::Store { base, src, .. } => is_param(base) || is_param(src),
+        IrOp::Atomic {
+            base, val, cmp, ..
+        } => is_param(base) || is_param(val) || cmp.as_ref().is_some_and(is_param),
+        IrOp::CvtaToGlobal { src, .. }
+        | IrOp::CvtaToShared { src, .. }
+        | IrOp::Mov { src, .. }
+        | IrOp::Cvt { src, .. }
+        | IrOp::Neg { src, .. }
+        | IrOp::Abs { src, .. }
+        | IrOp::UnaryMath { src, .. } => is_param(src),
+        IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
+            is_param(lhs) || is_param(rhs)
+        }
+        IrOp::Mad { a, b, c, .. } => is_param(a) || is_param(b) || is_param(c),
+        IrOp::Selp { a, b, .. } => is_param(a) || is_param(b),
+        IrOp::Bfe { src, pos, len, .. } => is_param(src) || is_param(pos) || is_param(len),
+        IrOp::Bfi {
+            insert,
+            base,
+            pos,
+            len,
+            ..
+        } => is_param(insert) || is_param(base) || is_param(pos) || is_param(len),
+        IrOp::Prmt { a, b, sel, .. } => is_param(a) || is_param(b) || is_param(sel),
+        IrOp::Dp4a { a, b, c, .. } => is_param(a) || is_param(b) || is_param(c),
+        IrOp::WarpShuffle {
+            src, lane_delta, ..
+        } => is_param(src) || is_param(lane_delta),
+        IrOp::CvtFp8x2 { a, b, .. } => is_param(a) || b.as_ref().is_some_and(is_param),
+        IrOp::LoadParam { .. }
+        | IrOp::Label(_)
+        | IrOp::Branch(_)
+        | IrOp::Barrier
+        | IrOp::MemBar
+        | IrOp::WarpVote { .. }
+        | IrOp::MmaSync { .. }
+        | IrOp::Call { .. }
+        | IrOp::Return => false,
+    })
+}
+
 fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
     if !kernel.const_data.is_empty()
         || !kernel.global_vars.is_empty()
@@ -299,6 +345,7 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
         })
         || (crate::ir::floating::prefers_llvm(kernel) && crate::tier1_has_external_llvm())
         || kernel_uses_local_mem(kernel)
+        || kernel_uses_param_address(kernel)
     {
         return true;
     }
