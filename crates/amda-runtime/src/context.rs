@@ -485,6 +485,41 @@ fn disable_native_fattn_env() -> bool {
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1"))
 }
 
+macro_rules! cached_env_eq_1 {
+    ($fn_name:ident, $var:literal) => {
+        fn $fn_name() -> bool {
+            #[cfg(test)]
+            {
+                std::env::var($var).as_deref() == Ok("1")
+            }
+            #[cfg(not(test))]
+            {
+                static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *VAL.get_or_init(|| std::env::var($var).as_deref() == Ok("1"))
+            }
+        }
+    };
+}
+
+cached_env_eq_1!(disable_compute_htod_env, "AMDA_DISABLE_COMPUTE_HTOD");
+cached_env_eq_1!(disable_compute_dtoh_env, "AMDA_DISABLE_COMPUTE_DTOH");
+cached_env_eq_1!(force_compute_dtod_env, "AMDA_FORCE_COMPUTE_DTOD");
+cached_env_eq_1!(disable_compute_dtod_env, "AMDA_DISABLE_COMPUTE_DTOD");
+cached_env_eq_1!(force_compute_memset_env, "AMDA_FORCE_COMPUTE_MEMSET");
+cached_env_eq_1!(disable_compute_memset_env, "AMDA_DISABLE_COMPUTE_MEMSET");
+cached_env_eq_1!(trace_fattn_env, "AMDA_TRACE_FATTN");
+cached_env_eq_1!(disable_hybrid_native_env, "AMDA_DISABLE_HYBRID_NATIVE");
+cached_env_eq_1!(disable_rms_norm_2d_env, "AMDA_DISABLE_RMS_NORM_2D");
+cached_env_eq_1!(disable_native_quantize_q8_1_env, "AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1");
+cached_env_eq_1!(disable_bf16_gemv_env, "AMDA_DISABLE_BF16_GEMV");
+cached_env_eq_1!(disable_topk_moe_env, "AMDA_DISABLE_TOPK_MOE");
+cached_env_eq_1!(disable_gdn_mma_env, "AMDA_DISABLE_GDN_MMA");
+cached_env_eq_1!(disable_dsv4_hc_env, "AMDA_DISABLE_DSV4_HC");
+cached_env_eq_1!(disable_concat_transpose_env, "AMDA_DISABLE_CONCAT_TRANSPOSE");
+cached_env_eq_1!(disable_quantize_mmq_q8_1_env, "AMDA_DISABLE_QUANTIZE_MMQ_Q8_1");
+cached_env_eq_1!(disable_mm_ids_helper_env, "AMDA_DISABLE_MM_IDS_HELPER");
+cached_env_eq_1!(disable_ssm_conv_state_env, "AMDA_DISABLE_SSM_CONV_STATE");
+
 impl Context {
     /// Device index this context targets.
     pub fn memory_pool(&self) -> Arc<MemoryPool> {
@@ -1200,9 +1235,7 @@ impl Context {
         }
         let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
         let mut used_compute = false;
-        if self.compute_dtoh_eligible(dst, src.len())
-            && std::env::var("AMDA_DISABLE_COMPUTE_HTOD").as_deref() != Ok("1")
-        {
+        if self.compute_dtoh_eligible(dst, src.len()) && !disable_compute_htod_env() {
             let mut staging_guard = self.dtoh_staging.lock().expect("dtoh staging lock");
             if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
                 used_compute = true;
@@ -1277,7 +1310,7 @@ impl Context {
         if self.device_info.backend_name != "kfd"
             || len < DTOH_COMPUTE_MIN_BYTES
             || !src.is_multiple_of(16)
-            || std::env::var("AMDA_DISABLE_COMPUTE_DTOH").as_deref() == Ok("1")
+            || disable_compute_dtoh_env()
         {
             return false;
         }
@@ -1431,8 +1464,8 @@ impl Context {
     }
 
     fn compute_dtod_eligible(&self, dst: u64, src: u64, len: usize) -> bool {
-        let forced = std::env::var("AMDA_FORCE_COMPUTE_DTOD").as_deref() == Ok("1");
-        let disabled = std::env::var("AMDA_DISABLE_COMPUTE_DTOD").as_deref() == Ok("1");
+        let forced = force_compute_dtod_env();
+        let disabled = disable_compute_dtod_env();
         if disabled || (!forced && self.device_info.backend_name != "kfd") {
             return false;
         }
@@ -1532,8 +1565,8 @@ impl Context {
     }
 
     fn compute_memset_eligible(&self, dst: u64, byte_len: usize) -> bool {
-        let forced = std::env::var("AMDA_FORCE_COMPUTE_MEMSET").as_deref() == Ok("1");
-        let disabled = std::env::var("AMDA_DISABLE_COMPUTE_MEMSET").as_deref() == Ok("1");
+        let forced = force_compute_memset_env();
+        let disabled = disable_compute_memset_env();
         if disabled || (!forced && self.device_info.backend_name != "kfd") {
             return false;
         }
@@ -2287,13 +2320,13 @@ impl Context {
                                 .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr));
                         }
                         fattn_override = Some((entry, ng, nb, ka_vec));
-                    } else if std::env::var("AMDA_TRACE_FATTN").as_deref() == Ok("1") {
+                    } else if trace_fattn_env() {
                         eprintln!(
                             "[amda:fattn] select_for_launch returned None sym={} seq_q={} hd={} has_sinks={} shared={}",
                             active_meta.name, dec.seq_q, dec.head_dim, dec.has_sinks, shared_mem
                         );
                     }
-                } else if std::env::var("AMDA_TRACE_FATTN").as_deref() == Ok("1") {
+                } else if trace_fattn_env() {
                     eprintln!(
                         "[amda:fattn] decode_ggml_fattn_tile_launch returned None sym={} grid={grid_dim:?} block={block_dim:?} shared={shared_mem} argc={}",
                         active_meta.name,
@@ -2303,11 +2336,10 @@ impl Context {
             }
         }
 
-        let disable_hybrid = std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1");
+        let disable_hybrid = disable_hybrid_native_env();
         let is_rms_norm_2d =
             rms_norm_w64_grid_eligible(grid_dim) && active_meta.name.starts_with("_Z12rms_norm_f32I");
-        let disable_rms_norm_2d = is_rms_norm_2d
-            && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() == Ok("1");
+        let disable_rms_norm_2d = is_rms_norm_2d && disable_rms_norm_2d_env();
         let rms_norm_2d_cand = is_rms_norm_2d && !disable_rms_norm_2d;
         if is_rms_norm_2d && rms_norm_2d_trace_enabled() {
             if disable_hybrid {
@@ -2322,8 +2354,7 @@ impl Context {
                 );
             }
         }
-        let disable_quantize_q8_1 =
-            std::env::var("AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1").as_deref() == Ok("1");
+        let disable_quantize_q8_1 = disable_native_quantize_q8_1_env();
         let quantize_q8_1_cand =
             !disable_quantize_q8_1 && active_meta.name.contains("quantize_q8_1");
         let hybrid_table = if !disable_hybrid
@@ -2352,19 +2383,15 @@ impl Context {
         } else {
             None
         };
-        let disable_bf16_gemv = std::env::var("AMDA_DISABLE_BF16_GEMV").as_deref() == Ok("1");
-        let disable_topk_moe = std::env::var("AMDA_DISABLE_TOPK_MOE").as_deref() == Ok("1");
-        let disable_gdn_mma = std::env::var("AMDA_DISABLE_GDN_MMA").as_deref() == Ok("1");
-        let disable_dsv4_hc = std::env::var("AMDA_DISABLE_DSV4_HC").as_deref() == Ok("1");
-        let disable_concat_transpose =
-            std::env::var("AMDA_DISABLE_CONCAT_TRANSPOSE").as_deref() == Ok("1");
-        let disable_quantize_mmq =
-            std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1");
-        let disable_mm_ids_helper =
-            std::env::var("AMDA_DISABLE_MM_IDS_HELPER").as_deref() == Ok("1");
-        let disable_ssm_conv_state =
-            std::env::var("AMDA_DISABLE_SSM_CONV_STATE").as_deref() == Ok("1");
         let simple_override = hybrid_table.as_deref().and_then(|table| {
+            let disable_bf16_gemv = disable_bf16_gemv_env();
+            let disable_topk_moe = disable_topk_moe_env();
+            let disable_gdn_mma = disable_gdn_mma_env();
+            let disable_dsv4_hc = disable_dsv4_hc_env();
+            let disable_concat_transpose = disable_concat_transpose_env();
+            let disable_quantize_mmq = disable_quantize_mmq_q8_1_env();
+            let disable_mm_ids_helper = disable_mm_ids_helper_env();
+            let disable_ssm_conv_state = disable_ssm_conv_state_env();
             if let Some(parsed) = (!disable_bf16_gemv).then_some(func.bf16_gemv_symbol).flatten() {
                 let dec = decode_ggml_bf16_gemv_launch(
                     parsed,

@@ -337,18 +337,40 @@ fn canonical_strategy_geometry(
 
 /// Returns `true` when either `AMDA_AUTOTUNE=1` or `AMDA_CUBLAS_AUTOTUNE=1` is set.
 pub(crate) fn is_online_autotune_enabled() -> bool {
-    std::env::var("AMDA_AUTOTUNE").as_deref() == Ok("1")
-        || std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1")
+    #[cfg(test)]
+    {
+        std::env::var("AMDA_AUTOTUNE").as_deref() == Ok("1")
+            || std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1")
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("AMDA_AUTOTUNE").as_deref() == Ok("1")
+                || std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1")
+        })
+    }
 }
 
 /// Resolves the active tuning directory: `AMDA_TUNE_DIR` if non-empty, else `$AMDA_CACHE_DIR/tune`.
 pub(crate) fn resolve_tune_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("AMDA_TUNE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+    let compute = || {
+        if let Some(dir) = std::env::var_os("AMDA_TUNE_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        std::env::var_os("AMDA_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|base| PathBuf::from(base).join("tune"))
+    };
+    #[cfg(test)]
+    {
+        compute()
     }
-    std::env::var_os("AMDA_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(|base| PathBuf::from(base).join("tune"))
+    #[cfg(not(test))]
+    {
+        static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+        DIR.get_or_init(compute).clone()
+    }
 }
 
 pub(crate) fn tuning_table_filename(isa_tag: &str, cu_count: u32) -> String {
@@ -674,23 +696,34 @@ pub(crate) fn strategy_supported_for_call(
 /// Returns `true` when any explicit strategy-forcing environment variable is set so operator
 /// debugging flags take precedence over persisted/curated SKU tables.
 pub(crate) fn has_explicit_strategy_env_override() -> bool {
-    std::env::var_os("AMDA_CUBLAS_ASM_SHAPE").is_some()
-        || matches!(
-            std::env::var("AMDA_CUBLAS_TILE256").as_deref(),
-            Ok("0" | "1")
-        )
-        || matches!(
-            std::env::var("AMDA_CUBLAS_STREAMK").as_deref(),
-            Ok("0" | "1")
-        )
-        || matches!(
-            std::env::var("AMDA_CUBLAS_PERSIST_SK").as_deref(),
-            Ok("0" | "1")
-        )
-        || matches!(
-            std::env::var("AMDA_CUBLAS_TILE128").as_deref(),
-            Ok("0" | "1")
-        )
+    let compute = || {
+        std::env::var_os("AMDA_CUBLAS_ASM_SHAPE").is_some()
+            || matches!(
+                std::env::var("AMDA_CUBLAS_TILE256").as_deref(),
+                Ok("0" | "1")
+            )
+            || matches!(
+                std::env::var("AMDA_CUBLAS_STREAMK").as_deref(),
+                Ok("0" | "1")
+            )
+            || matches!(
+                std::env::var("AMDA_CUBLAS_PERSIST_SK").as_deref(),
+                Ok("0" | "1")
+            )
+            || matches!(
+                std::env::var("AMDA_CUBLAS_TILE128").as_deref(),
+                Ok("0" | "1")
+            )
+    };
+    #[cfg(test)]
+    {
+        compute()
+    }
+    #[cfg(not(test))]
+    {
+        static OVERRIDE: OnceLock<bool> = OnceLock::new();
+        *OVERRIDE.get_or_init(compute)
+    }
 }
 
 fn pick_first_supported(

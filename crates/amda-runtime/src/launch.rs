@@ -226,15 +226,36 @@ $L_DONE_F:
 
 /// Returns `true` unless `AMDA_SYNC_LAUNCH=1` forces the legacy blocking launch path.
 pub(crate) fn async_launch_enabled() -> bool {
-    std::env::var("AMDA_SYNC_LAUNCH").as_deref() != Ok("1")
+    #[cfg(test)]
+    {
+        std::env::var("AMDA_SYNC_LAUNCH").as_deref() != Ok("1")
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("AMDA_SYNC_LAUNCH").as_deref() != Ok("1"))
+    }
 }
 
 /// Minimum byte count for the compute DtoD path (`AMDA_COMPUTE_DTOD_MIN` overrides).
 pub(crate) fn compute_dtod_min_bytes() -> usize {
-    std::env::var("AMDA_COMPUTE_DTOD_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(COMPUTE_DTOD_MIN_BYTES)
+    #[cfg(test)]
+    {
+        std::env::var("AMDA_COMPUTE_DTOD_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(COMPUTE_DTOD_MIN_BYTES)
+    }
+    #[cfg(not(test))]
+    {
+        static MIN_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MIN_BYTES.get_or_init(|| {
+            std::env::var("AMDA_COMPUTE_DTOD_MIN")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(COMPUTE_DTOD_MIN_BYTES)
+        })
+    }
 }
 
 /// Returns `true` when the async kernarg ring should be placed in uncached host memory.

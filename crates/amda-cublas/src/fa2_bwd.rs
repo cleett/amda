@@ -1727,15 +1727,38 @@ static FA2_BWD_MOD: OnceLock<Mutex<HashMap<usize, Fa2BwdModule>>> = OnceLock::ne
 static FA2_BWD_SCRATCH: OnceLock<Mutex<HashMap<ScratchKey, Fa2BwdScratch>>> = OnceLock::new();
 
 fn query_is_hardware_backend() -> bool {
-    type IsHwFn = extern "C" fn(*mut c_int) -> c_int;
-    let sym: Option<IsHwFn> = unsafe { resolve_dyn_symbol(c"amda_is_hardware_backend") };
-    #[cfg(test)]
-    let sym = sym.or(Some(amda_cuda::amda_is_hardware_backend));
-    let Some(f) = sym else {
-        return false;
+    let compute = || {
+        type IsHwFn = extern "C" fn(*mut c_int) -> c_int;
+        let sym: Option<IsHwFn> = unsafe { resolve_dyn_symbol(c"amda_is_hardware_backend") };
+        #[cfg(test)]
+        let sym = sym.or(Some(amda_cuda::amda_is_hardware_backend));
+        let Some(f) = sym else {
+            return false;
+        };
+        let mut is_hw: c_int = 0;
+        f(&mut is_hw) == CUDA_SUCCESS && is_hw != 0
     };
-    let mut is_hw: c_int = 0;
-    f(&mut is_hw) == CUDA_SUCCESS && is_hw != 0
+    #[cfg(test)]
+    {
+        compute()
+    }
+    #[cfg(not(test))]
+    {
+        static IS_HW: OnceLock<bool> = OnceLock::new();
+        *IS_HW.get_or_init(compute)
+    }
+}
+
+fn fa2_bwd_force_ptx_env() -> bool {
+    #[cfg(test)]
+    {
+        std::env::var("AMDA_FA2_BWD_FORCE_PTX").as_deref() == Ok("1")
+    }
+    #[cfg(not(test))]
+    {
+        static FORCE: OnceLock<bool> = OnceLock::new();
+        *FORCE.get_or_init(|| std::env::var("AMDA_FA2_BWD_FORCE_PTX").as_deref() == Ok("1"))
+    }
 }
 
 fn current_ctx_key(api: &CudaDispatchTable) -> usize {
@@ -1755,7 +1778,7 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
         return Ok(*m);
     }
 
-    let force_ptx = std::env::var("AMDA_FA2_BWD_FORCE_PTX").as_deref() == Ok("1");
+    let force_ptx = fa2_bwd_force_ptx_env();
     let mut module: CUmodule = core::ptr::null_mut();
     let loaded_tier1 = !force_ptx
         && query_is_hardware_backend()
@@ -2000,9 +2023,7 @@ pub(crate) fn try_launch_tier1_fa2_train_fwd(
     max_seqlen_q: u32,
     stream: CudaStreamT,
 ) -> Option<Result<(), CublasStatusT>> {
-    if !query_is_hardware_backend()
-        || std::env::var("AMDA_FA2_BWD_FORCE_PTX").as_deref() == Ok("1")
-    {
+    if !query_is_hardware_backend() || fa2_bwd_force_ptx_env() {
         return None;
     }
     let m = load_fa2_bwd_module(api).ok()?;

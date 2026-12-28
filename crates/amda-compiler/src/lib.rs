@@ -108,9 +108,10 @@ pub use f32_mfma::{
     emit_f32_mfma_module_llvm_ir, f32_mfma_gemm_kernel_args,
     f32_mfma_module_kernel_metadata_list, f32_mfma_supported, f32_splitk_reduce_flat_kernel_args,
     is_f32_mfma_module_request, F32_MFMA_BLOCK_THREADS, F32_MFMA_CACHE_TAG,
-    F32_MFMA_GEMM_64X64_SPLITK, F32_MFMA_GEMM_KERNARG_BYTES, F32_MFMA_KERNEL_COUNT,
-    F32_MFMA_LDS_BYTES, F32_MFMA_MODULE_SENTINEL, F32_MFMA_TILE_MN, F32_SPLITK_REDUCE_FLAT,
-    F32_SPLITK_REDUCE_KERNARG_BYTES,
+    F32_MFMA_GEMM_128XN16_SPLITK, F32_MFMA_GEMM_64X64_SPLITK, F32_MFMA_GEMM_KERNARG_BYTES,
+    F32_MFMA_GEMM_M16X128_SPLITK, F32_MFMA_KERNEL_COUNT, F32_MFMA_LDS_BYTES,
+    F32_MFMA_MODULE_SENTINEL, F32_MFMA_SKINNY16_LDS_BYTES, F32_MFMA_TILE_MN,
+    F32_SPLITK_REDUCE_FLAT, F32_SPLITK_REDUCE_KERNARG_BYTES, F32_SPLITK_REDUCE_THREADS,
 };
 pub use fatbin::{
     build_compressed_ptx_fatbin_from_payload, build_hybrid_fatbin, build_lz4_ptx_fatbin,
