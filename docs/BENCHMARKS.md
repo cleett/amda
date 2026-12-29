@@ -680,3 +680,19 @@ Measured back-to-back on AMD Developer Cloud `1× MI300X` (`gfx942`, `51` AOT HS
 - **Suite A GEMM (`#199`, `634181830`, `37.9°C` idle):** `1024³` FP16 **`251.65 TF/s` (`1.07×` ROCm `234.83`)**, `4096³` FP16/BF16 `716.06` / `709.36 TF/s` (`0.94×` / `0.93×`), `8192³` FP16 `746.22` (`0.91×`), `4096×14336×4096` `782.44` (`0.94×`), FP8 `E4M3×E4M3` / `E5M2` `1,269.4` / `1,289.9 TF/s` (`0.93×` / `0.95×`).
 - **`cuDNN` vs MIOpen (`#203`, `634255585`):** Wins on `conv1x1` (`3.03×`), `unet_1280_16_nhwc_bf16` (`2.04×`), `conv3x3_nhwc_bf16` (`1.96×`), `conv1d_audio` (`1.96×`), `unet_1280_16_nhwc_f16` (`1.82×`), `conv3x3_nhwc_f16` (`1.46×`), `lstm` (`1.44×`), `unet_640_32_nhwc_bf16` (`1.14×`), and `unet_320_64_nhwc_f16` (`1.06×`).
 - **Open gaps:** `triton_fa2_f16_b2_h16_s2048` (`0.06×`), medium/skinny GEMMs (`0.69×–0.74×`), and `cuDNN` `i197_*` / `conv3x3_grp4` (`0.08×–0.36×`, targeted by Draft PR [`#205`](https://github.com/cleett/amda/pull/205) / Issue [`#204`](https://github.com/cleett/amda/issues/204), pending live `1× MI300X` run).
+
+### 23. M13 Fine-Tuning & Training on live `1× MI300X` (`5e09d82`, Run #21)
+
+Measured back-to-back on AMD Developer Cloud `1× MI300X` (`gfx942`, `304` CUs, `196,288 MiB` HBM3, `Linux 6.8.0-151-generic`, `amdgpu-dkms 7.2.3.31700000`, `KFD UAPI v1.23`, `APT_261228_243_VERSION=261228.243`, `AOT_BYTES=11704589` `+0 B`, `M13_TAR_BYTES=16714284` `15.94 MiB`, `M13_BAD_LDD=0`, `M13_BAD_MAPS=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`, `DMESG_BEFORE=0`) running unmodified `torch 2.17.0.dev20261228+cu134` against Stock `ROCm 10.2` (`torch 2.17.0.dev20261228+rocm10.2`, `hip=7.17.26434`). Full data and top kernels are in [`gfx942-20261229-5e09d82.md`](hardware_reports/gfx942-20261229-5e09d82.md).
+
+| Workload | AMDA (`tok/s`) | Stock ROCm 10.2 (`tok/s`) | Ratio | `|Δloss|` (step 50) | `grad_cos_sim` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `liger_sft` | **`235,653.2`** | `215,989.3` | **`1.0910×` WIN** | `0.00090` | `0.99997` | `used_liger=true` |
+| `compile_sft` | **`255,274.9`** | `256,975.8` | **`0.9934×`** | `0.00065` | `0.99997` | `sdpa_graph_breaks=0` |
+| `lora128` | `143,179.1` | `153,409.0` | `0.9333×` | `0.01335` | `0.99988` | `223.498 ms` GPU total (`11,365` launches) |
+| `lora128_varlen` | `144,512.8` | — | — | `loss50=7.04808` | — | Packed `cu_seqlens` path |
+| `lora256` | `255,908.3` | `291,858.5` | `0.8768×` | `0.00910` | `0.99993` | `119.541 ms` GPU total (`5,753` launches) |
+| `qlora_nf4_paged_adamw8bit` | `86,963.6` | — | **`0.2789×` VRAM** | `0.02367` | — | `522.4 MB` vs `1,872.7 MB` peak VRAM |
+
+- **FA2 v10 vs Stock ROCm 10.2:** `d=128` combined bwd `261.97 µs` (`156.53` + `105.44 µs`) vs `bwd_kernel_fuse.kd` `436.83 µs` (**`1.67×` faster**); `fwd_train_d128` `85.00 µs` vs `79.52 µs`. `d=256` `bwd_dq` **`162.00 µs`** vs `bwd_kernel_dq.kd` `174.00 µs` (**`1.07×` faster**); `bwd_main` `244.94 µs` vs `236.12 µs`; `fwd_train_d256` `129.54 µs` vs `102.23 µs`.
+- **Follow-up:** PR [`#266`](https://github.com/cleett/amda/pull/266) (`f32_mfma v10`) closed `grad_cos_sim` to `0.99988–0.99997` via bundled `=&v` `global_load_dwordx4` + `s_waitcnt vmcnt(0)`. Residual eager-LoRA gap (`lora256` `0.88×`, `lora128` `0.93×`) is handed forward to **M14 (Option A)**; `8× MI300X` `DDP`/`FSDP2`/`QLoRA` remains tracked on [`#26`](https://github.com/cleett/amda/issues/26).

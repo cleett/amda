@@ -98,9 +98,9 @@ Target files:
 
 ---
 
-## 5. `1× MI300X` Verification Closeout (`5e09d82`, PR `#266`, Run #21)
+## 5. `1× MI300X` Verification Closeout (`5e09d82`, PR `#266`, Run #21, release [`261229.264`](https://github.com/cleett/amda/releases/tag/261229.264))
 
-Verified on unmodified `torch 2.17.0.dev20261228+cu134` against Stock `ROCm 10.2` (`APT_261228_243_VERSION=261228.243`, droplet `634987900`, `DMESG_BEFORE=0`; `DMESG_DELTA` was skipped when the script exited on `lora128 < 0.95×`):
+Verified on unmodified `torch 2.17.0.dev20261228+cu134` against Stock `ROCm 10.2` (`APT_261228_243_VERSION=261228.243`, droplet `634987900`, `DMESG_BEFORE=0`; `DMESG_DELTA` was skipped when the script exited on `lora128 < 0.95×`). Full raw tables: [`gfx942-20261229-5e09d82.md`](hardware_reports/gfx942-20261229-5e09d82.md).
 
 | Workload | AMDA (`tok/s`) | Stock ROCm 10.2 (`tok/s`) | Ratio | `|Δloss|` (step 50) | `grad_cos_sim` | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
