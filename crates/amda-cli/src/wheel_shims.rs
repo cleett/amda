@@ -4286,6 +4286,8 @@ def _patch_inductor_runtime_hints(mod):
             if amd is not None:
                 if dataclasses.is_dataclass(props):
                     return dataclasses.replace(props, type="hip", warp_size=amd["warp_size"])
+                if hasattr(props, "_replace"):
+                    return props._replace(type="hip", warp_size=amd["warp_size"])
                 props.type = "hip"
                 props.warp_size = amd["warp_size"]
         return props
@@ -5816,9 +5818,8 @@ print(inc)
         fs::write(
             mock_root.join("torch/_inductor/runtime/hints.py"),
             r#"
-import dataclasses, functools, types
-@dataclasses.dataclass(frozen=True)
-class DeviceProperties:
+import functools, typing
+class DeviceProperties(typing.NamedTuple):
     type: str
     index: int | None
     multi_processor_count: int
