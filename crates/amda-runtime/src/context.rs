@@ -263,6 +263,8 @@ impl Runtime {
                 let _ = memory.free(&*self.backend, device_index, p);
             }
         }
+        let has_external_llvm =
+            info.backend_name != "mock-virtual-gpu" && amda_compiler::tier1_has_external_llvm();
         Ok(Arc::new(Context {
             device_index,
             device_info: info,
@@ -281,6 +283,7 @@ impl Runtime {
             specialized_kernels: Mutex::new(HashMap::new()),
             has_specialized_kernels: AtomicBool::new(false),
             blockdim_observations: Mutex::new(HashMap::new()),
+            has_external_llvm,
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
             total_launches: AtomicU64::new(0),
@@ -413,6 +416,7 @@ pub struct Context {
     specialized_kernels: Mutex<SpecializedKernelMap>,
     has_specialized_kernels: AtomicBool,
     blockdim_observations: Mutex<HashMap<(KernelHandle, [u32; 3]), u64>>,
+    has_external_llvm: bool,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
     total_launches: AtomicU64,
@@ -472,9 +476,9 @@ fn disable_blockdim_spec_env() -> bool {
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_BLOCKDIM_SPEC").as_deref() == Ok("1"))
 }
 
-fn disable_tc_coarsen_env() -> bool {
+fn enable_tc_coarsen_env() -> bool {
     static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_TC_COARSEN").as_deref() == Ok("1"))
+    *VAL.get_or_init(|| std::env::var("AMDA_ENABLE_TC_COARSEN").as_deref() == Ok("1"))
 }
 
 /// Computes `(factor, grid_dim, block_dim)` for a `1D block=[128,1,1]` `__amda_tc4`/`__amda_tc2`
@@ -2209,7 +2213,8 @@ impl Context {
         } else {
             None
         };
-        let promoted = if specialized.is_some() {
+        let already_specialized = specialized.is_some();
+        let promoted = if already_specialized {
             specialized
         } else if func.tier == CompileTier::Tier0Fast
             && self.has_promoted_kernels.load(Ordering::Acquire)
@@ -2801,7 +2806,7 @@ impl Context {
             .native_wave_size()
             == 64
             && self.device_info.backend_name != "mock-virtual-gpu"
-            && !disable_tc_coarsen_env())
+            && enable_tc_coarsen_env())
             .then(|| {
                 resolve_tc_coarsen_launch(
                     grid_dim,
@@ -2894,7 +2899,7 @@ impl Context {
                 gpu_prof,
             )?
         {
-            self.record_launch_and_maybe_promote(func, orig_block_dim)?;
+            self.record_launch_and_maybe_promote(func, orig_block_dim, already_specialized)?;
             return Ok(());
         }
 
@@ -3054,7 +3059,7 @@ impl Context {
             );
         }
 
-        self.record_launch_and_maybe_promote(func, orig_block_dim)?;
+        self.record_launch_and_maybe_promote(func, orig_block_dim, already_specialized)?;
         Ok(())
     }
 
@@ -3282,51 +3287,93 @@ impl Context {
         &self,
         func: &KernelFunction,
         orig_block_dim: [u32; 3],
+        already_specialized: bool,
     ) -> Result<(), RuntimeError> {
         self.total_launches.fetch_add(1, Ordering::Relaxed);
         let threshold = self.promote_threshold.load(Ordering::Relaxed);
         let spec_threshold = threshold.max(3);
-        let spec_eligible = self.device_info.backend_name != "mock-virtual-gpu"
-            && amda_compiler::tier1_has_external_llvm()
+        let can_specialize = !already_specialized
+            && func.ir_kernel.is_some()
+            && self.has_external_llvm
             && amda_compiler::TierPolicy::from_env() != amda_compiler::TierPolicy::ForceTier0
-            && !disable_blockdim_spec_env()
-            && func.ir_kernel.as_ref().is_some_and(|ir_k| {
-                amda_compiler::kernel_benefits_from_blockdim_spec(
-                    ir_k,
-                    self.device_info.isa,
-                    orig_block_dim,
-                )
-            });
+            && !disable_blockdim_spec_env();
 
-        if spec_eligible {
-            let should_specialize = {
-                let already_spec = self
-                    .specialized_kernels
+        if can_specialize {
+            enum ObsState {
+                Skip,
+                NeedsSlowCheck { reached_threshold: bool },
+            }
+            let key = (func.handle, orig_block_dim);
+            let state = {
+                let mut obs = self
+                    .blockdim_observations
                     .lock()
-                    .expect("specialized kernels lock");
-                let existing_for_handle = already_spec
-                    .keys()
-                    .filter(|&&(h, _)| h == func.handle)
-                    .count();
-                if existing_for_handle >= 2
-                    || already_spec.contains_key(&(func.handle, orig_block_dim))
-                {
-                    false
-                } else {
-                    drop(already_spec);
+                    .expect("blockdim observations lock");
+                match obs.get_mut(&key) {
+                    Some(&mut u64::MAX) => ObsState::Skip,
+                    Some(cnt) => {
+                        *cnt = cnt.saturating_add(1);
+                        if *cnt < spec_threshold {
+                            ObsState::Skip
+                        } else {
+                            *cnt = u64::MAX;
+                            ObsState::NeedsSlowCheck {
+                                reached_threshold: true,
+                            }
+                        }
+                    }
+                    None => ObsState::NeedsSlowCheck {
+                        reached_threshold: false,
+                    },
+                }
+            };
+            let should_specialize = match state {
+                ObsState::Skip => false,
+                ObsState::NeedsSlowCheck { reached_threshold } => {
+                    let already_spec = self
+                        .specialized_kernels
+                        .lock()
+                        .expect("specialized kernels lock");
+                    let existing_for_handle = already_spec
+                        .keys()
+                        .filter(|&&(h, _)| h == func.handle)
+                        .count();
+                    let capped_or_present =
+                        existing_for_handle >= 2 || already_spec.contains_key(&key);
                     let mut obs = self
                         .blockdim_observations
                         .lock()
                         .expect("blockdim observations lock");
-                    let tracked = obs.keys().filter(|&&(h, _)| h == func.handle).count();
-                    if let Some(cnt) = obs.get_mut(&(func.handle, orig_block_dim)) {
-                        *cnt = cnt.saturating_add(1);
-                        *cnt >= spec_threshold
-                    } else if tracked < 4 {
-                        obs.insert((func.handle, orig_block_dim), 1);
-                        1 >= spec_threshold
-                    } else {
+                    if capped_or_present {
+                        obs.insert(key, u64::MAX);
                         false
+                    } else if reached_threshold {
+                        true
+                    } else if obs.contains_key(&key) {
+                        false
+                    } else {
+                        let tracked = obs.keys().filter(|&&(h, _)| h == func.handle).count();
+                        if tracked >= 4 {
+                            false
+                        } else {
+                            let benefits = func.ir_kernel.as_ref().is_some_and(|ir_k| {
+                                amda_compiler::kernel_benefits_from_blockdim_spec(
+                                    ir_k,
+                                    self.device_info.isa,
+                                    orig_block_dim,
+                                )
+                            });
+                            if !benefits {
+                                obs.insert(key, u64::MAX);
+                                false
+                            } else if 1 >= spec_threshold {
+                                obs.insert(key, u64::MAX);
+                                true
+                            } else {
+                                obs.insert(key, 1);
+                                false
+                            }
+                        }
                     }
                 }
             };

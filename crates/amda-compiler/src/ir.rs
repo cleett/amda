@@ -11842,8 +11842,7 @@ pub(crate) fn emit_llvm_ir_with_bf16_and_options(
                 let _ = writeln!(out, "  %half = lshr i32 %hw_tid, 6");
                 let _ = writeln!(out, "  %cta = or i32 %wg_sh, %half");
                 let _ = writeln!(out, "  %lane = and i32 %hw_tid, 63");
-                let _ = writeln!(out, "  %tid0 = shl i32 %lane, 1");
-                let _ = writeln!(out, "  %tid1 = or i32 %tid0, 1");
+                let _ = writeln!(out, "  %tid1 = or i32 %lane, 64");
                 if k_flags.uses_nctaid_x {
                     used_no_fine_grained_md = true;
                     let _ = writeln!(out, "  %dp = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()");
@@ -11866,7 +11865,7 @@ pub(crate) fn emit_llvm_ir_with_bf16_and_options(
                 }
                 let sep = if base_args.is_empty() { "" } else { ", " };
                 let ncta_arg = if k_flags.uses_nctaid_x { ", i32 %nctaid" } else { "" };
-                let _ = writeln!(out, "  call void {body_sym}({base_args}{sep}i32 %cta, i32 %tid0{ncta_arg})");
+                let _ = writeln!(out, "  call void {body_sym}({base_args}{sep}i32 %cta, i32 %lane{ncta_arg})");
                 let _ = writeln!(out, "  call void {body_sym}({base_args}{sep}i32 %cta, i32 %tid1{ncta_arg})");
                 let _ = writeln!(out, "  ret void");
                 let _ = writeln!(out, "}}");
@@ -25880,6 +25879,14 @@ $L_END:
         assert!(
             llvm.contains("define amdgpu_kernel void @elem_bf16__amda_tc4("),
             "expected __amda_tc4 companion:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("or i32 %lane, 64"),
+            "expected coalesced half-CTA lane mapping in tc2/tc4:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("shl i32 %lane, 1"),
+            "unexpected stride-2 lane mapping in tc2/tc4:\n{llvm}"
         );
         assert!(
             llvm.contains("\"amdgpu-flat-work-group-size\"=\"256,256\""),
