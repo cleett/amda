@@ -2988,6 +2988,7 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            nc_load_pcs: Vec::new(),
             signature: Default::default(),
         };
         let matched = fingerprint_ggml_rms_norm_f32("completely_renamed_norm_q8", &meta, Some(&k))
@@ -3254,6 +3255,7 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            nc_load_pcs: Vec::new(),
             signature: Default::default(),
         }
     }

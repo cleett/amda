@@ -1188,6 +1188,7 @@ pub fn fuse_elementwise_kernels(
             llvm_spans,
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            nc_load_pcs: Vec::new(),
             signature: Default::default(),
         },
         param_sources,

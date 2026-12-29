@@ -1713,8 +1713,12 @@ fn m10b_aten_compute_120_and_triton_sm89_fp8_compile_and_reject_hopper() {
         "expected global float atomicrmw fadd in LLVM IR"
     );
     assert!(
-        llvm_aten.contains("fptrunc float"),
-        "expected bf16 fptrunc in LLVM IR"
+        llvm_aten.contains("call i32 @__amda_f32x2_to_bf16x2_rn("),
+        "expected fast packed bf16x2 RNE conversion helper in LLVM IR"
+    );
+    assert!(
+        llvm_aten.contains("!invariant.load !0"),
+        "expected .nc load to emit !invariant.load !0"
     );
 
     let triton_fp8_ptx = r#"
