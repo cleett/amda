@@ -535,3 +535,19 @@ compat_status_stubs!(
     nvshmemx_set_attr_uniqueid_args,
     nvshmemx_signal_wait_until_on_stream,
 );
+
+// NCCL EP (`libnccl_ep.so.0`, PyTorch 2.17 `_nccl_ep` extension) link-safe stubs.
+// `ncclInvalidUsage = 5`, `ncclSuccess = 0`.
+compat_status_stubs!(
+    5;
+    ncclEpCreateGroup,
+    ncclEpCreateHandle,
+    ncclEpDispatch,
+    ncclEpCombine,
+);
+
+compat_status_stubs!(
+    0;
+    ncclEpGroupDestroy,
+    ncclEpHandleDestroy,
+);

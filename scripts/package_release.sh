@@ -106,6 +106,8 @@ done
         ln -sf libamda_compat.dylib libcusparse.dylib
         ln -sf libamda_compat.dylib libcusolver.dylib
         ln -sf libamda_compat.dylib libcufft.dylib
+        ln -sf libamda_compat.dylib libnccl_ep.dylib
+        ln -sf libamda_compat.dylib libnccl_ep.0.dylib
     else
         ln -sf libamda_cuda.so libcuda.so.1
         ln -sf libcuda.so.1 libcuda.so
@@ -145,7 +147,8 @@ done
             libcufile.so libcufile.so.0 \
             libcupti.so libcupti.so.12 libcupti.so.13 \
             libnvToolsExt.so libnvToolsExt.so.1 \
-            libnvshmem_host.so libnvshmem_host.so.3; do
+            libnvshmem_host.so libnvshmem_host.so.3 \
+            libnccl_ep.so libnccl_ep.so.0; do
             ln -sf libamda_compat.so "${soname}"
         done
     fi

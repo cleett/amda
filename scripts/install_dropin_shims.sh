@@ -101,6 +101,8 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
         link_shim "${COMPAT_LIB}" "libcufile.dylib"
         link_shim "${COMPAT_LIB}" "libnvToolsExt.dylib"
         link_shim "${COMPAT_LIB}" "libnvshmem_host.dylib"
+        link_shim "${COMPAT_LIB}" "libnccl_ep.dylib"
+        link_shim "${COMPAT_LIB}" "libnccl_ep.0.dylib"
     fi
 else
     CUDA_LIB="${BUILD_DIR}/libamda_cuda.so"
@@ -165,7 +167,8 @@ else
             libcufile.so libcufile.so.0 \
             libcupti.so libcupti.so.12 libcupti.so.13 \
             libnvToolsExt.so libnvToolsExt.so.1 \
-            libnvshmem_host.so libnvshmem_host.so.3; do
+            libnvshmem_host.so libnvshmem_host.so.3 \
+            libnccl_ep.so libnccl_ep.so.0; do
             link_shim "${COMPAT_LIB}" "${soname}"
         done
     fi

@@ -40,6 +40,7 @@ pub enum PtxType {
     F16x2,
     F32,
     F64,
+    B128,
 }
 
 impl PtxType {
@@ -67,6 +68,7 @@ impl PtxType {
             "e3m2x2" | "e2m3x2" | "e4m3x2" | "e5m2x2" | "ue8m0x2" => Some(Self::B16),
             "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
+            "b128" => Some(Self::B128),
             _ => None,
         }
     }
@@ -78,6 +80,7 @@ impl PtxType {
             Self::B16 | Self::U16 | Self::S16 | Self::F16 | Self::Bf16 => 2,
             Self::B32 | Self::U32 | Self::S32 | Self::F16x2 | Self::F32 => 4,
             Self::B64 | Self::U64 | Self::S64 | Self::F64 => 8,
+            Self::B128 => 16,
         }
     }
 

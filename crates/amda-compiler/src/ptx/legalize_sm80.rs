@@ -129,7 +129,9 @@ pub fn is_sm90_plus_hardware_gated_error(err: &CompileError) -> bool {
 fn needs_legalization(inst: &PtxInstruction) -> bool {
     match inst.opcode.as_str() {
         "cp" => inst.modifiers.iter().any(|m| m == "async"),
-        "ldmatrix" | "stmatrix" | "mbarrier" | "mma" | "movmatrix" | "redux" | "wmma" => true,
+        "ldmatrix" | "stmatrix" | "mbarrier" | "mma" | "movmatrix" | "redux" | "wmma"
+        | "clusterlaunchcontrol" => true,
+        "mov" | "ld" | "st" => inst.modifiers.iter().any(|m| m == "b128"),
         _ => false,
     }
 }
@@ -198,7 +200,11 @@ pub fn module_needs_sm80_legalization_with_options(
             .iter()
             .any(|s| matches!(s, PtxStatement::Instruction(i) if needs_legalization_with_options(i, keep_hw_mma_sync)))
     };
-    module.kernels.iter().any(|k| has(&k.statements)) || module.funcs.iter().any(|f| has(&f.statements))
+    module.kernels.iter().any(|k| {
+        k.regs.iter().any(|r| r.ty == PtxType::B128) || has(&k.statements)
+    }) || module.funcs.iter().any(|f| {
+        f.regs.iter().any(|r| r.ty == PtxType::B128) || has(&f.statements)
+    })
 }
 
 /// Expands all `sm_80` warp-matrix / async-copy instructions in `module`.
@@ -265,15 +271,65 @@ pub fn legalize_sm80_partitioned(
     Ok((out, gated_kernels))
 }
 
+fn split_b128_regs(
+    regs: &[PtxRegDecl],
+    reg_tys: &mut HashMap<String, PtxType>,
+) -> (Vec<PtxRegDecl>, HashMap<String, (String, String)>) {
+    let mut out = Vec::with_capacity(regs.len());
+    let mut pairs = HashMap::new();
+    for d in regs {
+        if d.ty != PtxType::B128 {
+            out.push(d.clone());
+            continue;
+        }
+        let lo_prefix = format!("{}__b128_lo", d.prefix);
+        let hi_prefix = format!("{}__b128_hi", d.prefix);
+        out.push(PtxRegDecl {
+            ty: PtxType::B64,
+            prefix: lo_prefix.clone(),
+            count: d.count,
+        });
+        out.push(PtxRegDecl {
+            ty: PtxType::B64,
+            prefix: hi_prefix.clone(),
+            count: d.count,
+        });
+        match d.count {
+            Some(n) => {
+                for i in 0..n {
+                    let lo = format!("{lo_prefix}{i}");
+                    let hi = format!("{hi_prefix}{i}");
+                    reg_tys.insert(lo.clone(), PtxType::B64);
+                    reg_tys.insert(hi.clone(), PtxType::B64);
+                    pairs.insert(format!("{}{i}", d.prefix), (lo, hi));
+                }
+            }
+            None => {
+                reg_tys.insert(lo_prefix.clone(), PtxType::B64);
+                reg_tys.insert(hi_prefix.clone(), PtxType::B64);
+                pairs.insert(d.prefix.clone(), (lo_prefix, hi_prefix));
+            }
+        }
+    }
+    (out, pairs)
+}
+
 fn legalize_kernel(
     k: &mut PtxKernel,
     keep_hw_mma_sync: bool,
     outlined_funcs: Option<&mut Vec<PtxFunc>>,
 ) -> Result<(), CompileError> {
-    let reg_tys = reg_type_map(&k.regs);
+    let mut reg_tys = reg_type_map(&k.regs);
+    let (rewritten_regs, b128_pairs) = split_b128_regs(&k.regs, &mut reg_tys);
+    let is_multi_cta_cluster = k
+        .cluster_dim
+        .is_some_and(|[x, y, z]| x.saturating_mul(y).saturating_mul(z) > 1);
     let mut b = Builder::new_with_outlining(&reg_tys, keep_hw_mma_sync, outlined_funcs);
+    b.b128_pairs = b128_pairs;
+    b.is_multi_cta_cluster = is_multi_cta_cluster;
     let stmts = std::mem::take(&mut k.statements);
     k.statements = b.expand_all(stmts)?;
+    k.regs = rewritten_regs;
     k.regs.extend(b.new_regs);
     Ok(())
 }
@@ -283,10 +339,13 @@ fn legalize_func(
     keep_hw_mma_sync: bool,
     outlined_funcs: Option<&mut Vec<PtxFunc>>,
 ) -> Result<(), CompileError> {
-    let reg_tys = reg_type_map(&f.regs);
+    let mut reg_tys = reg_type_map(&f.regs);
+    let (rewritten_regs, b128_pairs) = split_b128_regs(&f.regs, &mut reg_tys);
     let mut b = Builder::new_with_outlining(&reg_tys, keep_hw_mma_sync, outlined_funcs);
+    b.b128_pairs = b128_pairs;
     let stmts = std::mem::take(&mut f.statements);
     f.statements = b.expand_all(stmts)?;
+    f.regs = rewritten_regs;
     f.regs.extend(b.new_regs);
     Ok(())
 }
@@ -422,6 +481,8 @@ struct Builder<'a> {
     current_cp_async_group: Vec<DeferredCpAsyncStore>,
     deferred_cp_async_regs: usize,
     outlined_funcs: Option<&'a mut Vec<PtxFunc>>,
+    b128_pairs: HashMap<String, (String, String)>,
+    is_multi_cta_cluster: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -446,6 +507,8 @@ impl<'a> Builder<'a> {
             current_cp_async_group: Vec::new(),
             deferred_cp_async_regs: 0,
             outlined_funcs,
+            b128_pairs: HashMap::new(),
+            is_multi_cta_cluster: false,
         }
     }
 
@@ -524,7 +587,7 @@ impl<'a> Builder<'a> {
             PtxStatement::Instruction(inst) => match inst.opcode.as_str() {
                 "bar" | "barrier" | "membar" | "fence" | "bra" | "brx" | "ret" | "exit"
                 | "trap" | "call" | "mbarrier" | "ldmatrix" | "stmatrix" | "atom" | "red"
-                | "vote" | "shfl" => true,
+                | "vote" | "shfl" | "clusterlaunchcontrol" => true,
                 "ld" | "st" => !inst
                     .modifiers
                     .iter()
@@ -554,8 +617,11 @@ impl<'a> Builder<'a> {
                         "movmatrix" => self.expand_movmatrix(&inst)?,
                         "redux" => self.expand_redux(&inst)?,
                         "wmma" => self.expand_wmma(&inst)?,
+                        "clusterlaunchcontrol" => self.expand_clusterlaunchcontrol(&inst)?,
+                        "mov" => self.expand_mov_b128(&inst)?,
+                        "ld" | "st" => self.expand_ldst_b128(&inst)?,
                         _ => unreachable!(
-                            "needs_legalization covers only cp/ldmatrix/stmatrix/mbarrier/mma/movmatrix/redux/wmma"
+                            "needs_legalization covers only cp/ldmatrix/stmatrix/mbarrier/mma/movmatrix/redux/wmma/clusterlaunchcontrol/b128"
                         ),
                     }
                     self.pred = None;
@@ -1317,8 +1383,37 @@ impl<'a> Builder<'a> {
             .cloned()
             .ok_or_else(|| err("cp.async.bulk missing byte size operand"))?;
         let has_mbar_tx = mods.iter().any(|m| m.starts_with("mbarrier::complete_tx"));
+        let has_ignore_oob = mods.contains(&"ignore_oob");
+        let has_cp_mask = mods.contains(&"cp_mask");
+        let ignore_ops = if has_ignore_oob {
+            let left = inst
+                .operands
+                .get(3)
+                .cloned()
+                .ok_or_else(|| err("cp.async.bulk.ignore_oob missing ignoreBytesLeft operand"))?;
+            let right = inst
+                .operands
+                .get(4)
+                .cloned()
+                .ok_or_else(|| err("cp.async.bulk.ignore_oob missing ignoreBytesRight operand"))?;
+            Some((left, right))
+        } else {
+            None
+        };
+        let cp_mask_op = if has_cp_mask {
+            let idx = if has_ignore_oob { 5 } else { 3 };
+            Some(
+                inst.operands
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| err("cp.async.bulk.cp_mask missing byteMask operand"))?,
+            )
+        } else {
+            None
+        };
         let mbar_mem = if has_mbar_tx {
-            match inst.operands.get(3) {
+            let idx = if has_ignore_oob { 5 } else { 3 };
+            match inst.operands.get(idx) {
                 Some(PtxOperand::Mem { base, offset }) => Some((base.clone(), *offset)),
                 _ => return Err(err("cp.async.bulk expected [mbar] operand")),
             }
@@ -1336,6 +1431,116 @@ impl<'a> Builder<'a> {
             } else {
                 (b.addr32(&src_base, src_off), b.addr64(&dst_base, dst_off))
             };
+
+            if let Some((left_op, right_op)) = ignore_ops {
+                let left32 = b.u32_operand(&left_op)?;
+                let right32 = b.u32_operand(&right_op)?;
+                let skip_sum = b.tmp(PtxType::U32);
+                let p_has_bytes = b.tmp(PtxType::Pred);
+                let rem_trim = b.tmp(PtxType::U32);
+                let left64 = b.tmp(PtxType::U64);
+                b.emit("add", &["u32"], vec![reg(&skip_sum), reg(&left32), reg(&right32)]);
+                b.emit("setp", &["gt", "u32"], vec![reg(&p_has_bytes), reg(&rem), reg(&skip_sum)]);
+                b.emit("sub", &["u32"], vec![reg(&rem_trim), reg(&rem), reg(&skip_sum)]);
+                b.emit("selp", &["b32"], vec![reg(&rem), reg(&rem_trim), imm(0), reg(&p_has_bytes)]);
+                b.emit("add", &["u32"], vec![reg(&s_ptr), reg(&s_ptr), reg(&left32)]);
+                b.emit("cvt", &["u64", "u32"], vec![reg(&left64), reg(&left32)]);
+                b.emit("add", &["s64"], vec![reg(&g_ptr), reg(&g_ptr), reg(&left64)]);
+            }
+
+            if let Some(mask_op) = cp_mask_op {
+                let mask32 = match mask_op {
+                    PtxOperand::Reg(r) => {
+                        let out_r = b.tmp(PtxType::U32);
+                        match b.reg_tys.get(&r).copied() {
+                            Some(PtxType::U16 | PtxType::B16 | PtxType::S16) => {
+                                b.emit("cvt", &["u32", "u16"], vec![reg(&out_r), reg(&r)]);
+                            }
+                            _ => {
+                                b.emit("mov", &["u32"], vec![reg(&out_r), reg(&r)]);
+                            }
+                        }
+                        out_r
+                    }
+                    PtxOperand::ImmInt(v) => {
+                        let out_r = b.tmp(PtxType::U32);
+                        b.emit("mov", &["u32"], vec![reg(&out_r), imm(v)]);
+                        out_r
+                    }
+                    _ => return Err(err("cp.async.bulk.cp_mask expects register or immediate mask")),
+                };
+                let idx_r = b.tmp(PtxType::U32);
+                b.emit("mov", &["u32"], vec![reg(&idx_r), imm(0)]);
+                let lbl_mask_loop = b.label();
+                let lbl_mask_skip = b.label();
+                let lbl_mask_done = b.label();
+                b.emit_label(&lbl_mask_loop);
+                let p_m_done = b.tmp(PtxType::Pred);
+                b.emit("setp", &["ge", "u32"], vec![reg(&p_m_done), reg(&idx_r), reg(&rem)]);
+                b.emit_guarded(
+                    Some(PtxPredicate {
+                        reg: p_m_done,
+                        negated: false,
+                    }),
+                    "bra",
+                    &[],
+                    vec![PtxOperand::Ident(lbl_mask_done.clone())],
+                );
+                let lane_bit = b.tmp(PtxType::U32);
+                let shifted = b.tmp(PtxType::U32);
+                let masked = b.tmp(PtxType::U32);
+                let p_skip = b.tmp(PtxType::Pred);
+                b.emit("and", &["b32"], vec![reg(&lane_bit), reg(&idx_r), imm(15)]);
+                b.emit("shr", &["u32"], vec![reg(&shifted), reg(&mask32), reg(&lane_bit)]);
+                b.emit("and", &["b32"], vec![reg(&masked), reg(&shifted), imm(1)]);
+                b.emit("setp", &["eq", "u32"], vec![reg(&p_skip), reg(&masked), imm(0)]);
+                b.emit_guarded(
+                    Some(PtxPredicate {
+                        reg: p_skip,
+                        negated: false,
+                    }),
+                    "bra",
+                    &[],
+                    vec![PtxOperand::Ident(lbl_mask_skip.clone())],
+                );
+                let mb = b.tmp(PtxType::U16);
+                if to_shared {
+                    b.emit(
+                        "ld",
+                        &["global", "u8"],
+                        vec![reg(&mb), PtxOperand::Mem { base: g_ptr.clone(), offset: 0 }],
+                    );
+                    b.emit(
+                        "st",
+                        &["shared", "u8"],
+                        vec![PtxOperand::Mem { base: s_ptr.clone(), offset: 0 }, reg(&mb)],
+                    );
+                } else {
+                    b.emit(
+                        "ld",
+                        &["shared", "u8"],
+                        vec![reg(&mb), PtxOperand::Mem { base: s_ptr.clone(), offset: 0 }],
+                    );
+                    b.emit(
+                        "st",
+                        &["global", "u8"],
+                        vec![PtxOperand::Mem { base: g_ptr.clone(), offset: 0 }, reg(&mb)],
+                    );
+                }
+                b.emit_label(&lbl_mask_skip);
+                b.emit("add", &["u32"], vec![reg(&idx_r), reg(&idx_r), imm(1)]);
+                b.emit("add", &["u32"], vec![reg(&s_ptr), reg(&s_ptr), imm(1)]);
+                b.emit("add", &["s64"], vec![reg(&g_ptr), reg(&g_ptr), imm(1)]);
+                b.emit("bra", &[], vec![PtxOperand::Ident(lbl_mask_loop)]);
+                b.emit_label(&lbl_mask_done);
+                if let Some((mb_base, mb_off)) = mbar_mem {
+                    let mb_addr = b.addr32(&mb_base, mb_off);
+                    b.mbarrier_update_cas(&mb_addr, None, Some((&total_sz, true)), None);
+                } else {
+                    b.emit("membar", &["cta"], Vec::new());
+                }
+                return Ok(());
+            }
 
             let g_lo = b.tmp(PtxType::U32);
             let align_or = b.tmp(PtxType::U32);
@@ -1738,6 +1943,195 @@ impl<'a> Builder<'a> {
                 self.emit("mov", &["b64"], vec![reg(dst), reg(&phase)]);
             }
         }
+    }
+
+    fn expand_mov_b128(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        if inst.operands.len() != 2 {
+            return Err(err("mov.b128 expects 2 operands (dst, src)"));
+        }
+        let dst = &inst.operands[0];
+        let src = &inst.operands[1];
+        let b128_pair = |r: &str| -> Result<(String, String), CompileError> {
+            self.b128_pairs
+                .get(r)
+                .cloned()
+                .ok_or_else(|| err(format!("mov.b128 references undeclared .b128 register '{r}'")))
+        };
+        match (dst, src) {
+            (PtxOperand::Reg(d), PtxOperand::Reg(s)) => {
+                let (d_lo, d_hi) = b128_pair(d)?;
+                let (s_lo, s_hi) = b128_pair(s)?;
+                self.emit("mov", &["b64"], vec![reg(&d_lo), reg(&s_lo)]);
+                self.emit("mov", &["b64"], vec![reg(&d_hi), reg(&s_hi)]);
+            }
+            (PtxOperand::Reg(d), PtxOperand::Tuple(items)) if items.len() == 2 => {
+                let (d_lo, d_hi) = b128_pair(d)?;
+                self.emit("mov", &["b64"], vec![reg(&d_lo), items[0].clone()]);
+                self.emit("mov", &["b64"], vec![reg(&d_hi), items[1].clone()]);
+            }
+            (PtxOperand::Reg(d), PtxOperand::Tuple(items)) if items.len() == 4 => {
+                let (d_lo, d_hi) = b128_pair(d)?;
+                self.emit(
+                    "mov",
+                    &["b64"],
+                    vec![reg(&d_lo), PtxOperand::Tuple(vec![items[0].clone(), items[1].clone()])],
+                );
+                self.emit(
+                    "mov",
+                    &["b64"],
+                    vec![reg(&d_hi), PtxOperand::Tuple(vec![items[2].clone(), items[3].clone()])],
+                );
+            }
+            (PtxOperand::Tuple(items), PtxOperand::Reg(s)) if items.len() == 2 => {
+                let (s_lo, s_hi) = b128_pair(s)?;
+                self.emit("mov", &["b64"], vec![items[0].clone(), reg(&s_lo)]);
+                self.emit("mov", &["b64"], vec![items[1].clone(), reg(&s_hi)]);
+            }
+            (PtxOperand::Tuple(items), PtxOperand::Reg(s)) if items.len() == 4 => {
+                let (s_lo, s_hi) = b128_pair(s)?;
+                self.emit(
+                    "mov",
+                    &["b64"],
+                    vec![PtxOperand::Tuple(vec![items[0].clone(), items[1].clone()]), reg(&s_lo)],
+                );
+                self.emit(
+                    "mov",
+                    &["b64"],
+                    vec![PtxOperand::Tuple(vec![items[2].clone(), items[3].clone()]), reg(&s_hi)],
+                );
+            }
+            (PtxOperand::Reg(d), PtxOperand::ImmInt(v)) => {
+                let (d_lo, d_hi) = b128_pair(d)?;
+                let lo = (*v as u128) as u64 as i128;
+                let hi = ((*v as u128) >> 64) as u64 as i128;
+                self.emit("mov", &["b64"], vec![reg(&d_lo), imm(lo)]);
+                self.emit("mov", &["b64"], vec![reg(&d_hi), imm(hi)]);
+            }
+            _ => {
+                return Err(err(format!(
+                    "unsupported mov.b128 operand form: dst={dst:?}, src={src:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_ldst_b128(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        let mut new_mods: Vec<&str> = Vec::with_capacity(inst.modifiers.len() + 1);
+        for m in &inst.modifiers {
+            if m == "b128" {
+                new_mods.push("v2");
+                new_mods.push("b64");
+            } else {
+                new_mods.push(m.as_str());
+            }
+        }
+        let mut new_ops = Vec::with_capacity(inst.operands.len());
+        for op in &inst.operands {
+            match op {
+                PtxOperand::Reg(r) => {
+                    if let Some((lo, hi)) = self.b128_pairs.get(r) {
+                        new_ops.push(PtxOperand::Tuple(vec![reg(lo), reg(hi)]));
+                    } else {
+                        new_ops.push(op.clone());
+                    }
+                }
+                _ => new_ops.push(op.clone()),
+            }
+        }
+        self.emit(&inst.opcode, &new_mods, new_ops);
+        Ok(())
+    }
+
+    /// Lowers single-CTA `clusterlaunchcontrol.*` using valid no-cancel semantics:
+    /// `try_cancel` is an optional Blackwell work-stealing hint, so writing a zeroed 16-byte
+    /// response (not canceled) and completing `mbarrier` tx bytes preserves exact semantics on
+    /// AMDA GPUs. Multi-CTA cluster forms remain rejected for multi-arch fatbin fallback.
+    fn expand_clusterlaunchcontrol(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+        if self.is_multi_cta_cluster
+            || mods.iter().any(|m| m.contains("cluster") || *m == "multicast")
+        {
+            return Err(err(
+                "multi-CTA cluster op 'clusterlaunchcontrol' is not supported on AMDA targets",
+            ));
+        }
+        if mods.contains(&"try_cancel") {
+            let Some(PtxOperand::Mem { base, offset }) = inst.operands.first().cloned() else {
+                return Err(err("clusterlaunchcontrol.try_cancel expects [smem_addr] operand"));
+            };
+            let mb_mem = match inst.operands.get(1) {
+                Some(PtxOperand::Mem { base, offset }) => Some((base.clone(), *offset)),
+                _ => None,
+            };
+            let has_mbar_tx = mods.iter().any(|m| m.starts_with("mbarrier::complete_tx"));
+            return self.with_predicated_region(|b| {
+                let smem_a = b.addr32(&base, offset);
+                let z0 = b.tmp(PtxType::B64);
+                b.emit("mov", &["b64"], vec![reg(&z0), imm(0)]);
+                b.emit(
+                    "st",
+                    &["shared", "v2", "b64"],
+                    vec![
+                        PtxOperand::Mem {
+                            base: smem_a,
+                            offset: 0,
+                        },
+                        PtxOperand::Tuple(vec![reg(&z0), reg(&z0)]),
+                    ],
+                );
+                if has_mbar_tx {
+                    if let Some((mb_base, mb_off)) = mb_mem {
+                        let mb_a = b.addr32(&mb_base, mb_off);
+                        let sz16 = b.tmp(PtxType::U32);
+                        b.emit("mov", &["u32"], vec![reg(&sz16), imm(16)]);
+                        b.mbarrier_update_cas(&mb_a, None, Some((&sz16, true)), None);
+                    }
+                } else {
+                    b.emit("membar", &["cta"], Vec::new());
+                }
+                Ok(())
+            });
+        }
+        if mods.contains(&"query_cancel") {
+            if mods.contains(&"is_canceled") {
+                let Some(dst) = inst.operands.first().cloned() else {
+                    return Err(err("clusterlaunchcontrol.query_cancel.is_canceled missing dst"));
+                };
+                let src_lo = match inst.operands.get(1) {
+                    Some(PtxOperand::Reg(r)) => self
+                        .b128_pairs
+                        .get(r)
+                        .map(|(lo, _)| reg(lo))
+                        .unwrap_or_else(|| imm(0)),
+                    _ => imm(0),
+                };
+                self.emit("setp", &["ne", "u64"], vec![dst, src_lo, imm(0)]);
+                return Ok(());
+            }
+            if mods.iter().any(|m| m.starts_with("get_first_ctaid")) {
+                match inst.operands.first() {
+                    Some(PtxOperand::Reg(d)) => {
+                        self.emit("mov", &["u32"], vec![reg(d), imm(0)]);
+                    }
+                    Some(PtxOperand::Tuple(items)) => {
+                        for item in items {
+                            self.emit("mov", &["u32"], vec![item.clone(), imm(0)]);
+                        }
+                    }
+                    _ => {
+                        return Err(err(
+                            "clusterlaunchcontrol.query_cancel.get_first_ctaid missing dst",
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Err(err(format!(
+            "unsupported clusterlaunchcontrol instruction: clusterlaunchcontrol.{}",
+            mods.join(".")
+        )))
     }
 
     fn expand_mbarrier(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
@@ -4120,5 +4514,96 @@ mod tests {
             first_st < last_ld,
             "9th 16B cp.async must evict oldest store to stay within 32-reg cap"
         );
+    }
+
+    #[test]
+    fn b128_and_single_cta_clusterlaunchcontrol_lower_and_preserve_multi_cta_rejection() {
+        let src = r#"
+        .version 9.4
+        .target sm_120
+        .address_size 64
+        .visible .entry clc_scan_test(.param .u64 in_p, .param .u64 out_p) {
+            .shared .align 16 .b8 resp[16];
+            .shared .align 8 .b8 mbar[8];
+            .reg .pred %p<2>;
+            .reg .u32 %r<4>;
+            .reg .u64 %rd<6>;
+            .reg .b128 %rq<2>;
+            ld.param.u64 %rd0, [in_p];
+            ld.param.u64 %rd1, [out_p];
+            mov.u32 %r0, resp;
+            mov.u32 %r1, mbar;
+            mbarrier.init.shared::cta.b64 [%r1], 1;
+            clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r0], [%r1];
+            mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 %rd2, [%r1], 16;
+            ld.shared.v2.b64 {%rd2, %rd3}, [%r0];
+            {
+                .reg .pred P_OUT;
+                .reg .b128 B128_try_cancel_response;
+                mov.b128 B128_try_cancel_response, {%rd2, %rd3};
+                clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 P_OUT, B128_try_cancel_response;
+                clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, B128_try_cancel_response;
+                selp.b32 %r3, 1, 0, P_OUT;
+            }
+            ld.relaxed.gpu.b128 %rq0, [%rd0];
+            mov.b128 {%rd4, %rd5}, %rq0;
+            mov.b128 %rq1, {%rd4, %rd5};
+            st.relaxed.gpu.b128 [%rd1], %rq1;
+            st.global.u32 [%rd1+16], %r2;
+            st.global.u32 [%rd1+20], %r3;
+            ret;
+        }
+        "#;
+        let parsed = parse_ptx(src).expect("parse sm_120 .b128 + clc");
+        assert!(module_needs_sm80_legalization(&parsed));
+        let ir = crate::lower_ptx_to_ir(&parsed, amda_elf::IsaTarget::Gfx942)
+            .expect("lower b128 + single-cta clc");
+        let llvm = crate::emit_llvm_ir(&ir, amda_elf::IsaTarget::Gfx942);
+        crate::ir::validate_llvm_ir(&llvm).expect("valid LLVM IR");
+
+        let multi = r#"
+        .version 9.0
+        .target sm_100a
+        .address_size 64
+        .visible .entry bad_clc(.param .u64 p) .cluster_dim 2, 1, 1 {
+            .reg .u32 %r0;
+            clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes [%r0], [%r0];
+            ret;
+        }
+        "#;
+        let err = legalize_sm80(&parse_ptx(multi).unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("multi-CTA "),
+            "multi-CTA cluster_dim > 1 must stay rejected for fatbin fallback: {err}"
+        );
+
+        let bulk_94 = r#"
+        .version 9.4
+        .target sm_120
+        .address_size 64
+        .visible .entry bulk94_test(.param .u64 dst_p, .param .u64 src_p) {
+            .shared .align 16 .b8 buf[64];
+            .shared .align 8 .b8 mbar[8];
+            .reg .b16 %rs0;
+            .reg .u32 %r<5>;
+            .reg .u64 %rd<2>;
+            ld.param.u64 %rd0, [dst_p];
+            ld.param.u64 %rd1, [src_p];
+            mov.u32 %r0, buf;
+            mov.u32 %r1, mbar;
+            mov.u32 %r2, 32;
+            mov.u32 %r3, 2;
+            mov.u32 %r4, 4;
+            mov.b16 %rs0, 0x00ff;
+            mbarrier.init.shared::cta.b64 [%r1], 1;
+            cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.ignore_oob [%r0], [%rd1], %r2, %r3, %r4, [%r1];
+            cp.async.bulk.global.shared::cta.bulk_group.cp_mask [%rd0], [%r0], %r2, %rs0;
+            ret;
+        }
+        "#;
+        let ir94 = crate::lower_ptx_to_ir(&parse_ptx(bulk_94).unwrap(), amda_elf::IsaTarget::Gfx942)
+            .expect("lower cp.async.bulk ignore_oob + cp_mask");
+        let llvm94 = crate::emit_llvm_ir(&ir94, amda_elf::IsaTarget::Gfx942);
+        crate::ir::validate_llvm_ir(&llvm94).expect("valid LLVM IR for bulk94");
     }
 }

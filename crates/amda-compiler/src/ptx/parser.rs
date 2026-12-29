@@ -1108,6 +1108,9 @@ impl Parser {
                     PtxType::F64 => {
                         out.extend_from_slice(&(v as f64).to_bits().to_le_bytes());
                     }
+                    PtxType::B128 => {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
                 }
                 Ok(())
             }
@@ -1147,6 +1150,10 @@ impl Parser {
                     }
                     PtxType::B16 | PtxType::U16 | PtxType::S16 => {
                         out.extend_from_slice(&(f as i16 as u16).to_le_bytes());
+                    }
+                    PtxType::B128 => {
+                        let bits = exact_f64_bits.unwrap_or_else(|| f.to_bits());
+                        out.extend_from_slice(&(bits as u128).to_le_bytes());
                     }
                 }
                 Ok(())

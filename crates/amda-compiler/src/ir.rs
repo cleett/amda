@@ -629,7 +629,7 @@ impl IrType {
             PtxType::Bf16 => Self::Bf16,
             PtxType::B32 | PtxType::U32 | PtxType::F16x2 => Self::U32,
             PtxType::S32 => Self::I32,
-            PtxType::B64 | PtxType::U64 => Self::U64,
+            PtxType::B64 | PtxType::U64 | PtxType::B128 => Self::U64,
             PtxType::S64 => Self::I64,
             PtxType::F32 => Self::F32,
             PtxType::F64 => Self::F64,
