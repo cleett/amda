@@ -2795,6 +2795,7 @@ _AMDA_TRITON_DRIVER_INSTANCE = None
 _AMDA_CUDA_FALLBACK_DRIVER = None
 _AMDA_TRITON_FALLBACK_LOCK = threading.Lock()
 _AMDA_IN_AUTOTUNE = threading.local()
+_AMDA_STRIPPED_LOGGED = set()
 _AMDA_NVIDIA_ONLY_KWARGS = (
     "maxnreg",
     "warp_specialize",
@@ -4042,6 +4043,13 @@ def _get_cuda_fallback_driver():
     return _AMDA_CUDA_FALLBACK_DRIVER
 
 
+def _clear_triton_max_shared_mem_cache():
+    comp_mod = sys.modules.get("triton.compiler.compiler")
+    msm = getattr(comp_mod, "max_shared_mem", None) if comp_mod is not None else None
+    if msm is not None and hasattr(msm, "cache_clear"):
+        msm.cache_clear()
+
+
 def _patch_triton_runtime_jit(mod):
     if getattr(mod, "__amda_triton_jit_shimmed__", False):
         return mod
@@ -4066,7 +4074,10 @@ def _patch_triton_runtime_jit(mod):
             stripped = [k for k in _AMDA_NVIDIA_ONLY_KWARGS if k in kwargs and k not in arg_names]
             if stripped:
                 kwargs = {k: v for k, v in kwargs.items() if k not in stripped}
-                _trace_triton(f"stripped NVIDIA-only kwargs {stripped} for {getattr(self, '__name__', self)}")
+                log_key = (getattr(self, "__name__", None), tuple(stripped))
+                if log_key not in _AMDA_STRIPPED_LOGGED:
+                    _AMDA_STRIPPED_LOGGED.add(log_key)
+                    _trace_triton(f"stripped NVIDIA-only kwargs {stripped} for {getattr(self, '__name__', self)}")
 
         from triton.runtime.errors import OutOfResources
         try:
@@ -4092,12 +4103,14 @@ def _patch_triton_runtime_jit(mod):
                 try:
                     drv_cfg.set_active(cuda_drv)
                     drv_cfg._default = cuda_drv
+                    _clear_triton_max_shared_mem_cache()
                     self.device_caches = ptx_caches
                     return orig_run(self, *args, grid=grid, warmup=warmup, **orig_kwargs)
                 finally:
                     self.device_caches = orig_caches
                     drv_cfg._default = prev_default
                     drv_cfg.set_active(prev_active)
+                    _clear_triton_max_shared_mem_cache()
 
     jit_cls.run = _amda_jit_run
     mod.__amda_triton_jit_shimmed__ = True
@@ -4912,6 +4925,7 @@ assert "fa_bwd" in recorded and "fa_varlen_bwd" in recorded and "bnb_q" in recor
         for rel in [
             "triton/backends/amd",
             "triton/backends/nvidia",
+            "triton/compiler",
             "triton/language/extra/hip",
             "triton/runtime",
         ] {
@@ -4966,7 +4980,13 @@ class HIPBackend:
         fs::write(mock_root.join("triton/backends/nvidia/__init__.py"), "").unwrap();
         fs::write(
             mock_root.join("triton/backends/nvidia/driver.py"),
-            "class CudaDriver:\n    def __init__(self):\n        self.kind = 'cuda'\n    @staticmethod\n    def is_active():\n        return True\n    def get_current_target(self):\n        return ('cuda', 89, 32)\n",
+            "import types\nclass CudaDriver:\n    def __init__(self):\n        self.kind = 'cuda'\n        self.utils = types.SimpleNamespace(get_device_properties=lambda d: {'max_shared_mem': 101376})\n    @staticmethod\n    def is_active():\n        return True\n    def get_current_target(self):\n        return ('cuda', 89, 32)\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("triton/compiler/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/compiler/compiler.py"),
+            "import functools\nfrom triton.runtime.driver import driver\n@functools.lru_cache()\ndef max_shared_mem(device):\n    return driver.active.utils.get_device_properties(device)['max_shared_mem']\n",
         )
         .unwrap();
         fs::write(mock_root.join("triton/language/__init__.py"), "").unwrap();
@@ -5030,6 +5050,7 @@ class Autotuner:
             mock_root.join("triton/runtime/jit.py"),
             r#"
 from collections import defaultdict
+from triton.compiler.compiler import max_shared_mem
 from triton.runtime.driver import driver
 from triton.runtime.errors import OutOfResources
 class JITFunction:
@@ -5042,8 +5063,8 @@ class JITFunction:
         return ("target", driver.active.get_current_target())
     def run(self, *args, grid, warmup, **kwargs):
         self.calls.append((type(driver.active).__name__, dict(kwargs), self.device_caches[0]))
-        if self.fail_lds and getattr(driver.active, "__amda_native_triton__", False):
-            raise OutOfResources(98304, 65536, "shared memory")
+        if self.fail_lds and max_shared_mem(0) < 98304:
+            raise OutOfResources(98304, max_shared_mem(0), "shared memory")
         return ("ok", type(driver.active).__name__, dict(kwargs))
 "#,
         )
@@ -5161,6 +5182,8 @@ assert fn_spill.device_caches is orig_caches
 assert orig_caches[0][1].backend == "hip"
 assert fn_spill._amda_ptx_device_caches[0][1] == ("cuda", 89, 32)
 assert fn_spill.calls[0][1] == {"num_warps": 8}
+import triton.compiler.compiler as rt_comp
+assert rt_comp.max_shared_mem(0) == 65536
 
 # Autotuner._bench suppresses PTX fallback and restores depth counter
 at = rt_at.Autotuner(fn_spill)
