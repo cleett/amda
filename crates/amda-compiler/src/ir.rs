@@ -18320,18 +18320,12 @@ fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
 fn kernel_has_pure_global_generic(kernel: &IrKernel, local_escaped: bool) -> bool {
     if local_escaped
         || kernel.shared_bytes != 0
-        || kernel.private_bytes != 0
         || !kernel.const_data.is_empty()
         || !kernel.funcs.is_empty()
     {
         return false;
     }
-    let non_global = |sp: AddressSpace| {
-        matches!(
-            sp,
-            AddressSpace::Shared | AddressSpace::Private | AddressSpace::Constant
-        )
-    };
+    let non_global = |sp: AddressSpace| matches!(sp, AddressSpace::Shared | AddressSpace::Constant);
     for inst in &kernel.insts {
         match &inst.op {
             IrOp::Load { space, .. }
@@ -18359,6 +18353,178 @@ fn kernel_has_pure_global_generic(kernel: &IrKernel, local_escaped: bool) -> boo
             }
             LlvmCustomOp::IsSpaceP { .. } => return false,
             _ => {}
+        }
+    }
+    if kernel.private_bytes > 0 {
+        let mut local_tainted = vec![false; kernel.reg_types.len()];
+        let is_tainted = |op: &IrOperand, lt: &[bool]| -> bool {
+            matches!(op, IrOperand::LocalOffset(_))
+                || matches!(op, IrOperand::Reg(r) if lt.get(*r as usize).copied().unwrap_or(false))
+        };
+        let mark = |dst: u32, lt: &mut [bool], changed: &mut bool| {
+            if let Some(slot) = lt.get_mut(dst as usize) {
+                if !*slot {
+                    *slot = true;
+                    *changed = true;
+                }
+            }
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for inst in &kernel.insts {
+                match &inst.op {
+                    IrOp::CvtaToGlobal { src, .. } if is_tainted(src, &local_tainted) => {
+                        return false;
+                    }
+                    IrOp::Mov { dst, src, .. }
+                    | IrOp::Cvt { dst, src, .. }
+                    | IrOp::Neg { dst, src, .. }
+                    | IrOp::Abs { dst, src, .. }
+                    | IrOp::UnaryMath { dst, src, .. } => {
+                        if is_tainted(src, &local_tainted) {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Bin { dst, lhs, rhs, .. } | IrOp::Setp { dst, lhs, rhs, .. } => {
+                        if is_tainted(lhs, &local_tainted) || is_tainted(rhs, &local_tainted) {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Mad { dst, a, b, c, .. } => {
+                        if is_tainted(a, &local_tainted)
+                            || is_tainted(b, &local_tainted)
+                            || is_tainted(c, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Selp { dst, a, b, .. } => {
+                        if is_tainted(a, &local_tainted) || is_tainted(b, &local_tainted) {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Bfe {
+                        dst, src, pos, len, ..
+                    } => {
+                        if is_tainted(src, &local_tainted)
+                            || is_tainted(pos, &local_tainted)
+                            || is_tainted(len, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Bfi {
+                        dst,
+                        insert,
+                        base,
+                        pos,
+                        len,
+                    } => {
+                        if is_tainted(insert, &local_tainted)
+                            || is_tainted(base, &local_tainted)
+                            || is_tainted(pos, &local_tainted)
+                            || is_tainted(len, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Prmt { dst, a, b, sel } => {
+                        if is_tainted(a, &local_tainted)
+                            || is_tainted(b, &local_tainted)
+                            || is_tainted(sel, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Dp4a { dst, a, b, c, .. } => {
+                        if is_tainted(a, &local_tainted)
+                            || is_tainted(b, &local_tainted)
+                            || is_tainted(c, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::WarpShuffle {
+                        dst,
+                        src,
+                        lane_delta,
+                        ..
+                    } => {
+                        if is_tainted(src, &local_tainted)
+                            || is_tainted(lane_delta, &local_tainted)
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::CvtFp8x2 { dst, a, b, .. } => {
+                        if is_tainted(a, &local_tainted)
+                            || b.as_ref().is_some_and(|op| is_tainted(op, &local_tainted))
+                        {
+                            mark(*dst, &mut local_tainted, &mut changed);
+                        }
+                    }
+                    IrOp::Load { space, base, .. }
+                        if *space != AddressSpace::Private && is_tainted(base, &local_tainted) =>
+                    {
+                        return false;
+                    }
+                    IrOp::Store {
+                        space, base, src, ..
+                    } if is_tainted(src, &local_tainted)
+                        || (*space != AddressSpace::Private && is_tainted(base, &local_tainted)) =>
+                    {
+                        return false;
+                    }
+                    IrOp::Atomic {
+                        space,
+                        base,
+                        val,
+                        cmp,
+                        ..
+                    } if is_tainted(val, &local_tainted)
+                        || cmp.as_ref().is_some_and(|op| is_tainted(op, &local_tainted))
+                        || (*space != AddressSpace::Private && is_tainted(base, &local_tainted)) =>
+                    {
+                        return false;
+                    }
+                    IrOp::Call { args, .. }
+                        if args.iter().any(|op| is_tainted(op, &local_tainted)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for span in &kernel.llvm_spans {
+            match &span.op {
+                LlvmCustomOp::VolatileLoad { space, base, .. }
+                | LlvmCustomOp::VolatileVecLoad { space, base, .. }
+                | LlvmCustomOp::VecLoad { space, base, .. }
+                    if *space != AddressSpace::Private && is_tainted(base, &local_tainted) =>
+                {
+                    return false;
+                }
+                LlvmCustomOp::VolatileStore {
+                    space, base, src, ..
+                } if is_tainted(src, &local_tainted)
+                    || (*space != AddressSpace::Private && is_tainted(base, &local_tainted)) =>
+                {
+                    return false;
+                }
+                LlvmCustomOp::VolatileVecStore {
+                    space, base, srcs, ..
+                }
+                | LlvmCustomOp::VecStore {
+                    space, base, srcs, ..
+                } if srcs.iter().any(|op| is_tainted(op, &local_tainted))
+                    || (*space != AddressSpace::Private && is_tainted(base, &local_tainted)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
         }
     }
     true
@@ -20858,6 +21024,78 @@ ret;
         assert!(
             !kernel_has_pure_global_generic(&ir_sh.kernels[0], false),
             "kernel with .shared must not promote generic -> global"
+        );
+    }
+
+    #[test]
+    fn pure_global_generic_allows_nonescaped_local_and_rejects_escaped_or_generic_local() {
+        let ptx_nonescaped = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry nonescaped_local(.param .u64 in_p, .param .u64 out_p) {
+    .local .align 4 .b8 tmp[16];
+    .reg .u64 %rd<4>;
+    .reg .u32 %r<4>;
+    ld.param.u64 %rd0, [in_p];
+    ld.param.u64 %rd1, [out_p];
+    mov.u64 %rd2, tmp;
+    add.u64 %rd2, %rd2, 4;
+    ld.u32 %r0, [%rd0];
+    st.local.u32 [%rd2], %r0;
+    ld.local.u32 %r1, [%rd2];
+    st.u32 [%rd1], %r1;
+    ret;
+}
+"#;
+        let (ir_ok, llvm_ok) = lower_and_emit(ptx_nonescaped, IsaTarget::Gfx942);
+        assert!(ir_ok.kernels[0].private_bytes > 0);
+        assert!(
+            kernel_has_pure_global_generic(&ir_ok.kernels[0], false),
+            "non-escaped .local should allow pure-global generic promotion"
+        );
+        assert!(
+            llvm_ok.contains("addrspace(1)") && llvm_ok.contains("addrspace(5)"),
+            "expected addrspace(1) for generic and addrspace(5) for .local:\n{llvm_ok}"
+        );
+
+        let ptx_escaped = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry escaped_local(.param .u64 out_p) {
+    .local .align 4 .b8 tmp[16];
+    .reg .u64 %rd<3>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_p];
+    cvta.local.u64 %rd1, tmp;
+    ld.u32 %r0, [%rd1];
+    st.u32 [%rd0], %r0;
+    ret;
+}
+"#;
+        let (ir_esc, _) = lower_and_emit(ptx_escaped, IsaTarget::Gfx942);
+        assert!(has_escaped_local_ptr(&ir_esc.kernels[0]));
+        assert!(
+            !kernel_has_pure_global_generic(&ir_esc.kernels[0], true),
+            "cvta.local must reject pure-global generic promotion"
+        );
+
+        // Local offset passed to an untyped generic `ld` (no `.local` modifier) must be rejected.
+        let mut fake_generic_local = ir_ok.kernels[0].clone();
+        let mut changed_one = false;
+        for inst in &mut fake_generic_local.insts {
+            if let IrOp::Load { space, .. } = &mut inst.op {
+                if *space == AddressSpace::Private {
+                    *space = AddressSpace::Generic;
+                    changed_one = true;
+                }
+            }
+        }
+        assert!(changed_one);
+        assert!(
+            !kernel_has_pure_global_generic(&fake_generic_local, false),
+            "tainted local pointer used in generic load must reject promotion"
         );
     }
 

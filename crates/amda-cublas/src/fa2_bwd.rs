@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v8\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v9\0";
 const MAX_GQA_SPLIT_WS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
@@ -1642,11 +1642,18 @@ struct Fa2BwdModule {
     fn_fwd_d128: usize,
     fn_fwd_d256: usize,
     fn_gqa_reduce: usize,
+    fn_dkv_d128_bf16: usize,
+    fn_main_bf16: usize,
+    fn_dq_d128_bf16: usize,
+    fn_dq_bf16: usize,
+    fn_fwd_d128_bf16: usize,
+    fn_fwd_d256_bf16: usize,
 }
 
 impl Fa2BwdModule {
     #[inline]
-    fn select_fwd(&self, head_dim: u32) -> (usize, u32) {
+    fn select_fwd(&self, head_dim: u32, dtype: u32) -> (usize, u32) {
+        let is_bf16 = dtype == AMDA_WHEEL_DTYPE_BF16 as u32;
         let tile_d128 = if self.is_cdna_mfma64 {
             FA2_CDNA_MFMA_TILE
         } else {
@@ -1658,14 +1665,25 @@ impl Fa2BwdModule {
             FA2_BWD_BR
         };
         if head_dim <= 128 && self.fn_fwd_d128 != 0 {
-            (self.fn_fwd_d128, tile_d128)
+            let f = if is_bf16 && self.fn_fwd_d128_bf16 != 0 {
+                self.fn_fwd_d128_bf16
+            } else {
+                self.fn_fwd_d128
+            };
+            (f, tile_d128)
         } else {
-            (self.fn_fwd_d256, tile_d256)
+            let f = if is_bf16 && self.fn_fwd_d256_bf16 != 0 {
+                self.fn_fwd_d256_bf16
+            } else {
+                self.fn_fwd_d256
+            };
+            (f, tile_d256)
         }
     }
 
     #[inline]
-    fn select_dkv(&self, head_dim: u32) -> (usize, u32) {
+    fn select_dkv(&self, head_dim: u32, dtype: u32) -> (usize, u32) {
+        let is_bf16 = dtype == AMDA_WHEEL_DTYPE_BF16 as u32;
         let tile_d128 = if self.is_cdna_mfma64 {
             FA2_CDNA_MFMA_TILE
         } else {
@@ -1677,14 +1695,25 @@ impl Fa2BwdModule {
             FA2_BWD_BC
         };
         if head_dim <= 128 && self.fn_dkv_d128 != 0 {
-            (self.fn_dkv_d128, tile_d128)
+            let f = if is_bf16 && self.fn_dkv_d128_bf16 != 0 {
+                self.fn_dkv_d128_bf16
+            } else {
+                self.fn_dkv_d128
+            };
+            (f, tile_d128)
         } else {
-            (self.fn_main, tile_d256)
+            let f = if is_bf16 && self.fn_main_bf16 != 0 {
+                self.fn_main_bf16
+            } else {
+                self.fn_main
+            };
+            (f, tile_d256)
         }
     }
 
     #[inline]
-    fn select_dq(&self, head_dim: u32) -> (usize, u32) {
+    fn select_dq(&self, head_dim: u32, dtype: u32) -> (usize, u32) {
+        let is_bf16 = dtype == AMDA_WHEEL_DTYPE_BF16 as u32;
         let tile_d128 = if self.is_cdna_mfma64 {
             FA2_CDNA_MFMA_TILE
         } else {
@@ -1696,9 +1725,19 @@ impl Fa2BwdModule {
             FA2_BWD_BR
         };
         if head_dim <= 128 && self.fn_dq_d128 != 0 {
-            (self.fn_dq_d128, tile_d128)
+            let f = if is_bf16 && self.fn_dq_d128_bf16 != 0 {
+                self.fn_dq_d128_bf16
+            } else {
+                self.fn_dq_d128
+            };
+            (f, tile_d128)
         } else {
-            (self.fn_dq, tile_d256)
+            let f = if is_bf16 && self.fn_dq_bf16 != 0 {
+                self.fn_dq_bf16
+            } else {
+                self.fn_dq
+            };
+            (f, tile_d256)
         }
     }
 }
@@ -1837,6 +1876,36 @@ fn load_fa2_bwd_module(api: &CudaDispatchTable) -> Result<Fa2BwdModule, CublasSt
             },
             fn_gqa_reduce: if loaded_tier1 {
                 get(c"amda_fa2_bwd_gqa_reduce")?
+            } else {
+                0
+            },
+            fn_dkv_d128_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_bwd_dkv_d128_bf16")?
+            } else {
+                0
+            },
+            fn_main_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_bwd_main_bf16")?
+            } else {
+                0
+            },
+            fn_dq_d128_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_bwd_dq_d128_bf16")?
+            } else {
+                0
+            },
+            fn_dq_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_bwd_dq_bf16")?
+            } else {
+                0
+            },
+            fn_fwd_d128_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_fwd_train_d128_bf16")?
+            } else {
+                0
+            },
+            fn_fwd_d256_bf16: if is_cdna_mfma64 {
+                get(c"amda_fa2_fwd_train_d256_bf16")?
             } else {
                 0
             },
@@ -2027,7 +2096,7 @@ pub(crate) fn try_launch_tier1_fa2_train_fwd(
         return None;
     }
     let m = load_fa2_bwd_module(api).ok()?;
-    let (func, tile_br) = m.select_fwd(head_dim);
+    let (func, tile_br) = m.select_fwd(head_dim, dtype);
     if func == 0 {
         return None;
     }
@@ -2928,8 +2997,8 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
         } else {
             softmax_d as CUdeviceptr
         };
-        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32);
-        let (fn_dq, tile_br) = m.select_dq(hd_u32);
+        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32, dt_u32);
+        let (fn_dq, tile_br) = m.select_dq(hd_u32, dt_u32);
 
         launch_bwd_prep_chunked(
             api,
@@ -3377,8 +3446,8 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
         } else {
             softmax_d as CUdeviceptr
         };
-        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32);
-        let (fn_dq, tile_br) = m.select_dq(hd_u32);
+        let (fn_dkv, tile_bc) = m.select_dkv(hd_u32, dt_u32);
+        let (fn_dq, tile_br) = m.select_dq(hd_u32, dt_u32);
 
         launch_bwd_prep_chunked(
             api,

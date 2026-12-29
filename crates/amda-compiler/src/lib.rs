@@ -2059,7 +2059,7 @@ impl Compiler {
         self.compile_builtin_module_single_flight(
             key,
             target,
-            |img| img.kernels.len() == FA2_BWD_KERNEL_COUNT,
+            |img| img.kernels.len() == flash_attn_bwd_module_kernel_metadata_list(target).len(),
             || {
                 if !crate::cache::tier1_has_external_llvm() {
                     return Err(CompileError::LoweringError(

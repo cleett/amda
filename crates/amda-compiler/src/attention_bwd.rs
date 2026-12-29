@@ -28,13 +28,13 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v8";
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v9";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v8";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v9";
 
 fn lds_only_barrier(target: IsaTarget) -> &'static str {
     // FA2 training kernels synchronize exclusively through LDS (never cross-wave global memory),
@@ -72,6 +72,18 @@ pub const FA2_FWD_TRAIN_D128_KERNEL_NAME: &str = "amda_fa2_fwd_train_d128";
 pub const FA2_FWD_TRAIN_D256_KERNEL_NAME: &str = "amda_fa2_fwd_train_d256";
 /// Kernel 9: Deterministic FP32 GQA `dK, dV` reduction across `num_heads_q / num_heads_kv` (`256` threads, `0 B` LDS).
 pub const FA2_BWD_GQA_REDUCE_KERNEL_NAME: &str = "amda_fa2_bwd_gqa_reduce";
+/// BF16-specialized CDNA MFMA `dK, dV` kernel for `head_dim <= 128`.
+pub const FA2_BWD_DKV_D128_BF16_KERNEL_NAME: &str = "amda_fa2_bwd_dkv_d128_bf16";
+/// BF16-specialized CDNA MFMA `dK, dV` kernel for `128 < head_dim <= 256`.
+pub const FA2_BWD_MAIN_BF16_KERNEL_NAME: &str = "amda_fa2_bwd_main_bf16";
+/// BF16-specialized CDNA MFMA `dQ` kernel for `head_dim <= 128`.
+pub const FA2_BWD_DQ_D128_BF16_KERNEL_NAME: &str = "amda_fa2_bwd_dq_d128_bf16";
+/// BF16-specialized CDNA MFMA `dQ` kernel for `128 < head_dim <= 256`.
+pub const FA2_BWD_DQ_BF16_KERNEL_NAME: &str = "amda_fa2_bwd_dq_bf16";
+/// BF16-specialized CDNA MFMA training forward kernel for `head_dim <= 128`.
+pub const FA2_FWD_TRAIN_D128_BF16_KERNEL_NAME: &str = "amda_fa2_fwd_train_d128_bf16";
+/// BF16-specialized CDNA MFMA training forward kernel for `128 < head_dim <= 256`.
+pub const FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME: &str = "amda_fa2_fwd_train_d256_bf16";
 
 /// Threads per workgroup for all FA2 backward kernels.
 pub const FA2_BWD_BLOCK_THREADS: u32 = 256;
@@ -123,8 +135,10 @@ pub const FA2_BWD_POST_KERNARG_BYTES: u32 = 68;
 pub const FA2_FWD_TRAIN_KERNARG_BYTES: u32 = 204;
 /// Unpadded kernarg bytes for [`FA2_BWD_GQA_REDUCE_KERNEL_NAME`] (`10 × 8 + 6 × 4 = 104 B`).
 pub const FA2_BWD_GQA_REDUCE_KERNARG_BYTES: u32 = 104;
-/// Number of kernels exported by [`emit_flash_attn_bwd_llvm_ir`].
+/// Number of kernels exported by [`emit_flash_attn_bwd_llvm_ir`] on non-CDNA targets.
 pub const FA2_BWD_KERNEL_COUNT: usize = 9;
+/// Number of kernels exported by [`emit_flash_attn_bwd_llvm_ir`] on CDNA MFMA targets (9 + 6 BF16-specialized).
+pub const FA2_BWD_CDNA_KERNEL_COUNT: usize = FA2_BWD_KERNEL_COUNT + 6;
 
 const ATTN_BWD_DATALAYOUT: &str = concat!(
     "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-",
@@ -315,7 +329,7 @@ pub fn flash_attn_bwd_module_kernel_metadata_list(target: IsaTarget) -> Vec<Kern
             FA2_BWD_DQ_LDS_BYTES,
         )
     };
-    vec![
+    let mut list = vec![
         KernelMetadata {
             name: FA2_BWD_PREP_KERNEL_NAME.to_owned(),
             symbol: format!("{FA2_BWD_PREP_KERNEL_NAME}.kd"),
@@ -406,7 +420,72 @@ pub fn flash_attn_bwd_module_kernel_metadata_list(target: IsaTarget) -> Vec<Kern
             max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
             args: flash_attn_bwd_gqa_reduce_kernel_args(),
         },
-    ]
+    ];
+    if cdna {
+        list.extend([
+            KernelMetadata {
+                name: FA2_BWD_DKV_D128_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_BWD_DKV_D128_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_BWD_MAIN_KERNARG_BYTES,
+                group_segment_fixed_size: dkv128_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_bwd_main_kernel_args(),
+            },
+            KernelMetadata {
+                name: FA2_BWD_MAIN_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_BWD_MAIN_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_BWD_MAIN_KERNARG_BYTES,
+                group_segment_fixed_size: dkv256_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_bwd_main_kernel_args(),
+            },
+            KernelMetadata {
+                name: FA2_BWD_DQ_D128_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_BWD_DQ_D128_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_BWD_DQ_KERNARG_BYTES,
+                group_segment_fixed_size: dq128_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_bwd_dq_kernel_args(),
+            },
+            KernelMetadata {
+                name: FA2_BWD_DQ_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_BWD_DQ_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_BWD_DQ_KERNARG_BYTES,
+                group_segment_fixed_size: dq256_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_bwd_dq_kernel_args(),
+            },
+            KernelMetadata {
+                name: FA2_FWD_TRAIN_D128_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_FWD_TRAIN_D128_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_FWD_TRAIN_KERNARG_BYTES,
+                group_segment_fixed_size: fwd128_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_fwd_train_kernel_args(),
+            },
+            KernelMetadata {
+                name: FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME.to_owned(),
+                symbol: format!("{FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME}.kd"),
+                kernarg_segment_size: FA2_FWD_TRAIN_KERNARG_BYTES,
+                group_segment_fixed_size: fwd256_lds,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FA2_BWD_BLOCK_THREADS,
+                args: flash_attn_fwd_train_kernel_args(),
+            },
+        ]);
+    }
+    list
 }
 
 /// Kernel argument layout for [`FA2_BWD_GQA_REDUCE_KERNEL_NAME`] (`104 B`).
@@ -537,31 +616,35 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
     emit_bwd_prep_kernel(&mut out);
     let barrier = lds_only_barrier(target);
     if use_cdna_mfma {
-        emit_bwd_dkv_cdna_mfma_kernel(
-            &mut out,
-            FA2_BWD_DKV_D128_KERNEL_NAME,
-            &log2_e,
-            8,
+        let mfma_cfg = |name, n_dt, fixed_dtype, fn_attr| CdnaMfmaEmitCfg {
+            name,
+            log2_e: &log2_e,
+            n_dt,
             bf16_abi,
             barrier,
+            fixed_dtype,
+            fn_attr,
+        };
+        emit_bwd_dkv_cdna_mfma_kernel(&mut out, mfma_cfg(FA2_BWD_DKV_D128_KERNEL_NAME, 8, None, "#1"));
+        emit_bwd_dkv_cdna_mfma_kernel(&mut out, mfma_cfg(FA2_BWD_MAIN_KERNEL_NAME, 16, None, "#1"));
+        emit_bwd_dq_cdna_mfma_kernel(&mut out, mfma_cfg(FA2_BWD_DQ_D128_KERNEL_NAME, 8, None, "#1"));
+        emit_bwd_dq_cdna_mfma_kernel(&mut out, mfma_cfg(FA2_BWD_DQ_KERNEL_NAME, 16, None, "#1"));
+        emit_bwd_dkv_cdna_mfma_kernel(
+            &mut out,
+            mfma_cfg(FA2_BWD_DKV_D128_BF16_KERNEL_NAME, 8, Some(false), "#8"),
         );
         emit_bwd_dkv_cdna_mfma_kernel(
             &mut out,
-            FA2_BWD_MAIN_KERNEL_NAME,
-            &log2_e,
-            16,
-            bf16_abi,
-            barrier,
+            mfma_cfg(FA2_BWD_MAIN_BF16_KERNEL_NAME, 16, Some(false), "#1"),
         );
         emit_bwd_dq_cdna_mfma_kernel(
             &mut out,
-            FA2_BWD_DQ_D128_KERNEL_NAME,
-            &log2_e,
-            8,
-            bf16_abi,
-            barrier,
+            mfma_cfg(FA2_BWD_DQ_D128_BF16_KERNEL_NAME, 8, Some(false), "#1"),
         );
-        emit_bwd_dq_cdna_mfma_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, 16, bf16_abi, barrier);
+        emit_bwd_dq_cdna_mfma_kernel(
+            &mut out,
+            mfma_cfg(FA2_BWD_DQ_BF16_KERNEL_NAME, 16, Some(false), "#1"),
+        );
     } else {
         emit_bwd_dkv_kernel(
             &mut out,
@@ -582,21 +665,30 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
     }
     emit_bwd_post_kernel(&mut out);
     if use_cdna_mfma {
-        emit_fa2_fwd_train_cdna_mfma_kernel(
-            &mut out,
-            FA2_FWD_TRAIN_D128_KERNEL_NAME,
-            &log2_e,
-            8,
+        let mfma_cfg = |name, n_dt, fixed_dtype, fn_attr| CdnaMfmaEmitCfg {
+            name,
+            log2_e: &log2_e,
+            n_dt,
             bf16_abi,
             barrier,
+            fixed_dtype,
+            fn_attr,
+        };
+        emit_fa2_fwd_train_cdna_mfma_kernel(
+            &mut out,
+            mfma_cfg(FA2_FWD_TRAIN_D128_KERNEL_NAME, 8, None, "#1"),
         );
         emit_fa2_fwd_train_cdna_mfma_kernel(
             &mut out,
-            FA2_FWD_TRAIN_D256_KERNEL_NAME,
-            &log2_e,
-            16,
-            bf16_abi,
-            barrier,
+            mfma_cfg(FA2_FWD_TRAIN_D256_KERNEL_NAME, 16, None, "#1"),
+        );
+        emit_fa2_fwd_train_cdna_mfma_kernel(
+            &mut out,
+            mfma_cfg(FA2_FWD_TRAIN_D128_BF16_KERNEL_NAME, 8, Some(false), "#1"),
+        );
+        emit_fa2_fwd_train_cdna_mfma_kernel(
+            &mut out,
+            mfma_cfg(FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME, 16, Some(false), "#1"),
         );
     } else {
         emit_fa2_fwd_train_kernel(
@@ -620,6 +712,12 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
         out,
         "attributes #1 = {{ nounwind \"amdgpu-flat-work-group-size\"=\"256,256\" \"amdgpu-waves-per-eu\"=\"1,4\" \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}"
     );
+    if use_cdna_mfma {
+        let _ = writeln!(
+            out,
+            "attributes #8 = {{ nounwind \"amdgpu-flat-work-group-size\"=\"256,256\" \"amdgpu-waves-per-eu\"=\"2,4\" \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}"
+        );
+    }
     let _ = writeln!(
         out,
         "attributes #2 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}\n\
@@ -2885,14 +2983,35 @@ fn emit_mfma_16x16x16_call(
 /// with zero-padding 0-way-bank-conflict XOR-swizzled `lds_k[32][d_max]` and transposed
 /// `lds_v_t[d_max][32]` (`ds_read_b64`, 0 `ds_read_u16`), aligned fast-path loads, hoisted
 /// softcap branching, and format-specific `P` packing.
-fn emit_fa2_fwd_train_cdna_mfma_kernel(
-    out: &mut String,
-    name: &str,
-    log2_e: &str,
+fn is_f16_llvm_expr(fixed_dtype: Option<bool>) -> &'static str {
+    match fixed_dtype {
+        None => "icmp eq i32 %dtype, 0",
+        Some(true) => "icmp eq i32 0, 0",
+        Some(false) => "icmp eq i32 1, 0",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CdnaMfmaEmitCfg<'a> {
+    name: &'a str,
+    log2_e: &'a str,
     n_dt: u32,
     bf16_abi: crate::tile::Bf16OperandAbi,
-    barrier: &str,
-) {
+    barrier: &'a str,
+    fixed_dtype: Option<bool>,
+    fn_attr: &'a str,
+}
+
+fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
+    let CdnaMfmaEmitCfg {
+        name,
+        log2_e,
+        n_dt,
+        bf16_abi,
+        barrier,
+        fixed_dtype,
+        fn_attr,
+    } = cfg;
     let d_max = n_dt * 16;
     let lds_k_elems = 32 * d_max;
     let lds_vt_elems = d_max * 32;
@@ -2903,6 +3022,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
     let ln_2 = llvm_f32_hex(0x3F31_7218);
     let lds_k_sym = format!("{name}.lds_k");
     let lds_vt_sym = format!("{name}.lds_vt");
+    let is_f16_expr = is_f16_llvm_expr(fixed_dtype);
 
     let _ = write!(
         out,
@@ -2923,7 +3043,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
          \x20 i32 %batch_offset, i32 %total_q, i32 %seqlen_q_const, i32 %seqlen_k_const,\n\
          \x20 i32 %num_heads_q, i32 %num_heads_kv, i32 %head_dim,\n\
          \x20 float %softmax_scale, i32 %is_causal, i32 %window_left, i32 %window_right,\n\
-         \x20 float %softcap, i32 %dtype) #1 {{\n\
+         \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
@@ -2968,7 +3088,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
          \x20 %vt_base_0 = add nuw i32 %vt_l16_r, %vt_co_0\n\
          \x20 %vt_base_1 = add nuw i32 %vt_l16_r, %vt_co_1\n\
          \x20 %raw_q_tile = shl i32 %wgx, 6\n\
-         \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
          \x20 %nhq64 = zext i32 %num_heads_q to i64\n\
@@ -3468,14 +3588,16 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
 /// Emits a CDNA2/3/4 `Br = 64` (`4` Wave64s × `16` query rows), `Bc = 16` Hardware Matrix-Core
 /// (`v_mfma_f32_16x16x16{f16,bf16}`) zero-atomic `dQ` kernel with zero-padding 0-way-bank-conflict
 /// `lds_k`, `lds_v`, and transposed `lds_k_t` (`ds_read_b64`, 0 `ds_read_u16`).
-fn emit_bwd_dq_cdna_mfma_kernel(
-    out: &mut String,
-    name: &str,
-    log2_e: &str,
-    n_dt: u32,
-    bf16_abi: crate::tile::Bf16OperandAbi,
-    barrier: &str,
-) {
+fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
+    let CdnaMfmaEmitCfg {
+        name,
+        log2_e,
+        n_dt,
+        bf16_abi,
+        barrier,
+        fixed_dtype,
+        fn_attr,
+    } = cfg;
     let d_max = n_dt * 16;
     let lds_elems = 16 * d_max;
     let ld_passes = n_dt / 8;
@@ -3483,6 +3605,7 @@ fn emit_bwd_dq_cdna_mfma_kernel(
     let lds_k_sym = format!("{name}.lds_k");
     let lds_v_sym = format!("{name}.lds_v");
     let lds_kt_sym = format!("{name}.lds_kt");
+    let is_f16_expr = is_f16_llvm_expr(fixed_dtype);
 
     let _ = write!(
         out,
@@ -3507,7 +3630,7 @@ fn emit_bwd_dq_cdna_mfma_kernel(
          \x20 i32 %batch_offset, i32 %total_q, i32 %seqlen_q_const, i32 %seqlen_k_const,\n\
          \x20 i32 %num_heads_q, i32 %num_heads_kv, i32 %head_dim,\n\
          \x20 float %softmax_scale, i32 %is_causal, i32 %window_left, i32 %window_right,\n\
-         \x20 float %softcap, i32 %dtype) #1 {{\n\
+         \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
@@ -3550,7 +3673,7 @@ fn emit_bwd_dq_cdna_mfma_kernel(
          \x20 %t16_c8o = shl nuw i32 %t16_c8x, 2\n\
          \x20 %t16_base = add nuw i32 %t16_l16_r, %t16_c8o\n\
          \x20 %raw_q_tile = shl i32 %wgx, 6\n\
-         \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
          \x20 %hd_full = icmp eq i32 %head_dim, {d_max}\n\
@@ -3988,14 +4111,16 @@ fn emit_bwd_dq_cdna_mfma_kernel(
 /// (`v_mfma_f32_16x16x16{f16,bf16}`) zero-atomic `dK, dV` kernel using the compact 2-buffer padded
 /// LDS layout (`8.8/17.0 KiB`, 3–4 WGs/CU) with aligned fast-path loads, hoisted base offsets,
 /// single hoisted softcap branch, and format-specific `P^T`/`dS^T` packing.
-fn emit_bwd_dkv_cdna_mfma_kernel(
-    out: &mut String,
-    name: &str,
-    log2_e: &str,
-    n_dt: u32,
-    bf16_abi: crate::tile::Bf16OperandAbi,
-    barrier: &str,
-) {
+fn emit_bwd_dkv_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
+    let CdnaMfmaEmitCfg {
+        name,
+        log2_e,
+        n_dt,
+        bf16_abi,
+        barrier,
+        fixed_dtype,
+        fn_attr,
+    } = cfg;
     let d_max = n_dt * 16;
     let lds_stride = d_max + 8;
     let lds_elems = 16 * lds_stride;
@@ -4005,6 +4130,7 @@ fn emit_bwd_dkv_cdna_mfma_kernel(
     let lds_do_sym = format!("{name}.lds_do");
     let lds_lse_sym = format!("{name}.lds_lse");
     let lds_d_sym = format!("{name}.lds_d");
+    let is_f16_expr = is_f16_llvm_expr(fixed_dtype);
 
     let _ = write!(
         out,
@@ -4033,7 +4159,7 @@ fn emit_bwd_dkv_cdna_mfma_kernel(
          \x20 i32 %batch_offset, i32 %total_q, i32 %seqlen_q_const, i32 %seqlen_k_const,\n\
          \x20 i32 %num_heads_q, i32 %num_heads_kv, i32 %head_dim,\n\
          \x20 float %softmax_scale, i32 %is_causal, i32 %window_left, i32 %window_right,\n\
-         \x20 float %softcap, i32 %dtype) #1 {{\n\
+         \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
@@ -4058,7 +4184,7 @@ fn emit_bwd_dkv_cdna_mfma_kernel(
          \x20 %wave_k_off = shl nuw i32 %wave, 4\n\
          \x20 %k_wave_base = add i32 %k_tile_start, %wave_k_off\n\
          \x20 %k_col = add i32 %k_wave_base, %l16\n\
-         \x20 %is_f16 = icmp eq i32 %dtype, 0\n\
+         \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %gqa_ws_i = ptrtoint ptr addrspace(1) %dq_accum_ptr to i64\n\
          \x20 %is_gqa_split = icmp ne i64 %gqa_ws_i, 0\n\
          \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
@@ -4320,67 +4446,131 @@ fn emit_bwd_dkv_cdna_mfma_kernel(
          \x20 %d_v4 = load <4 x float>, ptr addrspace(3) %rd_p, align 16\n"
     );
 
-    // Step 3: P^T and dS_unscaled^T with a single hoisted softcap branch and only 1 live wave64 mask at a time.
-    for e in 0..4u32 {
-        let _ = write!(
-            out,
-            "  %sr_{e} = extractelement <4 x float> %s_vec, i32 {e}\n\
-             \x20 %u_{e} = fmul float %sr_{e}, %softmax_scale\n"
-        );
-    }
-    out.push_str("  br i1 %has_scap, label %dkv_scap_all, label %dkv_noscap_all\n\ndkv_scap_all:\n");
-    for e in 0..4u32 {
-        let _ = write!(
-            out,
-            "  %sca_{e} = fdiv float %u_{e}, %softcap\n\
-             \x20 %sct_{e} = call float @__amda_tanh_f32(float %sca_{e})\n\
-             \x20 %scc_{e} = fmul float %sct_{e}, %softcap\n\
-             \x20 %sct2_{e} = fmul float %sct_{e}, %sct_{e}\n\
-             \x20 %sch2_{e} = fsub float 1.0, %sct2_{e}\n"
-        );
-    }
-    out.push_str("  br label %pds_ready\n\ndkv_noscap_all:\n  br label %pds_ready\n\npds_ready:\n");
-    for e in 0..4u32 {
-        let _ = write!(
-            out,
-            "  %sij_{e} = phi float [ %scc_{e}, %dkv_scap_all ], [ %u_{e}, %dkv_noscap_all ]\n\
-             \x20 %sech2_{e} = phi float [ %sch2_{e}, %dkv_scap_all ], [ 1.0, %dkv_noscap_all ]\n"
-        );
-    }
-    for e in 0..4u32 {
-        let _ = write!(
-            out,
-            "  %dpr_{e} = extractelement <4 x float> %dp_vec, i32 {e}\n\
-             \x20 %lse_{e} = extractelement <4 x float> %lse_v4, i32 {e}\n\
-             \x20 %dr_{e} = extractelement <4 x float> %d_v4, i32 {e}\n\
-             \x20 %lke_{e} = add nuw i32 %lk, {e}\n\
-             \x20 %irow_{e} = add i32 %q_tile_base, %lke_{e}\n\
-             \x20 %iok_{e} = icmp sle i32 %irow_{e}, %q_max\n\
-             \x20 %ctr_{e} = add i32 %irow_{e}, %delta_sk_sq\n\
-             \x20 %cmn_r_{e} = sub i32 %ctr_{e}, %window_left\n\
-             \x20 %cmn_c_{e} = call i32 @llvm.smax.i32(i32 %cmn_r_{e}, i32 0)\n\
-             \x20 %cmn_{e} = select i1 %wl_ge0, i32 %cmn_c_{e}, i32 0\n\
-             \x20 %cmx_r_{e} = add i32 %ctr_{e}, %eff_wr\n\
-             \x20 %cmx_c_{e} = call i32 @llvm.smin.i32(i32 %cmx_r_{e}, i32 %sk_m1)\n\
-             \x20 %cmx_{e} = select i1 %wr_ge0, i32 %cmx_c_{e}, i32 %sk_m1\n\
-             \x20 %ge_cm_{e} = icmp sge i32 %k_col, %cmn_{e}\n\
-             \x20 %le_cm_{e} = icmp sle i32 %k_col, %cmx_{e}\n\
-             \x20 %in_w_{e} = and i1 %ge_cm_{e}, %le_cm_{e}\n\
-             \x20 %ki_ok_{e} = and i1 %k_valid, %iok_{e}\n\
-             \x20 %val_{e} = and i1 %ki_ok_{e}, %in_w_{e}\n\
-             \x20 %lse_sf_{e} = select i1 %val_{e}, float %lse_{e}, float 0.0\n\
-             \x20 %d_sf_{e} = select i1 %val_{e}, float %dr_{e}, float 0.0\n\
-             \x20 %df_raw_{e} = fsub float %sij_{e}, %lse_sf_{e}\n\
-             \x20 %df_cl_{e} = call float @llvm.maxnum.f32(float %df_raw_{e}, float {neg_128})\n\
-             \x20 %df_sf_{e} = select i1 %val_{e}, float %df_cl_{e}, float {neg_128}\n\
-             \x20 %df_lg2_{e} = fmul float %df_sf_{e}, {log2_e}\n\
-             \x20 %p_exp_{e} = call float @llvm.exp2.f32(float %df_lg2_{e})\n\
-             \x20 %p_{e} = select i1 %val_{e}, float %p_exp_{e}, float 0.0\n\
-             \x20 %dp_md_{e} = fsub float %dpr_{e}, %d_sf_{e}\n\
-             \x20 %ds_t1_{e} = fmul float %p_{e}, %dp_md_{e}\n\
-             \x20 %ds_raw_{e} = fmul float %ds_t1_{e}, %sech2_{e}\n\
-             \x20 %ds_{e} = select i1 %val_{e}, float %ds_raw_{e}, float 0.0\n"
-        );
+    // Step 3: P^T and dS_unscaled^T.
+    // Generic FP16/BF16 fallback uses per-element softcap branches (v6 layout) to keep readlanes low;
+    // dtype-specialized kernels use a single hoisted softcap branch.
+    if fixed_dtype.is_none() {
+        out.push_str("  br label %pds_e0\n\n");
+        for e in 0..4u32 {
+            let next_lbl = if e == 3 {
+                "pds_ready".to_owned()
+            } else {
+                format!("pds_e{}", e + 1)
+            };
+            let _ = write!(
+                out,
+                "pds_e{e}:\n\
+                 \x20 %sr_{e} = extractelement <4 x float> %s_vec, i32 {e}\n\
+                 \x20 %dpr_{e} = extractelement <4 x float> %dp_vec, i32 {e}\n\
+                 \x20 %lse_{e} = extractelement <4 x float> %lse_v4, i32 {e}\n\
+                 \x20 %dr_{e} = extractelement <4 x float> %d_v4, i32 {e}\n\
+                 \x20 %lke_{e} = add nuw i32 %lk, {e}\n\
+                 \x20 %irow_{e} = add i32 %q_tile_base, %lke_{e}\n\
+                 \x20 %iok_{e} = icmp sle i32 %irow_{e}, %q_max\n\
+                 \x20 %ctr_{e} = add i32 %irow_{e}, %delta_sk_sq\n\
+                 \x20 %cmn_r_{e} = sub i32 %ctr_{e}, %window_left\n\
+                 \x20 %cmn_c_{e} = call i32 @llvm.smax.i32(i32 %cmn_r_{e}, i32 0)\n\
+                 \x20 %cmn_{e} = select i1 %wl_ge0, i32 %cmn_c_{e}, i32 0\n\
+                 \x20 %cmx_r_{e} = add i32 %ctr_{e}, %eff_wr\n\
+                 \x20 %cmx_c_{e} = call i32 @llvm.smin.i32(i32 %cmx_r_{e}, i32 %sk_m1)\n\
+                 \x20 %cmx_{e} = select i1 %wr_ge0, i32 %cmx_c_{e}, i32 %sk_m1\n\
+                 \x20 %ge_cm_{e} = icmp sge i32 %k_col, %cmn_{e}\n\
+                 \x20 %le_cm_{e} = icmp sle i32 %k_col, %cmx_{e}\n\
+                 \x20 %in_w_{e} = and i1 %ge_cm_{e}, %le_cm_{e}\n\
+                 \x20 %ki_ok_{e} = and i1 %k_valid, %iok_{e}\n\
+                 \x20 %val_{e} = and i1 %ki_ok_{e}, %in_w_{e}\n\
+                 \x20 %u_{e} = fmul float %sr_{e}, %softmax_scale\n\
+                 \x20 br i1 %has_scap, label %scap_{e}, label %noscap_{e}\n\n\
+                 scap_{e}:\n\
+                 \x20 %sca_{e} = fdiv float %u_{e}, %softcap\n\
+                 \x20 %sct_{e} = call float @__amda_tanh_f32(float %sca_{e})\n\
+                 \x20 %scc_{e} = fmul float %sct_{e}, %softcap\n\
+                 \x20 %sct2_{e} = fmul float %sct_{e}, %sct_{e}\n\
+                 \x20 %sch2_{e} = fsub float 1.0, %sct2_{e}\n\
+                 \x20 br label %scj_{e}\n\n\
+                 noscap_{e}:\n\
+                 \x20 br label %scj_{e}\n\n\
+                 scj_{e}:\n\
+                 \x20 %sij_{e} = phi float [ %scc_{e}, %scap_{e} ], [ %u_{e}, %noscap_{e} ]\n\
+                 \x20 %sech2_{e} = phi float [ %sch2_{e}, %scap_{e} ], [ 1.0, %noscap_{e} ]\n\
+                 \x20 %lse_sf_{e} = select i1 %val_{e}, float %lse_{e}, float 0.0\n\
+                 \x20 %d_sf_{e} = select i1 %val_{e}, float %dr_{e}, float 0.0\n\
+                 \x20 %df_raw_{e} = fsub float %sij_{e}, %lse_sf_{e}\n\
+                 \x20 %df_cl_{e} = call float @llvm.maxnum.f32(float %df_raw_{e}, float {neg_128})\n\
+                 \x20 %df_sf_{e} = select i1 %val_{e}, float %df_cl_{e}, float {neg_128}\n\
+                 \x20 %df_lg2_{e} = fmul float %df_sf_{e}, {log2_e}\n\
+                 \x20 %p_exp_{e} = call float @llvm.exp2.f32(float %df_lg2_{e})\n\
+                 \x20 %p_{e} = select i1 %val_{e}, float %p_exp_{e}, float 0.0\n\
+                 \x20 %dp_md_{e} = fsub float %dpr_{e}, %d_sf_{e}\n\
+                 \x20 %ds_t1_{e} = fmul float %p_{e}, %dp_md_{e}\n\
+                 \x20 %ds_raw_{e} = fmul float %ds_t1_{e}, %sech2_{e}\n\
+                 \x20 %ds_{e} = select i1 %val_{e}, float %ds_raw_{e}, float 0.0\n\
+                 \x20 br label %{next_lbl}\n\n"
+            );
+        }
+        out.push_str("pds_ready:\n");
+    } else {
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %sr_{e} = extractelement <4 x float> %s_vec, i32 {e}\n\
+                 \x20 %u_{e} = fmul float %sr_{e}, %softmax_scale\n"
+            );
+        }
+        out.push_str("  br i1 %has_scap, label %dkv_scap_all, label %dkv_noscap_all\n\ndkv_scap_all:\n");
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %sca_{e} = fdiv float %u_{e}, %softcap\n\
+                 \x20 %sct_{e} = call float @__amda_tanh_f32(float %sca_{e})\n\
+                 \x20 %scc_{e} = fmul float %sct_{e}, %softcap\n\
+                 \x20 %sct2_{e} = fmul float %sct_{e}, %sct_{e}\n\
+                 \x20 %sch2_{e} = fsub float 1.0, %sct2_{e}\n"
+            );
+        }
+        out.push_str("  br label %pds_ready\n\ndkv_noscap_all:\n  br label %pds_ready\n\npds_ready:\n");
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %sij_{e} = phi float [ %scc_{e}, %dkv_scap_all ], [ %u_{e}, %dkv_noscap_all ]\n\
+                 \x20 %sech2_{e} = phi float [ %sch2_{e}, %dkv_scap_all ], [ 1.0, %dkv_noscap_all ]\n"
+            );
+        }
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %dpr_{e} = extractelement <4 x float> %dp_vec, i32 {e}\n\
+                 \x20 %lse_{e} = extractelement <4 x float> %lse_v4, i32 {e}\n\
+                 \x20 %dr_{e} = extractelement <4 x float> %d_v4, i32 {e}\n\
+                 \x20 %lke_{e} = add nuw i32 %lk, {e}\n\
+                 \x20 %irow_{e} = add i32 %q_tile_base, %lke_{e}\n\
+                 \x20 %iok_{e} = icmp sle i32 %irow_{e}, %q_max\n\
+                 \x20 %ctr_{e} = add i32 %irow_{e}, %delta_sk_sq\n\
+                 \x20 %cmn_r_{e} = sub i32 %ctr_{e}, %window_left\n\
+                 \x20 %cmn_c_{e} = call i32 @llvm.smax.i32(i32 %cmn_r_{e}, i32 0)\n\
+                 \x20 %cmn_{e} = select i1 %wl_ge0, i32 %cmn_c_{e}, i32 0\n\
+                 \x20 %cmx_r_{e} = add i32 %ctr_{e}, %eff_wr\n\
+                 \x20 %cmx_c_{e} = call i32 @llvm.smin.i32(i32 %cmx_r_{e}, i32 %sk_m1)\n\
+                 \x20 %cmx_{e} = select i1 %wr_ge0, i32 %cmx_c_{e}, i32 %sk_m1\n\
+                 \x20 %ge_cm_{e} = icmp sge i32 %k_col, %cmn_{e}\n\
+                 \x20 %le_cm_{e} = icmp sle i32 %k_col, %cmx_{e}\n\
+                 \x20 %in_w_{e} = and i1 %ge_cm_{e}, %le_cm_{e}\n\
+                 \x20 %ki_ok_{e} = and i1 %k_valid, %iok_{e}\n\
+                 \x20 %val_{e} = and i1 %ki_ok_{e}, %in_w_{e}\n\
+                 \x20 %lse_sf_{e} = select i1 %val_{e}, float %lse_{e}, float 0.0\n\
+                 \x20 %d_sf_{e} = select i1 %val_{e}, float %dr_{e}, float 0.0\n\
+                 \x20 %df_raw_{e} = fsub float %sij_{e}, %lse_sf_{e}\n\
+                 \x20 %df_cl_{e} = call float @llvm.maxnum.f32(float %df_raw_{e}, float {neg_128})\n\
+                 \x20 %df_sf_{e} = select i1 %val_{e}, float %df_cl_{e}, float {neg_128}\n\
+                 \x20 %df_lg2_{e} = fmul float %df_sf_{e}, {log2_e}\n\
+                 \x20 %p_exp_{e} = call float @llvm.exp2.f32(float %df_lg2_{e})\n\
+                 \x20 %p_{e} = select i1 %val_{e}, float %p_exp_{e}, float 0.0\n\
+                 \x20 %dp_md_{e} = fsub float %dpr_{e}, %d_sf_{e}\n\
+                 \x20 %ds_t1_{e} = fmul float %p_{e}, %dp_md_{e}\n\
+                 \x20 %ds_raw_{e} = fmul float %ds_t1_{e}, %sech2_{e}\n\
+                 \x20 %ds_{e} = select i1 %val_{e}, float %ds_raw_{e}, float 0.0\n"
+            );
+        }
     }
 
     // Step 4: dV and dK_unscaled via format-specific packing and 2-buffer padded LDS col gathers.
@@ -4710,7 +4900,7 @@ mod tests {
             FLASH_ATTN_BWD_MODULE_SENTINEL.as_bytes()
         ));
         assert!(is_flash_attn_bwd_module_request(
-            b"  ; AMDA_FA2_BWD_MODULE v8\0"
+            b"  ; AMDA_FA2_BWD_MODULE v9\0"
         ));
         assert!(is_flash_attn_bwd_module_request(
             b"; AMDA_FLASH_ATTN_BWD_MODULE v4\0"
@@ -4801,7 +4991,8 @@ mod tests {
             let parsed = parse_hsaco(&hsaco)
                 .unwrap_or_else(|e| panic!("failed to parse FA2 backward HSACO on {target}: {e}"));
             assert_eq!(parsed.isa, target);
-            assert_eq!(parsed.kernels.len(), FA2_BWD_KERNEL_COUNT);
+            let expected_count = flash_attn_bwd_module_kernel_metadata_list(target).len();
+            assert_eq!(parsed.kernels.len(), expected_count);
 
             for kd in &parsed.kernels {
                 assert_eq!(
@@ -4861,6 +5052,10 @@ mod tests {
                             FA2_FWD_TRAIN_D256_KERNEL_NAME,
                             FA2_BWD_DQ_D128_KERNEL_NAME,
                             FA2_BWD_DQ_KERNEL_NAME,
+                            FA2_FWD_TRAIN_D128_BF16_KERNEL_NAME,
+                            FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME,
+                            FA2_BWD_DQ_D128_BF16_KERNEL_NAME,
+                            FA2_BWD_DQ_BF16_KERNEL_NAME,
                         ] {
                             let hdr = format!("<{kname}>:");
                             let start = disasm
@@ -4876,6 +5071,97 @@ mod tests {
                                 !kbody.contains("ds_read_u16"),
                                 "expected zero scalar ds_read_u16 in gfx942 kernel {kname}"
                             );
+                        }
+                        for kname in [
+                            FA2_BWD_DKV_D128_BF16_KERNEL_NAME,
+                            FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME,
+                        ] {
+                            let hdr = format!("<{kname}>:");
+                            let start = disasm
+                                .find(&hdr)
+                                .unwrap_or_else(|| panic!("missing header {hdr} in {target}"));
+                            let tail = &disasm[start + hdr.len()..];
+                            let end = tail
+                                .find(">:\n")
+                                .map(|i| start + hdr.len() + i)
+                                .unwrap_or(disasm.len());
+                            let kbody = &disasm[start..end];
+                            assert!(
+                                !kbody.contains("scratch_load") && !kbody.contains("scratch_store"),
+                                "unexpected scratch spill in gfx942 kernel {kname}"
+                            );
+                            if kname == FA2_BWD_DKV_D128_BF16_KERNEL_NAME {
+                                // Ensure zero SGPR readlane spills inside the hot qt_loop (between s_barriers).
+                                let kl: Vec<&str> = kbody.lines().collect();
+                                let bars: Vec<usize> = kl
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, l)| l.contains("s_barrier").then_some(i))
+                                    .collect();
+                                assert!(
+                                    bars.len() >= 2,
+                                    "expected >= 2 s_barriers in {kname}, got {}",
+                                    bars.len()
+                                );
+                                let loop_rl = kl[bars[0]..=bars[bars.len() - 1]]
+                                    .iter()
+                                    .filter(|l| l.contains("v_readlane_b32"))
+                                    .count();
+                                assert_eq!(
+                                    loop_rl, 0,
+                                    "expected 0 v_readlane_b32 inside {kname} qt_loop, got {loop_rl}"
+                                );
+                                let mut max_v = 0u32;
+                                let bytes = kbody.as_bytes();
+                                let mut i = 0usize;
+                                while i < bytes.len() {
+                                    if bytes[i] == b'v'
+                                        && (i == 0
+                                            || !bytes[i - 1].is_ascii_alphanumeric()
+                                                && bytes[i - 1] != b'_')
+                                    {
+                                        if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                                            let mut j = i + 1;
+                                            let mut val = 0u32;
+                                            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                                val = val * 10 + u32::from(bytes[j] - b'0');
+                                                j += 1;
+                                            }
+                                            if j >= bytes.len() || !bytes[j].is_ascii_alphanumeric()
+                                            {
+                                                max_v = max_v.max(val);
+                                            }
+                                            i = j;
+                                            continue;
+                                        }
+                                        if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                                            let mut j = i + 2;
+                                            while j < bytes.len() && bytes[j] != b']' {
+                                                if bytes[j].is_ascii_digit() {
+                                                    let mut val = 0u32;
+                                                    while j < bytes.len()
+                                                        && bytes[j].is_ascii_digit()
+                                                    {
+                                                        val =
+                                                            val * 10 + u32::from(bytes[j] - b'0');
+                                                        j += 1;
+                                                    }
+                                                    max_v = max_v.max(val);
+                                                } else {
+                                                    j += 1;
+                                                }
+                                            }
+                                            i = j;
+                                            continue;
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                                assert!(
+                                    max_v < 180,
+                                    "expected VGPR count <= 180 in {kname}, got max v{max_v}"
+                                );
+                            }
                         }
                     }
                     for kd in &parsed.kernels {
@@ -4904,13 +5190,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_cache);
         let compiler = Compiler::with_cache_dir(Some(tmp_cache.clone()));
 
-        let req = b"; AMDA_FA2_BWD_MODULE v8\0";
+        let req = b"; AMDA_FA2_BWD_MODULE v9\0";
         let art1 = compiler
             .compile_module_artifact(req, IsaTarget::Gfx942)
             .expect("cold Tier-1 compile of FA2 backward module");
         assert!(!art1.cache_hit, "must compile on demand (zero embedded AOT entry)");
         let img = parse_hsaco(&art1.hsaco).expect("valid HSACO");
-        assert_eq!(img.kernels.len(), FA2_BWD_KERNEL_COUNT);
+        assert_eq!(img.kernels.len(), FA2_BWD_CDNA_KERNEL_COUNT);
 
         let art2 = compiler
             .compile_module_artifact(req, IsaTarget::Gfx942)
