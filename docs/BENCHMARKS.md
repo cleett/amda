@@ -696,3 +696,20 @@ Measured back-to-back on AMD Developer Cloud `1× MI300X` (`gfx942`, `304` CUs, 
 
 - **FA2 v10 vs Stock ROCm 10.2:** `d=128` combined bwd `261.97 µs` (`156.53` + `105.44 µs`) vs `bwd_kernel_fuse.kd` `436.83 µs` (**`1.67×` faster**); `fwd_train_d128` `85.00 µs` vs `79.52 µs`. `d=256` `bwd_dq` **`162.00 µs`** vs `bwd_kernel_dq.kd` `174.00 µs` (**`1.07×` faster**); `bwd_main` `244.94 µs` vs `236.12 µs`; `fwd_train_d256` `129.54 µs` vs `102.23 µs`.
 - **Follow-up:** PR [`#266`](https://github.com/cleett/amda/pull/266) (`f32_mfma v10`) closed `grad_cos_sim` to `0.99988–0.99997` via bundled `=&v` `global_load_dwordx4` + `s_waitcnt vmcnt(0)`. Residual eager-LoRA gap (`lora256` `0.88×`, `lora128` `0.93×`) is handed forward to **M14 (Option A)**; `8× MI300X` `DDP`/`FSDP2`/`QLoRA` remains tracked on [`#26`](https://github.com/cleett/amda/issues/26).
+
+### 24. M14 PTX → Wave64 Compiler Passes on live `1× MI300X` (`653f700`, Run B)
+
+Full-clock live `/dev/kfd` verification of M14 Phases 1–5 (PRs [`#269`](https://github.com/cleett/amda/pull/269)–[`#275`](https://github.com/cleett/amda/pull/275), droplet `635041053`, `545s`, `$0.3013`, `ROCM_SANITY_GEMM_TFLOPS=603.78`, `AOT_BYTES=11704589` `+0 B`, `M14_TAR_BYTES=16981330` `16.19 MiB`, `M14_BAD_LDD=0`, `BAD_MAPS=0`, `M14_DMESG_DELTA=0`, `AMDA_TRITON_RC=0`). Full tables: [`gfx942-20261229-653f700.md`](hardware_reports/gfx942-20261229-653f700.md).
+
+| Workload | AMDA | Stock ROCm 10.2 | Ratio | `\|Δloss\|` / `max_abs` | `cos_sim` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `liger_sft` | **`239,311.8 tok/s`** | `217,134.1 tok/s` | **`1.1021×` WIN** | **`0.000086`** | **`0.999998`** |
+| `compile_sft` | **`255,678.2 tok/s`** | `258,723.0 tok/s` | **`0.9882×`** | **`0.000022`** | **`0.999998`** |
+| `lora128` | **`146,317.2 tok/s`** | `151,563.2 tok/s` | **`0.9654×`** | **`0.000040`** | **`0.999987`** |
+| `lora256` | **`266,599.1 tok/s`** | `294,791.1 tok/s` | **`0.9044×`** | **`0.000044`** | **`0.999995`** |
+| `qlora_nf4_paged_adamw8bit` | `88,709.7 tok/s` | `522.4 / 1872.7 MB` | **`0.2789×` VRAM** | **`0.003401`** | — |
+| Batched PTX `bf16_add_2.10M` / `5.77M` | `3.42` / `6.33 µs` (`5,463.1 GB/s`) | `5.79` / `5.67 µs` | **`1.69×`** / `0.90×` | — | — |
+| Batched PTX `bf16_to_f32` / `rms_norm` / `f32_sum` / `f32_mean` | `7.76` / `6.55` / `7.22` / `7.35 µs` | `8.62` / `6.79` / `7.29` / `7.26 µs` | **`1.11×`** / **`1.04×`** / **`1.01×`** / `0.99×` | — | — |
+| Batched PTX `f32_to_bf16` / `bf16_softmax` | `6.87` / `21.80 µs` | `5.96` / `13.17 µs` | `0.87×` / `0.60×` | — | — |
+| Triton FA2 FP16 `128x64` `s=1/2/3` (`s=3` = `96 KiB` `__amda_ldsspill`) | `10.46 / 19.07 / 22.93 ms` | `0.463 / 0.425 / 0.454 ms` | `13.14 / 7.21 / 5.99 TF/s` | `0.000244` | **`1.0`** |
+| Triton GEMM FP16 `4096³` `s=2/3/4` (`s=4` = `96 KiB` `__amda_ldsspill`) | `1.59 / 1.72 / 2.81 ms` | `0.390 / 0.415 / OOR` | **`86.38 / 79.76 / 48.93 TF/s`** | `0.003906` | **`1.0`** |

@@ -96,3 +96,23 @@ Scaling Run #21 AMDA GPU profiles (`/ 1.5`) to match Stock ROCm 10.2's 20 profil
 - **Live `1× MI300X` silicon gates (2 targeted runs total, ~$0.65)**:
   - **Run A (after Phases 1–3)**: `run_m13_x1_verify.sh` (`lora128`, `lora256`, `compile_sft`, `liger_sft`, `qlora`, `grad_cos_sim >= 0.9998`, `BAD_MAPS=0`, `DMESG_DELTA=0`) + PyTorch/`vLLM` PTX decode micro-suite.
   - **Run B (after Phases 4–5)**: `triton_fa2` (`num_stages=1/2/3`) + Triton FP8/BF16 GEMM + full M13 regression check.
+
+---
+
+## 6. Shipped Results (PRs `#269`–`#275`, Run B `653f700`)
+
+All five M14 phases merged cleanly on `main` (`653f700`, **`+0 B` `core_builtin.amda-aot` at `11,704,589 B`**, `16.19 MiB` tarball):
+
+| Phase | PR | Merge | Local Tests / Gate |
+| --- | --- | --- | --- |
+| Phase 1 (memory provenance, `.nc`, coalescer, fast `bf16`) | [`#269`](https://github.com/cleett/amda/pull/269) | `4166ac0` | `2/2 GREEN` CI, `+0 B` AOT |
+| Phase 2 (DPP/`ds_swizzle`, `bar.red`, broad `WARP_PACK64`) | [`#270`](https://github.com/cleett/amda/pull/270) | `3f9cb50` | `2/2 GREEN` CI, `+0 B` AOT |
+| Phase 3 (`blockDim` spec, `__amda_tc2`/`tc4`, dominance SSA) | [`#271`](https://github.com/cleett/amda/pull/271)–[`#273`](https://github.com/cleett/amda/pull/273) | `9b1bb7c` | `2/2 GREEN` CI, cached LLVM discovery, coalesced `tc4` default-ON (`g >= 8192`) |
+| Phase 4 (`IrOp::LdMatrix`, direct LDS→MFMA/WMMA, loop-carried clustering) | [`#274`](https://github.com/cleett/amda/pull/274) | `bc06464` | `219/219` compiler, `27/27` `isa_verify`, `36/36` hal, `92/92` runtime |
+| Phase 5 (re-enabled MMA clustering & staged `lds_spill` fast paths) | [`#275`](https://github.com/cleett/amda/pull/275) | `653f700` | `220/220` compiler, `28/28` `isa_verify` (`0` spills), `36/36` hal, `92/92` runtime |
+
+Full-clock `1× MI300X` Run B ([`gfx942-20261229-653f700.md`](hardware_reports/gfx942-20261229-653f700.md), droplet `635041053`, `545s`, `$0.3013`, `ROCM_SANITY_GEMM_TFLOPS=603.78`, `M14_BAD_LDD=0`, `BAD_MAPS=0`, `M14_DMESG_DELTA=0`, `AMDA_TRITON_RC=0`):
+
+- **Fine-tuning (50-step BF16 vs ROCm 10.2)**: `liger_sft` **`1.1021×`** (`239.3k`), `compile_sft` **`0.9882×`** (`255.7k`), `lora128` **`0.9654×`** (`146.3k`, `220.223 ms`), `lora256` **`0.9044×`** (`266.6k`, `117.592 ms`), `qlora` **`0.2789×` VRAM** (`522.4 / 1,872.7 MB`), `|Δloss|` **`0.000022–0.000086`** (`10×–333×` tighter than Run #21, `grad_cos_sim=0.999987–0.999998`).
+- **Batched PTX micro-bench (`batch=20`)**: `5/8` ops match/beat ROCm 10.2 (`bf16_add_2.10M` **`1.69×`**, `bf16_to_f32` **`1.11×`**, `bf16_rms_norm` **`1.04×`**, `f32_sum` **`1.01×`**, `f32_mean` **`0.99×`**, `bf16_add_5.77M` **`5.46 TB/s`** `0.90×`, `f32_to_bf16` `0.87×`, `bf16_softmax` `0.60×`).
+- **Unmodified Triton 3.9 (`cos_sim=1.0`, `0` NaN/Inf)**: FA2 `128x64` `s=1/2/3` (`96 KiB` `__amda_ldsspill` verified live in `AMDA_PROFILE=1`: `41` launches, `max_abs=0.000244`) `13.14 / 7.21 / 5.99 TF/s` FP16; GEMM `4096³` `s=2/3/4` **`86.38 / 79.76 / 48.93 TF/s`** FP16 (`96 KiB` `__amda_ldsspill` succeeds where Stock ROCm throws `OutOfResources`).
