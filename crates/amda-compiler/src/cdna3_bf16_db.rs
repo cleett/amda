@@ -1,5 +1,5 @@
 //! Standalone lazily-JIT-compiled CDNA3 (`gfx942`) double-buffered BF16/FP16 `.s` GEMM module
-//! (`; AMDA_CDNA3_BF16_DB_MODULE v2`, **`+0 B` `core_builtin.amda-aot` growth**).
+//! (`; AMDA_CDNA3_BF16_DB_MODULE v3`, **`+0 B` `core_builtin.amda-aot` growth**).
 //!
 //! Assembles purely via `llvm-mc` + `ld.lld` (no `opt`/`llc`) and caches on disk in
 //! [`crate::ArtifactCache`], sharing the exact 120-byte kernarg ABI
@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 DB BF16/FP16 module.
 pub const CDNA3_BF16_DB_MODULE_SENTINEL: &str = "; AMDA_CDNA3_BF16_DB_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v2";
+pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v3";
 /// Number of kernels exported by [`emit_cdna3_bf16_db_module`].
 pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 4;
 /// Static LDS reserved by every kernel in this module (`2 × 32 KiB = 64 KiB`).
@@ -1187,6 +1187,11 @@ fn emit_single_db_kernel(
             );
             let col_stride = wtm * 2 + 8;
             let wave_lds_bytes = 16 * col_stride;
+            let (lanes_per_col, lanes_shift, cols_per_pass, passes) = match wtm {
+                64 => (8u32, 3u32, 8u32, 2u32),
+                32 => (4u32, 2u32, 16u32, 1u32),
+                _ => unreachable!("unsupported wtm {wtm}"),
+            };
             let _ = write!(
                 out,
                 "  s_mov_b32 s72, {wave_lds_bytes}\n\
@@ -1197,10 +1202,10 @@ fn emit_single_db_kernel(
                  \x20 v_lshlrev_b32_e32 v21, 3, v4\n\
                  \x20 v_add_u32_e32 v19, v19, v21\n\
                  \x20 v_mul_lo_u32 v20, s72, v1\n\
-                 \x20 v_lshrrev_b32_e32 v21, 3, v2\n\
+                 \x20 v_lshrrev_b32_e32 v21, {lanes_shift}, v2\n\
                  \x20 v_mul_lo_u32 v22, s73, v21\n\
                  \x20 v_add_u32_e32 v20, v20, v22\n\
-                 \x20 v_and_b32_e32 v22, 7, v2\n\
+                 \x20 v_and_b32_e32 v22, {}, v2\n\
                  \x20 v_lshlrev_b32_e32 v23, 4, v22\n\
                  \x20 v_add_u32_e32 v20, v20, v23\n\
                  \x20 v_and_b32_e32 v26, {wave_m_mask}, v1\n\
@@ -1227,7 +1232,7 @@ fn emit_single_db_kernel(
                  \x20 v_add_co_u32 v24, vcc, s20, v24\n\
                  \x20 v_mov_b32_e32 v28, s21\n\
                  \x20 v_addc_co_u32 v25, vcc, v28, v25, vcc\n\
-                 \x20 v_mov_b32_e32 v28, 8\n\
+                 \x20 v_mov_b32_e32 v28, {cols_per_pass}\n\
                  \x20 v_mov_b32_e32 v29, s33\n\
                  \x20 v_mul_lo_u32 v26, v28, v29\n\
                  \x20 v_mul_hi_u32 v27, v28, v29\n\
@@ -1238,7 +1243,8 @@ fn emit_single_db_kernel(
                  \x20 s_nop 0\n\
                  \x20 v_readfirstlane_b32 s72, v26\n\
                  \x20 v_readfirstlane_b32 s73, v27\n\
-                 \x20 s_nop 1\n"
+                 \x20 s_nop 1\n",
+                lanes_per_col - 1,
             );
             for ni in 0..n_sub {
                 for mi in 0..m_sub {
@@ -1255,8 +1261,8 @@ fn emit_single_db_kernel(
                     let _ = writeln!(out, "  ds_write_b64 v19, v[36:37] offset:{ds_off}");
                 }
                 out.push_str("  s_waitcnt lgkmcnt(0)\n");
-                for p in 0..2u32 {
-                    let rd_off = p * 8 * col_stride;
+                for p in 0..passes {
+                    let rd_off = p * cols_per_pass * col_stride;
                     let _ = write!(
                         out,
                         "  ds_read_b128 v[32:35], v20 offset:{rd_off}\n\
@@ -1266,12 +1272,13 @@ fn emit_single_db_kernel(
                          \x20 global_store_dwordx4 v[24:25], v[32:35], off\n\
                          \x20 s_mov_b64 exec, s[48:49]\n"
                     );
-                    if !(ni + 1 == n_sub && p == 1) {
-                        out.push_str(
-                            "  v_add_u32_e32 v18, 8, v18\n\
+                    if !(ni + 1 == n_sub && p + 1 == passes) {
+                        let _ = write!(
+                            out,
+                            "  v_add_u32_e32 v18, {cols_per_pass}, v18\n\
                              \x20 v_add_co_u32 v24, vcc, s72, v24\n\
                              \x20 v_mov_b32_e32 v26, s73\n\
-                             \x20 v_addc_co_u32 v25, vcc, v26, v25, vcc\n",
+                             \x20 v_addc_co_u32 v25, vcc, v26, v25, vcc\n"
                         );
                     }
                 }
@@ -1415,7 +1422,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_descriptors_offsets_and_sentinel() {
-        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v2\0"));
+        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v3\0"));
         assert!(is_cdna3_bf16_db_module_request(b"  \n; AMDA_CDNA3_BF16_DB_MODULE"));
         assert!(!is_cdna3_bf16_db_module_request(b"; AMDA_F32_MFMA_MODULE v8\0"));
 
@@ -1439,6 +1446,93 @@ mod tests {
         assert!(asm.contains("s_waitcnt vmcnt(0) lgkmcnt(0)"));
         assert!(asm.contains(".amdhsa_next_free_vgpr 112"));
         assert!(asm.contains(".amdhsa_accum_offset 80"));
+        assert!(asm.contains("v_and_b32_e32 v22, 3, v2"));
+        assert!(asm.contains("v_lshrrev_b32_e32 v21, 2, v2"));
+        assert!(asm.contains("v_mov_b32_e32 v28, 16"));
+    }
+
+    #[test]
+    fn cdna3_bf16_db_8wave_128x128_coalesced_epilogue_exact_and_inbounds() {
+        let shape = Cdna3DbShape::Tile128x128;
+        let bm = shape.bm();
+        let bn = shape.bn();
+        let wtm = shape.wave_tile_m();
+        let wtn = shape.wave_tile_n();
+        let m_sub = shape.m_subtiles();
+        let n_sub = shape.n_subtiles();
+        let wave_m_mask = shape.wave_m() - 1;
+        let wave_m_shift = shape.wave_m().trailing_zeros();
+        let col_stride = wtm * 2 + 8;
+        let wave_lds_bytes = 16 * col_stride;
+        let total_lds = 8 * wave_lds_bytes;
+        assert!(total_lds <= CDNA3_BF16_DB_LDS_BYTES);
+
+        let mut lds = vec![0xDEADu16; (total_lds / 2) as usize];
+        let mut global = vec![0u16; (bm * bn) as usize];
+        let mut written = vec![0u32; (bm * bn) as usize];
+
+        let lanes_per_col = 4u32;
+        let lanes_shift = 2u32;
+        let cols_per_pass = 16u32;
+        let passes = 1u32;
+
+        for ni in 0..n_sub {
+            for wave in 0..8u32 {
+                let wm = wave & wave_m_mask;
+                let wn = wave >> wave_m_shift;
+                for lane in 0..64u32 {
+                    let l16 = lane & 15;
+                    let lg = lane >> 4;
+                    let v19 = wave * wave_lds_bytes + l16 * col_stride + lg * 8;
+                    for mi in 0..m_sub {
+                        let ds_off = mi * 16 * 2;
+                        let addr = v19 + ds_off;
+                        assert!(addr + 8 <= total_lds, "LDS write OOB: {addr}");
+                        let c = wn * wtn + ni * 16 + l16;
+                        for e in 0..4u32 {
+                            let r = wm * wtm + mi * 16 + lg * 4 + e;
+                            let val = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
+                            lds[((addr / 2) + e) as usize] = val;
+                        }
+                    }
+                }
+            }
+            for wave in 0..8u32 {
+                let wm = wave & wave_m_mask;
+                let wn = wave >> wave_m_shift;
+                for lane in 0..64u32 {
+                    let v21 = lane >> lanes_shift;
+                    let v22 = lane & (lanes_per_col - 1);
+                    let v20 = wave * wave_lds_bytes + v21 * col_stride + v22 * 16;
+                    let m0 = wm * wtm + v22 * 8;
+                    let n_base = wn * wtn + v21 + ni * cols_per_pass;
+                    for p in 0..passes {
+                        let rd_off = p * cols_per_pass * col_stride;
+                        let addr = v20 + rd_off;
+                        assert!(addr + 16 <= total_lds, "LDS read OOB: {addr}");
+                        let n = n_base + p * cols_per_pass;
+                        assert!(m0 + 8 <= bm, "global store m OOB: m0={m0}");
+                        assert!(n < bn, "global store n OOB: n={n}");
+                        for e in 0..8u32 {
+                            let r = m0 + e;
+                            let val = lds[((addr / 2) + e) as usize];
+                            let idx = (r * bn + n) as usize;
+                            global[idx] = val;
+                            written[idx] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for r in 0..bm {
+            for c in 0..bn {
+                let idx = (r * bn + c) as usize;
+                assert_eq!(written[idx], 1, "cell ({r}, {c}) written {} times", written[idx]);
+                let expected = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
+                assert_eq!(global[idx], expected, "mismatch at ({r}, {c})");
+            }
+        }
     }
 
     #[test]
