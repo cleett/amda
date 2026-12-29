@@ -1740,6 +1740,9 @@ fn kernel_tid_usage(kernel: &IrKernel) -> (bool, bool) {
                     visit(c);
                 }
             }
+            IrOp::LdMatrix { addr, .. } => {
+                visit(addr);
+            }
             IrOp::LoadParam { .. }
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
@@ -4265,7 +4268,7 @@ fn emit_ir_inst_body(
                 }
             }
         }
-        IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } => {
+        IrOp::LdMatrix { .. } | IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } => {
             return Err(CompileError::LoweringError(
                 "mma.sync / fp8x2 requires Tier 1 LLVM hardware lowering".to_owned(),
             ));

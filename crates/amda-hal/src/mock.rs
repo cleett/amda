@@ -712,6 +712,10 @@ impl MockBackend {
                             thread.waiting = WaitKind::Vote;
                             break;
                         }
+                        IrOp::LdMatrix { .. } => {
+                            thread.waiting = WaitKind::LdMatrix;
+                            break;
+                        }
                         IrOp::MmaSync { .. } => {
                             thread.waiting = WaitKind::MmaSync;
                             break;
@@ -887,6 +891,101 @@ impl MockBackend {
                                 VoteMode::All => u64::from(amask != 0 && (bmask & amask) == amask),
                             };
                             threads[idx].regs[dst as usize] = res;
+                            threads[idx].pc += 1;
+                            threads[idx].waiting = WaitKind::Running;
+                        }
+                    }
+                    continue;
+                }
+
+                let any_ldm = threads.iter().any(|t| t.waiting == WaitKind::LdMatrix);
+                if any_ldm {
+                    let snapshot_pcs: Vec<usize> = threads.iter().map(|t| t.pc).collect();
+                    let snapshot_waiting: Vec<WaitKind> =
+                        threads.iter().map(|t| t.waiting).collect();
+                    let mut snap_addrs: Vec<Option<u32>> = vec![None; threads.len()];
+                    for (idx, t) in threads.iter().enumerate() {
+                        if snapshot_waiting[idx] == WaitKind::LdMatrix {
+                            if let IrOp::LdMatrix { addr, offset, .. } =
+                                &kernel.insts[snapshot_pcs[idx]].op
+                            {
+                                let base = eval_operand_u64(
+                                    kernel,
+                                    addr,
+                                    t,
+                                    cta_id,
+                                    block_dims,
+                                    grid_dims,
+                                );
+                                snap_addrs[idx] = Some(base.wrapping_add_signed(*offset) as u32);
+                            }
+                        }
+                    }
+                    let read_lds_bytes = |addr: u32, size: usize| -> Result<u64, HalError> {
+                        let a64 = u64::from(addr);
+                        if let Some(slot_va) =
+                            lds_spill_slot.filter(|_| a64 >= u64::from(LDS_SPILL_LIMIT_BYTES))
+                        {
+                            let spill_off = a64 - u64::from(LDS_SPILL_LIMIT_BYTES);
+                            if spill_off.saturating_add(size as u64)
+                                > u64::from(LDS_SPILL_SLOT_BYTES)
+                            {
+                                return Err(HalError::MemoryAccessFault {
+                                    addr: a64,
+                                    size,
+                                    reason: "spilled LDS ldmatrix exceeds 99 KiB slot".to_owned(),
+                                });
+                            }
+                            let mmu = self.mmu.read().expect("mmu read lock");
+                            let slice = mmu.lookup_slice(slot_va + spill_off, size)?;
+                            Ok(decode_le_bits(slice))
+                        } else {
+                            let start = addr as usize;
+                            let slice = lds.get(start..start + size).ok_or_else(|| {
+                                HalError::MemoryAccessFault {
+                                    addr: a64,
+                                    size,
+                                    reason: "LDS ldmatrix out of bounds".to_owned(),
+                                }
+                            })?;
+                            Ok(decode_le_bits(slice))
+                        }
+                    };
+                    for idx in 0..threads.len() {
+                        if snapshot_waiting[idx] != WaitKind::LdMatrix {
+                            continue;
+                        }
+                        if let IrOp::LdMatrix { dsts, trans, .. } =
+                            &kernel.insts[snapshot_pcs[idx]].op
+                        {
+                            let warp_base = (idx / 32) * 32;
+                            let lane = idx % 32;
+                            let g = lane / 4;
+                            let t_in_g = lane % 4;
+                            let mut vals = Vec::with_capacity(dsts.len());
+                            if !*trans {
+                                let toff = (t_in_g * 4) as u32;
+                                for i in 0..dsts.len() {
+                                    let src_lane = warp_base + i * 8 + g;
+                                    let ra = snap_addrs.get(src_lane).copied().flatten().unwrap_or(0);
+                                    let v = read_lds_bytes(ra.wrapping_add(toff), 4)?;
+                                    vals.push(v as u32 as u64);
+                                }
+                            } else {
+                                let goff = (g * 2) as u32;
+                                for i in 0..dsts.len() {
+                                    let sl0 = warp_base + i * 8 + t_in_g * 2;
+                                    let sl1 = sl0 + 1;
+                                    let ra0 = snap_addrs.get(sl0).copied().flatten().unwrap_or(0);
+                                    let ra1 = snap_addrs.get(sl1).copied().flatten().unwrap_or(0);
+                                    let lo = read_lds_bytes(ra0.wrapping_add(goff), 2)? as u32;
+                                    let hi = read_lds_bytes(ra1.wrapping_add(goff), 2)? as u32;
+                                    vals.push(u64::from(lo | (hi << 16)));
+                                }
+                            }
+                            for (&d, v) in dsts.iter().zip(vals) {
+                                threads[idx].regs[d as usize] = v;
+                            }
                             threads[idx].pc += 1;
                             threads[idx].waiting = WaitKind::Running;
                         }
@@ -1441,6 +1540,7 @@ impl MockBackend {
             | IrOp::MemBar
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
+            | IrOp::LdMatrix { .. }
             | IrOp::MmaSync { .. }
             | IrOp::Call { .. }
             | IrOp::Return => {}
@@ -1455,6 +1555,7 @@ enum WaitKind {
     Barrier,
     Shuffle,
     Vote,
+    LdMatrix,
     MmaSync,
     Finished,
 }

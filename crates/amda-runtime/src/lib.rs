@@ -412,6 +412,145 @@ mod tests {
     }
 
     #[test]
+    fn m14p4_ldmatrix_npair_kloop_matches_cpu_on_wave32_and_wave64() {
+        let ptx = r#"
+        .version 8.0
+        .target sm_80
+        .address_size 64
+        .visible .entry mma_kloop(.param .u64 pa, .param .u64 pb, .param .u64 pd, .param .u32 steps)
+        {
+            .shared .align 16 .b8 sa[512];
+            .shared .align 16 .b8 sb[512];
+            .reg .pred %p<2>;
+            .reg .f32 %d<8>;
+            .reg .b32 %r<25>;
+            .reg .b64 %rd<10>;
+            ld.param.u64 %rd0, [pa];
+            ld.param.u64 %rd1, [pb];
+            ld.param.u64 %rd2, [pd];
+            ld.param.u32 %r0, [steps];
+            cvta.to.global.u64 %rd0, %rd0;
+            cvta.to.global.u64 %rd1, %rd1;
+            cvta.to.global.u64 %rd2, %rd2;
+            mov.u32 %r1, %tid.x;
+            shl.b32 %r2, %r1, 4;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd4, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            mov.u32 %r3, sa;
+            add.u32 %r4, %r3, %r2;
+            mov.u32 %r5, sb;
+            add.u32 %r6, %r5, %r2;
+            cp.async.cg.shared.global [%r4], [%rd4], 16;
+            cp.async.cg.shared.global [%r6], [%rd5], 16;
+            cp.async.commit_group;
+            cp.async.wait_all;
+            bar.sync 0;
+            and.b32 %r7, %r1, 7;
+            shr.u32 %r8, %r1, 3;
+            and.b32 %r9, %r8, 1;
+            shr.u32 %r10, %r8, 1;
+            and.b32 %r10, %r10, 1;
+            shl.b32 %r11, %r9, 3;
+            add.u32 %r11, %r11, %r7;
+            shl.b32 %r11, %r11, 5;
+            shl.b32 %r12, %r10, 4;
+            add.u32 %r11, %r11, %r12;
+            add.u32 %r13, %r3, %r11;
+            shl.b32 %r14, %r10, 3;
+            add.u32 %r14, %r14, %r7;
+            shl.b32 %r14, %r14, 5;
+            shl.b32 %r15, %r9, 4;
+            add.u32 %r14, %r14, %r15;
+            add.u32 %r14, %r5, %r14;
+            mov.f32 %d0, 0f00000000;
+            mov.f32 %d1, 0f00000000;
+            mov.f32 %d2, 0f00000000;
+            mov.f32 %d3, 0f00000000;
+            mov.f32 %d4, 0f00000000;
+            mov.f32 %d5, 0f00000000;
+            mov.f32 %d6, 0f00000000;
+            mov.f32 %d7, 0f00000000;
+            mov.u32 %r16, 0;
+        $L_KL:
+            ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r17, %r18, %r19, %r20}, [%r13];
+            ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r21, %r22, %r23, %r24}, [%r14];
+            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%r17, %r18, %r19, %r20}, {%r21, %r22}, {%d0, %d1, %d2, %d3};
+            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%r17, %r18, %r19, %r20}, {%r23, %r24}, {%d4, %d5, %d6, %d7};
+            add.u32 %r16, %r16, 1;
+            setp.lt.u32 %p0, %r16, %r0;
+            @%p0 bra $L_KL;
+            shr.u32 %r15, %r1, 2;
+            and.b32 %r16, %r1, 3;
+            shl.b32 %r17, %r15, 4;
+            shl.b32 %r18, %r16, 1;
+            add.u32 %r17, %r17, %r18;
+            mul.wide.u32 %rd6, %r17, 4;
+            add.u64 %rd7, %rd2, %rd6;
+            st.global.f32 [%rd7], %d0;
+            st.global.f32 [%rd7 + 4], %d1;
+            st.global.f32 [%rd7 + 512], %d2;
+            st.global.f32 [%rd7 + 516], %d3;
+            st.global.f32 [%rd7 + 32], %d4;
+            st.global.f32 [%rd7 + 36], %d5;
+            st.global.f32 [%rd7 + 544], %d6;
+            st.global.f32 [%rd7 + 548], %d7;
+            ret;
+        }
+        "#;
+        fn f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            if v == 0.0 {
+                return sign;
+            }
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            sign | ((exp as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
+        }
+        let a: Vec<f32> = (0..256).map(|i| ((i * 3 % 7) as f32 - 3.0) * 0.25).collect();
+        let b: Vec<f32> = (0..256).map(|i| ((i * 5 % 9) as f32 - 4.0) * 0.25).collect();
+        let a_bytes: Vec<u8> = a.iter().flat_map(|&v| f16_bits(v).to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = (0..16)
+            .flat_map(|n| (0..16).map(move |k| (k, n)))
+            .flat_map(|(k, n)| f16_bits(b[k * 16 + n]).to_le_bytes())
+            .collect();
+        let steps = 3u32;
+        let mut want = vec![0.0f32; 256];
+        for r in 0..16 {
+            for n in 0..16 {
+                let mut acc = 0.0f32;
+                for k in 0..16 {
+                    acc += a[r * 16 + k] * b[k * 16 + n];
+                }
+                want[r * 16 + n] = acc * steps as f32;
+            }
+        }
+        for isa in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+            let got = execute_ptx_f32_on_backend(
+                Arc::new(MockBackend::with_isa(isa)),
+                ptx,
+                "mma_kloop",
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[
+                    DiffKernelArg::InputBytes(&a_bytes),
+                    DiffKernelArg::InputBytes(&b_bytes),
+                    DiffKernelArg::OutputF32(256),
+                    DiffKernelArg::ScalarU32(steps),
+                ],
+            )
+            .expect("mma_kloop executes");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-3,
+                    "isa={isa} idx={i}: got {g} want {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sm80_cp_async_zero_fills_bytes_past_src_size() {
         let ptx = r#"
         .version 7.8

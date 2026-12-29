@@ -365,6 +365,7 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
             | IrOp::Atomic { .. }
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
+            | IrOp::LdMatrix { .. }
             | IrOp::MmaSync { .. }
             | IrOp::CvtFp8x2 { .. }
             | IrOp::Call { .. } => {
@@ -810,6 +811,17 @@ fn remap_inst(
             dst: *dst + reg_offset,
             pred: *vpred + reg_offset,
             negated: *negated,
+        },
+        IrOp::LdMatrix {
+            dsts,
+            addr,
+            offset,
+            trans,
+        } => IrOp::LdMatrix {
+            dsts: dsts.iter().map(|r| r + reg_offset).collect(),
+            addr: shift_operand_regs(addr, reg_offset, param_remap),
+            offset: *offset,
+            trans: *trans,
         },
         IrOp::MmaSync { kind, dsts, a, b, c } => IrOp::MmaSync {
             kind: *kind,

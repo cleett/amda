@@ -52,7 +52,7 @@ pub fn warp_pack64_subwarp_lds_stride(kernel: &IrKernel) -> u32 {
                 } | IrOp::Atomic {
                     space: AddressSpace::Shared,
                     ..
-                }
+                } | IrOp::LdMatrix { .. }
             )
         });
     if touches_shared {
@@ -66,7 +66,7 @@ fn kernel_uses_mma(kernel: &IrKernel) -> bool {
     kernel
         .insts
         .iter()
-        .any(|inst| matches!(inst.op, IrOp::MmaSync { .. }))
+        .any(|inst| matches!(inst.op, IrOp::MmaSync { .. } | IrOp::LdMatrix { .. }))
 }
 
 fn kernel_uses_dyn_shared(kernel: &IrKernel) -> bool {
@@ -85,7 +85,7 @@ fn kernel_uses_dyn_shared(kernel: &IrKernel) -> bool {
             } | IrOp::Atomic {
                 space: AddressSpace::Shared,
                 ..
-            }
+            } | IrOp::LdMatrix { .. }
         )
     })
 }
@@ -354,6 +354,9 @@ fn kernel_special_reg_flags(kernel: &IrKernel) -> KernelSpecialRegFlags {
                     visit_opnd(flags, a);
                 }
             }
+            IrOp::LdMatrix { addr, .. } => {
+                visit_opnd(flags, addr);
+            }
             IrOp::LoadParam { .. }
             | IrOp::Label(_)
             | IrOp::Branch(_)
@@ -429,6 +432,7 @@ pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
             | IrOp::MemBar
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
+            | IrOp::LdMatrix { .. }
             | IrOp::MmaSync { .. }
             | IrOp::Atomic { .. }
             | IrOp::Call { .. }
@@ -1175,6 +1179,12 @@ pub enum IrOp {
         dst: u32,
         pred: u32,
         negated: bool,
+    },
+    LdMatrix {
+        dsts: Vec<u32>,
+        addr: IrOperand,
+        offset: i64,
+        trans: bool,
     },
     MmaSync {
         kind: MmaSyncKind,
@@ -5504,6 +5514,64 @@ fn lower_instruction_body(
                 dst,
                 pred: pred_reg,
                 negated,
+            }
+        }
+        "ldmatrix" => {
+            let shape = crate::ptx::legalize_sm80::classify_hw_ldmatrix(inst).ok_or_else(|| {
+                CompileError::LoweringError(format!(
+                    "unsupported ldmatrix instruction reaching IR lowering: {}",
+                    inst.modifiers.join(".")
+                ))
+            })?;
+            let dsts: Vec<u32> = match inst.operands.first() {
+                Some(PtxOperand::Tuple(items)) => items
+                    .iter()
+                    .map(|elem| {
+                        let PtxOperand::Reg(name) = elem else {
+                            return Err(CompileError::LoweringError(
+                                "ldmatrix destination must be registers".to_owned(),
+                            ));
+                        };
+                        Ok(resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::U32))
+                    })
+                    .collect::<Result<_, _>>()?,
+                Some(PtxOperand::Reg(name)) if shape.count == 1 => {
+                    vec![resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::U32)]
+                }
+                _ => {
+                    return Err(CompileError::LoweringError(
+                        "ldmatrix destination count mismatch".to_owned(),
+                    ));
+                }
+            };
+            let (base_name, offset) = match inst.operands.get(1) {
+                Some(PtxOperand::Mem { base, offset }) => (base.as_str(), *offset),
+                _ => {
+                    return Err(CompileError::LoweringError(
+                        "ldmatrix expects a [shared address] operand".to_owned(),
+                    ));
+                }
+            };
+            let addr = if let Some(&off) = ctx.shared_offsets.get(base_name) {
+                IrOperand::SharedOffset(off)
+            } else {
+                let (base_op, _) = resolve_addr_base(
+                    base_name,
+                    ctx.reg_map,
+                    ctx.reg_types,
+                    ctx.reg_spaces,
+                    ctx.shared_offsets,
+                    ctx.const_offsets,
+                    ctx.global_sym_map,
+                    ctx.local_offsets,
+                )?;
+                base_op
+            };
+            IrOp::LdMatrix {
+                dsts,
+                addr,
+                offset,
+                trans: shape.trans,
             }
         }
         "mma" => {
@@ -12049,15 +12117,32 @@ struct LlvmEmitter<'a> {
 }
 
 struct CdnaClusterGeom {
+    g_a: String,
     m_hi: String,
+    m_hi8: String,
     b_in_bounds: String,
     k_hi: String,
+    k_hi8: String,
+    b_sw_off_even: String,
+    b_sw_off_odd: String,
+    a_ldm_lane_sw: [String; 2],
+    a_ldm_lane_x2_sw: [String; 2],
+    ldm_byte_off8: String,
+    ldm_trans_col_off: String,
+    ldm_trans_r0: String,
     s_sw: [[String; 2]; 2],
     bs_even: [String; 2],
     bs_odd: [String; 2],
     e_idx: String,
     dl_eff_even: [String; 4],
     dl_eff_odd: [String; 4],
+}
+
+#[derive(Clone)]
+struct LdMatrixOrigin {
+    dsts: Vec<u32>,
+    addr_ssa: String,
+    trans: bool,
 }
 
 type CdnaACacheEntry = ((MmaSyncKind, [u32; 4]), [String; 2]);
@@ -12067,6 +12152,7 @@ struct CdnaClusterCaches {
     a_cache: Vec<CdnaACacheEntry>,
     b_even_cache: Vec<([u32; 2], [String; 2])>,
     b_odd_cache: Vec<([u32; 2], [String; 2])>,
+    ldm_origins: Vec<LdMatrixOrigin>,
 }
 
 impl CdnaClusterCaches {
@@ -12074,6 +12160,7 @@ impl CdnaClusterCaches {
         self.a_cache.retain(|((_, k), _)| !k.contains(&reg));
         self.b_even_cache.retain(|(k, _)| !k.contains(&reg));
         self.b_odd_cache.retain(|(k, _)| !k.contains(&reg));
+        self.ldm_origins.retain(|o| !o.dsts.contains(&reg));
     }
 
     fn invalidate_regs(&mut self, regs: &[u32]) {
@@ -12082,8 +12169,13 @@ impl CdnaClusterCaches {
         }
     }
 
+    fn invalidate_shared_writes(&mut self) {
+        self.ldm_origins.clear();
+    }
+
     fn invalidate_op_writes(&mut self, op: &IrOp) {
         match op {
+            IrOp::LdMatrix { dsts, .. } => self.invalidate_regs(dsts),
             IrOp::MmaSync { dsts, .. } => self.invalidate_regs(dsts),
             IrOp::Call { dsts, .. } => self.invalidate_regs(dsts),
             _ => {
@@ -12091,6 +12183,35 @@ impl CdnaClusterCaches {
                     self.invalidate_reg(d);
                 }
             }
+        }
+        if op_writes_shared_or_generic(op) {
+            self.invalidate_shared_writes();
+        }
+    }
+
+    fn invalidate_custom_op_writes(&mut self, op: &LlvmCustomOp) {
+        match op {
+            LlvmCustomOp::Floating { op, .. } => self.invalidate_op_writes(op),
+            LlvmCustomOp::VolatileLoad { dst, .. }
+            | LlvmCustomOp::CvtRound { dst, .. }
+            | LlvmCustomOp::Clz { dst, .. }
+            | LlvmCustomOp::Popc { dst, .. }
+            | LlvmCustomOp::Brev { dst, .. }
+            | LlvmCustomOp::F16x2 { dst, .. }
+            | LlvmCustomOp::ReadCycleCounter { dst, .. }
+            | LlvmCustomOp::IsSpaceP { dst, .. }
+            | LlvmCustomOp::CvtBf16x2FromF32 { dst, .. }
+            | LlvmCustomOp::Cttz { dst, .. }
+            | LlvmCustomOp::BarRed { dst, .. } => self.invalidate_reg(*dst),
+            LlvmCustomOp::VolatileVecLoad { dsts, .. } | LlvmCustomOp::VecLoad { dsts, .. } => {
+                self.invalidate_regs(dsts);
+            }
+            LlvmCustomOp::VolatileStore { .. }
+            | LlvmCustomOp::VolatileVecStore { .. }
+            | LlvmCustomOp::VecStore { .. } => {}
+        }
+        if custom_op_writes_shared_or_generic(op) {
+            self.invalidate_shared_writes();
         }
     }
 }
@@ -12102,6 +12223,7 @@ enum CdnaClusterChain {
         acc_sw0: String,
         acc_sw1: String,
         base_c: [String; 4],
+        loop_slots: Option<(String, String)>,
     },
     Paired {
         kind: MmaSyncKind,
@@ -12111,7 +12233,175 @@ enum CdnaClusterChain {
         acc_sw1: String,
         base_c0: [String; 4],
         base_c1: [String; 4],
+        loop_slots: Option<(String, String)>,
     },
+}
+
+#[derive(Clone)]
+enum LoopCarriedMmaEntry {
+    Single {
+        kind: MmaSyncKind,
+        dsts: [u32; 4],
+        acc0_slot: String,
+        acc1_slot: String,
+    },
+    Paired {
+        kind: MmaSyncKind,
+        dsts0: [u32; 4],
+        dsts1: [u32; 4],
+        acc0_slot: String,
+        acc1_slot: String,
+    },
+}
+
+#[derive(Clone)]
+struct LoopCarriedMmaPlan {
+    header_pc: usize,
+    backedge_pc: usize,
+    active_slot: String,
+    entries: Vec<LoopCarriedMmaEntry>,
+}
+
+struct RdnaClusterGeom {
+    g: String,
+    l16: String,
+    lg: String,
+    g_a: String,
+    m_hi: String,
+    b_in_bounds: String,
+    ga4: String,
+    lg_nz: String,
+    is_gfx12: bool,
+    // gfx11 scatter metadata
+    g_half: String,
+    lc0_even: String,
+    lc1_even: String,
+    lc0_odd: String,
+    lc1_odd: String,
+    // gfx12 scatter metadata
+    d0_lanes_12: [String; 4],
+    d1_lanes_12: [String; 4],
+}
+
+type RdnaACacheEntry = ((MmaSyncKind, [u32; 4]), Vec<String>);
+type RdnaBCacheEntry = ((MmaSyncKind, [u32; 2]), Vec<String>);
+
+#[derive(Default)]
+struct RdnaClusterCaches {
+    a_cache: Vec<RdnaACacheEntry>,
+    b_cache: Vec<RdnaBCacheEntry>,
+    ldm_origins: Vec<LdMatrixOrigin>,
+}
+
+impl RdnaClusterCaches {
+    fn invalidate_reg(&mut self, reg: u32) {
+        self.a_cache.retain(|((_, k), _)| !k.contains(&reg));
+        self.b_cache.retain(|((_, k), _)| !k.contains(&reg));
+        self.ldm_origins.retain(|o| !o.dsts.contains(&reg));
+    }
+
+    fn invalidate_regs(&mut self, regs: &[u32]) {
+        for &r in regs {
+            self.invalidate_reg(r);
+        }
+    }
+
+    fn invalidate_shared_writes(&mut self) {
+        self.ldm_origins.clear();
+    }
+
+    fn invalidate_op_writes(&mut self, op: &IrOp) {
+        match op {
+            IrOp::LdMatrix { dsts, .. } => self.invalidate_regs(dsts),
+            IrOp::MmaSync { dsts, .. } => self.invalidate_regs(dsts),
+            IrOp::Call { dsts, .. } => self.invalidate_regs(dsts),
+            _ => {
+                if let Some(d) = op_dst(op) {
+                    self.invalidate_reg(d);
+                }
+            }
+        }
+        if op_writes_shared_or_generic(op) {
+            self.invalidate_shared_writes();
+        }
+    }
+
+    fn invalidate_custom_op_writes(&mut self, op: &LlvmCustomOp) {
+        match op {
+            LlvmCustomOp::Floating { op, .. } => self.invalidate_op_writes(op),
+            LlvmCustomOp::VolatileLoad { dst, .. }
+            | LlvmCustomOp::CvtRound { dst, .. }
+            | LlvmCustomOp::Clz { dst, .. }
+            | LlvmCustomOp::Popc { dst, .. }
+            | LlvmCustomOp::Brev { dst, .. }
+            | LlvmCustomOp::F16x2 { dst, .. }
+            | LlvmCustomOp::ReadCycleCounter { dst, .. }
+            | LlvmCustomOp::IsSpaceP { dst, .. }
+            | LlvmCustomOp::CvtBf16x2FromF32 { dst, .. }
+            | LlvmCustomOp::Cttz { dst, .. }
+            | LlvmCustomOp::BarRed { dst, .. } => self.invalidate_reg(*dst),
+            LlvmCustomOp::VolatileVecLoad { dsts, .. } | LlvmCustomOp::VecLoad { dsts, .. } => {
+                self.invalidate_regs(dsts);
+            }
+            LlvmCustomOp::VolatileStore { .. }
+            | LlvmCustomOp::VolatileVecStore { .. }
+            | LlvmCustomOp::VecStore { .. } => {}
+        }
+        if custom_op_writes_shared_or_generic(op) {
+            self.invalidate_shared_writes();
+        }
+    }
+}
+
+enum RdnaClusterChain {
+    Single {
+        kind: MmaSyncKind,
+        dsts: [u32; 4],
+        acc: String,
+        base_c: [String; 4],
+    },
+    Paired {
+        kind: MmaSyncKind,
+        dsts0: [u32; 4],
+        dsts1: [u32; 4],
+        acc: String,
+        base_c0: [String; 4],
+        base_c1: [String; 4],
+    },
+}
+
+impl RdnaClusterChain {
+    fn overlaps_regs(&self, regs: &[u32]) -> bool {
+        match self {
+            Self::Single { dsts, .. } => dsts.iter().any(|r| regs.contains(r)),
+            Self::Paired { dsts0, dsts1, .. } => {
+                dsts0.iter().chain(dsts1.iter()).any(|r| regs.contains(r))
+            }
+        }
+    }
+
+    fn touches_op(&self, op: &IrOp) -> bool {
+        match self {
+            Self::Single { dsts, .. } => {
+                op_reads_any_reg(op, dsts) || dsts.iter().any(|&r| op_writes_reg(op, r))
+            }
+            Self::Paired { dsts0, dsts1, .. } => {
+                op_reads_any_reg(op, dsts0)
+                    || op_reads_any_reg(op, dsts1)
+                    || dsts0.iter().any(|&r| op_writes_reg(op, r))
+                    || dsts1.iter().any(|&r| op_writes_reg(op, r))
+            }
+        }
+    }
+
+    fn touches_custom_op(&self, op: &LlvmCustomOp) -> bool {
+        match self {
+            Self::Single { dsts, .. } => custom_op_touches_any_reg(op, dsts),
+            Self::Paired { dsts0, dsts1, .. } => {
+                custom_op_touches_any_reg(op, dsts0) || custom_op_touches_any_reg(op, dsts1)
+            }
+        }
+    }
 }
 
 impl CdnaClusterChain {
@@ -12134,6 +12424,15 @@ impl CdnaClusterChain {
                     || op_reads_any_reg(op, dsts1)
                     || dsts0.iter().any(|&r| op_writes_reg(op, r))
                     || dsts1.iter().any(|&r| op_writes_reg(op, r))
+            }
+        }
+    }
+
+    fn touches_custom_op(&self, op: &LlvmCustomOp) -> bool {
+        match self {
+            Self::Single { dsts, .. } => custom_op_touches_any_reg(op, dsts),
+            Self::Paired { dsts0, dsts1, .. } => {
+                custom_op_touches_any_reg(op, dsts0) || custom_op_touches_any_reg(op, dsts1)
             }
         }
     }
@@ -14594,6 +14893,12 @@ impl<'a> LlvmEmitter<'a> {
                     }
                 }
             }
+            IrOp::LdMatrix {
+                dsts,
+                addr,
+                offset,
+                trans,
+            } => self.emit_ldmatrix_llvm(dsts, addr, *offset, *trans),
             IrOp::MmaSync {
                 kind,
                 dsts,
@@ -15470,6 +15775,112 @@ impl<'a> LlvmEmitter<'a> {
         true
     }
 
+    fn can_elide_ldmatrix_in_cluster(
+        &mut self,
+        ldm_pc: usize,
+        end_pc: usize,
+        dsts: &[u32],
+        span_by_start: &HashMap<u32, &LlvmSpan>,
+    ) -> bool {
+        let mut live = [false; 4];
+        let mut in_cluster_reads = [0u32; 4];
+        for slot in live.iter_mut().take(dsts.len().min(4)) {
+            *slot = true;
+        }
+        let mut seen_shared_write = false;
+        let mut consumed_by_mma = false;
+        let mut p = ldm_pc + 1;
+        while p < end_pc {
+            if let Some(span) = span_by_start.get(&(p as u32)) {
+                for (i, &r) in dsts.iter().enumerate().take(4) {
+                    if !live[i] {
+                        continue;
+                    }
+                    let probe = [r, r, r, r];
+                    if custom_op_writes_reg(&span.op, r) && !custom_op_reads_any_reg(&span.op, &probe)
+                    {
+                        live[i] = false;
+                    } else if custom_op_touches_any_reg(&span.op, &probe) {
+                        return false;
+                    }
+                }
+                if custom_op_writes_shared_or_generic(&span.op) {
+                    seen_shared_write = true;
+                }
+                p = span.end_pc as usize + 1;
+                continue;
+            }
+            let op = &self.kernel.insts[p].op;
+            if let IrOp::MmaSync {
+                dsts: m_dsts,
+                a,
+                b,
+                c,
+                ..
+            } = op
+            {
+                for (i, &r) in dsts.iter().enumerate().take(4) {
+                    if !live[i] {
+                        continue;
+                    }
+                    if c.contains(&r) {
+                        return false;
+                    }
+                    for &ar in a.iter().chain(b.iter()) {
+                        if ar == r {
+                            if seen_shared_write {
+                                return false;
+                            }
+                            consumed_by_mma = true;
+                            in_cluster_reads[i] = in_cluster_reads[i].saturating_add(1);
+                        }
+                    }
+                    if m_dsts.contains(&r) {
+                        live[i] = false;
+                    }
+                }
+            } else {
+                for (i, &r) in dsts.iter().enumerate().take(4) {
+                    if !live[i] {
+                        continue;
+                    }
+                    let probe = [r, r, r, r];
+                    if op_reads_any_reg(op, &probe) {
+                        return false;
+                    }
+                    if op_writes_reg(op, r) {
+                        live[i] = false;
+                    }
+                }
+                if op_writes_shared_or_generic(op) {
+                    seen_shared_write = true;
+                }
+            }
+            p += 1;
+        }
+        if !consumed_by_mma {
+            return false;
+        }
+        let still_live: Vec<(usize, u32)> = dsts
+            .iter()
+            .enumerate()
+            .take(4)
+            .filter_map(|(i, &r)| live[i].then_some((i, r)))
+            .collect();
+        if still_live.is_empty() {
+            return true;
+        }
+        let _ = self.ensure_reg_reads(span_by_start);
+        still_live.into_iter().all(|(i, r)| {
+            let no_outside_reads = self
+                .lazy_reg_reads
+                .as_deref()
+                .and_then(|reads| reads.get(r as usize).copied())
+                == Some(in_cluster_reads[i]);
+            no_outside_reads || self.reg_killed_in_bb_unbounded(end_pc, r, span_by_start)
+        })
+    }
+
     fn emit_cdna_cluster_geom(&mut self) -> CdnaClusterGeom {
         let hw_lane = self.emit_special(SpecialReg::LaneId);
         let ptx_lane = self.next_tmp();
@@ -15484,6 +15895,15 @@ impl<'a> LlvmEmitter<'a> {
         let lg_bit0 = self.next_tmp();
         let t0 = self.next_tmp();
         let k_hi = self.next_tmp();
+        let k_hi8 = self.next_tmp();
+        let k_hi16 = self.next_tmp();
+        let m_hi8 = self.next_tmp();
+        let a_ldm_lane_sw0 = self.next_tmp();
+        let a_ldm_lane_sw1 = self.next_tmp();
+        let a_ldm_lane_x2_sw1 = self.next_tmp();
+        let ldm_byte_off8 = self.next_tmp();
+        let ldm_trans_col_off = self.next_tmp();
+        let ldm_trans_r0 = self.next_tmp();
         let base_src = self.next_tmp();
         let s_sw0_1 = self.next_tmp();
         let s_sw1_0 = self.next_tmp();
@@ -15521,6 +15941,15 @@ impl<'a> LlvmEmitter<'a> {
         let _ = writeln!(self.out, "  {lg_bit0} = and i32 {lg}, 1");
         let _ = writeln!(self.out, "  {t0} = shl i32 {lg_bit0}, 1");
         let _ = writeln!(self.out, "  {k_hi} = icmp uge i32 {lg}, 2");
+        let _ = writeln!(self.out, "  {k_hi8} = select i1 {k_hi}, i32 8, i32 0");
+        let _ = writeln!(self.out, "  {k_hi16} = select i1 {k_hi}, i32 16, i32 0");
+        let _ = writeln!(self.out, "  {m_hi8} = select i1 {m_hi}, i32 8, i32 0");
+        let _ = writeln!(self.out, "  {a_ldm_lane_sw0} = or i32 {k_hi16}, {l16}");
+        let _ = writeln!(self.out, "  {a_ldm_lane_sw1} = or i32 {a_ldm_lane_sw0}, 32");
+        let _ = writeln!(self.out, "  {a_ldm_lane_x2_sw1} = or i32 {l16}, 32");
+        let _ = writeln!(self.out, "  {ldm_byte_off8} = shl i32 {lg_bit0}, 3");
+        let _ = writeln!(self.out, "  {ldm_trans_col_off} = shl i32 {g_a}, 1");
+        let _ = writeln!(self.out, "  {ldm_trans_r0} = shl i32 {lg_bit0}, 2");
         let _ = writeln!(self.out, "  {base_src} = add i32 {ga4}, {t0}");
         let _ = writeln!(self.out, "  {s_sw0_1} = or i32 {base_src}, 1");
         let _ = writeln!(self.out, "  {s_sw1_0} = or i32 {base_src}, 32");
@@ -15559,9 +15988,19 @@ impl<'a> LlvmEmitter<'a> {
         });
 
         CdnaClusterGeom {
+            g_a,
             m_hi,
+            m_hi8,
             b_in_bounds,
             k_hi,
+            k_hi8,
+            b_sw_off_even,
+            b_sw_off_odd,
+            a_ldm_lane_sw: [a_ldm_lane_sw0, a_ldm_lane_sw1],
+            a_ldm_lane_x2_sw: [l16, a_ldm_lane_x2_sw1],
+            ldm_byte_off8,
+            ldm_trans_col_off,
+            ldm_trans_r0,
             s_sw: [[base_src, s_sw0_1], [s_sw1_0, s_sw1_1]],
             bs_even: [bs_even_0, bs_even_1],
             bs_odd: [bs_odd_0, bs_odd_1],
@@ -15663,6 +16102,42 @@ impl<'a> LlvmEmitter<'a> {
         res_vec
     }
 
+    fn emit_cdna_ldm_trans_pair(
+        &mut self,
+        base_r: &str,
+        addr_ssa: &str,
+        col_off: &str,
+    ) -> [String; 2] {
+        let mut h = [String::new(), String::new(), String::new(), String::new()];
+        for (r, slot) in h.iter_mut().enumerate() {
+            let s_lane = if r == 0 {
+                base_r.to_owned()
+            } else {
+                let sl = self.next_tmp();
+                let _ = writeln!(self.out, "  {sl} = or i32 {base_r}, {r}");
+                sl
+            };
+            let ra = self.emit_bpermute_lane(&s_lane, addr_ssa);
+            let ea = self.next_tmp();
+            let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {col_off}");
+            let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+            let v16 = self.next_tmp();
+            let v32 = self.next_tmp();
+            let _ = writeln!(self.out, "  {v16} = load i16, {pty} {ptr}, align 2");
+            let _ = writeln!(self.out, "  {v32} = zext i16 {v16} to i32");
+            *slot = v32;
+        }
+        let hi0 = self.next_tmp();
+        let w0 = self.next_tmp();
+        let hi1 = self.next_tmp();
+        let w1 = self.next_tmp();
+        let _ = writeln!(self.out, "  {hi0} = shl i32 {}, 16", h[1]);
+        let _ = writeln!(self.out, "  {w0} = or i32 {}, {hi0}", h[0]);
+        let _ = writeln!(self.out, "  {hi1} = shl i32 {}, 16", h[3]);
+        let _ = writeln!(self.out, "  {w1} = or i32 {}, {hi1}", h[2]);
+        [w0, w1]
+    }
+
     fn emit_cdna_cluster_a_ops(
         &mut self,
         kind: MmaSyncKind,
@@ -15673,6 +16148,81 @@ impl<'a> LlvmEmitter<'a> {
         if let Some((_, ops)) = caches.a_cache.iter().find(|((k, regs), _)| *k == kind && *regs == a)
         {
             return ops.clone();
+        }
+        // Direct LDS -> MFMA fast path for `ldmatrix` fragments (collapses 16-24 ds_bpermute!).
+        let ldm_x4 = caches
+            .ldm_origins
+            .iter()
+            .rev()
+            .find(|o| o.dsts.as_slice() == a.as_slice())
+            .cloned();
+        if let Some(orig) = ldm_x4 {
+            let mut out = [String::new(), String::new()];
+            if !orig.trans {
+                // Case A1: x4 !trans -> 1 ds_bpermute + 1 ds_read_b64 per subwarp (2 total).
+                for (sw, out_sw) in out.iter_mut().enumerate() {
+                    let ra = self.emit_bpermute_lane(&geom.a_ldm_lane_sw[sw], &orig.addr_ssa);
+                    let ea = self.next_tmp();
+                    let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
+                    let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+                    let v2 = self.next_tmp();
+                    let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+                    *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
+                }
+            } else {
+                // Case A3: x4 trans -> 4 ds_bpermute + 4 ds_read_u16 per subwarp (8 total).
+                let k_hi16 = self.next_tmp();
+                let mat_base = self.next_tmp();
+                let r_base = self.next_tmp();
+                let _ = writeln!(self.out, "  {k_hi16} = select i1 {}, i32 16, i32 0", geom.k_hi);
+                let _ = writeln!(self.out, "  {mat_base} = or i32 {k_hi16}, {}", geom.m_hi8);
+                let _ = writeln!(self.out, "  {r_base} = or i32 {mat_base}, {}", geom.ldm_trans_r0);
+                for (sw, out_sw) in out.iter_mut().enumerate() {
+                    let base_sw = if sw == 0 {
+                        r_base.clone()
+                    } else {
+                        let bs = self.next_tmp();
+                        let _ = writeln!(self.out, "  {bs} = or i32 {r_base}, 32");
+                        bs
+                    };
+                    let words =
+                        self.emit_cdna_ldm_trans_pair(&base_sw, &orig.addr_ssa, &geom.ldm_trans_col_off);
+                    let v2 = self.emit_i32_vec_from_words(&words);
+                    *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
+                }
+            }
+            caches.a_cache.push(((kind, a), out.clone()));
+            return out;
+        }
+        // Case A2: two x2 !trans ldmatrix origins supplying a[0..2] and a[2..4].
+        let ldm_lo = caches
+            .ldm_origins
+            .iter()
+            .rev()
+            .find(|o| !o.trans && o.dsts.as_slice() == &a[0..2])
+            .cloned();
+        let ldm_hi = caches
+            .ldm_origins
+            .iter()
+            .rev()
+            .find(|o| !o.trans && o.dsts.as_slice() == &a[2..4])
+            .cloned();
+        if let (Some(o0), Some(o1)) = (ldm_lo, ldm_hi) {
+            let mut out = [String::new(), String::new()];
+            for (sw, out_sw) in out.iter_mut().enumerate() {
+                let ra0 = self.emit_bpermute_lane(&geom.a_ldm_lane_x2_sw[sw], &o0.addr_ssa);
+                let ra1 = self.emit_bpermute_lane(&geom.a_ldm_lane_x2_sw[sw], &o1.addr_ssa);
+                let ra = self.next_tmp();
+                let ea = self.next_tmp();
+                let _ = writeln!(self.out, "  {ra} = select i1 {}, i32 {ra1}, i32 {ra0}", geom.k_hi);
+                let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
+                let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+                let v2 = self.next_tmp();
+                let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+                *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
+            }
+            caches.a_cache.push(((kind, a), out.clone()));
+            return out;
         }
         let mut a_vals = [String::new(), String::new(), String::new(), String::new()];
         for (i, &ar) in a.iter().enumerate() {
@@ -15728,6 +16278,61 @@ impl<'a> LlvmEmitter<'a> {
         };
         if let Some((_, words)) = table.iter().find(|(regs, _)| *regs == b) {
             return words.clone();
+        }
+        // Direct LDS -> MFMA fast path for `ldmatrix` B fragment (x2 or half of x4).
+        let ldm_b = caches.ldm_origins.iter().rev().find_map(|o| {
+            if o.dsts.len() >= 2 && o.dsts[0..2] == b {
+                Some((o.clone(), 0usize))
+            } else if o.dsts.len() == 4 && o.dsts[2..4] == b {
+                Some((o.clone(), 2usize))
+            } else {
+                None
+            }
+        });
+        if let Some((orig, m0)) = ldm_b {
+            let b_sw_off = if odd {
+                &geom.b_sw_off_odd
+            } else {
+                &geom.b_sw_off_even
+            };
+            let mat_off = if m0 == 0 {
+                geom.k_hi8.clone()
+            } else {
+                let mo = self.next_tmp();
+                let _ = writeln!(self.out, "  {mo} = or i32 {}, 16", geom.k_hi8);
+                mo
+            };
+            let words: [String; 2] = if !orig.trans {
+                // Case B1: !trans -> 1 ds_bpermute + 1 ds_read_b64.
+                let lane_0 = self.next_tmp();
+                let addr_lane = self.next_tmp();
+                let _ = writeln!(self.out, "  {lane_0} = or i32 {b_sw_off}, {mat_off}");
+                let _ = writeln!(self.out, "  {addr_lane} = or i32 {lane_0}, {}", geom.g_a);
+                let ra = self.emit_bpermute_lane(&addr_lane, &orig.addr_ssa);
+                let ea = self.next_tmp();
+                let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
+                let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+                let v2 = self.next_tmp();
+                let w0 = self.next_tmp();
+                let w1 = self.next_tmp();
+                let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+                let _ = writeln!(self.out, "  {w0} = extractelement <2 x i32> {v2}, i32 0");
+                let _ = writeln!(self.out, "  {w1} = extractelement <2 x i32> {v2}, i32 1");
+                [w0, w1]
+            } else {
+                // Case B2: trans -> 4 ds_bpermute + 4 ds_read_u16 (down from 16 bperm + 8 ds_read_u16).
+                let base_0 = self.next_tmp();
+                let base_r = self.next_tmp();
+                let _ = writeln!(self.out, "  {base_0} = or i32 {b_sw_off}, {mat_off}");
+                let _ = writeln!(self.out, "  {base_r} = or i32 {base_0}, {}", geom.ldm_trans_r0);
+                self.emit_cdna_ldm_trans_pair(&base_r, &orig.addr_ssa, &geom.ldm_trans_col_off)
+            };
+            if odd {
+                caches.b_odd_cache.push((b, words.clone()));
+            } else {
+                caches.b_even_cache.push((b, words.clone()));
+            }
+            return words;
         }
         let (v0, t0) = self.load_reg(b[0]);
         let b0 = self.coerce_val(&v0, t0, IrType::U32);
@@ -15921,7 +16526,24 @@ impl<'a> LlvmEmitter<'a> {
                 acc_sw0,
                 acc_sw1,
                 base_c,
+                loop_slots,
             } => {
+                if let Some((s0, s1)) = loop_slots {
+                    let acc_llvm = if kind == MmaSyncKind::S32S8M16N8K32 {
+                        "i32"
+                    } else {
+                        "float"
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "  store <4 x {acc_llvm}> {acc_sw0}, ptr addrspace(5) {s0}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  store <4 x {acc_llvm}> {acc_sw1}, ptr addrspace(5) {s1}, align 16"
+                    );
+                    return;
+                }
                 let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
                 let sw_i32 = self.extract_cdna_acc_i32_words(kind, acc_sw0, acc_sw1);
                 let merged: [String; 4] = core::array::from_fn(|e| {
@@ -15950,7 +16572,24 @@ impl<'a> LlvmEmitter<'a> {
                 acc_sw1,
                 base_c0,
                 base_c1,
+                loop_slots,
             } => {
+                if let Some((s0, s1)) = loop_slots {
+                    let acc_llvm = if kind == MmaSyncKind::S32S8M16N8K32 {
+                        "i32"
+                    } else {
+                        "float"
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "  store <4 x {acc_llvm}> {acc_sw0}, ptr addrspace(5) {s0}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  store <4 x {acc_llvm}> {acc_sw1}, ptr addrspace(5) {s1}, align 16"
+                    );
+                    return;
+                }
                 let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
                 let sw_i32 = self.extract_cdna_acc_i32_words(kind, acc_sw0, acc_sw1);
                 let merged0: [String; 4] = core::array::from_fn(|e| {
@@ -16016,14 +16655,120 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn emit_cdna_loop_scatter_entries(&mut self, entries: &[LoopCarriedMmaEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let geom = self.emit_cdna_cluster_geom();
+        for entry in entries {
+            match entry {
+                LoopCarriedMmaEntry::Single {
+                    kind,
+                    dsts,
+                    acc0_slot,
+                    acc1_slot,
+                } => {
+                    let is_s8 = *kind == MmaSyncKind::S32S8M16N8K32;
+                    let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+                    let acc_llvm = acc_ir_ty.llvm_ty();
+                    let acc0 = self.next_tmp();
+                    let acc1 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc0} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc0_slot}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc1} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc1_slot}, align 16"
+                    );
+                    let base_c: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(dsts[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    self.flush_cdna_cluster_chain(
+                        CdnaClusterChain::Single {
+                            kind: *kind,
+                            dsts: *dsts,
+                            acc_sw0: acc0,
+                            acc_sw1: acc1,
+                            base_c,
+                            loop_slots: None,
+                        },
+                        &geom,
+                    );
+                }
+                LoopCarriedMmaEntry::Paired {
+                    kind,
+                    dsts0,
+                    dsts1,
+                    acc0_slot,
+                    acc1_slot,
+                } => {
+                    let is_s8 = *kind == MmaSyncKind::S32S8M16N8K32;
+                    let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+                    let acc_llvm = acc_ir_ty.llvm_ty();
+                    let acc0 = self.next_tmp();
+                    let acc1 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc0} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc0_slot}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc1} = load <4 x {acc_llvm}>, ptr addrspace(5) {acc1_slot}, align 16"
+                    );
+                    let base_c0: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(dsts0[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let base_c1: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(dsts1[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    self.flush_cdna_cluster_chain(
+                        CdnaClusterChain::Paired {
+                            kind: *kind,
+                            dsts0: *dsts0,
+                            dsts1: *dsts1,
+                            acc_sw0: acc0,
+                            acc_sw1: acc1,
+                            base_c0,
+                            base_c1,
+                            loop_slots: None,
+                        },
+                        &geom,
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_cdna_loop_mma_exit_scatter(&mut self, plan: &LoopCarriedMmaPlan) {
+        if self.block_terminated || plan.entries.is_empty() {
+            return;
+        }
+        let active = self.next_tmp();
+        let sc_lbl = self.next_bb("loop_mma_scatter");
+        let done_lbl = self.next_bb("loop_mma_done");
+        let _ = writeln!(
+            self.out,
+            "  {active} = load i1, ptr addrspace(5) {}, align 1\n  br i1 {active}, label %{sc_lbl}, label %{done_lbl}\n\n{sc_lbl}:",
+            plan.active_slot
+        );
+        self.emit_cdna_loop_scatter_entries(&plan.entries);
+        let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{done_lbl}:");
+        self.block_terminated = false;
+    }
+
     fn emit_mma_cluster_cdna(
         &mut self,
         start_pc: usize,
         end_pc: usize,
         span_by_start: &HashMap<u32, &LlvmSpan>,
+        active_loop: Option<&LoopCarriedMmaPlan>,
     ) {
         let allow_k_chain = true;
-        let max_cluster_chains: usize = 16;
+        let max_cluster_chains: usize = 32;
         self.ensure_open_block();
         self.flush_all_mma_chains();
 
@@ -16035,6 +16780,13 @@ impl<'a> LlvmEmitter<'a> {
             self.out,
             "  br i1 {full_wave}, label %{hw_lbl}, label %{fb_lbl}\n\n{hw_lbl}:"
         );
+        if let Some(lp) = active_loop {
+            let _ = writeln!(
+                self.out,
+                "  store i1 true, ptr addrspace(5) {}, align 1",
+                lp.active_slot
+            );
+        }
 
         let geom = self.emit_cdna_cluster_geom();
         let mut caches = CdnaClusterCaches::default();
@@ -16051,8 +16803,51 @@ impl<'a> LlvmEmitter<'a> {
 
         let mut idx = start_pc;
         while idx < end_pc {
+            if let Some(span) = span_by_start.get(&(idx as u32)) {
+                let mut i = 0usize;
+                while i < chains.len() {
+                    if chains[i].touches_custom_op(&span.op) {
+                        let ch = chains.remove(i);
+                        self.flush_cdna_cluster_chain(ch, &geom);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.current_span_start_pc = Some(span.start_pc);
+                self.emit_custom_op(&span.op);
+                self.current_span_start_pc = None;
+                caches.invalidate_custom_op_writes(&span.op);
+                idx = (span.end_pc as usize) + 1;
+                continue;
+            }
             self.current_pc = idx as u32;
             let op = &self.kernel.insts[idx].op;
+            if let IrOp::LdMatrix {
+                dsts,
+                addr,
+                offset,
+                trans,
+            } = op
+            {
+                let mut check = dsts.clone();
+                if let IrOperand::Reg(ar) = addr {
+                    check.push(*ar);
+                }
+                self.flush_cluster_chains_overlapping(&mut chains, &check, None, &geom);
+                let addr_ssa = self.emit_ldmatrix_addr32(addr, *offset);
+                let elide = self.can_elide_ldmatrix_in_cluster(idx, end_pc, dsts, span_by_start);
+                caches.invalidate_regs(dsts);
+                if !elide {
+                    self.emit_ldmatrix_llvm(dsts, addr, *offset, *trans);
+                }
+                caches.ldm_origins.push(LdMatrixOrigin {
+                    dsts: dsts.clone(),
+                    addr_ssa,
+                    trans: *trans,
+                });
+                idx += 1;
+                continue;
+            }
             let IrOp::MmaSync {
                 kind: k0,
                 dsts: d0,
@@ -16078,8 +16873,8 @@ impl<'a> LlvmEmitter<'a> {
             };
 
             // Check if we can pair `idx` with a subsequent `MmaSync` sharing `(k0, a0)`,
-            // optionally hoisting pure register/non-store prep ops in `idx + 1 .. pair_pc`
-            // that neither touch `d0` nor overwrite `a0, b0, c0`.
+            // optionally hoisting pure register/non-store prep ops (and pure spans) in
+            // `idx + 1 .. pair_pc` that neither touch `d0` nor overwrite `a0, b0, c0`.
             let pair_cand = if hw_supported(self.target, k0)
                 && dsts_distinct_4(d0)
                 && !a0.iter().chain(b0.iter()).any(|r| d0.contains(r))
@@ -16087,11 +16882,31 @@ impl<'a> LlvmEmitter<'a> {
                 let mut scan = idx + 1;
                 let mut hoist_ok = true;
                 while scan < end_pc {
+                    if let Some(span) = span_by_start.get(&(scan as u32)) {
+                        if matches!(
+                            span.op,
+                            LlvmCustomOp::VolatileStore { .. }
+                                | LlvmCustomOp::VolatileVecStore { .. }
+                                | LlvmCustomOp::VecStore { .. }
+                        ) || custom_op_writes_shared_or_generic(&span.op)
+                            || custom_op_touches_any_reg(&span.op, &d0)
+                            || a0
+                                .iter()
+                                .chain(b0.iter())
+                                .chain(c0.iter())
+                                .any(|&r| custom_op_writes_reg(&span.op, r))
+                        {
+                            hoist_ok = false;
+                            break;
+                        }
+                        scan = (span.end_pc as usize) + 1;
+                        continue;
+                    }
                     let mid = &self.kernel.insts[scan].op;
                     if matches!(mid, IrOp::MmaSync { .. }) {
                         break;
                     }
-                    if matches!(mid, IrOp::Store { .. } | IrOp::Atomic { .. })
+                    if matches!(mid, IrOp::Store { .. } | IrOp::Atomic { .. } | IrOp::LdMatrix { .. })
                         || op_reads_any_reg(mid, &d0)
                         || d0
                             .iter()
@@ -16141,8 +16956,26 @@ impl<'a> LlvmEmitter<'a> {
             };
 
             if let Some((pair_pc, d1, b1, c1)) = pair_cand {
-                // Hoist independent prep ops `idx + 1 .. pair_pc` first.
-                for mid_pc in (idx + 1)..pair_pc {
+                // Hoist independent prep ops/spans `idx + 1 .. pair_pc` first.
+                let mut mid_pc = idx + 1;
+                while mid_pc < pair_pc {
+                    if let Some(span) = span_by_start.get(&(mid_pc as u32)) {
+                        let mut i = 0usize;
+                        while i < chains.len() {
+                            if chains[i].touches_custom_op(&span.op) {
+                                let ch = chains.remove(i);
+                                self.flush_cdna_cluster_chain(ch, &geom);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        self.current_span_start_pc = Some(span.start_pc);
+                        self.emit_custom_op(&span.op);
+                        self.current_span_start_pc = None;
+                        caches.invalidate_custom_op_writes(&span.op);
+                        mid_pc = (span.end_pc as usize) + 1;
+                        continue;
+                    }
                     self.current_pc = mid_pc as u32;
                     let mid_op = &self.kernel.insts[mid_pc].op;
                     let mut i = 0usize;
@@ -16156,6 +16989,7 @@ impl<'a> LlvmEmitter<'a> {
                     }
                     self.emit_op(mid_op);
                     caches.invalidate_op_writes(mid_op);
+                    mid_pc += 1;
                 }
                 self.current_pc = pair_pc as u32;
 
@@ -16255,7 +17089,7 @@ impl<'a> LlvmEmitter<'a> {
                     continue;
                 }
 
-                // Start a fresh paired chain.
+                // Start a fresh paired chain (or resume loop-carried paired accumulator).
                 let mut touched = Vec::with_capacity(24);
                 touched.extend_from_slice(&d0);
                 touched.extend_from_slice(&d1);
@@ -16271,23 +17105,67 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 let is_s8 = k0 == MmaSyncKind::S32S8M16N8K32;
                 let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
-                let base_c0: [String; 4] = core::array::from_fn(|i| {
-                    let (v, t) = self.load_reg(c0[i]);
-                    self.coerce_val(&v, t, acc_ir_ty)
-                });
-                let base_c1: [String; 4] = core::array::from_fn(|i| {
-                    let (v, t) = self.load_reg(c1[i]);
-                    self.coerce_val(&v, t, acc_ir_ty)
-                });
-                let nxt = self.emit_cdna_paired_mfma_step(
-                    k0,
-                    a0,
-                    b0,
-                    b1,
-                    ["zeroinitializer", "zeroinitializer"],
-                    &geom,
-                    &mut caches,
-                );
+                let acc_llvm = acc_ir_ty.llvm_ty();
+                let loop_slots = (c0 == d0 && c1 == d1 && !ab_touches_prev_c)
+                    .then(|| {
+                        active_loop.and_then(|lp| {
+                            lp.entries.iter().find_map(|e| match e {
+                                LoopCarriedMmaEntry::Paired {
+                                    kind,
+                                    dsts0,
+                                    dsts1,
+                                    acc0_slot,
+                                    acc1_slot,
+                                } if *kind == k0 && *dsts0 == d0 && *dsts1 == d1 => {
+                                    Some((acc0_slot.clone(), acc1_slot.clone()))
+                                }
+                                _ => None,
+                            })
+                        })
+                    })
+                    .flatten();
+                let (nxt, base_c0, base_c1) = if let Some((ref s0, ref s1)) = loop_slots {
+                    let p0 = self.next_tmp();
+                    let p1 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {p0} = load <4 x {acc_llvm}>, ptr addrspace(5) {s0}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {p1} = load <4 x {acc_llvm}>, ptr addrspace(5) {s1}, align 16"
+                    );
+                    let nxt = self.emit_cdna_paired_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        b1,
+                        [&p0, &p1],
+                        &geom,
+                        &mut caches,
+                    );
+                    let empty: [String; 4] = core::array::from_fn(|_| String::new());
+                    (nxt, empty.clone(), empty)
+                } else {
+                    let bc0: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c0[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let bc1: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c1[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let nxt = self.emit_cdna_paired_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        b1,
+                        ["zeroinitializer", "zeroinitializer"],
+                        &geom,
+                        &mut caches,
+                    );
+                    (nxt, bc0, bc1)
+                };
                 caches.invalidate_regs(&d0);
                 caches.invalidate_regs(&d1);
                 if allow_k_chain {
@@ -16299,6 +17177,7 @@ impl<'a> LlvmEmitter<'a> {
                         acc_sw1: nxt[1].clone(),
                         base_c0,
                         base_c1,
+                        loop_slots,
                     });
                 } else {
                     self.flush_cdna_cluster_chain(
@@ -16310,6 +17189,7 @@ impl<'a> LlvmEmitter<'a> {
                             acc_sw1: nxt[1].clone(),
                             base_c0,
                             base_c1,
+                            loop_slots,
                         },
                         &geom,
                     );
@@ -16321,6 +17201,7 @@ impl<'a> LlvmEmitter<'a> {
             // Single (unpaired) MmaSync inside the cluster.
             let is_s8 = k0 == MmaSyncKind::S32S8M16N8K32;
             let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+            let acc_llvm = acc_ir_ty.llvm_ty();
             let ab_overlap = a0.iter().chain(b0.iter()).any(|r| d0.contains(r));
             if !hw_supported(self.target, k0) {
                 let mut touched = Vec::with_capacity(14);
@@ -16437,18 +17318,58 @@ impl<'a> LlvmEmitter<'a> {
                     let evicted = chains.remove(0);
                     self.flush_cdna_cluster_chain(evicted, &geom);
                 }
-                let base_c: [String; 4] = core::array::from_fn(|i| {
-                    let (v, t) = self.load_reg(c0[i]);
-                    self.coerce_val(&v, t, acc_ir_ty)
-                });
-                let nxt = self.emit_cdna_single_mfma_step(
-                    k0,
-                    a0,
-                    b0,
-                    ["zeroinitializer", "zeroinitializer"],
-                    &geom,
-                    &mut caches,
-                );
+                let loop_slots = (c0 == d0 && !ab_touches_c)
+                    .then(|| {
+                        active_loop.and_then(|lp| {
+                            lp.entries.iter().find_map(|e| match e {
+                                LoopCarriedMmaEntry::Single {
+                                    kind,
+                                    dsts,
+                                    acc0_slot,
+                                    acc1_slot,
+                                } if *kind == k0 && *dsts == d0 => {
+                                    Some((acc0_slot.clone(), acc1_slot.clone()))
+                                }
+                                _ => None,
+                            })
+                        })
+                    })
+                    .flatten();
+                let (nxt, base_c) = if let Some((ref s0, ref s1)) = loop_slots {
+                    let p0 = self.next_tmp();
+                    let p1 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {p0} = load <4 x {acc_llvm}>, ptr addrspace(5) {s0}, align 16"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {p1} = load <4 x {acc_llvm}>, ptr addrspace(5) {s1}, align 16"
+                    );
+                    let nxt = self.emit_cdna_single_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        [&p0, &p1],
+                        &geom,
+                        &mut caches,
+                    );
+                    (nxt, core::array::from_fn(|_| String::new()))
+                } else {
+                    let bc: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c0[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let nxt = self.emit_cdna_single_mfma_step(
+                        k0,
+                        a0,
+                        b0,
+                        ["zeroinitializer", "zeroinitializer"],
+                        &geom,
+                        &mut caches,
+                    );
+                    (nxt, bc)
+                };
                 caches.invalidate_regs(&d0);
                 if allow_k_chain {
                     chains.push(CdnaClusterChain::Single {
@@ -16457,6 +17378,7 @@ impl<'a> LlvmEmitter<'a> {
                         acc_sw0: nxt[0].clone(),
                         acc_sw1: nxt[1].clone(),
                         base_c,
+                        loop_slots,
                     });
                 } else {
                     self.flush_cdna_cluster_chain(
@@ -16466,6 +17388,7 @@ impl<'a> LlvmEmitter<'a> {
                             acc_sw0: nxt[0].clone(),
                             acc_sw1: nxt[1].clone(),
                             base_c,
+                            loop_slots,
                         },
                         &geom,
                     );
@@ -16500,6 +17423,7 @@ impl<'a> LlvmEmitter<'a> {
                     acc_sw0: nxt[0].clone(),
                     acc_sw1: nxt[1].clone(),
                     base_c,
+                    loop_slots: None,
                 },
                 &geom,
             );
@@ -16513,9 +17437,66 @@ impl<'a> LlvmEmitter<'a> {
         let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
         self.block_terminated = false;
 
+        // If prior loop iterations ran on the full-wave HW path and this iteration fell back to
+        // partial-wave, materialize pending loop-carried accumulators before running fallback ops.
+        if let Some(lp) = active_loop {
+            let act = self.next_tmp();
+            let fl_lbl = self.next_bb("loop_mma_fb_flush");
+            let cont_lbl = self.next_bb("loop_mma_fb_body");
+            let _ = writeln!(
+                self.out,
+                "  {act} = load i1, ptr addrspace(5) {}, align 1\n  br i1 {act}, label %{fl_lbl}, label %{cont_lbl}\n\n{fl_lbl}:",
+                lp.active_slot
+            );
+            self.emit_cdna_loop_scatter_entries(&lp.entries);
+            for entry in &lp.entries {
+                let (kind, s0, s1) = match entry {
+                    LoopCarriedMmaEntry::Single {
+                        kind,
+                        acc0_slot,
+                        acc1_slot,
+                        ..
+                    }
+                    | LoopCarriedMmaEntry::Paired {
+                        kind,
+                        acc0_slot,
+                        acc1_slot,
+                        ..
+                    } => (*kind, acc0_slot, acc1_slot),
+                };
+                let acc_llvm = if kind == MmaSyncKind::S32S8M16N8K32 {
+                    "i32"
+                } else {
+                    "float"
+                };
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> zeroinitializer, ptr addrspace(5) {s0}, align 16"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store <4 x {acc_llvm}> zeroinitializer, ptr addrspace(5) {s1}, align 16"
+                );
+            }
+            let _ = writeln!(
+                self.out,
+                "  store i1 false, ptr addrspace(5) {}, align 1\n  br label %{cont_lbl}\n\n{cont_lbl}:",
+                lp.active_slot
+            );
+            self.block_terminated = false;
+        }
+
         // Cold partial-wave (<64 active lanes) fallback block: straight-line sequential semantics.
         let fb_lane = self.emit_special(SpecialReg::LaneId);
-        for fb_pc in start_pc..end_pc {
+        let mut fb_pc = start_pc;
+        while fb_pc < end_pc {
+            if let Some(span) = span_by_start.get(&(fb_pc as u32)) {
+                self.current_span_start_pc = Some(span.start_pc);
+                self.emit_custom_op(&span.op);
+                self.current_span_start_pc = None;
+                fb_pc = (span.end_pc as usize) + 1;
+                continue;
+            }
             self.current_pc = fb_pc as u32;
             let op = &self.kernel.insts[fb_pc].op;
             if let IrOp::MmaSync {
@@ -16556,6 +17537,1071 @@ impl<'a> LlvmEmitter<'a> {
             } else {
                 self.emit_op(op);
             }
+            fb_pc += 1;
+        }
+        if !self.block_terminated {
+            let _ = writeln!(self.out, "  br label %{done_lbl}");
+        }
+        let _ = writeln!(self.out, "\n{done_lbl}:");
+        self.block_terminated = false;
+    }
+
+    fn emit_rdna_cluster_geom(&mut self) -> RdnaClusterGeom {
+        let is_gfx12 = self.target.is_gfx12_family();
+        let hw_lane = self.emit_special(SpecialReg::LaneId);
+        let g = self.next_tmp();
+        let t = self.next_tmp();
+        let l16 = self.next_tmp();
+        let lg = self.next_tmp();
+        let g_a = self.next_tmp();
+        let m_hi = self.next_tmp();
+        let b_in_bounds = self.next_tmp();
+        let ga4 = self.next_tmp();
+        let lg_nz = self.next_tmp();
+        let c0 = self.next_tmp();
+        let c1 = self.next_tmp();
+        let _ = writeln!(self.out, "  {g} = lshr i32 {hw_lane}, 2");
+        let _ = writeln!(self.out, "  {t} = and i32 {hw_lane}, 3");
+        let _ = writeln!(self.out, "  {l16} = and i32 {hw_lane}, 15");
+        let _ = writeln!(self.out, "  {lg} = lshr i32 {hw_lane}, 4");
+        let _ = writeln!(self.out, "  {g_a} = and i32 {l16}, 7");
+        let _ = writeln!(self.out, "  {m_hi} = icmp uge i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {b_in_bounds} = icmp ult i32 {l16}, 8");
+        let _ = writeln!(self.out, "  {ga4} = shl i32 {g_a}, 2");
+        let _ = writeln!(self.out, "  {lg_nz} = icmp ne i32 {lg}, 0");
+        let _ = writeln!(self.out, "  {c0} = shl i32 {t}, 1");
+        let _ = writeln!(self.out, "  {c1} = or i32 {c0}, 1");
+
+        let g_lsb = self.next_tmp();
+        let g_half = self.next_tmp();
+        let g_lg16 = self.next_tmp();
+        let lc0_even = self.next_tmp();
+        let lc1_even = self.next_tmp();
+        let lc0_odd = self.next_tmp();
+        let lc1_odd = self.next_tmp();
+        let _ = writeln!(self.out, "  {g_lsb} = and i32 {g}, 1");
+        let _ = writeln!(self.out, "  {g_half} = lshr i32 {g}, 1");
+        let _ = writeln!(self.out, "  {g_lg16} = shl i32 {g_lsb}, 4");
+        let _ = writeln!(self.out, "  {lc0_even} = or i32 {g_lg16}, {c0}");
+        let _ = writeln!(self.out, "  {lc1_even} = or i32 {g_lg16}, {c1}");
+        let _ = writeln!(self.out, "  {lc0_odd} = or i32 {lc0_even}, 8");
+        let _ = writeln!(self.out, "  {lc1_odd} = or i32 {lc1_even}, 8");
+
+        let c0_hi = self.next_tmp();
+        let c1_hi = self.next_tmp();
+        let d1_c0 = self.next_tmp();
+        let d1_c1 = self.next_tmp();
+        let d1_c0_hi = self.next_tmp();
+        let d1_c1_hi = self.next_tmp();
+        let _ = writeln!(self.out, "  {c0_hi} = or i32 {c0}, 16");
+        let _ = writeln!(self.out, "  {c1_hi} = or i32 {c1}, 16");
+        let _ = writeln!(self.out, "  {d1_c0} = or i32 {c0}, 8");
+        let _ = writeln!(self.out, "  {d1_c1} = or i32 {c1}, 8");
+        let _ = writeln!(self.out, "  {d1_c0_hi} = or i32 {c0_hi}, 8");
+        let _ = writeln!(self.out, "  {d1_c1_hi} = or i32 {c1_hi}, 8");
+
+        RdnaClusterGeom {
+            g,
+            l16,
+            lg,
+            g_a,
+            m_hi,
+            b_in_bounds,
+            ga4,
+            lg_nz,
+            is_gfx12,
+            g_half,
+            lc0_even,
+            lc1_even,
+            lc0_odd,
+            lc1_odd,
+            d0_lanes_12: [c0, c1, c0_hi, c1_hi],
+            d1_lanes_12: [d1_c0, d1_c1, d1_c0_hi, d1_c1_hi],
+        }
+    }
+
+    fn emit_rdna_load_v4_shared(&mut self, addr_ssa: &str, byte_off: i32) -> [String; 4] {
+        let ea = if byte_off == 0 {
+            addr_ssa.to_owned()
+        } else {
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = add i32 {addr_ssa}, {byte_off}");
+            t
+        };
+        let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+        let v4 = self.next_tmp();
+        let _ = writeln!(self.out, "  {v4} = load <4 x i32>, {pty} {ptr}, align 8");
+        core::array::from_fn(|k| {
+            let w = self.next_tmp();
+            let _ = writeln!(self.out, "  {w} = extractelement <4 x i32> {v4}, i32 {k}");
+            w
+        })
+    }
+
+    fn emit_rdna_load_v2_shared(&mut self, addr_ssa: &str, byte_off_ssa: &str) -> [String; 2] {
+        let ea = self.next_tmp();
+        let _ = writeln!(self.out, "  {ea} = add i32 {addr_ssa}, {byte_off_ssa}");
+        let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+        let v2 = self.next_tmp();
+        let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+        core::array::from_fn(|k| {
+            let w = self.next_tmp();
+            let _ = writeln!(self.out, "  {w} = extractelement <2 x i32> {v2}, i32 {k}");
+            w
+        })
+    }
+
+    fn emit_rdna_cluster_a_words(
+        &mut self,
+        kind: MmaSyncKind,
+        a: [u32; 4],
+        geom: &RdnaClusterGeom,
+        caches: &mut RdnaClusterCaches,
+    ) -> Vec<String> {
+        if let Some((_, ws)) = caches.a_cache.iter().find(|((k, r), _)| *k == kind && *r == a) {
+            return ws.clone();
+        }
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let ldm_x4 = caches
+            .ldm_origins
+            .iter()
+            .rev()
+            .find(|o| !o.trans && o.dsts.as_slice() == a.as_slice())
+            .cloned();
+        let words = if let Some(orig) = ldm_x4 {
+            if !geom.is_gfx12 {
+                // gfx11: 2 ds_bpermute + 2 ds_read_b128 -> 8 words.
+                let lane_hi = self.next_tmp();
+                let _ = writeln!(self.out, "  {lane_hi} = or i32 {}, 16", geom.l16);
+                let ra0 = self.emit_bpermute_lane(&geom.l16, &orig.addr_ssa);
+                let ra1 = self.emit_bpermute_lane(&lane_hi, &orig.addr_ssa);
+                let lo = self.emit_rdna_load_v4_shared(&ra0, 0);
+                let hi = self.emit_rdna_load_v4_shared(&ra1, 0);
+                lo.into_iter().chain(hi).collect()
+            } else if !is_s8 {
+                // gfx12 f16/bf16: lane hw_lane ALREADY holds its own row address (0 ds_bpermute!).
+                self.emit_rdna_load_v4_shared(&orig.addr_ssa, 0).into_iter().collect()
+            } else {
+                // gfx12 s8: half_k=0 uses matrix m_hi, half_k=1 uses matrix 2+m_hi; offset = 8*lg.
+                let lane_hi = self.next_tmp();
+                let off8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {lane_hi} = or i32 {}, 16", geom.l16);
+                let _ = writeln!(self.out, "  {off8} = shl i32 {}, 3", geom.lg);
+                let ra0 = self.emit_bpermute_lane(&geom.l16, &orig.addr_ssa);
+                let ra1 = self.emit_bpermute_lane(&lane_hi, &orig.addr_ssa);
+                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8);
+                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8);
+                lo.into_iter().chain(hi).collect()
+            }
+        } else {
+            let a_vals: [String; 4] = core::array::from_fn(|i| {
+                let (v, t) = self.load_reg(a[i]);
+                self.coerce_val(&v, t, IrType::U32)
+            });
+            if !geom.is_gfx12 {
+                let mut aw = vec![String::new(); 8];
+                for kt in 0..4usize {
+                    let s_lane = self.next_tmp();
+                    let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {kt}", geom.ga4);
+                    let bp0 = self.emit_bpermute_lane(&s_lane, &a_vals[0]);
+                    let bp1 = self.emit_bpermute_lane(&s_lane, &a_vals[1]);
+                    let bp2 = self.emit_bpermute_lane(&s_lane, &a_vals[2]);
+                    let bp3 = self.emit_bpermute_lane(&s_lane, &a_vals[3]);
+                    let w0 = self.next_tmp();
+                    let w4 = self.next_tmp();
+                    let _ = writeln!(self.out, "  {w0} = select i1 {}, i32 {bp1}, i32 {bp0}", geom.m_hi);
+                    let _ = writeln!(self.out, "  {w4} = select i1 {}, i32 {bp3}, i32 {bp2}", geom.m_hi);
+                    aw[kt] = w0;
+                    aw[4 + kt] = w4;
+                }
+                aw
+            } else if !is_s8 {
+                let mut aw = Vec::with_capacity(4);
+                for kt in 0..4usize {
+                    let s_lane = self.next_tmp();
+                    let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {kt}", geom.ga4);
+                    let bp0 = self.emit_bpermute_lane(&s_lane, &a_vals[0]);
+                    let bp1 = self.emit_bpermute_lane(&s_lane, &a_vals[1]);
+                    let bp2 = self.emit_bpermute_lane(&s_lane, &a_vals[2]);
+                    let bp3 = self.emit_bpermute_lane(&s_lane, &a_vals[3]);
+                    let lo = self.next_tmp();
+                    let hi = self.next_tmp();
+                    let w = self.next_tmp();
+                    let _ = writeln!(self.out, "  {lo} = select i1 {}, i32 {bp1}, i32 {bp0}", geom.m_hi);
+                    let _ = writeln!(self.out, "  {hi} = select i1 {}, i32 {bp3}, i32 {bp2}", geom.m_hi);
+                    let _ = writeln!(self.out, "  {w} = select i1 {}, i32 {hi}, i32 {lo}", geom.lg_nz);
+                    aw.push(w);
+                }
+                aw
+            } else {
+                let lg2 = self.next_tmp();
+                let _ = writeln!(self.out, "  {lg2} = shl i32 {}, 1", geom.lg);
+                let mut aw = Vec::with_capacity(4);
+                for half_k in 0..2usize {
+                    for w in 0..2u32 {
+                        let t_sub = self.next_tmp();
+                        let s_lane = self.next_tmp();
+                        let _ = writeln!(self.out, "  {t_sub} = or i32 {lg2}, {w}");
+                        let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {t_sub}", geom.ga4);
+                        let bp0 = self.emit_bpermute_lane(&s_lane, &a_vals[half_k * 2]);
+                        let bp1 = self.emit_bpermute_lane(&s_lane, &a_vals[half_k * 2 + 1]);
+                        let sel = self.next_tmp();
+                        let _ = writeln!(self.out, "  {sel} = select i1 {}, i32 {bp1}, i32 {bp0}", geom.m_hi);
+                        aw.push(sel);
+                    }
+                }
+                aw
+            }
+        };
+        caches.a_cache.push(((kind, a), words.clone()));
+        words
+    }
+
+    fn emit_rdna_cluster_b_words(
+        &mut self,
+        kind: MmaSyncKind,
+        b: [u32; 2],
+        geom: &RdnaClusterGeom,
+        caches: &mut RdnaClusterCaches,
+    ) -> Vec<String> {
+        if let Some((_, ws)) = caches.b_cache.iter().find(|((k, r), _)| *k == kind && *r == b) {
+            return ws.clone();
+        }
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let ldm_b = caches.ldm_origins.iter().rev().find_map(|o| {
+            if o.trans {
+                return None;
+            }
+            if o.dsts.len() >= 2 && o.dsts[0..2] == b {
+                Some((o.clone(), 0u32))
+            } else if o.dsts.len() == 4 && o.dsts[2..4] == b {
+                Some((o.clone(), 2u32))
+            } else {
+                None
+            }
+        });
+        let words = if let Some((orig, m0)) = ldm_b {
+            let l0 = m0 * 8;
+            let l1 = (m0 + 1) * 8;
+            if !geom.is_gfx12 {
+                let sl0 = self.next_tmp();
+                let sl1 = self.next_tmp();
+                let _ = writeln!(self.out, "  {sl0} = or i32 {}, {l0}", geom.g_a);
+                let _ = writeln!(self.out, "  {sl1} = or i32 {}, {l1}", geom.g_a);
+                let ra0 = self.emit_bpermute_lane(&sl0, &orig.addr_ssa);
+                let ra1 = self.emit_bpermute_lane(&sl1, &orig.addr_ssa);
+                let lo = self.emit_rdna_load_v4_shared(&ra0, 0);
+                let hi = self.emit_rdna_load_v4_shared(&ra1, 0);
+                lo.into_iter().chain(hi).collect()
+            } else if !is_s8 {
+                let m_base = self.next_tmp();
+                let sl = self.next_tmp();
+                let _ = writeln!(self.out, "  {m_base} = select i1 {}, i32 {l1}, i32 {l0}", geom.lg_nz);
+                let _ = writeln!(self.out, "  {sl} = or i32 {m_base}, {}", geom.g_a);
+                let ra = self.emit_bpermute_lane(&sl, &orig.addr_ssa);
+                self.emit_rdna_load_v4_shared(&ra, 0).into_iter().collect()
+            } else {
+                let sl0 = self.next_tmp();
+                let sl1 = self.next_tmp();
+                let off8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {sl0} = or i32 {}, {l0}", geom.g_a);
+                let _ = writeln!(self.out, "  {sl1} = or i32 {}, {l1}", geom.g_a);
+                let _ = writeln!(self.out, "  {off8} = shl i32 {}, 3", geom.lg);
+                let ra0 = self.emit_bpermute_lane(&sl0, &orig.addr_ssa);
+                let ra1 = self.emit_bpermute_lane(&sl1, &orig.addr_ssa);
+                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8);
+                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8);
+                lo.into_iter().chain(hi).collect()
+            }
+        } else {
+            let b_vals: [String; 2] = core::array::from_fn(|i| {
+                let (v, t) = self.load_reg(b[i]);
+                self.coerce_val(&v, t, IrType::U32)
+            });
+            if !geom.is_gfx12 {
+                let mut bw = vec![String::new(); 8];
+                for kt in 0..4usize {
+                    let s_lane = self.next_tmp();
+                    let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {kt}", geom.ga4);
+                    bw[kt] = self.emit_bpermute_lane(&s_lane, &b_vals[0]);
+                    bw[4 + kt] = self.emit_bpermute_lane(&s_lane, &b_vals[1]);
+                }
+                bw
+            } else if !is_s8 {
+                let mut bw = Vec::with_capacity(4);
+                for kt in 0..4usize {
+                    let s_lane = self.next_tmp();
+                    let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {kt}", geom.ga4);
+                    let bp0 = self.emit_bpermute_lane(&s_lane, &b_vals[0]);
+                    let bp1 = self.emit_bpermute_lane(&s_lane, &b_vals[1]);
+                    let w = self.next_tmp();
+                    let _ = writeln!(self.out, "  {w} = select i1 {}, i32 {bp1}, i32 {bp0}", geom.lg_nz);
+                    bw.push(w);
+                }
+                bw
+            } else {
+                let lg2 = self.next_tmp();
+                let _ = writeln!(self.out, "  {lg2} = shl i32 {}, 1", geom.lg);
+                let mut bw = Vec::with_capacity(4);
+                for b_val in &b_vals {
+                    for w in 0..2u32 {
+                        let t_sub = self.next_tmp();
+                        let s_lane = self.next_tmp();
+                        let _ = writeln!(self.out, "  {t_sub} = or i32 {lg2}, {w}");
+                        let _ = writeln!(self.out, "  {s_lane} = or i32 {}, {t_sub}", geom.ga4);
+                        bw.push(self.emit_bpermute_lane(&s_lane, b_val));
+                    }
+                }
+                bw
+            }
+        };
+        caches.b_cache.push(((kind, b), words.clone()));
+        words
+    }
+
+    fn emit_rdna_wmma_intrinsic(
+        &mut self,
+        kind: MmaSyncKind,
+        a_words: &[String],
+        b_words: &[String],
+        acc_in: &str,
+        is_gfx12: bool,
+    ) -> String {
+        let elem_16 = match self.bf16_abi {
+            Bf16OperandAbi::Bfloat => "bfloat",
+            Bf16OperandAbi::I16 => "i16",
+        };
+        let wmma_res = self.next_tmp();
+        if !is_gfx12 {
+            match kind {
+                MmaSyncKind::F32F16M16N8K16 => {
+                    let a_v8 = self.emit_i32_vec_from_words(a_words);
+                    let b_v8 = self.emit_i32_vec_from_words(b_words);
+                    let a_h = self.next_tmp();
+                    let b_h = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_h} = bitcast <8 x i32> {a_v8} to <16 x half>");
+                    let _ = writeln!(self.out, "  {b_h} = bitcast <8 x i32> {b_v8} to <16 x half>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<16 x half> {a_h}, <16 x half> {b_h}, <8 x float> {acc_in})"
+                    );
+                }
+                MmaSyncKind::F32Bf16M16N8K16 => {
+                    let a_v8 = self.emit_i32_vec_from_words(a_words);
+                    let b_v8 = self.emit_i32_vec_from_words(b_words);
+                    let a_bf = self.next_tmp();
+                    let b_bf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_bf} = bitcast <8 x i32> {a_v8} to <16 x {elem_16}>");
+                    let _ = writeln!(self.out, "  {b_bf} = bitcast <8 x i32> {b_v8} to <16 x {elem_16}>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<16 x {elem_16}> {a_bf}, <16 x {elem_16}> {b_bf}, <8 x float> {acc_in})"
+                    );
+                }
+                MmaSyncKind::S32S8M16N8K32 => {
+                    let a_lo = self.emit_i32_vec_from_words(&a_words[0..4]);
+                    let b_lo = self.emit_i32_vec_from_words(&b_words[0..4]);
+                    let a_hi = self.emit_i32_vec_from_words(&a_words[4..8]);
+                    let b_hi = self.emit_i32_vec_from_words(&b_words[4..8]);
+                    let acc0 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc0} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(i1 true, <4 x i32> {a_lo}, i1 true, <4 x i32> {b_lo}, <8 x i32> {acc_in}, i1 false)"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(i1 true, <4 x i32> {a_hi}, i1 true, <4 x i32> {b_hi}, <8 x i32> {acc0}, i1 false)"
+                    );
+                }
+                _ => unreachable!("FP8 not clustered on RDNA"),
+            }
+        } else {
+            match kind {
+                MmaSyncKind::F32F16M16N8K16 => {
+                    let a_v4 = self.emit_i32_vec_from_words(a_words);
+                    let b_v4 = self.emit_i32_vec_from_words(b_words);
+                    let a_h = self.next_tmp();
+                    let b_h = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_h} = bitcast <4 x i32> {a_v4} to <8 x half>");
+                    let _ = writeln!(self.out, "  {b_h} = bitcast <4 x i32> {b_v4} to <8 x half>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half> {a_h}, <8 x half> {b_h}, <8 x float> {acc_in})"
+                    );
+                }
+                MmaSyncKind::F32Bf16M16N8K16 => {
+                    let a_v4 = self.emit_i32_vec_from_words(a_words);
+                    let b_v4 = self.emit_i32_vec_from_words(b_words);
+                    let a_bf = self.next_tmp();
+                    let b_bf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {a_bf} = bitcast <4 x i32> {a_v4} to <8 x {elem_16}>");
+                    let _ = writeln!(self.out, "  {b_bf} = bitcast <4 x i32> {b_v4} to <8 x {elem_16}>");
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<8 x {elem_16}> {a_bf}, <8 x {elem_16}> {b_bf}, <8 x float> {acc_in})"
+                    );
+                }
+                MmaSyncKind::S32S8M16N8K32 => {
+                    let a_lo = self.emit_i32_vec_from_words(&a_words[0..2]);
+                    let b_lo = self.emit_i32_vec_from_words(&b_words[0..2]);
+                    let a_hi = self.emit_i32_vec_from_words(&a_words[2..4]);
+                    let b_hi = self.emit_i32_vec_from_words(&b_words[2..4]);
+                    let acc0 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {acc0} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(i1 true, <2 x i32> {a_lo}, i1 true, <2 x i32> {b_lo}, <8 x i32> {acc_in}, i1 false)"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {wmma_res} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(i1 true, <2 x i32> {a_hi}, i1 true, <2 x i32> {b_hi}, <8 x i32> {acc0}, i1 false)"
+                    );
+                }
+                _ => unreachable!("FP8 not clustered on RDNA"),
+            }
+        }
+        wmma_res
+    }
+
+    fn emit_rdna_scatter_one(
+        &mut self,
+        is_s8: bool,
+        elems_i32: &[String; 8],
+        odd: bool,
+        base_c: &[String; 4],
+        dsts: [u32; 4],
+        geom: &RdnaClusterGeom,
+    ) {
+        let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+        let acc_llvm = acc_ir_ty.llvm_ty();
+        let add_op = if is_s8 { "add" } else { "fadd" };
+        if !geom.is_gfx12 {
+            let (lc0, lc1) = if odd {
+                (&geom.lc0_odd, &geom.lc1_odd)
+            } else {
+                (&geom.lc0_even, &geom.lc1_even)
+            };
+            for (k, (src_l, base_e)) in [(lc0, 0usize), (lc1, 0), (lc0, 4), (lc1, 4)]
+                .into_iter()
+                .enumerate()
+            {
+                let cands: [String; 4] =
+                    core::array::from_fn(|e| self.emit_bpermute_lane(src_l, &elems_i32[base_e + e]));
+                let picked = self.emit_sel_from_4(&geom.g_half, &cands);
+                let val_acc = if is_s8 {
+                    picked
+                } else {
+                    let bc = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
+                    bc
+                };
+                let added = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {added} = {add_op} {acc_llvm} {val_acc}, {}",
+                    base_c[k]
+                );
+                self.store_reg(dsts[k], &added, acc_ir_ty);
+            }
+        } else {
+            let lanes = if odd {
+                &geom.d1_lanes_12
+            } else {
+                &geom.d0_lanes_12
+            };
+            for (k, src_l) in lanes.iter().enumerate() {
+                let cands: [String; 8] =
+                    core::array::from_fn(|e| self.emit_bpermute_lane(src_l, &elems_i32[e]));
+                let picked = self.emit_sel_from_8(&geom.g, &cands);
+                let val_acc = if is_s8 {
+                    picked
+                } else {
+                    let bc = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bc} = bitcast i32 {picked} to float");
+                    bc
+                };
+                let added = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {added} = {add_op} {acc_llvm} {val_acc}, {}",
+                    base_c[k]
+                );
+                self.store_reg(dsts[k], &added, acc_ir_ty);
+            }
+        }
+    }
+
+    fn flush_rdna_cluster_chain(&mut self, chain: RdnaClusterChain, geom: &RdnaClusterGeom) {
+        let (kind, acc, pair) = match chain {
+            RdnaClusterChain::Single {
+                kind,
+                dsts,
+                acc,
+                base_c,
+            } => (kind, acc, (dsts, base_c, None)),
+            RdnaClusterChain::Paired {
+                kind,
+                dsts0,
+                dsts1,
+                acc,
+                base_c0,
+                base_c1,
+            } => (kind, acc, (dsts0, base_c0, Some((dsts1, base_c1)))),
+        };
+        let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+        let acc_llvm = if is_s8 { "i32" } else { "float" };
+        let elems_i32: [String; 8] = core::array::from_fn(|e| {
+            let ext = self.next_tmp();
+            let _ = writeln!(self.out, "  {ext} = extractelement <8 x {acc_llvm}> {acc}, i32 {e}");
+            if is_s8 {
+                ext
+            } else {
+                let bc = self.next_tmp();
+                let _ = writeln!(self.out, "  {bc} = bitcast float {ext} to i32");
+                bc
+            }
+        });
+        self.emit_rdna_scatter_one(is_s8, &elems_i32, false, &pair.1, pair.0, geom);
+        if let Some((dsts1, base_c1)) = pair.2 {
+            self.emit_rdna_scatter_one(is_s8, &elems_i32, true, &base_c1, dsts1, geom);
+        }
+    }
+
+    fn flush_rdna_chains_overlapping(
+        &mut self,
+        chains: &mut Vec<RdnaClusterChain>,
+        regs: &[u32],
+        skip_idx: Option<usize>,
+        geom: &RdnaClusterGeom,
+    ) {
+        let mut i = 0usize;
+        let mut skipped_seen = false;
+        while i < chains.len() {
+            let is_skipped = !skipped_seen && skip_idx == Some(i);
+            if is_skipped {
+                skipped_seen = true;
+                i += 1;
+                continue;
+            }
+            if chains[i].overlaps_regs(regs) {
+                let ch = chains.remove(i);
+                self.flush_rdna_cluster_chain(ch, geom);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn emit_mma_cluster_rdna(
+        &mut self,
+        start_pc: usize,
+        end_pc: usize,
+        span_by_start: &HashMap<u32, &LlvmSpan>,
+    ) {
+        let max_cluster_chains: usize = 16;
+        self.ensure_open_block();
+        self.flush_all_mma_chains();
+
+        let m32 = self.next_tmp();
+        let full_wave = self.next_tmp();
+        let hw_lbl = self.next_bb("wmma_cluster_hw");
+        let fb_lbl = self.next_bb("wmma_cluster_fb");
+        let done_lbl = self.next_bb("wmma_cluster_done");
+        let _ = writeln!(self.out, "  {m32} = call i32 @llvm.amdgcn.ballot.i32(i1 true)");
+        let _ = writeln!(self.out, "  {full_wave} = icmp eq i32 {m32}, -1");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {full_wave}, label %{hw_lbl}, label %{fb_lbl}\n\n{hw_lbl}:"
+        );
+
+        let geom = self.emit_rdna_cluster_geom();
+        let mut caches = RdnaClusterCaches::default();
+        let mut chains: Vec<RdnaClusterChain> = Vec::new();
+        let dsts_distinct_4 = |d: [u32; 4]| -> bool {
+            (0..4).all(|i| ((i + 1)..4).all(|j| d[i] != d[j]))
+        };
+        let dsts_distinct_8 = |d0: [u32; 4], d1: [u32; 4]| -> bool {
+            dsts_distinct_4(d0) && dsts_distinct_4(d1) && !d0.iter().any(|r| d1.contains(r))
+        };
+
+        let mut idx = start_pc;
+        while idx < end_pc {
+            if let Some(span) = span_by_start.get(&(idx as u32)) {
+                let mut i = 0usize;
+                while i < chains.len() {
+                    if chains[i].touches_custom_op(&span.op) {
+                        let ch = chains.remove(i);
+                        self.flush_rdna_cluster_chain(ch, &geom);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.current_span_start_pc = Some(span.start_pc);
+                self.emit_custom_op(&span.op);
+                self.current_span_start_pc = None;
+                caches.invalidate_custom_op_writes(&span.op);
+                idx = (span.end_pc as usize) + 1;
+                continue;
+            }
+            self.current_pc = idx as u32;
+            let op = &self.kernel.insts[idx].op;
+            if let IrOp::LdMatrix {
+                dsts,
+                addr,
+                offset,
+                trans,
+            } = op
+            {
+                let mut check = dsts.clone();
+                if let IrOperand::Reg(ar) = addr {
+                    check.push(*ar);
+                }
+                self.flush_rdna_chains_overlapping(&mut chains, &check, None, &geom);
+                let addr_ssa = self.emit_ldmatrix_addr32(addr, *offset);
+                let elide = !*trans
+                    && self.can_elide_ldmatrix_in_cluster(idx, end_pc, dsts, span_by_start);
+                caches.invalidate_regs(dsts);
+                if !elide {
+                    self.emit_ldmatrix_llvm(dsts, addr, *offset, *trans);
+                }
+                if !*trans {
+                    caches.ldm_origins.push(LdMatrixOrigin {
+                        dsts: dsts.clone(),
+                        addr_ssa,
+                        trans: false,
+                    });
+                }
+                idx += 1;
+                continue;
+            }
+            let IrOp::MmaSync {
+                kind: k0,
+                dsts: d0,
+                a: a0,
+                b: b0,
+                c: c0,
+            } = *op
+            else {
+                let mut i = 0usize;
+                while i < chains.len() {
+                    if chains[i].touches_op(op) {
+                        let ch = chains.remove(i);
+                        self.flush_rdna_cluster_chain(ch, &geom);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.emit_op(op);
+                caches.invalidate_op_writes(op);
+                idx += 1;
+                continue;
+            };
+
+            let is_s8 = k0 == MmaSyncKind::S32S8M16N8K32;
+            let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+            let pair_cand = if !k0.is_fp8()
+                && dsts_distinct_4(d0)
+                && !a0.iter().chain(b0.iter()).any(|r| d0.contains(r))
+            {
+                let mut scan = idx + 1;
+                let mut hoist_ok = true;
+                while scan < end_pc {
+                    if let Some(span) = span_by_start.get(&(scan as u32)) {
+                        if matches!(
+                            span.op,
+                            LlvmCustomOp::VolatileStore { .. }
+                                | LlvmCustomOp::VolatileVecStore { .. }
+                                | LlvmCustomOp::VecStore { .. }
+                        ) || custom_op_writes_shared_or_generic(&span.op)
+                            || custom_op_touches_any_reg(&span.op, &d0)
+                            || a0
+                                .iter()
+                                .chain(b0.iter())
+                                .chain(c0.iter())
+                                .any(|&r| custom_op_writes_reg(&span.op, r))
+                        {
+                            hoist_ok = false;
+                            break;
+                        }
+                        scan = (span.end_pc as usize) + 1;
+                        continue;
+                    }
+                    let mid = &self.kernel.insts[scan].op;
+                    if matches!(mid, IrOp::MmaSync { .. }) {
+                        break;
+                    }
+                    if matches!(mid, IrOp::Store { .. } | IrOp::Atomic { .. } | IrOp::LdMatrix { .. })
+                        || op_reads_any_reg(mid, &d0)
+                        || d0
+                            .iter()
+                            .chain(a0.iter())
+                            .chain(b0.iter())
+                            .chain(c0.iter())
+                            .any(|&r| op_writes_reg(mid, r))
+                    {
+                        hoist_ok = false;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if hoist_ok && scan < end_pc {
+                    if let IrOp::MmaSync {
+                        kind: k1,
+                        dsts: d1,
+                        a: a1,
+                        b: b1,
+                        c: c1,
+                    } = self.kernel.insts[scan].op
+                    {
+                        let ab_disjoint = !a0
+                            .iter()
+                            .chain(b0.iter())
+                            .chain(b1.iter())
+                            .any(|r| d0.contains(r) || d1.contains(r));
+                        let c1_no_d0 = !c1.iter().any(|r| d0.contains(r));
+                        if k1 == k0
+                            && a1 == a0
+                            && dsts_distinct_8(d0, d1)
+                            && ab_disjoint
+                            && c1_no_d0
+                        {
+                            Some((scan, d1, b1, c1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((pair_pc, d1, b1, c1)) = pair_cand {
+                let mut mid_pc = idx + 1;
+                while mid_pc < pair_pc {
+                    if let Some(span) = span_by_start.get(&(mid_pc as u32)) {
+                        let mut i = 0usize;
+                        while i < chains.len() {
+                            if chains[i].touches_custom_op(&span.op) {
+                                let ch = chains.remove(i);
+                                self.flush_rdna_cluster_chain(ch, &geom);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        self.current_span_start_pc = Some(span.start_pc);
+                        self.emit_custom_op(&span.op);
+                        self.current_span_start_pc = None;
+                        caches.invalidate_custom_op_writes(&span.op);
+                        mid_pc = (span.end_pc as usize) + 1;
+                        continue;
+                    }
+                    self.current_pc = mid_pc as u32;
+                    let mid_op = &self.kernel.insts[mid_pc].op;
+                    let mut i = 0usize;
+                    while i < chains.len() {
+                        if chains[i].touches_op(mid_op) {
+                            let ch = chains.remove(i);
+                            self.flush_rdna_cluster_chain(ch, &geom);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    self.emit_op(mid_op);
+                    caches.invalidate_op_writes(mid_op);
+                    mid_pc += 1;
+                }
+                self.current_pc = pair_pc as u32;
+                let ab_touches_c = a0
+                    .iter()
+                    .chain(b0.iter())
+                    .chain(b1.iter())
+                    .any(|r| c0.contains(r) || c1.contains(r));
+                let mut cont_pos = None;
+                if !ab_touches_c {
+                    let cand_pos = chains.iter().position(|ch| {
+                        matches!(ch, RdnaClusterChain::Paired { kind, dsts0, dsts1, .. } if *kind == k0 && *dsts0 == c0 && *dsts1 == c1)
+                    });
+                    if let Some(p) = cand_pos {
+                        let d0_ok = c0 == d0
+                            || (!d0.iter().any(|r| c0.contains(r) || c1.contains(r))
+                                && self.cluster_regs_dead_after(pair_pc + 1, &c0, span_by_start));
+                        let d1_ok = c1 == d1
+                            || (!d1.iter().any(|r| c0.contains(r) || c1.contains(r))
+                                && self.cluster_regs_dead_after(pair_pc + 1, &c1, span_by_start));
+                        if d0_ok && d1_ok {
+                            cont_pos = Some(p);
+                        }
+                    }
+                }
+                let a_words = self.emit_rdna_cluster_a_words(k0, a0, &geom, &mut caches);
+                let b0_words = self.emit_rdna_cluster_b_words(k0, b0, &geom, &mut caches);
+                let b1_words = self.emit_rdna_cluster_b_words(k0, b1, &geom, &mut caches);
+                let b_merged: Vec<String> = b0_words
+                    .iter()
+                    .zip(&b1_words)
+                    .map(|(w0, w1)| {
+                        let m = self.next_tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {m} = select i1 {}, i32 {w0}, i32 {w1}",
+                            geom.b_in_bounds
+                        );
+                        m
+                    })
+                    .collect();
+                if let Some(p) = cont_pos {
+                    let mut check = Vec::with_capacity(16);
+                    check.extend_from_slice(&d0);
+                    check.extend_from_slice(&d1);
+                    check.extend_from_slice(&a0);
+                    check.extend_from_slice(&b0);
+                    check.extend_from_slice(&b1);
+                    self.flush_rdna_chains_overlapping(&mut chains, &check, Some(p), &geom);
+                    let pos = chains
+                        .iter()
+                        .position(|ch| {
+                            matches!(ch, RdnaClusterChain::Paired { kind, dsts0, dsts1, .. } if *kind == k0 && *dsts0 == c0 && *dsts1 == c1)
+                        })
+                        .expect("rdna paired chain preserved");
+                    let prev_acc = match &chains[pos] {
+                        RdnaClusterChain::Paired { acc, .. } => acc.clone(),
+                        _ => unreachable!(),
+                    };
+                    let nxt = self.emit_rdna_wmma_intrinsic(
+                        k0,
+                        &a_words,
+                        &b_merged,
+                        &prev_acc,
+                        geom.is_gfx12,
+                    );
+                    if let RdnaClusterChain::Paired {
+                        dsts0, dsts1, acc, ..
+                    } = &mut chains[pos]
+                    {
+                        *dsts0 = d0;
+                        *dsts1 = d1;
+                        *acc = nxt;
+                    }
+                } else {
+                    let mut touched = Vec::with_capacity(24);
+                    touched.extend_from_slice(&d0);
+                    touched.extend_from_slice(&d1);
+                    touched.extend_from_slice(&a0);
+                    touched.extend_from_slice(&b0);
+                    touched.extend_from_slice(&b1);
+                    touched.extend_from_slice(&c0);
+                    touched.extend_from_slice(&c1);
+                    self.flush_rdna_chains_overlapping(&mut chains, &touched, None, &geom);
+                    if chains.len() >= max_cluster_chains {
+                        let ev = chains.remove(0);
+                        self.flush_rdna_cluster_chain(ev, &geom);
+                    }
+                    let base_c0: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c0[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let base_c1: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c1[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let nxt = self.emit_rdna_wmma_intrinsic(
+                        k0,
+                        &a_words,
+                        &b_merged,
+                        "zeroinitializer",
+                        geom.is_gfx12,
+                    );
+                    chains.push(RdnaClusterChain::Paired {
+                        kind: k0,
+                        dsts0: d0,
+                        dsts1: d1,
+                        acc: nxt,
+                        base_c0,
+                        base_c1,
+                    });
+                }
+                caches.invalidate_regs(&d0);
+                caches.invalidate_regs(&d1);
+                idx = pair_pc + 1;
+                continue;
+            }
+
+            // Single (unpaired) WMMA inside cluster.
+            let ab_overlap = a0.iter().chain(b0.iter()).any(|r| d0.contains(r));
+            let a_words = self.emit_rdna_cluster_a_words(k0, a0, &geom, &mut caches);
+            let b0_words = self.emit_rdna_cluster_b_words(k0, b0, &geom, &mut caches);
+            let b_masked: Vec<String> = b0_words
+                .iter()
+                .map(|w| {
+                    let m = self.next_tmp();
+                    let _ = writeln!(self.out, "  {m} = select i1 {}, i32 {w}, i32 0", geom.b_in_bounds);
+                    m
+                })
+                .collect();
+            if dsts_distinct_4(d0) && !ab_overlap {
+                let ab_touches_c = a0.iter().chain(b0.iter()).any(|r| c0.contains(r));
+                let mut cont_pos = None;
+                if !ab_touches_c {
+                    let cand_pos = chains.iter().position(|ch| {
+                        matches!(ch, RdnaClusterChain::Single { kind, dsts, .. } if *kind == k0 && *dsts == c0)
+                    });
+                    if let Some(p) = cand_pos {
+                        let d_ok = c0 == d0
+                            || (!d0.iter().any(|r| c0.contains(r))
+                                && self.cluster_regs_dead_after(idx + 1, &c0, span_by_start));
+                        if d_ok {
+                            cont_pos = Some(p);
+                        }
+                    }
+                }
+                if let Some(p) = cont_pos {
+                    let mut check = Vec::with_capacity(10);
+                    check.extend_from_slice(&d0);
+                    check.extend_from_slice(&a0);
+                    check.extend_from_slice(&b0);
+                    self.flush_rdna_chains_overlapping(&mut chains, &check, Some(p), &geom);
+                    let pos = chains
+                        .iter()
+                        .position(|ch| {
+                            matches!(ch, RdnaClusterChain::Single { kind, dsts, .. } if *kind == k0 && *dsts == c0)
+                        })
+                        .expect("rdna single chain preserved");
+                    let prev_acc = match &chains[pos] {
+                        RdnaClusterChain::Single { acc, .. } => acc.clone(),
+                        _ => unreachable!(),
+                    };
+                    let nxt = self.emit_rdna_wmma_intrinsic(
+                        k0,
+                        &a_words,
+                        &b_masked,
+                        &prev_acc,
+                        geom.is_gfx12,
+                    );
+                    if let RdnaClusterChain::Single { dsts, acc, .. } = &mut chains[pos] {
+                        *dsts = d0;
+                        *acc = nxt;
+                    }
+                } else {
+                    let mut touched = Vec::with_capacity(14);
+                    touched.extend_from_slice(&d0);
+                    touched.extend_from_slice(&a0);
+                    touched.extend_from_slice(&b0);
+                    touched.extend_from_slice(&c0);
+                    self.flush_rdna_chains_overlapping(&mut chains, &touched, None, &geom);
+                    if chains.len() >= max_cluster_chains {
+                        let ev = chains.remove(0);
+                        self.flush_rdna_cluster_chain(ev, &geom);
+                    }
+                    let base_c: [String; 4] = core::array::from_fn(|i| {
+                        let (v, t) = self.load_reg(c0[i]);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    });
+                    let nxt = self.emit_rdna_wmma_intrinsic(
+                        k0,
+                        &a_words,
+                        &b_masked,
+                        "zeroinitializer",
+                        geom.is_gfx12,
+                    );
+                    chains.push(RdnaClusterChain::Single {
+                        kind: k0,
+                        dsts: d0,
+                        acc: nxt,
+                        base_c,
+                    });
+                }
+            } else {
+                let mut touched = Vec::with_capacity(14);
+                touched.extend_from_slice(&d0);
+                touched.extend_from_slice(&a0);
+                touched.extend_from_slice(&b0);
+                touched.extend_from_slice(&c0);
+                self.flush_rdna_chains_overlapping(&mut chains, &touched, None, &geom);
+                let base_c: [String; 4] = core::array::from_fn(|i| {
+                    let (v, t) = self.load_reg(c0[i]);
+                    self.coerce_val(&v, t, acc_ir_ty)
+                });
+                let nxt = self.emit_rdna_wmma_intrinsic(
+                    k0,
+                    &a_words,
+                    &b_masked,
+                    "zeroinitializer",
+                    geom.is_gfx12,
+                );
+                self.flush_rdna_cluster_chain(
+                    RdnaClusterChain::Single {
+                        kind: k0,
+                        dsts: d0,
+                        acc: nxt,
+                        base_c,
+                    },
+                    &geom,
+                );
+            }
+            caches.invalidate_regs(&d0);
+            idx += 1;
+        }
+
+        for ch in chains {
+            self.flush_rdna_cluster_chain(ch, &geom);
+        }
+        let _ = writeln!(self.out, "  br label %{done_lbl}\n\n{fb_lbl}:");
+        self.block_terminated = false;
+
+        let fb_lane = self.emit_special(SpecialReg::LaneId);
+        let mut fb_pc = start_pc;
+        while fb_pc < end_pc {
+            if let Some(span) = span_by_start.get(&(fb_pc as u32)) {
+                self.current_span_start_pc = Some(span.start_pc);
+                self.emit_custom_op(&span.op);
+                self.current_span_start_pc = None;
+                fb_pc = (span.end_pc as usize) + 1;
+                continue;
+            }
+            self.current_pc = fb_pc as u32;
+            let op = &self.kernel.insts[fb_pc].op;
+            if let IrOp::MmaSync {
+                kind,
+                dsts,
+                a,
+                b,
+                c,
+            } = *op
+            {
+                let is_s8 = kind == MmaSyncKind::S32S8M16N8K32;
+                let acc_ir_ty = if is_s8 { IrType::I32 } else { IrType::F32 };
+                let a_vals: Vec<String> = a
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let b_vals: Vec<String> = b
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, IrType::U32)
+                    })
+                    .collect();
+                let c_vals: Vec<String> = c
+                    .iter()
+                    .map(|&r| {
+                        let (v, t) = self.load_reg(r);
+                        self.coerce_val(&v, t, acc_ir_ty)
+                    })
+                    .collect();
+                let fb_res = self.emit_mma_fb_call(kind, &fb_lane, &a_vals, &b_vals, &c_vals);
+                for (i, val) in fb_res.iter().enumerate() {
+                    self.store_reg(dsts[i], val, acc_ir_ty);
+                }
+            } else {
+                self.emit_op(op);
+            }
+            fb_pc += 1;
         }
         if !self.block_terminated {
             let _ = writeln!(self.out, "  br label %{done_lbl}");
@@ -17246,6 +19292,148 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn emit_shared_ptr_from_off32(&mut self, off32: &str) -> (String, &'static str) {
+        let mut eff_off32 = off32.to_owned();
+        let lds_sym = if self.warp_pack64 {
+            let stride = warp_pack64_subwarp_lds_stride(self.kernel);
+            if stride > 0 {
+                let hw_tid = self.next_tmp();
+                let half = self.next_tmp();
+                let sub_off = self.next_tmp();
+                let shifted = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {hw_tid} = call i32 @llvm.amdgcn.workitem.id.x()"
+                );
+                let _ = writeln!(self.out, "  {half} = lshr i32 {hw_tid}, 5");
+                if self.kernel.shared_bytes == 0 {
+                    let dyn_stride = self.get_or_emit_wp_dyn_lds_stride();
+                    let _ = writeln!(self.out, "  {sub_off} = mul i32 {half}, {dyn_stride}");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {sub_off} = mul nuw nsw i32 {half}, {stride}"
+                    );
+                }
+                let _ = writeln!(self.out, "  {shifted} = add i32 {eff_off32}, {sub_off}");
+                eff_off32 = shifted;
+            }
+            format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
+        } else {
+            format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
+        };
+        if self.lds_spill {
+            let tmps = std::array::from_fn(|_| self.next_tmp());
+            let ptr = self.next_tmp();
+            crate::lds_spill::emit_addr(self.out, &lds_sym, &eff_off32, &ptr, &tmps);
+            return (ptr, "ptr");
+        }
+        let ptr = self.next_tmp();
+        // Non-`inbounds` GEP preserves addrspace(3) provenance without assuming fixed bounds
+        // when `.extern .shared` accesses follow static LDS or sit on a 0-byte symbol.
+        let _ = writeln!(
+            self.out,
+            "  {ptr} = getelementptr i8, ptr addrspace(3) {lds_sym}, i32 {eff_off32}"
+        );
+        (ptr, "ptr addrspace(3)")
+    }
+
+    fn emit_ldmatrix_addr32(&mut self, addr: &IrOperand, offset: i64) -> String {
+        let base32 = self.eval_operand(addr, IrType::U32);
+        if offset != 0 {
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
+            t
+        } else {
+            base32
+        }
+    }
+
+    fn emit_ldmatrix_llvm(&mut self, dsts: &[u32], addr: &IrOperand, offset: i64, trans: bool) {
+        let addr32 = self.emit_ldmatrix_addr32(addr, offset);
+        let hw_lane = self.emit_special(SpecialReg::LaneId);
+        let wave64 = self.target.native_wave_size() == 64;
+        let (ptx_lane, sw_base) = if wave64 {
+            let pl = self.next_tmp();
+            let sw = self.next_tmp();
+            let _ = writeln!(self.out, "  {pl} = and i32 {hw_lane}, 31");
+            let _ = writeln!(self.out, "  {sw} = and i32 {hw_lane}, 32");
+            (pl, Some(sw))
+        } else {
+            (hw_lane, None)
+        };
+        let g = self.next_tmp();
+        let t = self.next_tmp();
+        let _ = writeln!(self.out, "  {g} = lshr i32 {ptx_lane}, 2");
+        let _ = writeln!(self.out, "  {t} = and i32 {ptx_lane}, 3");
+        if !trans {
+            let toff = self.next_tmp();
+            let _ = writeln!(self.out, "  {toff} = shl i32 {t}, 2");
+            for (i, &d) in dsts.iter().enumerate() {
+                let lane_in_w = if i == 0 {
+                    g.clone()
+                } else {
+                    let lw = self.next_tmp();
+                    let _ = writeln!(self.out, "  {lw} = add i32 {g}, {}", 8 * i);
+                    lw
+                };
+                let src_lane = if let Some(sw) = &sw_base {
+                    let sl = self.next_tmp();
+                    let _ = writeln!(self.out, "  {sl} = or i32 {sw}, {lane_in_w}");
+                    sl
+                } else {
+                    lane_in_w
+                };
+                let ra = self.emit_bpermute_lane(&src_lane, &addr32);
+                let ea = self.next_tmp();
+                let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {toff}");
+                let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+                let val = self.next_tmp();
+                let _ = writeln!(self.out, "  {val} = load i32, {pty} {ptr}, align 4");
+                self.store_reg(d, &val, IrType::U32);
+            }
+        } else {
+            let t2 = self.next_tmp();
+            let goff = self.next_tmp();
+            let _ = writeln!(self.out, "  {t2} = shl i32 {t}, 1");
+            let _ = writeln!(self.out, "  {goff} = shl i32 {g}, 1");
+            for (i, &d) in dsts.iter().enumerate() {
+                let mut halves = [String::new(), String::new()];
+                for (h, slot) in halves.iter_mut().enumerate() {
+                    let row_off = 8 * i + h;
+                    let lane_in_w = if row_off == 0 {
+                        t2.clone()
+                    } else {
+                        let lw = self.next_tmp();
+                        let _ = writeln!(self.out, "  {lw} = add i32 {t2}, {row_off}");
+                        lw
+                    };
+                    let src_lane = if let Some(sw) = &sw_base {
+                        let sl = self.next_tmp();
+                        let _ = writeln!(self.out, "  {sl} = or i32 {sw}, {lane_in_w}");
+                        sl
+                    } else {
+                        lane_in_w
+                    };
+                    let ra = self.emit_bpermute_lane(&src_lane, &addr32);
+                    let ea = self.next_tmp();
+                    let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {goff}");
+                    let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
+                    let v16 = self.next_tmp();
+                    let v32 = self.next_tmp();
+                    let _ = writeln!(self.out, "  {v16} = load i16, {pty} {ptr}, align 2");
+                    let _ = writeln!(self.out, "  {v32} = zext i16 {v16} to i32");
+                    *slot = v32;
+                }
+                let hi = self.next_tmp();
+                let packed = self.next_tmp();
+                let _ = writeln!(self.out, "  {hi} = shl i32 {}, 16", halves[1]);
+                let _ = writeln!(self.out, "  {packed} = or i32 {}, {hi}", halves[0]);
+                self.store_reg(d, &packed, IrType::U32);
+            }
+        }
+    }
+
     fn emit_addr_ptr(
         &mut self,
         space: AddressSpace,
@@ -17254,58 +19442,14 @@ impl<'a> LlvmEmitter<'a> {
     ) -> (String, &'static str) {
         if space == AddressSpace::Shared {
             let base32 = self.eval_operand(base, IrType::U32);
-            let mut off32 = if offset != 0 {
+            let off32 = if offset != 0 {
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
                 t
             } else {
                 base32
             };
-            let lds_sym = if self.warp_pack64 {
-                let stride = warp_pack64_subwarp_lds_stride(self.kernel);
-                if stride > 0 {
-                    let hw_tid = self.next_tmp();
-                    let half = self.next_tmp();
-                    let sub_off = self.next_tmp();
-                    let shifted = self.next_tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {hw_tid} = call i32 @llvm.amdgcn.workitem.id.x()"
-                    );
-                    let _ = writeln!(self.out, "  {half} = lshr i32 {hw_tid}, 5");
-                    if self.kernel.shared_bytes == 0 {
-                        let dyn_stride = self.get_or_emit_wp_dyn_lds_stride();
-                        let _ = writeln!(
-                            self.out,
-                            "  {sub_off} = mul i32 {half}, {dyn_stride}"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.out,
-                            "  {sub_off} = mul nuw nsw i32 {half}, {stride}"
-                        );
-                    }
-                    let _ = writeln!(self.out, "  {shifted} = add i32 {off32}, {sub_off}");
-                    off32 = shifted;
-                }
-                format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
-            } else {
-                format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
-            };
-            if self.lds_spill {
-                let tmps = std::array::from_fn(|_| self.next_tmp());
-                let ptr = self.next_tmp();
-                crate::lds_spill::emit_addr(self.out, &lds_sym, &off32, &ptr, &tmps);
-                return (ptr, "ptr");
-            }
-            let ptr = self.next_tmp();
-            // Non-`inbounds` GEP preserves addrspace(3) provenance without assuming fixed bounds
-            // when `.extern .shared` accesses follow static LDS or sit on a 0-byte symbol.
-            let _ = writeln!(
-                self.out,
-                "  {ptr} = getelementptr i8, ptr addrspace(3) {lds_sym}, i32 {off32}"
-            );
-            (ptr, "ptr addrspace(3)")
+            self.emit_shared_ptr_from_off32(&off32)
         } else if let IrOperand::GlobalSymbol(idx) = base {
             let sym = self
                 .kernel
@@ -19960,8 +22104,67 @@ fn emit_llvm_kernel_with_attr_token(
     emitter.shfl_down_as_bfly_pcs = detect_shfl_down_reduction_pcs(kernel);
     emitter.spec_block_dim = if is_tc_body { None } else { spec_block_dim };
     emitter.tc_override = is_tc_body;
+    let loop_mma_plans = detect_cdna_loop_carried_mma(kernel, target, &span_by_start);
     let mut pc = 0usize;
+    let mut active_loop_idx: Option<usize> = None;
     while pc < kernel.insts.len() {
+        if active_loop_idx.is_none() {
+            if let Some(lp_idx) = loop_mma_plans.iter().position(|lp| lp.header_pc == pc) {
+                let lp = &loop_mma_plans[lp_idx];
+                if !emitter.block_terminated {
+                    emitter.flush_all_mma_chains();
+                    emitter.reset_bb_caches();
+                    for entry in &lp.entries {
+                        let (kind, s0, s1) = match entry {
+                            LoopCarriedMmaEntry::Single {
+                                kind,
+                                acc0_slot,
+                                acc1_slot,
+                                ..
+                            }
+                            | LoopCarriedMmaEntry::Paired {
+                                kind,
+                                acc0_slot,
+                                acc1_slot,
+                                ..
+                            } => (*kind, acc0_slot, acc1_slot),
+                        };
+                        let acc_llvm = if kind == MmaSyncKind::S32S8M16N8K32 {
+                            "i32"
+                        } else {
+                            "float"
+                        };
+                        let _ = writeln!(
+                            emitter.extra_entry_allocas,
+                            "  {s0} = alloca <4 x {acc_llvm}>, align 16, addrspace(5)"
+                        );
+                        let _ = writeln!(
+                            emitter.extra_entry_allocas,
+                            "  {s1} = alloca <4 x {acc_llvm}>, align 16, addrspace(5)"
+                        );
+                        let _ = writeln!(
+                            emitter.out,
+                            "  store <4 x {acc_llvm}> zeroinitializer, ptr addrspace(5) {s0}, align 16"
+                        );
+                        let _ = writeln!(
+                            emitter.out,
+                            "  store <4 x {acc_llvm}> zeroinitializer, ptr addrspace(5) {s1}, align 16"
+                        );
+                    }
+                    let _ = writeln!(
+                        emitter.extra_entry_allocas,
+                        "  {} = alloca i1, align 1, addrspace(5)",
+                        lp.active_slot
+                    );
+                    let _ = writeln!(
+                        emitter.out,
+                        "  store i1 false, ptr addrspace(5) {}, align 1",
+                        lp.active_slot
+                    );
+                    active_loop_idx = Some(lp_idx);
+                }
+            }
+        }
         if let Some(span) = span_by_start.get(&(pc as u32)) {
             emitter.ensure_open_block();
             let pred = kernel.insts.get(pc).and_then(|i| i.pred).filter(|pg| {
@@ -19985,8 +22188,15 @@ fn emit_llvm_kernel_with_attr_token(
                 kernel.insts[pc].op,
                 IrOp::Label(_) | IrOp::Branch(_) | IrOp::Barrier | IrOp::Return
             ) {
+                let is_backedge = active_loop_idx
+                    .is_some_and(|lp_idx| loop_mma_plans[lp_idx].backedge_pc == pc);
                 emitter.current_pc = pc as u32;
                 emitter.emit_inst(&kernel.insts[pc]);
+                if is_backedge {
+                    if let Some(lp_idx) = active_loop_idx.take() {
+                        emitter.emit_cdna_loop_mma_exit_scatter(&loop_mma_plans[lp_idx]);
+                    }
+                }
                 pc += 1;
             } else {
                 // Coalesce consecutive non-branch/label/barrier/return instructions sharing `pg`
@@ -20045,7 +22255,13 @@ fn emit_llvm_kernel_with_attr_token(
         } else if let Some(cluster_end) =
             find_cdna_mma_cluster_end(kernel, target, &span_by_start, pc)
         {
-            emitter.emit_mma_cluster_cdna(pc, cluster_end, &span_by_start);
+            let active_lp = active_loop_idx.map(|i| &loop_mma_plans[i]);
+            emitter.emit_mma_cluster_cdna(pc, cluster_end, &span_by_start, active_lp);
+            pc = cluster_end;
+        } else if let Some(cluster_end) =
+            find_rdna_mma_cluster_end(kernel, target, &span_by_start, pc)
+        {
+            emitter.emit_mma_cluster_rdna(pc, cluster_end, &span_by_start);
             pc = cluster_end;
         } else {
             emitter.current_pc = pc as u32;
@@ -20146,6 +22362,7 @@ fn detect_shfl_down_reduction_pcs(kernel: &IrKernel) -> HashSet<u32> {
         };
         match &inst.op {
             IrOp::Load { base, .. }
+            | IrOp::LdMatrix { addr: base, .. }
             | IrOp::CvtaToGlobal { src: base, .. }
             | IrOp::CvtaToShared { src: base, .. }
             | IrOp::Mov { src: base, .. }
@@ -20246,6 +22463,12 @@ fn detect_shfl_down_reduction_pcs(kernel: &IrKernel) -> HashSet<u32> {
         if let Some(d) = op_dst(&inst.op) {
             if let Some(c) = write_counts.get_mut(d as usize) {
                 *c = c.saturating_add(1);
+            }
+        } else if let IrOp::LdMatrix { dsts, .. } = &inst.op {
+            for &d in dsts {
+                if let Some(c) = write_counts.get_mut(d as usize) {
+                    *c = c.saturating_add(1);
+                }
             }
         }
         if inst.pred.is_none() {
@@ -21171,6 +23394,11 @@ fn detect_reg_addr_spaces(
                 IrOp::Atomic { dst: Some(d), .. } => {
                     update(*d, RegAddrSpace::Mixed, &mut state);
                 }
+                IrOp::LdMatrix { dsts, .. } => {
+                    for &d in dsts {
+                        update(d, RegAddrSpace::Mixed, &mut state);
+                    }
+                }
                 IrOp::MmaSync { dsts, .. } => {
                     for &d in dsts {
                         update(d, RegAddrSpace::Mixed, &mut state);
@@ -21356,6 +23584,11 @@ fn detect_single_param_global_origins(kernel: &IrKernel) -> Vec<Option<PtrOrigin
                 }
                 IrOp::Atomic { dst: Some(d), .. } => {
                     update(*d, Origin::Mixed, &mut state);
+                }
+                IrOp::LdMatrix { dsts, .. } => {
+                    for &d in dsts {
+                        update(d, Origin::Mixed, &mut state);
+                    }
                 }
                 IrOp::MmaSync { dsts, .. } => {
                     for &d in dsts {
@@ -21659,7 +23892,8 @@ fn op_dst(op: &IrOp) -> Option<u32> {
         | IrOp::WarpVote { dst, .. }
         | IrOp::CvtFp8x2 { dst, .. } => Some(*dst),
         IrOp::Atomic { dst, .. } => *dst,
-        IrOp::MmaSync { .. }
+        IrOp::LdMatrix { .. }
+        | IrOp::MmaSync { .. }
         | IrOp::Call { .. }
         | IrOp::Store { .. }
         | IrOp::Label(_)
@@ -21672,37 +23906,156 @@ fn op_dst(op: &IrOp) -> Option<u32> {
 
 fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
     match op {
+        IrOp::LdMatrix { dsts, .. } => dsts.contains(&reg),
         IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
         IrOp::Call { dsts, .. } => dsts.contains(&reg),
         _ => op_dst(op) == Some(reg),
     }
 }
 
-fn find_cdna_mma_cluster_end(
+fn op_writes_shared_or_generic(op: &IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::Store {
+            space: AddressSpace::Shared | AddressSpace::Generic,
+            ..
+        } | IrOp::Atomic {
+            space: AddressSpace::Shared | AddressSpace::Generic,
+            ..
+        }
+    )
+}
+
+fn custom_op_writes_shared_or_generic(op: &LlvmCustomOp) -> bool {
+    matches!(
+        op,
+        LlvmCustomOp::VolatileStore {
+            space: AddressSpace::Shared | AddressSpace::Generic,
+            ..
+        } | LlvmCustomOp::VolatileVecStore {
+            space: AddressSpace::Shared | AddressSpace::Generic,
+            ..
+        } | LlvmCustomOp::VecStore {
+            space: AddressSpace::Shared | AddressSpace::Generic,
+            ..
+        }
+    )
+}
+
+fn custom_op_reads_any_reg(op: &LlvmCustomOp, regs: &[u32; 4]) -> bool {
+    match op {
+        LlvmCustomOp::Floating { op, .. } => op_reads_any_reg(op, regs),
+        LlvmCustomOp::Clz { src, .. }
+        | LlvmCustomOp::Popc { src, .. }
+        | LlvmCustomOp::Brev { src, .. }
+        | LlvmCustomOp::CvtRound { src, .. }
+        | LlvmCustomOp::IsSpaceP { src, .. }
+        | LlvmCustomOp::Cttz { src, .. } => operand_reads_any_reg(src, regs),
+        LlvmCustomOp::F16x2 { a, b, c, .. } => {
+            operand_reads_any_reg(a, regs)
+                || b.as_ref().is_some_and(|x| operand_reads_any_reg(x, regs))
+                || c.as_ref().is_some_and(|x| operand_reads_any_reg(x, regs))
+        }
+        LlvmCustomOp::ReadCycleCounter { .. } => false,
+        LlvmCustomOp::VolatileLoad { base, .. }
+        | LlvmCustomOp::VolatileVecLoad { base, .. }
+        | LlvmCustomOp::VecLoad { base, .. } => operand_reads_any_reg(base, regs),
+        LlvmCustomOp::VolatileStore { base, src, .. } => {
+            operand_reads_any_reg(base, regs) || operand_reads_any_reg(src, regs)
+        }
+        LlvmCustomOp::VolatileVecStore { base, srcs, .. }
+        | LlvmCustomOp::VecStore { base, srcs, .. } => {
+            operand_reads_any_reg(base, regs) || srcs.iter().any(|x| operand_reads_any_reg(x, regs))
+        }
+        LlvmCustomOp::CvtBf16x2FromF32 { hi, lo, .. } => {
+            operand_reads_any_reg(hi, regs) || operand_reads_any_reg(lo, regs)
+        }
+        LlvmCustomOp::BarRed { pred_reg, .. } => regs.contains(pred_reg),
+    }
+}
+
+fn span_allowed_in_mma_cluster(span: &LlvmSpan, kernel: &IrKernel) -> bool {
+    if (span.start_pc as usize..=span.end_pc as usize)
+        .any(|p| kernel.insts.get(p).and_then(|i| i.pred).is_some())
+    {
+        return false;
+    }
+    if matches!(span.op, LlvmCustomOp::BarRed { .. }) {
+        return false;
+    }
+    if kernel.private_bytes > 0
+        && matches!(
+            span.op,
+            LlvmCustomOp::VecLoad {
+                space: AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VecStore {
+                space: AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileLoad {
+                space: AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileStore {
+                space: AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileVecLoad {
+                space: AddressSpace::Generic,
+                ..
+            } | LlvmCustomOp::VolatileVecStore {
+                space: AddressSpace::Generic,
+                ..
+            }
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn find_mma_cluster_end_common(
     kernel: &IrKernel,
     target: IsaTarget,
     span_by_start: &HashMap<u32, &LlvmSpan>,
     start_pc: usize,
+    is_rdna: bool,
 ) -> Option<usize> {
-    if target.native_wave_size() != 64 || crate::lds_spill::is_lds_spill_kernel(kernel) {
+    if crate::lds_spill::is_lds_spill_kernel(kernel) {
         return None;
     }
+    let hw_ok = |kind: MmaSyncKind| -> bool {
+        if is_rdna {
+            !kind.is_fp8()
+        } else {
+            !kind.is_fp8() || matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+        }
+    };
     let start_inst = kernel.insts.get(start_pc)?;
     if start_inst.pred.is_some() || span_by_start.contains_key(&(start_pc as u32)) {
         return None;
     }
-    let IrOp::MmaSync { kind: k0, .. } = start_inst.op else {
-        return None;
+    let start_ldm_dsts: Option<&[u32]> = match &start_inst.op {
+        IrOp::MmaSync { kind, .. } if hw_ok(*kind) => None,
+        IrOp::LdMatrix { dsts, .. } => Some(dsts.as_slice()),
+        _ => return None,
     };
-    if k0.is_fp8() && !matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
-        return None;
-    }
     let mut pc = start_pc;
     let mut hw_mma_count = 0usize;
     let mut last_hw_mma_pc = start_pc;
+    let mut seen_shared_write = false;
+    let mut ldm_consumed_before_write = false;
     while pc < kernel.insts.len() {
+        if let Some(span) = span_by_start.get(&(pc as u32)) {
+            if !span_allowed_in_mma_cluster(span, kernel) {
+                break;
+            }
+            if custom_op_writes_shared_or_generic(&span.op) {
+                seen_shared_write = true;
+            }
+            pc = (span.end_pc as usize) + 1;
+            continue;
+        }
         let inst = &kernel.insts[pc];
-        if inst.pred.is_some() || span_by_start.contains_key(&(pc as u32)) {
+        if inst.pred.is_some() {
             break;
         }
         if matches!(
@@ -21733,15 +24086,450 @@ fn find_cdna_mma_cluster_end(
         {
             break;
         }
-        if let IrOp::MmaSync { kind, .. } = inst.op {
-            if !kind.is_fp8() || matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+        if let IrOp::MmaSync { kind, a, b, .. } = inst.op {
+            if hw_ok(kind) {
+                if let Some(ldm_d) = start_ldm_dsts {
+                    if !seen_shared_write && ldm_d.iter().any(|r| a.contains(r) || b.contains(r)) {
+                        ldm_consumed_before_write = true;
+                    }
+                }
                 hw_mma_count += 1;
                 last_hw_mma_pc = pc;
             }
+        } else if op_writes_shared_or_generic(&inst.op) {
+            seen_shared_write = true;
         }
         pc += 1;
     }
-    (hw_mma_count >= 2).then_some(last_hw_mma_pc + 1)
+    if start_ldm_dsts.is_some() {
+        (hw_mma_count >= 1 && ldm_consumed_before_write).then_some(last_hw_mma_pc + 1)
+    } else {
+        (hw_mma_count >= 2).then_some(last_hw_mma_pc + 1)
+    }
+}
+
+fn find_cdna_mma_cluster_end(
+    kernel: &IrKernel,
+    target: IsaTarget,
+    span_by_start: &HashMap<u32, &LlvmSpan>,
+    start_pc: usize,
+) -> Option<usize> {
+    if target.native_wave_size() != 64 {
+        return None;
+    }
+    find_mma_cluster_end_common(kernel, target, span_by_start, start_pc, false)
+}
+
+fn find_rdna_mma_cluster_end(
+    kernel: &IrKernel,
+    target: IsaTarget,
+    span_by_start: &HashMap<u32, &LlvmSpan>,
+    start_pc: usize,
+) -> Option<usize> {
+    if target.native_wave_size() != 32
+        || !(target.is_gfx11_family() || target.is_gfx12_family())
+    {
+        return None;
+    }
+    find_mma_cluster_end_common(kernel, target, span_by_start, start_pc, true)
+}
+
+fn detect_cdna_loop_carried_mma(
+    kernel: &IrKernel,
+    target: IsaTarget,
+    span_by_start: &HashMap<u32, &LlvmSpan>,
+) -> Vec<LoopCarriedMmaPlan> {
+    if target.native_wave_size() != 64 || crate::lds_spill::is_lds_spill_kernel(kernel) {
+        return Vec::new();
+    }
+    let hw_ok = |kind: MmaSyncKind| -> bool {
+        !kind.is_fp8() || matches!(target, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+    };
+    let dsts_distinct_4 = |d: [u32; 4]| -> bool {
+        (0..4).all(|i| ((i + 1)..4).all(|j| d[i] != d[j]))
+    };
+    let dsts_distinct_8 = |d0: [u32; 4], d1: [u32; 4]| -> bool {
+        dsts_distinct_4(d0) && dsts_distinct_4(d1) && !d0.iter().any(|r| d1.contains(r))
+    };
+
+    // Map every label string to its PC.
+    let mut label_pcs: HashMap<&str, usize> = HashMap::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Label(lbl) = &inst.op {
+            label_pcs.insert(lbl.as_str(), pc);
+        }
+    }
+
+    // Collect innermost single-backedge natural loops with conditional backedge and no internal calls/returns/escapes.
+    let mut raw_loops: Vec<(usize, usize)> = Vec::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        let IrOp::Branch(lbl) = &inst.op else {
+            continue;
+        };
+        if inst.pred.is_none() {
+            continue;
+        }
+        let Some(&hdr) = label_pcs.get(lbl.as_str()) else {
+            continue;
+        };
+        if hdr == 0 || hdr >= pc {
+            continue;
+        }
+        // Preheader must fall through cleanly into hdr.
+        if matches!(kernel.insts[hdr - 1].op, IrOp::Return)
+            || (matches!(kernel.insts[hdr - 1].op, IrOp::Branch(_))
+                && kernel.insts[hdr - 1].pred.is_none())
+        {
+            continue;
+        }
+        let mut ok = true;
+        // Single entry: no branch outside hdr..=pc jumps to any label in hdr..=pc.
+        for (other_pc, other_inst) in kernel.insts.iter().enumerate() {
+            if other_pc >= hdr && other_pc <= pc {
+                continue;
+            }
+            if let IrOp::Branch(t_lbl) = &other_inst.op {
+                if let Some(&t_pc) = label_pcs.get(t_lbl.as_str()) {
+                    if t_pc >= hdr && t_pc <= pc {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        // Single exit at backedge_pc: no internal branch escapes, no internal Call/Return.
+        for body_pc in hdr..pc {
+            match &kernel.insts[body_pc].op {
+                IrOp::Return | IrOp::Call { .. } => {
+                    ok = false;
+                    break;
+                }
+                IrOp::Branch(t_lbl) => {
+                    let Some(&t_pc) = label_pcs.get(t_lbl.as_str()) else {
+                        ok = false;
+                        break;
+                    };
+                    if t_pc < hdr || t_pc > pc {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ok && !raw_loops.iter().any(|&(h, b)| hdr <= b && pc >= h) {
+            raw_loops.push((hdr, pc));
+        }
+    }
+
+    let mut plans = Vec::new();
+    let mut slot_seq = 0usize;
+    for (hdr, backedge) in raw_loops {
+        // Find CDNA clusters inside (hdr + 1)..backedge.
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        let mut p = hdr + 1;
+        while p < backedge {
+            if let Some(span) = span_by_start.get(&(p as u32)) {
+                p = (span.end_pc as usize) + 1;
+                continue;
+            }
+            if kernel.insts[p].pred.is_none() {
+                if let Some(ce) = find_cdna_mma_cluster_end(kernel, target, span_by_start, p) {
+                    if ce <= backedge {
+                        clusters.push((p, ce));
+                        p = ce;
+                        continue;
+                    }
+                }
+            }
+            p += 1;
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        // Enumerate in-place MMA steps inside clusters (with exact N-pair matching).
+        let mut paired_cands: Vec<(MmaSyncKind, [u32; 4], [u32; 4])> = Vec::new();
+        let mut single_cands: Vec<(MmaSyncKind, [u32; 4])> = Vec::new();
+        let mut in_cluster_mma_pcs: HashSet<usize> = HashSet::new();
+        let mut paired_map: HashMap<usize, (usize, MmaSyncKind, [u32; 4], [u32; 4])> =
+            HashMap::new();
+        for &(cs, ce) in &clusters {
+            let mut idx = cs;
+            while idx < ce {
+                if let Some(span) = span_by_start.get(&(idx as u32)) {
+                    idx = (span.end_pc as usize) + 1;
+                    continue;
+                }
+                let IrOp::MmaSync {
+                    kind: k0,
+                    dsts: d0,
+                    a: a0,
+                    b: b0,
+                    c: c0,
+                } = kernel.insts[idx].op
+                else {
+                    idx += 1;
+                    continue;
+                };
+                in_cluster_mma_pcs.insert(idx);
+                // Check pair match mirroring `emit_mma_cluster_cdna`.
+                let mut pair_hit = None;
+                if hw_ok(k0)
+                    && dsts_distinct_4(d0)
+                    && !a0.iter().chain(b0.iter()).any(|r| d0.contains(r))
+                {
+                    let mut scan = idx + 1;
+                    let mut hoist_ok = true;
+                    while scan < ce {
+                        if let Some(span) = span_by_start.get(&(scan as u32)) {
+                            if matches!(
+                                span.op,
+                                LlvmCustomOp::VolatileStore { .. }
+                                    | LlvmCustomOp::VolatileVecStore { .. }
+                                    | LlvmCustomOp::VecStore { .. }
+                            ) || custom_op_writes_shared_or_generic(&span.op)
+                                || custom_op_touches_any_reg(&span.op, &d0)
+                                || a0
+                                    .iter()
+                                    .chain(b0.iter())
+                                    .chain(c0.iter())
+                                    .any(|&r| custom_op_writes_reg(&span.op, r))
+                            {
+                                hoist_ok = false;
+                                break;
+                            }
+                            scan = (span.end_pc as usize) + 1;
+                            continue;
+                        }
+                        let mid = &kernel.insts[scan].op;
+                        if matches!(mid, IrOp::MmaSync { .. }) {
+                            break;
+                        }
+                        if matches!(mid, IrOp::Store { .. } | IrOp::Atomic { .. } | IrOp::LdMatrix { .. })
+                            || op_reads_any_reg(mid, &d0)
+                            || d0
+                                .iter()
+                                .chain(a0.iter())
+                                .chain(b0.iter())
+                                .chain(c0.iter())
+                                .any(|&r| op_writes_reg(mid, r))
+                        {
+                            hoist_ok = false;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if hoist_ok && scan < ce {
+                        if let IrOp::MmaSync {
+                            kind: k1,
+                            dsts: d1,
+                            a: a1,
+                            b: b1,
+                            c: c1,
+                        } = kernel.insts[scan].op
+                        {
+                            let ab_disjoint = !a0
+                                .iter()
+                                .chain(b0.iter())
+                                .chain(b1.iter())
+                                .any(|r| d0.contains(r) || d1.contains(r));
+                            let c1_no_d0 = !c1.iter().any(|r| d0.contains(r));
+                            if k1 == k0
+                                && a1 == a0
+                                && dsts_distinct_8(d0, d1)
+                                && ab_disjoint
+                                && c1_no_d0
+                            {
+                                pair_hit = Some((scan, d1, b1, c1));
+                            }
+                        }
+                    }
+                }
+                if let Some((scan, d1, b1, c1)) = pair_hit {
+                    in_cluster_mma_pcs.insert(scan);
+                    paired_map.insert(idx, (scan, k0, d0, d1));
+                    let ab_touches = a0
+                        .iter()
+                        .chain(b0.iter())
+                        .chain(b1.iter())
+                        .any(|r| c0.contains(r) || c1.contains(r));
+                    if c0 == d0
+                        && c1 == d1
+                        && !ab_touches
+                        && !paired_cands.contains(&(k0, d0, d1))
+                    {
+                        paired_cands.push((k0, d0, d1));
+                    }
+                    idx = scan + 1;
+                    continue;
+                }
+                let ab_touches = a0.iter().chain(b0.iter()).any(|r| c0.contains(r));
+                if hw_ok(k0)
+                    && dsts_distinct_4(d0)
+                    && c0 == d0
+                    && !ab_touches
+                    && !single_cands.contains(&(k0, d0))
+                {
+                    single_cands.push((k0, d0));
+                }
+                idx += 1;
+            }
+        }
+
+        // Validate candidate registers are touched ONLY by matching unpredicated in-cluster MMAs in the loop.
+        let reg_set_valid = |kind: MmaSyncKind, regs: &[u32], required_pair: Option<([u32; 4], [u32; 4])>| -> bool {
+            let mut scan_pc = hdr;
+            while scan_pc <= backedge {
+                if let Some(span) = span_by_start.get(&(scan_pc as u32)) {
+                    for &r in regs {
+                        let probe = [r, r, r, r];
+                        if custom_op_touches_any_reg(&span.op, &probe) {
+                            return false;
+                        }
+                    }
+                    scan_pc = (span.end_pc as usize) + 1;
+                    continue;
+                }
+                let inst = &kernel.insts[scan_pc];
+                if let Some(pg) = inst.pred {
+                    if regs.contains(&pg.reg) {
+                        return false;
+                    }
+                }
+                if let Some(&(partner, pk, pd0, pd1)) = paired_map.get(&scan_pc) {
+                    let touches_pair = {
+                        let op0 = &inst.op;
+                        let op1 = &kernel.insts[partner].op;
+                        regs.iter().any(|&r| {
+                            let p = [r, r, r, r];
+                            op_reads_any_reg(op0, &p)
+                                || op_writes_reg(op0, r)
+                                || op_reads_any_reg(op1, &p)
+                                || op_writes_reg(op1, r)
+                        })
+                    };
+                    if touches_pair {
+                        if let Some((rd0, rd1)) = required_pair {
+                            let pair_in_place = matches!(
+                                (&inst.op, &kernel.insts[partner].op),
+                                (
+                                    IrOp::MmaSync { a: a0, b: b0, c: c0, .. },
+                                    IrOp::MmaSync { a: a1, b: b1, c: c1, .. },
+                                ) if *c0 == rd0
+                                    && *c1 == rd1
+                                    && !a0
+                                        .iter()
+                                        .chain(b0.iter())
+                                        .chain(a1.iter())
+                                        .chain(b1.iter())
+                                        .any(|r| regs.contains(r))
+                            );
+                            if pk != kind
+                                || pd0 != rd0
+                                || pd1 != rd1
+                                || inst.pred.is_some()
+                                || kernel.insts[partner].pred.is_some()
+                                || !pair_in_place
+                            {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    scan_pc += 1;
+                    continue;
+                }
+                if paired_map.values().any(|&(partner, _, _, _)| partner == scan_pc) {
+                    scan_pc += 1;
+                    continue;
+                }
+                let op = &inst.op;
+                let touches = regs.iter().any(|&r| {
+                    let p = [r, r, r, r];
+                    op_reads_any_reg(op, &p) || op_writes_reg(op, r)
+                });
+                if touches {
+                    if required_pair.is_some() || !in_cluster_mma_pcs.contains(&scan_pc) || inst.pred.is_some() {
+                        return false;
+                    }
+                    let IrOp::MmaSync {
+                        kind: mk,
+                        dsts: md,
+                        a: ma,
+                        b: mb,
+                        c: mc,
+                    } = *op
+                    else {
+                        return false;
+                    };
+                    if mk != kind
+                        || md != regs
+                        || mc != regs
+                        || ma.iter().chain(mb.iter()).any(|r| regs.contains(r))
+                    {
+                        return false;
+                    }
+                }
+                scan_pc += 1;
+            }
+            true
+        };
+
+        let mut used_regs: HashSet<u32> = HashSet::new();
+        let mut entries: Vec<LoopCarriedMmaEntry> = Vec::new();
+        for (kind, d0, d1) in paired_cands {
+            if entries.len() >= 16 {
+                break;
+            }
+            let all_r: Vec<u32> = d0.iter().chain(d1.iter()).copied().collect();
+            if all_r.iter().any(|r| used_regs.contains(r)) {
+                continue;
+            }
+            if reg_set_valid(kind, &all_r, Some((d0, d1))) {
+                slot_seq += 1;
+                used_regs.extend(all_r);
+                entries.push(LoopCarriedMmaEntry::Paired {
+                    kind,
+                    dsts0: d0,
+                    dsts1: d1,
+                    acc0_slot: format!("%__amda_lmm_a0_{slot_seq}"),
+                    acc1_slot: format!("%__amda_lmm_a1_{slot_seq}"),
+                });
+            }
+        }
+        for (kind, d0) in single_cands {
+            if entries.len() >= 16 {
+                break;
+            }
+            if d0.iter().any(|r| used_regs.contains(r)) {
+                continue;
+            }
+            if reg_set_valid(kind, &d0, None) {
+                slot_seq += 1;
+                used_regs.extend(d0);
+                entries.push(LoopCarriedMmaEntry::Single {
+                    kind,
+                    dsts: d0,
+                    acc0_slot: format!("%__amda_lmm_a0_{slot_seq}"),
+                    acc1_slot: format!("%__amda_lmm_a1_{slot_seq}"),
+                });
+            }
+        }
+        if !entries.is_empty() {
+            slot_seq += 1;
+            plans.push(LoopCarriedMmaPlan {
+                header_pc: hdr,
+                backedge_pc: backedge,
+                active_slot: format!("%__amda_lmm_act_{slot_seq}"),
+                entries,
+            });
+        }
+    }
+    plans
 }
 
 fn add_operand_read(reads: &mut [u32], op: &IrOperand) {
@@ -21833,6 +24621,7 @@ fn add_op_reads(reads: &mut [u32], op: &IrOp) {
             add_operand_read(reads, lane_delta);
         }
         IrOp::WarpVote { pred, .. } => add_reg_read(reads, *pred, 1),
+        IrOp::LdMatrix { addr, .. } => add_operand_read(reads, addr),
         IrOp::MmaSync { a, b, c, .. } => {
             for &r in a.iter().chain(b.iter()).chain(c.iter()) {
                 add_reg_read(reads, r, 1);
@@ -22034,6 +24823,7 @@ fn op_reads_any_reg(op: &IrOp, regs: &[u32; 4]) -> bool {
             src, lane_delta, ..
         } => operand_reads_any_reg(src, regs) || operand_reads_any_reg(lane_delta, regs),
         IrOp::WarpVote { pred, .. } => regs.contains(pred),
+        IrOp::LdMatrix { addr, .. } => operand_reads_any_reg(addr, regs),
         IrOp::MmaSync { a, b, c, .. } => a
             .iter()
             .chain(b.iter())
@@ -23343,6 +26133,21 @@ fn write_op(w: &mut BinWriter, op: &IrOp) {
             w.u32(*pred);
             w.u8(u8::from(*negated));
         }
+        IrOp::LdMatrix {
+            dsts,
+            addr,
+            offset,
+            trans,
+        } => {
+            w.u8(30);
+            w.u8(dsts.len() as u8);
+            for &d in dsts {
+                w.u32(d);
+            }
+            write_operand(w, addr);
+            w.i64(*offset);
+            w.u8(u8::from(*trans));
+        }
         IrOp::MmaSync {
             kind,
             dsts,
@@ -23575,6 +26380,27 @@ fn read_op(r: &mut BinReader<'_>) -> Result<IrOp, CompileError> {
                 dsts,
                 func_name,
                 args,
+            })
+        }
+        30 => {
+            let len = r.u8()? as usize;
+            if !matches!(len, 1 | 2 | 4) {
+                return Err(CompileError::InvalidIrPayload(format!(
+                    "invalid LdMatrix dst count {len}"
+                )));
+            }
+            let mut dsts = Vec::with_capacity(len);
+            for _ in 0..len {
+                dsts.push(r.u32()?);
+            }
+            let addr = read_operand(r)?;
+            let offset = r.i64()?;
+            let trans = r.u8()? != 0;
+            Ok(IrOp::LdMatrix {
+                dsts,
+                addr,
+                offset,
+                trans,
             })
         }
         _ => Err(CompileError::InvalidIrPayload(format!(
@@ -25937,5 +28763,259 @@ done:
             decls.contains("store i32 0, ptr addrspace(5) %reg_slot_2"),
             "read-before-write slot must zero-init:\n{decls}"
         );
+    }
+
+    #[test]
+    fn m14p4_ldmatrix_ir_roundtrip_and_direct_lds_to_mfma() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry ldm_direct(.param .u64 out_p) {
+    .shared .align 16 .b8 sa[512];
+    .shared .align 16 .b8 sb[512];
+    .reg .b32 %r<4>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %d<8>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 4;
+    mov.u32 %r2, sa;
+    add.u32 %r2, %r2, %r1;
+    mov.u32 %r3, sb;
+    add.u32 %r3, %r3, %r1;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r2];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0, %b1}, [%r3];
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%b2, %b3}, [%r3 + 256];
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mov.f32 %d4, 0f00000000;
+    mov.f32 %d5, 0f00000000;
+    mov.f32 %d6, 0f00000000;
+    mov.f32 %d7, 0f00000000;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0 + 16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse ldm_direct");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower ldm_direct");
+        if crate::cache::tier1_has_external_llvm() {
+            let ldm_count = ir.kernels[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i.op, IrOp::LdMatrix { .. }))
+                .count();
+            assert_eq!(ldm_count, 3, "expected 3 preserved IrOp::LdMatrix ops");
+        }
+        let roundtrip = IrModule::from_bytes(&ir.to_bytes()).expect("roundtrip IrModule");
+        assert_eq!(roundtrip.kernels[0].insts, ir.kernels[0].insts);
+
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm).expect("validate ldm_direct LLVM IR");
+        if crate::cache::tier1_has_external_llvm() {
+            let hw = llvm
+                .split("\nmma_cluster_hw_")
+                .nth(1)
+                .and_then(|s| s.split("\nmma_cluster_fb_").next())
+                .expect("hw cluster");
+            assert!(
+                hw.contains("load <2 x i32>, ptr addrspace(3)"),
+                "expected direct ds_read_b64 load <2 x i32> from addrspace(3):\n{hw}"
+            );
+            let bperms = hw.matches("call i32 @llvm.amdgcn.ds.bpermute(").count();
+            // A x4 !trans (2) + B0 x2 !trans (1) + B1 x2 trans (4) + 1 paired scatter (32) = 39.
+            assert_eq!(
+                bperms, 39,
+                "expected direct LDS->MFMA to collapse ds_bpermute (39 vs 66 pre-Phase 4), got {bperms}:\n{hw}"
+            );
+        }
+
+        // A `st.shared` between `ldmatrix` and `mma.sync` must prevent unsafe deferral.
+        let ptx_clobber = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry ldm_clobber(.param .u64 out_p) {
+    .shared .align 16 .b8 sa[512];
+    .reg .b32 %r<4>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<2>;
+    .reg .f32 %d<4>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 4;
+    mov.u32 %r2, sa;
+    add.u32 %r2, %r2, %r1;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r2];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0, %b1}, [%r2];
+    st.shared.u32 [%r2], %r0;
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    ret;
+}
+"#;
+        let ir_c = lower_ptx_to_ir(&parse_ptx(ptx_clobber).expect("parse"), IsaTarget::Gfx942)
+            .expect("lower");
+        let llvm_c = emit_llvm_ir(&ir_c, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm_c).expect("validate ldm_clobber LLVM IR");
+        if crate::cache::tier1_has_external_llvm() {
+            assert!(
+                !llvm_c.contains("load <2 x i32>, ptr addrspace(3)"),
+                "shared store before MMA must disable deferred LDS->MFMA:\n{llvm_c}"
+            );
+        }
+    }
+
+    #[test]
+    fn m14p4_span_tolerant_and_loop_carried_cdna_mma_cluster() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry kloop_mma(.param .u64 in_p, .param .u64 out_p, .param .u32 steps) {
+    .shared .align 16 .b8 sa[512];
+    .shared .align 16 .b8 sb[512];
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %c<4>;
+    .reg .f32 %d<8>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [in_p];
+    ld.param.u64 %rd1, [out_p];
+    ld.param.u32 %r0, [steps];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 4;
+    mov.u32 %r3, sa;
+    add.u32 %r3, %r3, %r2;
+    mov.u32 %r4, sb;
+    add.u32 %r4, %r4, %r2;
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mov.f32 %d4, 0f00000000;
+    mov.f32 %d5, 0f00000000;
+    mov.f32 %d6, 0f00000000;
+    mov.f32 %d7, 0f00000000;
+    mov.u32 %r5, 0;
+$L_KLOOP:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r3];
+    ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%rd0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%r4];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    add.u32 %r5, %r5, 1;
+    setp.lt.u32 %p0, %r5, %r0;
+    @%p0 bra $L_KLOOP;
+    st.global.v4.f32 [%rd1], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd1 + 16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse kloop_mma");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower kloop_mma");
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm).expect("validate kloop_mma LLVM IR");
+        if crate::cache::tier1_has_external_llvm() {
+            assert!(
+                llvm.contains("%__amda_lmm_act_") && llvm.contains("loop_mma_scatter_"),
+                "expected loop-carried MFMA accumulator slots and exit scatter:\n{llvm}"
+            );
+            let hw = llvm
+                .split("\nmma_cluster_hw_")
+                .nth(1)
+                .and_then(|s| s.split("\nmma_cluster_fb_").next())
+                .expect("hw cluster");
+            // Only the 4 direct-LDS operand bpermutes inside the loop body (0 scatter bpermutes!).
+            let hw_bperms = hw.matches("call i32 @llvm.amdgcn.ds.bpermute(").count();
+            assert_eq!(
+                hw_bperms, 4,
+                "expected 4 operand bpermutes and 0 scatter bpermutes inside kloop hw block:\n{hw}"
+            );
+        }
+    }
+
+    #[test]
+    fn m14p4_rdna3_and_rdna4_wmma_cluster_npair_kchain_and_direct_lds() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry rdna_wmma_cluster(.param .u64 out_p) {
+    .shared .align 16 .b8 sa[512];
+    .shared .align 16 .b8 sb[512];
+    .reg .b32 %r<4>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %d<8>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 4;
+    mov.u32 %r2, sa;
+    add.u32 %r2, %r2, %r1;
+    mov.u32 %r3, sb;
+    add.u32 %r3, %r3, %r1;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r2];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%r3];
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mov.f32 %d4, 0f00000000;
+    mov.f32 %d5, 0f00000000;
+    mov.f32 %d6, 0f00000000;
+    mov.f32 %d7, 0f00000000;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0 + 16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse rdna_wmma_cluster");
+        for target in [IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+            let ir = lower_ptx_to_ir(&parsed, target).expect("lower rdna_wmma_cluster");
+            let llvm = emit_llvm_ir(&ir, target);
+            validate_llvm_ir(&llvm).expect("validate rdna_wmma_cluster LLVM IR");
+            if crate::cache::tier1_has_external_llvm() {
+                let hw = llvm
+                    .split("\nwmma_cluster_hw_")
+                    .nth(1)
+                    .and_then(|s| s.split("\nwmma_cluster_fb_").next())
+                    .unwrap_or_else(|| panic!("expected wmma_cluster_hw on {target}:\n{llvm}"));
+                let wmma_calls = hw
+                    .matches("call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(")
+                    .count();
+                assert_eq!(
+                    wmma_calls, 2,
+                    "{target}: expected 2 N-pair fused WMMA calls for 4 mma.sync ops, got {wmma_calls}:\n{hw}"
+                );
+                assert!(
+                    hw.contains("load <4 x i32>, ptr addrspace(3)"),
+                    "{target}: expected direct LDS->WMMA <4 x i32> load:\n{hw}"
+                );
+            }
+        }
     }
 }

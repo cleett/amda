@@ -301,7 +301,7 @@ fn needs_denormals(op: &IrOp, clean: &[bool], target: IsaTarget) -> bool {
             ..
         } => false,
         // PTX leaves subnormal handling in mma.sync unspecified.
-        IrOp::MmaSync { .. } => false,
+        IrOp::LdMatrix { .. } | IrOp::MmaSync { .. } => false,
         // Sign changes are bit operations for every type but bf16.
         IrOp::Neg { .. } | IrOp::Abs { ty: F32, .. } => false,
         IrOp::Bin {
@@ -414,6 +414,10 @@ pub(super) fn f32_flush(k: &IrKernel, target: IsaTarget) -> F32Flush {
         for i in &k.insts[pc..=end] {
             if matches!(i.op, IrOp::Label(_)) {
                 clean.fill(false);
+            } else if let IrOp::LdMatrix { dsts, .. } = &i.op {
+                for dst in dsts {
+                    clean[*dst as usize] = false;
+                }
             } else if let IrOp::MmaSync { dsts, .. } = &i.op {
                 for dst in dsts {
                     clean[*dst as usize] = false;
@@ -490,6 +494,11 @@ pub(super) fn deferred_flushes(k: &IrKernel, target: IsaTarget) -> Vec<bool> {
                 op => leaves_subnormals_open(op),
             });
             for i in &k.insts[pc..=end] {
+                if let IrOp::LdMatrix { dsts, .. } = &i.op {
+                    for dst in dsts {
+                        changed |= std::mem::take(&mut deferred[*dst as usize]);
+                    }
+                }
                 if let IrOp::MmaSync { dsts, .. } = &i.op {
                     for dst in dsts {
                         changed |= std::mem::take(&mut deferred[*dst as usize]);

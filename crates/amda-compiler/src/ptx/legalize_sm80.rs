@@ -134,8 +134,53 @@ fn needs_legalization(inst: &PtxInstruction) -> bool {
     }
 }
 
+/// Hardware-lowerable `ldmatrix.sync.aligned.m8n8.{x1,x2,x4}{.trans}.b16` shape kept intact
+/// in AMDA IR so CDNA/RDNA codegen can read LDS directly into MFMA/WMMA operand layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwLdMatrixShape {
+    pub count: u8,
+    pub trans: bool,
+}
+
+/// Returns the hardware-lowerable shape when `inst` is a supported unpredicated `ldmatrix`.
+pub fn classify_hw_ldmatrix(inst: &PtxInstruction) -> Option<HwLdMatrixShape> {
+    if inst.opcode != "ldmatrix" || inst.pred.is_some() || inst.operands.len() != 2 {
+        return None;
+    }
+    let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+    if !mods.contains(&"sync")
+        || !mods.contains(&"aligned")
+        || !mods.contains(&"m8n8")
+        || !mods.contains(&"b16")
+        || mods
+            .iter()
+            .any(|m| matches!(*m, "b8" | "b4x16_p64" | "b6x16_p32"))
+    {
+        return None;
+    }
+    let count = if mods.contains(&"x4") {
+        4u8
+    } else if mods.contains(&"x2") {
+        2u8
+    } else {
+        1u8
+    };
+    let trans = mods.contains(&"trans");
+    let dst_ok = match inst.operands.first() {
+        Some(PtxOperand::Tuple(items)) => {
+            items.len() == count as usize && items.iter().all(|o| matches!(o, PtxOperand::Reg(_)))
+        }
+        Some(PtxOperand::Reg(_)) => count == 1,
+        _ => false,
+    };
+    let src_ok = matches!(inst.operands.get(1), Some(PtxOperand::Mem { .. }));
+    (dst_ok && src_ok).then_some(HwLdMatrixShape { count, trans })
+}
+
 fn needs_legalization_with_options(inst: &PtxInstruction, keep_hw_mma_sync: bool) -> bool {
-    needs_legalization(inst) && !(keep_hw_mma_sync && classify_hw_mma_sync(inst).is_some())
+    needs_legalization(inst)
+        && !(keep_hw_mma_sync
+            && (classify_hw_mma_sync(inst).is_some() || classify_hw_ldmatrix(inst).is_some()))
 }
 
 /// Returns `true` if any kernel or function in `module` uses `cp.async`, `ldmatrix`, `mma`, or `wmma`.

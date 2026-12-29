@@ -3182,3 +3182,99 @@ $L_END2:
         }
     }
 }
+
+#[test]
+fn m14p4_triton_gemm_kloop_and_fa2_direct_lds_compile_and_disassemble() {
+    let fa2_ptx = r#"
+.version 8.0
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 smem[];
+.visible .entry m14p4_fa2_lds(.param .u64 q_p, .param .u64 k_p, .param .u64 o_p, .param .u32 n_steps) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [q_p];
+    ld.param.u64 %rd1, [k_p];
+    ld.param.u64 %rd2, [o_p];
+    ld.param.u32 %r0, [n_steps];
+    mov.u32 %r2, %tid.x;
+    shl.b32 %r3, %r2, 4;
+    mov.u32 %r4, smem;
+    add.u32 %r5, %r4, %r3;
+    mul.wide.u32 %rd3, %r2, 16;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %f5, 0f00000000;
+    mov.f32 %f6, 0f00000000;
+    mov.f32 %f7, 0f00000000;
+    mov.u32 %r6, 0;
+$L_LOOP:
+    cp.async.cg.shared.global [%r5], [%rd4], 16;
+    cp.async.cg.shared.global [%r5 + 2048], [%rd5], 16;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r5];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r5 + 2048];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f4, %f5, %f6, %f7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%f4, %f5, %f6, %f7};
+    add.u64 %rd4, %rd4, 4096;
+    add.u64 %rd5, %rd5, 4096;
+    add.u32 %r6, %r6, 1;
+    setp.lt.u32 %p0, %r6, %r0;
+    @%p0 bra $L_LOOP;
+    st.global.v4.f32 [%rd2 + 0], {%f0, %f1, %f2, %f3};
+    st.global.v4.f32 [%rd2 + 16], {%f4, %f5, %f6, %f7};
+    ret;
+}
+"#;
+    let parsed = parse_ptx(fa2_ptx).expect("parse m14p4_fa2_lds");
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+        let ir = lower_ptx_to_ir(&parsed, target).expect("lower m14p4_fa2_lds");
+        let llvm = amda_compiler::emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm).expect("validate m14p4_fa2_lds LLVM IR");
+        if target == IsaTarget::Gfx942 {
+            let fn_start = llvm
+                .find("define amdgpu_kernel void @m14p4_fa2_lds(")
+                .expect("kernel def");
+            let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
+            let kir = &llvm[fn_start..fn_end];
+            let hw = kir
+                .split("\nmma_cluster_hw_")
+                .nth(1)
+                .and_then(|s| s.split("\nmma_cluster_fb_").next())
+                .unwrap_or(kir);
+            let ir_bperms = hw.matches("call i32 @llvm.amdgcn.ds.bpermute(").count();
+            if LlvmToolchain::discover().has_codegen_tools() {
+                assert!(
+                    ir_bperms <= 32,
+                    "expected <= 32 ds.bpermute in m14p4_fa2_lds hw loop body (loop-carried + direct LDS), got {ir_bperms}"
+                );
+                assert!(kir.contains("loop_mma_scatter_"));
+            }
+        }
+        if LlvmToolchain::discover().has_codegen_tools() {
+            let hsaco = compile_llvm_ir_to_hsaco(&llvm, target).expect("compile m14p4_fa2_lds");
+            let elf = amda_elf::parse_hsaco(&hsaco).expect("parse HSACO");
+            let meta = elf
+                .kernels
+                .iter()
+                .find(|m| m.name == "m14p4_fa2_lds")
+                .expect("metadata");
+            assert_eq!(
+                meta.private_segment_fixed_size, 0,
+                "{target}: expected 0 spills, got {}",
+                meta.private_segment_fixed_size
+            );
+        }
+    }
+}

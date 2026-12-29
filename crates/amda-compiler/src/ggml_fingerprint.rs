@@ -523,6 +523,13 @@ fn analyze_inst_def_use(inst: &IrInst) -> InstDefUse {
             uses.push(*pred);
             false
         }
+        IrOp::LdMatrix { dsts, addr, .. } => {
+            for &d in dsts {
+                push_def(d);
+            }
+            collect_operand_reg_and_param(addr, &mut uses, &mut direct_params);
+            false
+        }
         IrOp::MmaSync { dsts, a, b, c, .. } => {
             for &d in dsts {
                 push_def(d);
@@ -1424,7 +1431,7 @@ fn analyze_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
             },
             IrOp::Dp4a { .. } => has_dp4a = true,
             IrOp::Bfe { .. } => has_bfe = true,
-            IrOp::MmaSync { .. } => has_mma_sync = true,
+            IrOp::LdMatrix { .. } | IrOp::MmaSync { .. } => has_mma_sync = true,
             IrOp::WarpShuffle { mode, .. } => match mode {
                 ShuffleMode::Bfly => warp_shfl_bfly_count += 1,
                 ShuffleMode::Down => warp_shfl_down_count += 1,

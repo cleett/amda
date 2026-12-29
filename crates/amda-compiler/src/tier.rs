@@ -174,7 +174,9 @@ fn inst_has_tier1_special(op: &IrOp) -> bool {
         | IrOp::Barrier
         | IrOp::MemBar
         | IrOp::Return => false,
-        IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } | IrOp::Call { .. } => true,
+        IrOp::LdMatrix { .. } | IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } | IrOp::Call { .. } => {
+            true
+        }
     }
 }
 
@@ -298,6 +300,7 @@ pub(crate) fn kernel_uses_local_mem(kernel: &IrKernel) -> bool {
         IrOp::CvtFp8x2 { a, b, .. } => {
             matches!(a, IrOperand::LocalOffset(_)) || matches!(b, Some(IrOperand::LocalOffset(_)))
         }
+        IrOp::LdMatrix { addr, .. } => matches!(addr, IrOperand::LocalOffset(_)),
         IrOp::LoadParam { .. }
         | IrOp::Label(_)
         | IrOp::Branch(_)
@@ -344,6 +347,7 @@ fn kernel_uses_param_address(kernel: &IrKernel) -> bool {
             src, lane_delta, ..
         } => is_param(src) || is_param(lane_delta),
         IrOp::CvtFp8x2 { a, b, .. } => is_param(a) || b.as_ref().is_some_and(is_param),
+        IrOp::LdMatrix { addr, .. } => is_param(addr),
         IrOp::LoadParam { .. }
         | IrOp::Label(_)
         | IrOp::Branch(_)
@@ -430,6 +434,7 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
             IrOp::Bfi { .. }
             | IrOp::Prmt { .. }
             | IrOp::WarpShuffle { .. }
+            | IrOp::LdMatrix { .. }
             | IrOp::MmaSync { .. }
             | IrOp::CvtFp8x2 { .. } => true,
             IrOp::Dp4a {
