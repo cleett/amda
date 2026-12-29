@@ -776,14 +776,31 @@ struct FastKernels {
     f32_mfma_splitk: usize,
     f32_mfma_m16x32: usize,
     f32_mfma_32xn16: usize,
+    f32_mfma_m16x32_nt_lsu4: usize,
+    f32_mfma_32xn16_nt_lsu4: usize,
+    f32_mfma_m16x32_tn_lsu4: usize,
+    f32_mfma_m16x32_nn_lsu4: usize,
     f32_splitk_reduce_flat: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoadedF32MfmaKernels {
+    module: usize,
+    gemm_64x64: usize,
+    m16x32: usize,
+    n16x32: usize,
+    m16x32_nt_lsu4: usize,
+    n16x32_nt_lsu4: usize,
+    m16x32_tn_lsu4: usize,
+    m16x32_nn_lsu4: usize,
+    reduce_flat: usize,
 }
 
 /// NUL-terminated request understood by the AMDA driver's module loader.
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
-const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v6\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v7\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1616,6 +1633,12 @@ fn select_gemm_strategy(
             && ((m >= 3072 && n > 1024) || (n >= 3072 && m > 1024))
             && t_256x128 >= cu
         {
+            let t_256x224 = u64::from(m.div_ceil(256))
+                .saturating_mul(u64::from(n.div_ceil(224)))
+                .saturating_mul(u64::from(batch.max(1)));
+            if t_256x128 > cu && caps.has_asm_256 && t_256x224 <= cu {
+                return GemmStrategy::Asm256x224;
+            }
             return GemmStrategy::Asm256x128;
         }
         if caps.has_asm_256x128 && n <= 1024 && t_256x128 >= (cu * 3) / 4 {
@@ -1941,13 +1964,7 @@ impl FastKernels {
                 let fk = Self::load_flash_attn(api);
                 let (q4_native_module, q4_native_fn, q4_ptx_module, q4_ptx_fn) =
                     Self::load_q4_gemv(api);
-                let (
-                    f32_mfma_module,
-                    f32_mfma_splitk,
-                    f32_mfma_m16x32,
-                    f32_mfma_32xn16,
-                    f32_splitk_reduce_flat,
-                ) = Self::load_f32_mfma(api);
+                let f32k = Self::load_f32_mfma(api);
                 let get_from = |mod_handle: usize, kname: &str| -> usize {
                     if mod_handle == 0 {
                         return 0;
@@ -2045,11 +2062,15 @@ impl FastKernels {
                     q4_native_fn,
                     q4_ptx_module,
                     q4_ptx_fn,
-                    f32_mfma_module,
-                    f32_mfma_splitk,
-                    f32_mfma_m16x32,
-                    f32_mfma_32xn16,
-                    f32_splitk_reduce_flat,
+                    f32_mfma_module: f32k.module,
+                    f32_mfma_splitk: f32k.gemm_64x64,
+                    f32_mfma_m16x32: f32k.m16x32,
+                    f32_mfma_32xn16: f32k.n16x32,
+                    f32_mfma_m16x32_nt_lsu4: f32k.m16x32_nt_lsu4,
+                    f32_mfma_32xn16_nt_lsu4: f32k.n16x32_nt_lsu4,
+                    f32_mfma_m16x32_tn_lsu4: f32k.m16x32_tn_lsu4,
+                    f32_mfma_m16x32_nn_lsu4: f32k.m16x32_nn_lsu4,
+                    f32_splitk_reduce_flat: f32k.reduce_flat,
                 }
             }
             _ => {
@@ -2242,9 +2263,9 @@ impl FastKernels {
         )
     }
 
-    fn load_f32_mfma(api: &CudaDispatchTable) -> (usize, usize, usize, usize, usize) {
+    fn load_f32_mfma(api: &CudaDispatchTable) -> LoadedF32MfmaKernels {
         if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() == Ok("1") || env_disable_f32_mfma() {
-            return (0, 0, 0, 0, 0);
+            return LoadedF32MfmaKernels::default();
         }
         let mut module: CUmodule = core::ptr::null_mut();
         if (api.cu_module_load_data)(
@@ -2252,7 +2273,7 @@ impl FastKernels {
             F32_MFMA_MODULE_REQUEST.as_ptr() as *const c_void,
         ) != CUDA_SUCCESS
         {
-            return (0, 0, 0, 0, 0);
+            return LoadedF32MfmaKernels::default();
         }
         let get = |name: &core::ffi::CStr| -> usize {
             let mut func: CUfunction = core::ptr::null_mut();
@@ -2262,15 +2283,22 @@ impl FastKernels {
                 0
             }
         };
-        let gemm = get(c"amda_f32_mfma_gemm_64x64_splitk");
-        if gemm == 0 {
+        let gemm_64x64 = get(c"amda_f32_mfma_gemm_64x64_splitk");
+        if gemm_64x64 == 0 {
             let _ = (api.cu_module_unload)(module);
-            return (0, 0, 0, 0, 0);
+            return LoadedF32MfmaKernels::default();
         }
-        let m16 = get(c"amda_f32_mfma_m16x32_splitk");
-        let n16 = get(c"amda_f32_mfma_32xn16_splitk");
-        let reduce = get(c"amda_f32_splitk_reduce_flat");
-        (module as usize, gemm, m16, n16, reduce)
+        LoadedF32MfmaKernels {
+            module: module as usize,
+            gemm_64x64,
+            m16x32: get(c"amda_f32_mfma_m16x32_splitk"),
+            n16x32: get(c"amda_f32_mfma_32xn16_splitk"),
+            m16x32_nt_lsu4: get(c"amda_f32_mfma_m16x32_nt_lsu4"),
+            n16x32_nt_lsu4: get(c"amda_f32_mfma_32xn16_nt_lsu4"),
+            m16x32_tn_lsu4: get(c"amda_f32_mfma_m16x32_tn_lsu4"),
+            m16x32_nn_lsu4: get(c"amda_f32_mfma_m16x32_nn_lsu4"),
+            reduce_flat: get(c"amda_f32_splitk_reduce_flat"),
+        }
     }
 
     fn unload(&self, api: &CudaDispatchTable) {
@@ -4482,11 +4510,41 @@ fn dispatch_gemm(
         && !env_disable_f32_mfma()
     {
         let cu_count = kernels.cu_count;
-        let (mfma_fn, tm, tn, blk_threads, is_skinny16) =
-            if (m as u32) <= 16 && fast.f32_mfma_m16x32 != 0 {
-                (fast.f32_mfma_m16x32, 16u32, 32u32, 64u32, true)
+        let dc_ok = (ldc as u32).is_multiple_of(4) && ((d_c as u64) & 15) == 0;
+        let k_ok = (k as u32) >= 16 && (k as u32).is_multiple_of(16);
+        let lsu4_m16 = (m as u32) == 16 && (n as u32) >= 32 && (n as u32).is_multiple_of(32) && k_ok && dc_ok;
+        let lsu4_n16 = (n as u32) == 16 && (m as u32) >= 32 && (m as u32).is_multiple_of(32) && k_ok && dc_ok;
+        let (mfma_fn, tm, tn, blk_threads, is_skinny16, is_lsu4) =
+            if lsu4_m16 && ta_flag == 0 && tb_flag == 1 && fast.f32_mfma_m16x32_nt_lsu4 != 0 {
+                (fast.f32_mfma_m16x32_nt_lsu4, 16u32, 32u32, 256u32, true, true)
+            } else if lsu4_m16
+                && ta_flag == 1
+                && tb_flag == 0
+                && (lda as u32).is_multiple_of(4)
+                && (ldb as u32).is_multiple_of(4)
+                && ((d_a as u64) & 15) == 0
+                && ((d_b as u64) & 15) == 0
+                && fast.f32_mfma_m16x32_tn_lsu4 != 0
+            {
+                (fast.f32_mfma_m16x32_tn_lsu4, 16u32, 32u32, 256u32, true, true)
+            } else if lsu4_m16
+                && ta_flag == 0
+                && tb_flag == 0
+                && (ldb as u32).is_multiple_of(4)
+                && ((d_b as u64) & 15) == 0
+                && fast.f32_mfma_m16x32_nn_lsu4 != 0
+            {
+                (fast.f32_mfma_m16x32_nn_lsu4, 16u32, 32u32, 256u32, true, true)
+            } else if lsu4_n16
+                && ta_flag == 0
+                && tb_flag == 1
+                && fast.f32_mfma_32xn16_nt_lsu4 != 0
+            {
+                (fast.f32_mfma_32xn16_nt_lsu4, 32u32, 16u32, 256u32, true, true)
+            } else if (m as u32) <= 16 && fast.f32_mfma_m16x32 != 0 {
+                (fast.f32_mfma_m16x32, 16u32, 32u32, 64u32, true, false)
             } else if (n as u32) <= 16 && fast.f32_mfma_32xn16 != 0 {
-                (fast.f32_mfma_32xn16, 32u32, 16u32, 64u32, true)
+                (fast.f32_mfma_32xn16, 32u32, 16u32, 64u32, true, false)
             } else {
                 (
                     fast.f32_mfma_splitk,
@@ -4494,13 +4552,16 @@ fn dispatch_gemm(
                     64u32,
                     fast_kernels::FAST_BLOCK_THREADS,
                     false,
+                    false,
                 )
             };
         let n_tiles = (m as u32).div_ceil(tm) * (n as u32).div_ceil(tn);
         let mut chosen_sk: u32 = 1;
         let mut chosen_ws: u64 = 0;
         let mut chosen_flags: u64 = 0;
-        let target_wgs = if is_skinny16 {
+        let target_wgs = if is_lsu4 {
+            cu_count.max(1).saturating_mul(2)
+        } else if is_skinny16 {
             cu_count.max(1).saturating_mul(3)
         } else {
             cu_count.max(1)
@@ -4526,7 +4587,9 @@ fn dispatch_gemm(
                         || ((m as u32).is_multiple_of(4) && fast.f32_splitk_reduce_flat != 0))
                 {
                     let max_sk_ws = (ws_bytes / slice_bytes).min(16) as u32;
-                    let min_k_per_split = if is_skinny16 {
+                    let min_k_per_split = if is_lsu4 {
+                        128u32
+                    } else if is_skinny16 {
                         if n_tiles <= 32 { 128u32 } else { 256u32 }
                     } else if n_tiles <= 8 {
                         128u32
@@ -12254,7 +12317,7 @@ pub(crate) mod tests {
         assert_eq!(select_gemm_strategy(4096, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm256x256);
         assert_eq!(select_gemm_strategy(2048, 2048, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);
         assert_eq!(select_gemm_strategy(2048, 2048, 256, 1, 304, asm_caps), GemmStrategy::Asm128x64);
-        assert_eq!(select_gemm_strategy(5632, 2048, 2048, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(select_gemm_strategy(5632, 2048, 2048, 1, 304, asm_caps), GemmStrategy::Asm256x224);
         assert_eq!(select_gemm_strategy(5632, 1024, 2048, 1, 304, asm_caps), GemmStrategy::Asm128x128);
         assert_eq!(select_gemm_strategy(3584, 512, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
@@ -13184,6 +13247,68 @@ pub(crate) mod tests {
             ),
             Some(GemmStrategy::Asm256x256)
         );
+
+        // gfx942 (304 CU MI300X): curated 1-wave BF16/FP16 TN & NN tile selection for LoRA shapes.
+        for ta in [0u32, 1u32] {
+            let k_shape = |m: u32, n: u32, k: u32| AutotuneKey {
+                isa_tag: "gfx942",
+                cu_count: 304,
+                prec_tag: 2,
+                ta,
+                tb: 0,
+                m_bucket: tune_table::canonical_m_bucket(m),
+                n,
+                k,
+            };
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(
+                    k_shape(2048, 2048, 5632),
+                    2048,
+                    2048,
+                    5632,
+                    1,
+                    cdna_caps,
+                    true
+                ),
+                Some(GemmStrategy::Asm256x256)
+            );
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(
+                    k_shape(2048, 2048, 2048),
+                    2048,
+                    2048,
+                    2048,
+                    1,
+                    cdna_caps,
+                    true
+                ),
+                Some(GemmStrategy::Asm256x128)
+            );
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(
+                    k_shape(5632, 2048, 2048),
+                    5632,
+                    2048,
+                    2048,
+                    1,
+                    cdna_caps,
+                    true
+                ),
+                Some(GemmStrategy::Asm256x224)
+            );
+            assert_eq!(
+                tune_table::lookup_curated_sku_strategy(
+                    k_shape(4096, 2048, 2048),
+                    4096,
+                    2048,
+                    2048,
+                    1,
+                    cdna_caps,
+                    true
+                ),
+                Some(GemmStrategy::Asm256x128)
+            );
+        }
 
         // gfx1151 (40 CU Strix Halo) and gfx1100 (96 CU RX 7900 XTX) select Tile128 on 512x4096x4096 (128 WGs).
         for (isa, cu) in [("gfx1151", 40u32), ("gfx1100", 96u32)] {

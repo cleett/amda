@@ -852,6 +852,78 @@ pub(crate) fn lookup_curated_sku_strategy(
                     include_tile64,
                 );
             }
+            if batch == 1 && matches!(key.prec_tag, 1 | 2) && (key.ta == 0 || key.ta == 1) && key.tb == 0 {
+                // Deep-K 2048x2048 (e.g. down_fwd / gate_up_bwd K=5632, lm_head dX K=4096):
+                // Asm256x256 (64 * sk=4 = 256 WGs, 32x32 MFMA, k_pairs=4) avoids 128x128 MALL stalls.
+                if m == 2048 && n == 2048 && k >= 4096 {
+                    return pick_first_supported(
+                        &[
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile128,
+                        ],
+                        m,
+                        n,
+                        batch,
+                        caps,
+                        include_tile64,
+                    );
+                }
+                // Medium-K 2048x2048 (e.g. q/o 2048^3): Asm256x128 (128 * sk=2 = 256 WGs, 1 wave).
+                if m == 2048 && n == 2048 && (1536..4096).contains(&k) {
+                    return pick_first_supported(
+                        &[
+                            GemmStrategy::Asm256x128,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile128,
+                        ],
+                        m,
+                        n,
+                        batch,
+                        caps,
+                        include_tile64,
+                    );
+                }
+                if (m >= 3072 && n >= 1536) || (n >= 3072 && m >= 1536) {
+                    let cu = u64::from(key.cu_count.max(304));
+                    let t_256x128 = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(128)));
+                    let t_256x224 = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(224)));
+                    // e.g. 5632x2048: Asm256x128 spills 352/304 WGs into 2 serial waves; Asm256x224 is 220 WGs (1 wave).
+                    if t_256x128 > cu && t_256x224 <= cu {
+                        return pick_first_supported(
+                            &[
+                                GemmStrategy::Asm256x224,
+                                GemmStrategy::Asm256x256,
+                                GemmStrategy::Asm128x128,
+                                GemmStrategy::Tile128,
+                            ],
+                            m,
+                            n,
+                            batch,
+                            caps,
+                            include_tile64,
+                        );
+                    }
+                    // e.g. 4096x2048: Asm256x128 fills 256/304 WGs in 1 wave.
+                    if t_256x128 >= (cu * 3) / 4 && t_256x128 <= cu {
+                        return pick_first_supported(
+                            &[
+                                GemmStrategy::Asm256x128,
+                                GemmStrategy::Asm256x224,
+                                GemmStrategy::Asm128x128,
+                                GemmStrategy::Tile128,
+                            ],
+                            m,
+                            n,
+                            batch,
+                            caps,
+                            include_tile64,
+                        );
+                    }
+                }
+            }
             if (257..=512).contains(&m) && n >= 12288 {
                 // Prefer Asm256x128 when 1 wave fills >= 93.75% of 304 CUs (e.g. 512x18944 -> 296 WGs),
                 // and Asm128x128 for 512x14336 (4x112 = 448 WGs at 2 WGs/CU).
