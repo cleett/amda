@@ -1957,14 +1957,11 @@ impl Context {
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         if stream.queue_id != self.default_queue {
-<<<<<<< HEAD
             // A recycled hardware queue must not inherit a split launch.
             self.direct_fixups.lock().expect("direct fixups lock").remove(&stream.queue_id);
-=======
             if self.device_info.backend_name == "kfd" {
                 return self.backend.destroy_queue(stream.queue_id).map_err(Into::into);
             }
->>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
             let mut fq = self.free_queues.lock().expect("free_queues lock");
             if fq.len() < MAX_POOLED_QUEUES {
                 fq.push(stream.queue_id);

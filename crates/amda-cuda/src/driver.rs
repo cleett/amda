@@ -1608,7 +1608,7 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => 0,
             _ => {
                 log_unrecognized_device_attrib_once(attrib, dev);
-                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                0
             }
         };
         unsafe {
@@ -6138,7 +6138,7 @@ fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
         "cuGetProcAddress" => cuGetProcAddress as *const c_void,
         "cuGetProcAddress_v2" => cuGetProcAddress_v2 as *const c_void,
         "cuModuleGetLoadingMode" => cuModuleGetLoadingMode as *const c_void,
-        "cuGetExportTable" => export_tables::cuGetExportTable as *const c_void,
+        "cuGetExportTable" => export_tables::cuGetExportTable_amda as *const c_void,
         _ => return None,
     };
     Some(ptr as *mut c_void)

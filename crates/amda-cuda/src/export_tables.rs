@@ -342,7 +342,7 @@ extern "C" fn amda_stub_slot() -> CUresult {
 static AMDA_STUB_TABLE: Table<32> = Table::new([amda_stub_slot as *const c_void; 32]);
 
 #[no_mangle]
-pub extern "C" fn cuGetExportTable(table: *mut *const c_void, uuid: *const CUuuid) -> CUresult {
+pub extern "C" fn cuGetExportTable_amda(table: *mut *const c_void, uuid: *const CUuuid) -> CUresult {
     ffi_try(|| {
         if table.is_null() || uuid.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);

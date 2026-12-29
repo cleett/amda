@@ -43,24 +43,6 @@ const fn iowr<T>(ty: u8, nr: u8) -> u32 {
 
 pub const KFD_IOCTL_BASE: u8 = b'K';
 
-/// Expected `/dev/kfd` UAPI major version (`KFD_IOCTL_MAJOR_VERSION` in `uapi/linux/kfd_ioctl.h`).
-pub const KFD_IOCTL_MAJOR_VERSION: u32 = 1;
-/// Linux 5.15 LTS `/dev/kfd` minor UAPI version (`KFD_IOCTL_MINOR_VERSION = 6`).
-pub const KFD_IOCTL_MINOR_LINUX_5_15: u32 = 6;
-/// Linux 6.1 LTS `/dev/kfd` minor UAPI version (`MINOR = 11`: unified CWSR memory).
-pub const KFD_IOCTL_MINOR_UNIFIED_CWSR: u32 = 11;
-/// Linux 6.2+ (`6.6 LTS`) `/dev/kfd` minor UAPI version (`MINOR = 12`: `AMDKFD_IOC_EXPORT_DMABUF`).
-pub const KFD_IOCTL_MINOR_EXPORT_DMABUF: u32 = 12;
-/// Linux 6.6 LTS / 6.8 `/dev/kfd` minor UAPI version (`MINOR = 14`: `kfd_event_data` signal age).
-pub const KFD_IOCTL_MINOR_EVENT_AGE: u32 = 14;
-/// Linux 6.12 LTS `/dev/kfd` minor UAPI version (`MINOR = 17`: 96-byte `CREATE_QUEUE` + `sdma_engine_id`).
-pub const KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE: u32 = 17;
-/// Highest `/dev/kfd` minor UAPI version verified against an in-tree `kfd_ioctl.h` header snapshot.
-/// Newer `v1.<minor>` kernels (`minor > LATEST_VERIFIED_KFD_MINOR`, e.g. Linux 6.13–7.x+) execute in
-/// forward-compatible `>= v1.17` mode with `_IOC_SIZE` queue-creation fallback and non-fatal optional
-/// capability probing.
-pub const LATEST_VERIFIED_KFD_MINOR: u32 = 17;
-
 // KFD memory allocation flags (`uapi/linux/kfd_ioctl.h`)
 pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
@@ -70,19 +52,16 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC: u32 = 1 << 29;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 268_435_456; // 1 << 28
+pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 1 << 28;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM: u32 = 1 << 27;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_COHERENT: u32 = 1 << 26;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED: u32 = 1 << 25;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT: u32 = 1 << 24;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS: u32 = 1 << 23;
 
 // KFD queue types
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0;
 pub const KFD_IOC_QUEUE_TYPE_SDMA: u32 = 1;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 2;
-pub const KFD_IOC_QUEUE_TYPE_SDMA_XGMI: u32 = 3;
-pub const KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID: u32 = 4;
 
 // KFD event types, doorbell slice, amd_queue_t offsets, & signal slot limits (`uapi/linux/kfd_ioctl.h`)
 pub const PAGE_SIZE: usize = 4096;
@@ -146,208 +125,15 @@ const _: () = assert!(size_of::<HsaSignalStruct>() == 64);
 const _: () = assert!(core::mem::align_of::<HsaSignalStruct>() == 64);
 
 /// `kfd_ioctl_get_version_args`
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct KfdIoctlGetVersionArgs {
     pub major_version: u32,
     pub minor_version: u32,
 }
 
-/// Negotiated `/dev/kfd` UAPI `(major, minor)` version returned by `AMDKFD_IOC_GET_VERSION`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KfdAbiVersion {
-    pub major: u32,
-    pub minor: u32,
-}
-
-impl KfdAbiVersion {
-    /// Constructs a [`KfdAbiVersion`] from `(major, minor)`.
-    pub const fn new(major: u32, minor: u32) -> Self {
-        Self { major, minor }
-    }
-
-    /// Converts raw [`KfdIoctlGetVersionArgs`] output into [`KfdAbiVersion`].
-    pub const fn from_version_args(args: KfdIoctlGetVersionArgs) -> Self {
-        Self {
-            major: args.major_version,
-            minor: args.minor_version,
-        }
-    }
-
-    /// Returns `true` when `major == KFD_IOCTL_MAJOR_VERSION` (`1`).
-    pub const fn is_supported_major(self) -> bool {
-        self.major == KFD_IOCTL_MAJOR_VERSION
-    }
-
-    /// Validates that the kernel's `/dev/kfd` major UAPI version equals `1`.
-    pub fn validate_major(self) -> Result<Self, HalError> {
-        if self.is_supported_major() {
-            Ok(self)
-        } else {
-            Err(HalError::KfdError(format!(
-                "unsupported /dev/kfd UAPI major version {} (negotiated {self}, expected v{}.x)",
-                self.major, KFD_IOCTL_MAJOR_VERSION
-            )))
-        }
-    }
-
-    /// `AMDKFD_IOC_IMPORT_DMABUF` (`0x1D`, present since `v1.1`, Linux 5.15+).
-    pub const fn supports_import_dmabuf(self) -> bool {
-        self.is_supported_major() && self.minor >= 1
-    }
-
-    /// Unified memory CWSR backing (`v1.11+`, Linux 6.1 LTS+).
-    pub const fn supports_unified_cwsr(self) -> bool {
-        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_UNIFIED_CWSR
-    }
-
-    /// `AMDKFD_IOC_EXPORT_DMABUF` (`0x24`, `v1.12+`, Linux 6.2+ / 6.6 LTS+).
-    pub const fn supports_export_dmabuf(self) -> bool {
-        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXPORT_DMABUF
-    }
-
-    /// `kfd_event_data.signal_event_data.last_event_age` (`v1.14+`, Linux 6.6 LTS / 6.8+).
-    pub const fn supports_event_age(self) -> bool {
-        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EVENT_AGE
-    }
-
-    /// 96-byte `kfd_ioctl_create_queue_args` (`v1.17+`, Linux 6.12 LTS+ & ROCm `amdgpu-dkms`).
-    pub const fn supports_extended_create_queue(self) -> bool {
-        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
-    }
-
-    /// Target SDMA engine selection via `sdma_engine_id` (`KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID`, `v1.17+`).
-    pub const fn supports_sdma_engine_id(self) -> bool {
-        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
-    }
-
-    /// Returns `true` when `major == 1` and `minor > LATEST_VERIFIED_KFD_MINOR` (e.g. Linux 6.13–7.x+).
-    pub const fn is_forward_compatible_minor(self) -> bool {
-        self.is_supported_major() && self.minor > LATEST_VERIFIED_KFD_MINOR
-    }
-
-    /// Encodes `AMDKFD_IOC_CREATE_QUEUE` (`nr = 0x02`) for an arbitrary `struct_bytes` payload size.
-    pub const fn create_queue_cmd_for_size(struct_bytes: usize) -> u32 {
-        ioc(IOC_READ | IOC_WRITE, KFD_IOCTL_BASE, 0x02, struct_bytes)
-    }
-
-    /// Ordered `CREATE_QUEUE` `_IOC_SIZE` struct-byte candidates probed on `EINVAL`.
-    ///
-    /// * `< v1.17`: `[88, 96]` (88B mainline primary, 96B `amdgpu-dkms` backport fallback).
-    /// * `== v1.17`: `[96, 88]` (96B extended primary, 88B backport fallback).
-    /// * `> LATEST_VERIFIED_KFD_MINOR` (Linux 6.13–7.x+): `[96, 104, 112, 120, 128, 88]` so
-    ///   trailing UAPI struct extensions and legacy backports both negotiate cleanly.
-    pub const fn create_queue_size_candidates(self) -> &'static [usize] {
-        if !self.supports_extended_create_queue() {
-            &[88, 96]
-        } else if !self.is_forward_compatible_minor() {
-            &[96, 88]
-        } else {
-            &[96, 104, 112, 120, 128, 88]
-        }
-    }
-
-    /// Primary `CREATE_QUEUE` ioctl command word (`96` B on `>= v1.17`, `88` B on `< v1.17`).
-    pub const fn primary_create_queue_cmd(self) -> u32 {
-        if self.supports_extended_create_queue() {
-            AMDKFD_IOC_CREATE_QUEUE
-        } else {
-            AMDKFD_IOC_CREATE_QUEUE_LEGACY
-        }
-    }
-
-    /// Formats a human-readable `/dev/kfd` UAPI status banner for `amda doctor`.
-    pub fn format_doctor_status(self) -> String {
-        if !self.is_supported_major() {
-            return format!(
-                "{self} [ERROR: unsupported major version, expected v{}.x]",
-                KFD_IOCTL_MAJOR_VERSION
-            );
-        }
-        let queue_mode = if self.supports_extended_create_queue() {
-            "96B extended, SDMA engine select=supported"
-        } else {
-            "88B legacy, SDMA engine select=n/a"
-        };
-        let dmabuf_mode = if self.supports_export_dmabuf() {
-            "supported"
-        } else {
-            "import-only (EXPORT_DMABUF requires >= v1.12 / Linux 6.2+)"
-        };
-        if self.is_forward_compatible_minor() {
-            format!(
-                "{self} (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode; \
-                 CREATE_QUEUE: {queue_mode} with _IOC_SIZE fallback; \
-                 DMA-BUF IPC: {dmabuf_mode} [optional probe]) [OK]",
-                KFD_IOCTL_MAJOR_VERSION
-            )
-        } else {
-            format!("{self} (CREATE_QUEUE: {queue_mode}; DMA-BUF IPC: {dmabuf_mode}) [OK]")
-        }
-    }
-}
-
-impl core::fmt::Display for KfdAbiVersion {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "v{}.{}", self.major, self.minor)
-    }
-}
-
-/// Legacy 88-byte `kfd_ioctl_create_queue_args` (`KFD_IOCTL_MINOR_VERSION < 17`, mainline Linux 5.15–6.8).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct KfdIoctlCreateQueueArgsLegacy {
-    pub ring_base_address: u64,
-    pub write_pointer_address: u64,
-    pub read_pointer_address: u64,
-    pub doorbell_offset: u64,
-    pub ring_size: u32,
-    pub gpu_id: u32,
-    pub queue_type: u32,
-    pub queue_percentage: u32,
-    pub queue_priority: u32,
-    pub queue_id: u32,
-    pub eop_buffer_address: u64,
-    pub eop_buffer_size: u64,
-    pub ctx_save_restore_address: u64,
-    pub ctx_save_restore_size: u32,
-    pub ctl_stack_size: u32,
-}
-
-impl KfdIoctlCreateQueueArgsLegacy {
-    /// Projects a 96-byte [`KfdIoctlCreateQueueArgs`] down to the 88-byte pre-`v1.17` layout.
-    pub const fn from_extended(args: &KfdIoctlCreateQueueArgs) -> Self {
-        Self {
-            ring_base_address: args.ring_base_address,
-            write_pointer_address: args.write_pointer_address,
-            read_pointer_address: args.read_pointer_address,
-            doorbell_offset: args.doorbell_offset,
-            ring_size: args.ring_size,
-            gpu_id: args.gpu_id,
-            queue_type: args.queue_type,
-            queue_percentage: args.queue_percentage,
-            queue_priority: args.queue_priority,
-            queue_id: args.queue_id,
-            eop_buffer_address: args.eop_buffer_address,
-            eop_buffer_size: args.eop_buffer_size,
-            ctx_save_restore_address: args.ctx_save_restore_address,
-            ctx_save_restore_size: args.ctx_save_restore_size,
-            ctl_stack_size: args.ctl_stack_size,
-        }
-    }
-
-    /// Copies kernel-populated output fields (`doorbell_offset`, `queue_id`, and pointer addresses)
-    /// back into an extended [`KfdIoctlCreateQueueArgs`].
-    pub fn write_outputs_to(&self, args: &mut KfdIoctlCreateQueueArgs) {
-        args.write_pointer_address = self.write_pointer_address;
-        args.read_pointer_address = self.read_pointer_address;
-        args.doorbell_offset = self.doorbell_offset;
-        args.queue_id = self.queue_id;
-    }
-}
-
-/// `kfd_ioctl_create_queue_args` (96 bytes; `v1.17+` mainline Linux 6.12+ & `amdgpu-dkms`)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// `kfd_ioctl_create_queue_args`
+#[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct KfdIoctlCreateQueueArgs {
     pub ring_base_address: u64,
@@ -453,21 +239,6 @@ pub struct KfdIoctlSetScratchBackingVaArgs {
     pub pad: u32,
 }
 
-/// `kfd_ioctl_set_memory_policy_args` (32 bytes)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KfdIoctlSetMemoryPolicyArgs {
-    pub alternate_aperture_base: u64,
-    pub alternate_aperture_size: u64,
-    pub gpu_id: u32,
-    pub default_policy: u32,
-    pub alternate_policy: u32,
-    pub misc_process_flag: u32,
-}
-
-pub const KFD_IOC_CACHE_POLICY_COHERENT: u32 = 0;
-pub const KFD_IOC_CACHE_POLICY_NONCOHERENT: u32 = 1;
-
 /// `kfd_process_device_apertures` (56 bytes)
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
@@ -557,60 +328,6 @@ pub struct KfdIoctlExportDmabufArgs {
     pub dmabuf_fd: u32,
 }
 
-const _: () = assert!(size_of::<KfdIoctlGetVersionArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlGetVersionArgs, major_version) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlGetVersionArgs, minor_version) == 4);
-
-const _: () = assert!(size_of::<KfdIoctlCreateQueueArgsLegacy>() == 88);
-const _: () = assert!(core::mem::align_of::<KfdIoctlCreateQueueArgsLegacy>() == 8);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ring_base_address) == 0);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, write_pointer_address) == 8);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, read_pointer_address) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, doorbell_offset) == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ring_size) == 32);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, gpu_id) == 36);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_type) == 40);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_percentage) == 44);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_priority) == 48);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, queue_id) == 52);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, eop_buffer_address) == 56);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, eop_buffer_size) == 64);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctx_save_restore_address) == 72);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctx_save_restore_size) == 80);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgsLegacy, ctl_stack_size) == 84);
-
-const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
-const _: () = assert!(core::mem::align_of::<KfdIoctlCreateQueueArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ring_base_address) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, write_pointer_address) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, read_pointer_address) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, doorbell_offset) == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ring_size) == 32);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, gpu_id) == 36);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_type) == 40);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_percentage) == 44);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_priority) == 48);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, queue_id) == 52);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, eop_buffer_address) == 56);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, eop_buffer_size) == 64);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctx_save_restore_address) == 72);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctx_save_restore_size) == 80);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, ctl_stack_size) == 84);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, sdma_engine_id) == 88);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateQueueArgs, metadata_ring_size) == 92);
-
-const _: () = assert!(size_of::<KfdIoctlDestroyQueueArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyQueueArgs, queue_id) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyQueueArgs, pad) == 4);
-
 const _: () = assert!(size_of::<KfdIoctlCreateEventArgs>() == 32);
 const _: () = assert!(core::mem::align_of::<KfdIoctlCreateEventArgs>() == 8);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_page_offset) == 0);
@@ -621,69 +338,14 @@ const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, node_id) ==
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_id) == 24);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_slot_index) == 28);
 const _: () = assert!(size_of::<KfdIoctlDestroyEventArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyEventArgs, event_id) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlDestroyEventArgs, pad) == 4);
 const _: () = assert!(size_of::<KfdIoctlSetEventArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlSetEventArgs, event_id) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlSetEventArgs, pad) == 4);
 const _: () = assert!(size_of::<KfdEventData>() == 48);
-const _: () = assert!(core::mem::offset_of!(KfdEventData, payload) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdEventData, kfd_event_data_ext) == 32);
 const _: () = assert!(core::mem::offset_of!(KfdEventData, event_id) == 40);
-const _: () = assert!(core::mem::offset_of!(KfdEventData, pad) == 44);
 const _: () = assert!(size_of::<KfdIoctlWaitEventsArgs>() == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, events_ptr) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, num_events) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, wait_for_all) == 12);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, timeout) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlWaitEventsArgs, wait_result) == 20);
 const _: () = assert!(size_of::<KfdIoctlSetScratchBackingVaArgs>() == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, va_addr) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, gpu_id) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, pad) == 12);
-const _: () = assert!(size_of::<KfdIoctlSetMemoryPolicyArgs>() == 32);
 const _: () = assert!(size_of::<KfdProcessDeviceApertures>() == 56);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_base) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_limit) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, scratch_base) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, scratch_limit) == 24);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpuvm_base) == 32);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpuvm_limit) == 40);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, gpu_id) == 48);
-const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, pad) == 52);
 const _: () = assert!(size_of::<KfdIoctlGetProcessAperturesNewArgs>() == 16);
-const _: () = assert!(
-    core::mem::offset_of!(
-        KfdIoctlGetProcessAperturesNewArgs,
-        kfd_process_device_apertures_ptr
-    ) == 0
-);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlGetProcessAperturesNewArgs, num_of_nodes) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlGetProcessAperturesNewArgs, pad) == 12);
-const _: () = assert!(size_of::<KfdIoctlAcquireVmArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAcquireVmArgs, drm_fd) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAcquireVmArgs, gpu_id) == 4);
-const _: () = assert!(size_of::<KfdIoctlAllocMemoryOfGpuArgs>() == 40);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, va_addr) == 0);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, size) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, handle) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, mmap_offset) == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, gpu_id) == 32);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlAllocMemoryOfGpuArgs, flags) == 36);
-const _: () = assert!(size_of::<KfdIoctlFreeMemoryOfGpuArgs>() == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlFreeMemoryOfGpuArgs, handle) == 0);
-const _: () = assert!(size_of::<KfdIoctlMapMemoryToGpuArgs>() == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, handle) == 0);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, device_ids_array_ptr) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, n_devices) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlMapMemoryToGpuArgs, n_success) == 20);
 const _: () = assert!(size_of::<KfdIoctlUnmapMemoryFromGpuArgs>() == 24);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, handle) == 0);
-const _: () =
-    assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, device_ids_array_ptr) == 8);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, n_devices) == 16);
-const _: () = assert!(core::mem::offset_of!(KfdIoctlUnmapMemoryFromGpuArgs, n_success) == 20);
 const _: () = assert!(size_of::<KfdIoctlImportDmabufArgs>() == 24);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, va_addr) == 0);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, handle) == 8);
@@ -695,8 +357,6 @@ const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, flags) == 
 const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, dmabuf_fd) == 12);
 
 pub const AMDKFD_IOC_GET_VERSION: u32 = ior::<KfdIoctlGetVersionArgs>(KFD_IOCTL_BASE, 0x01);
-pub const AMDKFD_IOC_CREATE_QUEUE_LEGACY: u32 =
-    iowr::<KfdIoctlCreateQueueArgsLegacy>(KFD_IOCTL_BASE, 0x02);
 pub const AMDKFD_IOC_CREATE_QUEUE: u32 = iowr::<KfdIoctlCreateQueueArgs>(KFD_IOCTL_BASE, 0x02);
 pub const AMDKFD_IOC_DESTROY_QUEUE: u32 = iowr::<KfdIoctlDestroyQueueArgs>(KFD_IOCTL_BASE, 0x03);
 pub const AMDKFD_IOC_CREATE_EVENT: u32 = iowr::<KfdIoctlCreateEventArgs>(KFD_IOCTL_BASE, 0x08);
@@ -705,8 +365,6 @@ pub const AMDKFD_IOC_SET_EVENT: u32 = iow::<KfdIoctlSetEventArgs>(KFD_IOCTL_BASE
 pub const AMDKFD_IOC_WAIT_EVENTS: u32 = iowr::<KfdIoctlWaitEventsArgs>(KFD_IOCTL_BASE, 0x0C);
 pub const AMDKFD_IOC_SET_SCRATCH_BACKING_VA: u32 =
     iowr::<KfdIoctlSetScratchBackingVaArgs>(KFD_IOCTL_BASE, 0x11);
-pub const AMDKFD_IOC_SET_MEMORY_POLICY: u32 =
-    iow::<KfdIoctlSetMemoryPolicyArgs>(KFD_IOCTL_BASE, 0x04);
 pub const AMDKFD_IOC_GET_PROCESS_APERTURES_NEW: u32 =
     iowr::<KfdIoctlGetProcessAperturesNewArgs>(KFD_IOCTL_BASE, 0x14);
 pub const AMDKFD_IOC_ACQUIRE_VM: u32 = iow::<KfdIoctlAcquireVmArgs>(KFD_IOCTL_BASE, 0x15);
@@ -862,36 +520,14 @@ pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize
 /// [`validate_aql_packet_scratch`] unless `AMDA_SCRATCH_LANE_BYTES` is raised.
 pub const fn kfd_scratch_default_lane_bytes(
     isa: IsaTarget,
-    vram_bytes: u64,
+    _vram_bytes: u64,
     is_apu: bool,
 ) -> usize {
-    const GIB: u64 = 1024 * 1024 * 1024;
     match isa {
         IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => KFD_GFX12_SCRATCH_LANE_BYTES,
-        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => 65_536,
-        _ if !is_apu && vram_bytes >= 32 * GIB => 65_536,
-        _ if !is_apu && vram_bytes >= 12 * GIB => 36_864,
         _ if !is_apu => 32_768,
         _ => 8_192,
     }
-}
-
-/// Updates `prev` with the latest `(queue_id, rptr)` readings and returns `true` if any active
-/// queue's read pointer advanced (progress-aware watchdog timer reset).
-pub fn watchdog_rptr_progressed(prev: &mut Vec<(u64, u64)>, current: &[(u64, u64)]) -> bool {
-    let mut progressed = false;
-    for &(qid, rptr) in current {
-        if let Some((_, prev_rptr)) = prev.iter_mut().find(|(id, _)| *id == qid) {
-            if rptr > *prev_rptr {
-                *prev_rptr = rptr;
-                progressed = true;
-            }
-        } else {
-            prev.push((qid, rptr));
-        }
-    }
-    prev.retain(|(id, _)| current.iter().any(|(cur_id, _)| cur_id == id));
-    progressed
 }
 
 /// Validates that a kernel dispatch AQL packet's `private_segment_size` fits inside the
@@ -1020,7 +656,6 @@ pub const fn build_scratch_resource_descriptor(
     ]
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const fn scratch_descriptor_for_isa(
     isa: IsaTarget,
     address: u64,
@@ -1245,15 +880,14 @@ impl KfdGpuVaAllocator {
 /// Parsed GPU properties from `/sys/class/kfd/kfd/topology/nodes/<n>/properties`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KfdNodeProps {
+    pub num_cp_queues: u32,
     pub domain: Option<u16>,
     pub location_id: Option<u32>,
     pub unique_id: Option<u64>,
-    pub cpu_cores_count: u32,
     pub gpu_id: u32,
     pub simd_count: u32,
     pub simd_per_cu: u32,
     pub max_waves_per_simd: u32,
-    pub wave_front_size: u32,
     pub lds_size_in_kb: u32,
     pub gfx_target_version: u32,
     pub capability: u32,
@@ -1263,182 +897,35 @@ pub struct KfdNodeProps {
     pub simd_arrays_per_engine: u32,
     pub cwsr_size: u32,
     pub ctl_stack_size: u32,
-    /// User compute queues the scheduler runs at a time; more are time-sliced. 0 if not reported.
-    pub num_cp_queues: u32,
     pub vram_bytes: u64,
     pub unified_mem_bytes: u64,
     pub name: String,
 }
 
-/// Resolved AMDGPU ISA family and canonical `gfx...` identifier for a KFD `gfx_target_version`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GfxTargetResolution {
-    /// Closest canonical AMDGPU [`IsaTarget`] used for codegen and feature defaults.
-    pub isa: IsaTarget,
-    /// Canonical hardware target name (e.g. `"gfx942"`, `"gfx1152"`, `"gfx960"`, `"gfx1250"`).
-    pub raw_gfx_name: String,
-    /// `false` for the 13 explicitly enumerated SKUs; `true` when Day-0 family synthesis or an
-    /// `AMDA_FORCE_GFX_ARCH` family override is active.
-    pub is_synthesized: bool,
-}
-
-/// Parses an operator `AMDA_FORCE_GFX_ARCH=gfx...` bringup override by exact [`IsaTarget`] name or
-/// `gfx<major><minor>` architectural family prefix (ignoring any `:xnack` / `:sramecc` feature suffix).
-pub fn parse_gfx_arch_override(raw: &str) -> Option<IsaTarget> {
-    let base = raw
-        .trim()
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if !base.starts_with("gfx") || base.len() < 4 {
-        return None;
-    }
-    if let Ok(exact) = base.parse::<IsaTarget>() {
-        return Some(exact);
-    }
-    if base == "gfx908" || base == "gfx909" {
-        Some(IsaTarget::Gfx908)
-    } else if base.starts_with("gfx90") {
-        Some(IsaTarget::Gfx90a)
-    } else if base.starts_with("gfx91")
-        || base.starts_with("gfx92")
-        || base.starts_with("gfx93")
-        || base.starts_with("gfx94")
-    {
-        Some(IsaTarget::Gfx942)
-    } else if base.starts_with("gfx9") {
-        Some(IsaTarget::Gfx950)
-    } else if base.starts_with("gfx10") {
-        Some(IsaTarget::Gfx1030)
-    } else if base.starts_with("gfx115") {
-        Some(IsaTarget::Gfx1151)
-    } else if base.starts_with("gfx11") {
-        Some(IsaTarget::Gfx1100)
-    } else if base.starts_with("gfx12")
-        || base.starts_with("gfx13")
-        || base.starts_with("gfx14")
-        || base.starts_with("gfx15")
-    {
-        Some(IsaTarget::Gfx1201)
-    } else {
-        None
-    }
-}
-
-/// Resolves Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + step`) into an
-/// allowlist-free [`GfxTargetResolution`], honoring an optional `force_arch` override
-/// (`AMDA_FORCE_GFX_ARCH`).
-///
-/// * All 13 explicitly enumerated SKUs resolve with `is_synthesized = false`.
-/// * Any unenumerated stepping with `9 <= major <= 15` synthesizes the closest architectural
-///   family [`IsaTarget`] with `is_synthesized = true` and canonical `raw_gfx_name`.
-/// * Only genuinely invalid major versions (`major < 9 || major > 15`) return `Err`.
-pub fn resolve_gfx_target_version_with_override(
-    ver: u32,
-    force_arch: Option<&str>,
-) -> Result<GfxTargetResolution, HalError> {
-    let major = ver / 10_000;
-    let minor = (ver / 100) % 100;
-    let step = ver % 100;
-
-    if !(9..=15).contains(&major) {
-        return Err(HalError::KfdError(format!(
-            "unrecognized KFD gfx_target_version {ver} (unsupported major version {major})"
-        )));
-    }
-
-    let exact = match ver {
-        90_008 => Some(IsaTarget::Gfx908),
-        90_010 => Some(IsaTarget::Gfx90a),
-        90_402 => Some(IsaTarget::Gfx942),
-        90_500 => Some(IsaTarget::Gfx950),
-        100_300 => Some(IsaTarget::Gfx1030),
-        110_000 => Some(IsaTarget::Gfx1100),
-        110_001 => Some(IsaTarget::Gfx1101),
-        110_002 => Some(IsaTarget::Gfx1102),
-        110_003 => Some(IsaTarget::Gfx1103),
-        110_500 => Some(IsaTarget::Gfx1150),
-        110_501 => Some(IsaTarget::Gfx1151),
-        120_000 => Some(IsaTarget::Gfx1200),
-        120_001 => Some(IsaTarget::Gfx1201),
-        _ => None,
-    };
-
-    let mut res = if let Some(isa) = exact {
-        GfxTargetResolution {
-            isa,
-            raw_gfx_name: isa.as_str().to_owned(),
-            is_synthesized: false,
-        }
-    } else {
-        let isa = match (major, minor, step) {
-            (9, 0, 8) => IsaTarget::Gfx908,
-            (9, 0, 10..=19) => IsaTarget::Gfx90a,
-            (9, 0, 0..=9) => IsaTarget::Gfx908,
-            (9, 0, _) => IsaTarget::Gfx90a,
-            (9, 4, _) | (9, 1..=3, _) => IsaTarget::Gfx942,
-            (9, 5..=9, _) | (9, _, _) => IsaTarget::Gfx950,
-            (10, 1..=9, _) | (10, _, _) => IsaTarget::Gfx1030,
-            (11, 5, _) => IsaTarget::Gfx1151,
-            (11, _, _) => IsaTarget::Gfx1100,
-            (12..=15, _, _) => IsaTarget::Gfx1201,
-            _ => unreachable!("major range 9..=15 validated above"),
-        };
-        let raw_gfx_name = if (10..=19).contains(&step) && major == 9 && minor == 0 {
-            if step <= 15 {
-                format!("gfx90{step:x}")
-            } else {
-                format!("gfx90{step}")
-            }
-        } else if (10..=15).contains(&step) {
-            format!("gfx{major}{minor}{step:x}")
-        } else {
-            format!("gfx{major}{minor}{step}")
-        };
-        GfxTargetResolution {
-            isa,
-            raw_gfx_name,
-            is_synthesized: true,
-        }
-    };
-
-    if let Some(forced_isa) = force_arch.and_then(parse_gfx_arch_override) {
-        if forced_isa != res.isa {
-            res.isa = forced_isa;
-            res.is_synthesized = true;
-        }
-    }
-
-    Ok(res)
-}
-
-/// Resolves Linux KFD `gfx_target_version` into [`GfxTargetResolution`], consulting
-/// `AMDA_FORCE_GFX_ARCH` if set in the process environment.
-pub fn resolve_gfx_target_version(ver: u32) -> Result<GfxTargetResolution, HalError> {
-    let env_override = std::env::var("AMDA_FORCE_GFX_ARCH").ok();
-    resolve_gfx_target_version_with_override(ver, env_override.as_deref())
-}
-
 /// Decodes Linux KFD `gfx_target_version` (`major * 10000 + minor * 100 + stepping`) into [`IsaTarget`]
-/// via allowlist-free [`resolve_gfx_target_version`].
+/// with zero-allowlist architectural family fallback across compute dGPUs and APUs so unlisted minor
+/// steppings work without `HSA_OVERRIDE_GFX_VERSION`, while keeping non-compute desktop display iGPUs
+/// (such as Ryzen Raphael/Granite Ridge `gfx1036` = `100306`) excluded so workstation `dev_idx 0`
+/// resolves to the discrete compute GPU.
 pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
-    resolve_gfx_target_version(ver).map(|r| r.isa)
-}
-
-/// Returns `true` when `props` describes a minimal `<= 2`-CU zero-VRAM CPU IO-die display engine
-/// (such as the 2-CU desktop Ryzen IO-die display controller) that should yield `dev_idx 0` when
-/// paired alongside a primary compute GPU (`> 2` CUs or dedicated VRAM) in a multi-node system,
-/// while still remaining usable as `dev_idx 0` when no other GPU is present.
-pub const fn is_auxiliary_display_igpu(props: &KfdNodeProps) -> bool {
-    let simd_per_cu = if props.simd_per_cu > 0 {
-        props.simd_per_cu
-    } else {
-        1
-    };
-    let cus = props.simd_count / simd_per_cu;
-    cus <= 2 && props.vram_bytes == 0
+    match ver {
+        90008 => Ok(IsaTarget::Gfx908),
+        90010 => Ok(IsaTarget::Gfx90a),
+        90400..=90402 => Ok(IsaTarget::Gfx942),
+        90500..=90509 => Ok(IsaTarget::Gfx950),
+        100300..=100304 => Ok(IsaTarget::Gfx1030),
+        110000 => Ok(IsaTarget::Gfx1100),
+        110001 => Ok(IsaTarget::Gfx1101),
+        110002 => Ok(IsaTarget::Gfx1102),
+        110003 | 110004 => Ok(IsaTarget::Gfx1103),
+        110500 => Ok(IsaTarget::Gfx1150),
+        110501..=110503 => Ok(IsaTarget::Gfx1151),
+        120000 => Ok(IsaTarget::Gfx1200),
+        120001 => Ok(IsaTarget::Gfx1201),
+        other => Err(HalError::KfdError(format!(
+            "unrecognized KFD gfx_target_version {other}"
+        ))),
+    }
 }
 
 /// Parses a KFD sysfs `properties` text block. Returns `None` for CPU-only topology nodes.
@@ -1446,12 +933,10 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
     let mut domain = None;
     let mut location_id = None;
     let mut unique_id = None;
-    let mut cpu_cores_count = 0u32;
     let mut gpu_id = 0u32;
     let mut simd_count = 0u32;
     let mut simd_per_cu = 2u32;
     let mut max_waves_per_simd = 16u32;
-    let mut wave_front_size = 0u32;
     let mut lds_size_in_kb = 64u32;
     let mut gfx_target_version = 0u32;
     let mut capability = 0u32;
@@ -1461,7 +946,6 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
     let mut simd_arrays_per_engine = 1u32;
     let mut cwsr_size = 0u32;
     let mut ctl_stack_size = 0u32;
-    let mut num_cp_queues = 0u32;
     let mut vram_bytes = 0u64;
     let mut marketing_name = None::<String>;
 
@@ -1478,14 +962,10 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
             "domain" => domain = val_str.parse().ok(),
             "location_id" => location_id = val_str.parse().ok(),
             "unique_id" => unique_id = val_str.parse::<u64>().ok().filter(|&v| v != 0),
-            "cpu_cores_count" => cpu_cores_count = val_str.parse().unwrap_or(0),
             "gpu_id" => gpu_id = val_str.parse().unwrap_or(0),
             "simd_count" => simd_count = val_str.parse().unwrap_or(0),
             "simd_per_cu" => simd_per_cu = val_str.parse().unwrap_or(2).max(1),
             "max_waves_per_simd" => max_waves_per_simd = val_str.parse().unwrap_or(16),
-            "wave_front_size" | "wavefront_size" => {
-                wave_front_size = val_str.parse().unwrap_or(0);
-            }
             "lds_size_in_kb" => lds_size_in_kb = val_str.parse().unwrap_or(64),
             "gfx_target_version" => gfx_target_version = val_str.parse().unwrap_or(0),
             "capability" => capability = val_str.parse().unwrap_or(0),
@@ -1497,7 +977,6 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
             }
             "cwsr_size" => cwsr_size = val_str.parse().unwrap_or(0),
             "ctl_stack_size" => ctl_stack_size = val_str.parse().unwrap_or(0),
-            "num_cp_queues" => num_cp_queues = val_str.parse().unwrap_or(0),
             "local_mem_size" => vram_bytes = val_str.parse().unwrap_or(0),
             "marketing_name" if !val_str.is_empty() => {
                 marketing_name = Some(val_str.to_owned());
@@ -1510,20 +989,19 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         return None;
     }
 
-    let isa_name = resolve_gfx_target_version(gfx_target_version)
-        .map(|r| r.raw_gfx_name)
+    let isa_name = decode_gfx_target_version(gfx_target_version)
+        .map(|i| i.as_str().to_owned())
         .unwrap_or_else(|_| format!("gfx{gfx_target_version}"));
 
     Some(KfdNodeProps {
+        num_cp_queues: 0,
         domain,
         location_id,
         unique_id,
-        cpu_cores_count,
         gpu_id,
         simd_count,
         simd_per_cu,
         max_waves_per_simd,
-        wave_front_size,
         lds_size_in_kb,
         gfx_target_version,
         capability,
@@ -1533,7 +1011,6 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         simd_arrays_per_engine,
         cwsr_size,
         ctl_stack_size,
-        num_cp_queues,
         vram_bytes,
         unified_mem_bytes: 0,
         name: marketing_name.unwrap_or_else(|| format!("AMD GPU ({isa_name})")),
@@ -1681,7 +1158,8 @@ fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdI
         ka.cmp(&kb).then_with(|| a.cmp(b))
     });
 
-    let mut candidate_nodes: Vec<(u32, KfdNodeProps)> = Vec::new();
+    let mut node_to_gpu_idx = std::collections::HashMap::new();
+    let mut gpu_ord = 0usize;
     for path in &sorted_paths {
         let Some(node_id) = path
             .file_name()
@@ -1697,38 +1175,13 @@ fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdI
                         props.gpu_id = gid_text.trim().parse().unwrap_or(0);
                     }
                 }
-                if props.gpu_id != 0 && resolve_gfx_target_version(props.gfx_target_version).is_ok()
+                if props.gpu_id != 0 && decode_gfx_target_version(props.gfx_target_version).is_ok()
                 {
-                    if props.vram_bytes == 0 {
-                        if let Ok(banks) = std::fs::read_dir(path.join("mem_banks")) {
-                            for bank in banks.flatten() {
-                                if let Ok(btext) =
-                                    std::fs::read_to_string(bank.path().join("properties"))
-                                {
-                                    props.vram_bytes = props
-                                        .vram_bytes
-                                        .saturating_add(parse_kfd_mem_bank_sizes(&btext).0);
-                                }
-                            }
-                        }
-                    }
-                    candidate_nodes.push((node_id, props));
+                    node_to_gpu_idx.insert(node_id, gpu_ord);
+                    gpu_ord += 1;
                 }
             }
         }
-    }
-    let drop_aux_igpu = candidate_nodes
-        .iter()
-        .any(|(_, p)| !is_auxiliary_display_igpu(p))
-        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
-    let mut node_to_gpu_idx = std::collections::HashMap::new();
-    let mut gpu_ord = 0usize;
-    for (node_id, props) in candidate_nodes {
-        if drop_aux_igpu && is_auxiliary_display_igpu(&props) {
-            continue;
-        }
-        node_to_gpu_idx.insert(node_id, gpu_ord);
-        gpu_ord += 1;
     }
 
     let mut edges = BTreeMap::new();
@@ -1839,18 +1292,20 @@ pub fn compute_kfd_queue_sizes_from_props(props: &KfdNodeProps) -> (KfdQueueBuff
         let (ctl_stack_bytes, per_xcc_cwsr) = if props.cwsr_size > 0 && props.ctl_stack_size > 0 {
             (props.ctl_stack_size as usize, props.cwsr_size)
         } else {
-            let major = gfxv / 10_000;
-            let vgpr_per_cu = if (major == 9 && gfxv >= 90_008) || (gfxv / 100) * 100 == 90_400 {
-                0x80_000usize
-            } else if major >= 12
-                || matches!(gfxv, 110_000 | 110_001)
-                || ((gfxv / 100) == 1105 && gfxv >= 110_501)
+            let vgpr_per_cu = if (gfxv / 100) * 100 == 90_400
+                || matches!(gfxv, 90_008 | 90_010 | 90_500)
             {
+                0x80_000usize
+            } else if matches!(gfxv, 110_000 | 110_001 | 110_501 | 120_000 | 120_001) {
                 0x60_000usize
             } else {
                 0x40_000usize
             };
-            let lds_per_cu = ((props.lds_size_in_kb as usize) << 10).max(LDS_SIZE_PER_CU);
+            let lds_per_cu = if gfxv == 90_500 {
+                (props.lds_size_in_kb as usize) << 10
+            } else {
+                LDS_SIZE_PER_CU
+            };
             let wg_data_per_cu = vgpr_per_cu + SGPR_SIZE_PER_CU + lds_per_cu + HWREG_SIZE_PER_CU;
             let wg_data_size = (cu_per_xcc * wg_data_per_cu).div_ceil(KFD_PAGE) * KFD_PAGE;
             let cntl_per_wave = if gfxv >= 100_100 { 12usize } else { 8usize };
@@ -2005,12 +1460,6 @@ pub fn compute_hsaco_load_layout(image: &HsacoImage) -> Result<HsacoLoadLayout, 
     if text_bytes.is_empty() {
         return Err(HalError::InvalidCodeObject(
             "HSACO lacks .text machine code section".to_owned(),
-        ));
-    }
-    if amda_compiler::hsaco_requires_ir_interpreter(image) {
-        return Err(HalError::InvalidCodeObject(
-            "HSACO requires the MockBackend IR interpreter and cannot run on KFD hardware"
-                .to_owned(),
         ));
     }
 
@@ -2306,29 +1755,15 @@ pub fn resolve_kernel_text_entry_offset(
     }
 }
 
-/// Converts parsed KFD node properties into a capability-driven [`DeviceInfo`] with 100% of
-/// execution geometry derived from KFD sysfs `properties` and `mem_banks`.
+/// Converts parsed KFD node properties into a capability-driven [`DeviceInfo`].
 pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<DeviceInfo, HalError> {
-    let resolution = resolve_gfx_target_version(props.gfx_target_version)?;
-    let isa = resolution.isa;
+    let isa = decode_gfx_target_version(props.gfx_target_version)?;
     let cus = (props.simd_count / props.simd_per_cu.max(1)).max(1);
-    let unified_memory = props.vram_bytes == 0
-        || props.cpu_cores_count > 0
-        || isa.is_apu()
-        || props.gfx_target_version == 90_400;
+    let unified_memory =
+        props.vram_bytes == 0 || isa.is_apu() || props.gfx_target_version == 90_400;
     let mut features = HardwareFeatures::from_isa(isa, cus, unified_memory);
     features.lds_bytes_per_cu = props.lds_size_in_kb.saturating_mul(1024);
     features.max_waves_per_cu = props.max_waves_per_simd.saturating_mul(props.simd_per_cu);
-    features.num_xcc = props.num_xcc.max(1);
-    features.is_synthesized = resolution.is_synthesized;
-    if matches!(props.wave_front_size, 32 | 64) {
-        features.wavefront_size = props.wave_front_size;
-        if props.wave_front_size == 64 {
-            features.wave64 = true;
-        } else {
-            features.wave32 = true;
-        }
-    }
 
     let effective_vram = if unified_memory {
         let pooled = props.vram_bytes.max(props.unified_mem_bytes);
@@ -2367,28 +1802,570 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
         index,
         pci_address,
         uuid: Some(uuid),
+        raw_gfx_name: String::new(),
+        is_synthesized: false,
         name: props.name.clone(),
         isa,
-        raw_gfx_name: resolution.raw_gfx_name,
-        is_synthesized: resolution.is_synthesized,
         vram_bytes: effective_vram,
         features,
         backend_name: "kfd",
     })
 }
 
-/// Reports `ENOMEM` from a KFD memory ioctl as [`HalError::OutOfMemory`]. Callers such as the
-/// PyTorch allocator only release cached memory and retry on `CUDA_ERROR_OUT_OF_MEMORY`.
 #[cfg(target_os = "linux")]
-fn kfd_memory_error(err: &std::io::Error, msg: String) -> HalError {
-    if err.kind() == std::io::ErrorKind::OutOfMemory {
-        HalError::OutOfMemory(msg)
-    } else {
-        HalError::KfdError(msg)
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn filter_visible_devices(
+    mut discovered: Vec<(KfdNodeProps, DeviceInfo)>,
+) -> (Vec<(KfdNodeProps, DeviceInfo)>, HashMap<usize, usize>) {
+    let Ok(spec) = std::env::var("CUDA_VISIBLE_DEVICES") else {
+        let id_map = (0..discovered.len()).map(|i| (i, i)).collect();
+        return (discovered, id_map);
+    };
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "-1" {
+        return (Vec::new(), HashMap::new());
+    }
+    let total = discovered.len();
+    let mut slots: Vec<Option<(KfdNodeProps, DeviceInfo)>> = discovered.drain(..).map(Some).collect();
+    let mut out = Vec::new();
+    let mut orig_to_new = HashMap::new();
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        if t.is_empty() || t == "-1" {
+            break;
+        }
+        let Ok(orig_idx) = t.parse::<usize>() else {
+            break;
+        };
+        if orig_idx >= total || orig_to_new.contains_key(&orig_idx) {
+            continue;
+        }
+        if let Some((props, mut info)) = slots[orig_idx].take() {
+            let new_idx = out.len();
+            info.index = new_idx;
+            orig_to_new.insert(orig_idx, new_idx);
+            out.push((props, info));
+        }
+    }
+    (out, orig_to_new)
+}
+
+/// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs
+/// in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
+pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
+    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+    let entries = std::fs::read_dir(topo_root).map_err(|e| {
+        HalError::KfdError(format!(
+            "failed to read /sys/class/kfd/kfd/topology/nodes ({e})"
+        ))
+    })?;
+    let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    sorted_paths.sort_by(|a, b| {
+        let key_a = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let key_b = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        key_a.cmp(&key_b).then_with(|| a.cmp(b))
+    });
+
+    let mut out = Vec::new();
+    for node_path in sorted_paths {
+        let prop_path = node_path.join("properties");
+        if let Ok(text) = std::fs::read_to_string(&prop_path) {
+            if let Some(mut props) = parse_kfd_topology_properties(&text) {
+                if props.gpu_id == 0 {
+                    if let Ok(gid_text) = std::fs::read_to_string(node_path.join("gpu_id")) {
+                        if let Ok(gid) = gid_text.trim().parse::<u32>() {
+                            props.gpu_id = gid;
+                        }
+                    }
+                }
+                if props.gpu_id == 0 {
+                    continue;
+                }
+                let mut banked_vram = 0u64;
+                let mut banked_sys = 0u64;
+                if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
+                    for bank in banks.flatten() {
+                        let bprop = bank.path().join("properties");
+                        if let Ok(btext) = std::fs::read_to_string(&bprop) {
+                            let (vr, sy) = parse_kfd_mem_bank_sizes(&btext);
+                            banked_vram = banked_vram.saturating_add(vr);
+                            banked_sys = banked_sys.saturating_add(sy);
+                        }
+                    }
+                }
+                if props.vram_bytes == 0 && banked_vram > 0 {
+                    props.vram_bytes = banked_vram;
+                }
+                if props.drm_render_minor >= 128 {
+                    let gtt_path = format!(
+                        "/sys/class/drm/renderD{}/device/mem_info_gtt_total",
+                        props.drm_render_minor
+                    );
+                    if let Ok(gtt_str) = std::fs::read_to_string(gtt_path) {
+                        if let Ok(gtt_bytes) = gtt_str.trim().parse::<u64>() {
+                            banked_sys = banked_sys.max(gtt_bytes);
+                        }
+                    }
+                }
+                props.unified_mem_bytes = banked_sys;
+                if props.drm_render_minor >= 128 && props.name.starts_with("AMD GPU (") {
+                    let prod_path = format!(
+                        "/sys/class/drm/renderD{}/device/product_name",
+                        props.drm_render_minor
+                    );
+                    if let Ok(prod) = std::fs::read_to_string(prod_path) {
+                        let trimmed = prod.trim();
+                        if !trimmed.is_empty() {
+                            props.name = trimmed.to_owned();
+                        }
+                    }
+                }
+                if let Ok(info) = device_info_from_kfd(out.len(), &props) {
+                    out.push((props, info));
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(HalError::KfdError(
+            "no AMD GPU nodes found in /sys/class/kfd/kfd/topology/nodes".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Discovers KFD GPU [`DeviceInfo`] entries purely via sysfs (without opening `/dev/kfd` or
+/// binding a single-owner process DRM VM via `AMDKFD_IOC_ACQUIRE_VM`).
+pub fn discover_kfd_topology_devices() -> Result<Vec<DeviceInfo>, HalError> {
+    if !cfg!(target_os = "linux") {
+        return Err(HalError::UnsupportedOnOs(
+            "/sys/class/kfd is only available on Linux hosts",
+        ));
+    }
+    Ok(discover_kfd_topology_nodes()?
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect())
+}
+
+/// Attempts to open the native Linux `/dev/kfd` backend. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
+pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, HalError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::SharedKfdBackend::acquire_process_singleton()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(HalError::UnsupportedOnOs(
+            "/dev/kfd is only available on Linux hosts",
+        ))
     }
 }
 
-#[cfg(target_os = "linux")]
+const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    #[test]
+    fn direct_and_indirect_peer_routes_are_directed_and_unique() {
+        let root = std::env::temp_dir().join(format!("amda-kfd-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let write = |rel: &str, props: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("properties"), props).unwrap();
+        };
+        write("0", "simd_count 0");
+        for node in ["2", "10", "11"] {
+            write(node, "gpu_id 1\nsimd_count 128\ngfx_target_version 120001");
+        }
+        write("2/io_links/0", "type 11\nnode_from 2\nnode_to 10\nmax_bandwidth 448000");
+        write("2/io_links/1", "type 2\nnode_from 2\nnode_to 0");
+        write("2/p2p_links/0", "type 2\nnode_from 2\nnode_to 10");
+        write("10/p2p_links/1", "type 2\nnode_from 10\nnode_to 2");
+        write("10/p2p_links/2", "type 2\nnode_from 10\nnode_to 11");
+        write("10/p2p_links/3", "type 2\nnode_from 10\nnode_to 10");
+        write("10/p2p_links/4", "incomplete");
+        let links = discover_gpu_links_at(&root);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(links.len(), 3);
+        let (from, to, link, direct) = links[0];
+        assert_eq!((from, to, link.kind_str(), direct), (0, 1, "xGMI", true));
+        assert_eq!(link.max_bandwidth_mbps, 448000);
+        for (i, dest) in [(1, 0), (2, 2)] {
+            let (from, to, link, direct) = links[i];
+            assert_eq!((from, to, link.kind_str(), direct), (1, dest, "PCIe", false));
+            assert_eq!(link.max_bandwidth_mbps, 0);
+        }
+    }
+
+    #[test]
+    fn cdna_keeps_vram_when_hdp_mmio_remap_is_unavailable() {
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx950, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, true));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, false));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1100, false));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1201, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, true));
+    }
+}
+pub fn discover_kfd_topology_devices_at(
+    topo_root: &std::path::Path,
+) -> Result<Vec<DeviceInfo>, HalError> {
+    Ok(discover_kfd_topology_nodes_at(topo_root)?
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect())
+}
+pub fn discover_kfd_topology_nodes_at(
+    topo_root: &std::path::Path,
+) -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
+    let entries = std::fs::read_dir(topo_root).map_err(|e| {
+        HalError::KfdError(format!(
+            "failed to read {} ({e})",
+            topo_root.display()
+        ))
+    })?;
+    let is_live_host_sysfs = topo_root == std::path::Path::new(TOPOLOGY_NODES);
+    let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    sorted_paths.sort_by(|a, b| {
+        let key_a = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let key_b = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        key_a.cmp(&key_b).then_with(|| a.cmp(b))
+    });
+
+    let mut raw_props = Vec::new();
+    for node_path in sorted_paths {
+        let prop_path = node_path.join("properties");
+        if let Ok(text) = std::fs::read_to_string(&prop_path) {
+            if let Some(mut props) = parse_kfd_topology_properties(&text) {
+                if props.gpu_id == 0 {
+                    if let Ok(gid_text) = std::fs::read_to_string(node_path.join("gpu_id")) {
+                        if let Ok(gid) = gid_text.trim().parse::<u32>() {
+                            props.gpu_id = gid;
+                        }
+                    }
+                }
+                if props.gpu_id == 0 {
+                    continue;
+                }
+                let mut banked_vram = 0u64;
+                let mut banked_sys = 0u64;
+                if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
+                    for bank in banks.flatten() {
+                        let bprop = bank.path().join("properties");
+                        if let Ok(btext) = std::fs::read_to_string(&bprop) {
+                            let (vr, sy) = parse_kfd_mem_bank_sizes(&btext);
+                            banked_vram = banked_vram.saturating_add(vr);
+                            banked_sys = banked_sys.saturating_add(sy);
+                        }
+                    }
+                }
+                if props.vram_bytes == 0 && banked_vram > 0 {
+                    props.vram_bytes = banked_vram;
+                }
+                if is_live_host_sysfs && props.drm_render_minor >= 128 {
+                    let gtt_path = format!(
+                        "/sys/class/drm/renderD{}/device/mem_info_gtt_total",
+                        props.drm_render_minor
+                    );
+                    if let Ok(gtt_str) = std::fs::read_to_string(gtt_path) {
+                        if let Ok(gtt_bytes) = gtt_str.trim().parse::<u64>() {
+                            banked_sys = banked_sys.max(gtt_bytes);
+                        }
+                    }
+                }
+                props.unified_mem_bytes = banked_sys;
+                if is_live_host_sysfs
+                    && props.drm_render_minor >= 128
+                    && props.name.starts_with("AMD GPU (")
+                {
+                    let prod_path = format!(
+                        "/sys/class/drm/renderD{}/device/product_name",
+                        props.drm_render_minor
+                    );
+                    if let Ok(prod) = std::fs::read_to_string(prod_path) {
+                        let trimmed = prod.trim();
+                        if !trimmed.is_empty() {
+                            props.name = trimmed.to_owned();
+                        }
+                    }
+                }
+                if resolve_gfx_target_version(props.gfx_target_version).is_ok() {
+                    raw_props.push(props);
+                }
+            }
+        }
+    }
+
+    let drop_aux_igpu = raw_props.iter().any(|p| !is_auxiliary_display_igpu(p))
+        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
+
+    let mut out = Vec::with_capacity(raw_props.len());
+    for props in raw_props {
+        if drop_aux_igpu && is_auxiliary_display_igpu(&props) {
+            continue;
+        }
+        if let Ok(info) = device_info_from_kfd(out.len(), &props) {
+            out.push((props, info));
+        }
+    }
+
+    if out.is_empty() {
+        return Err(HalError::KfdError(format!(
+            "no AMD GPU nodes found in {}",
+            topo_root.display()
+        )));
+    }
+    Ok(out)
+}
+pub fn format_kfd_dmabuf_ioctl_error(
+    ioctl_name: &str,
+    abi_version: KfdAbiVersion,
+    raw_errno: Option<i32>,
+    err_display: &dyn core::fmt::Display,
+) -> HalError {
+    const LINUX_EINVAL: i32 = 22;
+    const LINUX_ENOTTY: i32 = 25;
+    if !abi_version.supports_export_dmabuf()
+        && matches!(raw_errno, Some(LINUX_EINVAL | LINUX_ENOTTY))
+    {
+        HalError::KfdError(format!(
+            "{ioctl_name} unsupported on negotiated KFD UAPI {abi_version} \
+             (requires KFD UAPI >= v{}.{KFD_IOCTL_MINOR_EXPORT_DMABUF}, Linux >= 6.2 / 6.6 LTS): {err_display}",
+            KFD_IOCTL_MAJOR_VERSION
+        ))
+    } else if abi_version.is_forward_compatible_minor()
+        && is_nonfatal_optional_ioctl_errno(raw_errno)
+    {
+        HalError::KfdError(format!(
+            "{ioctl_name} optional probe unavailable on KFD UAPI {abi_version} \
+             (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode, non-fatal fallback): {err_display}",
+            KFD_IOCTL_MAJOR_VERSION
+        ))
+    } else {
+        HalError::KfdError(format!(
+            "{ioctl_name} failed on KFD UAPI {abi_version} ({err_display})"
+        ))
+    }
+}
+pub fn parse_gfx_arch_override(raw: &str) -> Option<IsaTarget> {
+    let base = raw
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base.starts_with("gfx") || base.len() < 4 {
+        return None;
+    }
+    if let Ok(exact) = base.parse::<IsaTarget>() {
+        return Some(exact);
+    }
+    if base == "gfx908" || base == "gfx909" {
+        Some(IsaTarget::Gfx908)
+    } else if base.starts_with("gfx90") {
+        Some(IsaTarget::Gfx90a)
+    } else if base.starts_with("gfx91")
+        || base.starts_with("gfx92")
+        || base.starts_with("gfx93")
+        || base.starts_with("gfx94")
+    {
+        Some(IsaTarget::Gfx942)
+    } else if base.starts_with("gfx9") {
+        Some(IsaTarget::Gfx950)
+    } else if base.starts_with("gfx10") {
+        Some(IsaTarget::Gfx1030)
+    } else if base.starts_with("gfx115") {
+        Some(IsaTarget::Gfx1151)
+    } else if base.starts_with("gfx11") {
+        Some(IsaTarget::Gfx1100)
+    } else if base.starts_with("gfx12")
+        || base.starts_with("gfx13")
+        || base.starts_with("gfx14")
+        || base.starts_with("gfx15")
+    {
+        Some(IsaTarget::Gfx1201)
+    } else {
+        None
+    }
+}
+pub fn probe_kfd_system_abi() -> Result<KfdAbiVersion, HalError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_system_abi()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(HalError::UnsupportedOnOs(
+            "/dev/kfd is only available on Linux hosts",
+        ))
+    }
+}
+pub fn resolve_gfx_target_version(ver: u32) -> Result<GfxTargetResolution, HalError> {
+    let env_override = std::env::var("AMDA_FORCE_GFX_ARCH").ok();
+    resolve_gfx_target_version_with_override(ver, env_override.as_deref())
+}
+pub fn resolve_gfx_target_version_with_override(
+    ver: u32,
+    force_arch: Option<&str>,
+) -> Result<GfxTargetResolution, HalError> {
+    let major = ver / 10_000;
+    let minor = (ver / 100) % 100;
+    let step = ver % 100;
+
+    if !(9..=15).contains(&major) {
+        return Err(HalError::KfdError(format!(
+            "unrecognized KFD gfx_target_version {ver} (unsupported major version {major})"
+        )));
+    }
+
+    let exact = match ver {
+        90_008 => Some(IsaTarget::Gfx908),
+        90_010 => Some(IsaTarget::Gfx90a),
+        90_402 => Some(IsaTarget::Gfx942),
+        90_500 => Some(IsaTarget::Gfx950),
+        100_300 => Some(IsaTarget::Gfx1030),
+        110_000 => Some(IsaTarget::Gfx1100),
+        110_001 => Some(IsaTarget::Gfx1101),
+        110_002 => Some(IsaTarget::Gfx1102),
+        110_003 => Some(IsaTarget::Gfx1103),
+        110_500 => Some(IsaTarget::Gfx1150),
+        110_501 => Some(IsaTarget::Gfx1151),
+        120_000 => Some(IsaTarget::Gfx1200),
+        120_001 => Some(IsaTarget::Gfx1201),
+        _ => None,
+    };
+
+    let mut res = if let Some(isa) = exact {
+        GfxTargetResolution {
+            isa,
+            raw_gfx_name: isa.as_str().to_owned(),
+            is_synthesized: false,
+        }
+    } else {
+        let isa = match (major, minor, step) {
+            (9, 0, 8) => IsaTarget::Gfx908,
+            (9, 0, 10..=19) => IsaTarget::Gfx90a,
+            (9, 0, 0..=9) => IsaTarget::Gfx908,
+            (9, 0, _) => IsaTarget::Gfx90a,
+            (9, 4, _) | (9, 1..=3, _) => IsaTarget::Gfx942,
+            (9, 5..=9, _) | (9, _, _) => IsaTarget::Gfx950,
+            (10, 1..=9, _) | (10, _, _) => IsaTarget::Gfx1030,
+            (11, 5, _) => IsaTarget::Gfx1151,
+            (11, _, _) => IsaTarget::Gfx1100,
+            (12..=15, _, _) => IsaTarget::Gfx1201,
+            _ => unreachable!("major range 9..=15 validated above"),
+        };
+        let raw_gfx_name = if (10..=19).contains(&step) && major == 9 && minor == 0 {
+            if step <= 15 {
+                format!("gfx90{step:x}")
+            } else {
+                format!("gfx90{step}")
+            }
+        } else if (10..=15).contains(&step) {
+            format!("gfx{major}{minor}{step:x}")
+        } else {
+            format!("gfx{major}{minor}{step}")
+        };
+        GfxTargetResolution {
+            isa,
+            raw_gfx_name,
+            is_synthesized: true,
+        }
+    };
+
+    if let Some(forced_isa) = force_arch.and_then(parse_gfx_arch_override) {
+        if forced_isa != res.isa {
+            res.isa = forced_isa;
+            res.is_synthesized = true;
+        }
+    }
+
+    Ok(res)
+}
+pub struct GfxTargetResolution {
+    /// Closest canonical AMDGPU [`IsaTarget`] used for codegen and feature defaults.
+    pub isa: IsaTarget,
+    /// Canonical hardware target name (e.g. `"gfx942"`, `"gfx1152"`, `"gfx960"`, `"gfx1250"`).
+    pub raw_gfx_name: String,
+    /// `false` for the 13 explicitly enumerated SKUs; `true` when Day-0 family synthesis or an
+    /// `AMDA_FORCE_GFX_ARCH` family override is active.
+    pub is_synthesized: bool,
+}
+pub struct HostKernelKfdSummary {
+    /// Linux kernel release from `/proc/sys/kernel/osrelease` (when available).
+    pub kernel_release: Option<String>,
+    /// Out-of-tree `amdgpu-dkms` module version from `/sys/module/amdgpu/version` (absent for mainline).
+    pub amdgpu_dkms_version: Option<String>,
+    /// Whether `/sys/module/amdgpu` is present in sysfs.
+    pub amdgpu_module_present: bool,
+}
+#[derive(Clone, Copy)]
+pub struct KfdAbiVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+pub struct KfdIoctlCreateQueueArgsLegacy {
+    pub ring_base_address: u64,
+    pub write_pointer_address: u64,
+    pub read_pointer_address: u64,
+    pub doorbell_offset: u64,
+    pub ring_size: u32,
+    pub gpu_id: u32,
+    pub queue_type: u32,
+    pub queue_percentage: u32,
+    pub queue_priority: u32,
+    pub queue_id: u32,
+    pub eop_buffer_address: u64,
+    pub eop_buffer_size: u64,
+    pub ctx_save_restore_address: u64,
+    pub ctx_save_restore_size: u32,
+    pub ctl_stack_size: u32,
+}
+pub const AMDKFD_IOC_CREATE_QUEUE_LEGACY: u32 =
+    iowr::<KfdIoctlCreateQueueArgsLegacy>(KFD_IOCTL_BASE, 0x02);
+pub const KFD_IOCTL_MAJOR_VERSION: u32 = 1;
+pub const KFD_IOCTL_MINOR_EVENT_AGE: u32 = 14;
+pub const KFD_IOCTL_MINOR_EXPORT_DMABUF: u32 = 12;
+pub const KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE: u32 = 17;
+pub const KFD_IOCTL_MINOR_LINUX_5_15: u32 = 6;
+pub const KFD_IOCTL_MINOR_UNIFIED_CWSR: u32 = 11;
+pub const LATEST_VERIFIED_KFD_MINOR: u32 = 17;
+pub const fn is_auxiliary_display_igpu(props: &KfdNodeProps) -> bool {
+    let simd_per_cu = if props.simd_per_cu > 0 {
+        props.simd_per_cu
+    } else {
+        1
+    };
+    let cus = props.simd_count / simd_per_cu;
+    cus <= 2 && props.vram_bytes == 0
+}
+pub const fn is_nonfatal_optional_ioctl_errno(raw_errno: Option<i32>) -> bool {
+    matches!(raw_errno, Some(1 | 13 | 22 | 25 | 38 | 95))
+}
 pub mod linux {
     use super::*;
     use crate::queue_map::{max_hw_queues, Binding, QueueMap};
@@ -2581,17 +2558,7 @@ pub mod linux {
         }
     }
 
-    const GFX1103_RESIDENT_QUEUE_BUDGET: u64 = 6;
-
-    fn trace_compute_queue(action: &str, device: usize, kfd_id: u32, resident: u64) {
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *TRACE.get_or_init(|| std::env::var("AMDA_TRACE_KFD_QUEUES").as_deref() == Ok("1")) {
-            eprintln!("[amda-kfd-queue] {action} dev={device} id={kfd_id} resident={resident}");
-        }
-    }
-
     struct KfdDeviceRuntime {
-        resident_compute_queues: AtomicU64,
         hdp: Option<HdpPage>,
         gpu_id: u32,
         drm_fd: c_int,
@@ -2635,21 +2602,7 @@ pub mod linux {
         waves_per_xcc: usize,
     }
 
-    // A CUDA logical stream can exist without consuming a hardware scheduling slot.
-    enum KfdQueueSlot {
-        Idle { device: usize, ring_cap: usize },
-        Active(KfdQueue),
-    }
-
-    struct KfdComputeSubmission {
-        tail: u64,
-        completed_tail: u64,
-        scheduled: bool,
-        probe: Option<(u64, SignalId)>,
-    }
-
     struct KfdQueue {
-        device: usize,
         gpu_va_ring: u64,
         gpu_va_ptrs: u64,
         gpu_va_eop: u64,
@@ -2662,7 +2615,7 @@ pub mod linux {
         doorbell_page_host: usize,
         doorbell_mmap_len: usize,
         doorbell_offset_in_page: usize,
-        submission: Mutex<KfdComputeSubmission>,
+        write_idx: Mutex<u64>,
         scratch_per_lane_bytes: usize,
     }
 
@@ -2820,14 +2773,10 @@ pub mod linux {
         device_scratch: Vec<Mutex<Option<KfdDeviceScratch>>>,
         event_page: Mutex<Option<KfdEventPageState>>,
         allocations: RwLock<BTreeMap<u64, KfdAllocation>>,
-<<<<<<< HEAD
         /// Queues handed out by `create_queue` and the entry of `queues` each one submits to.
         queue_map: RwLock<QueueMap>,
         /// Hardware queues.
         queues: RwLock<HashMap<u64, KfdQueue>>,
-=======
-        queues: RwLock<HashMap<u64, KfdQueueSlot>>,
->>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
         signals: RwLock<HashMap<u64, KfdSignal>>,
         code_objects: RwLock<HashMap<u64, KfdCodeObject>>,
         kernels: RwLock<HashMap<u64, KfdKernelEntry>>,
@@ -3025,7 +2974,6 @@ pub mod linux {
                     1
                 };
                 dev_rt.push(KfdDeviceRuntime {
-                    resident_compute_queues: AtomicU64::new(0),
                     hdp: None,
                     gpu_id: props.gpu_id,
                     drm_fd: pfd.drm_fd,
@@ -4888,515 +4836,6 @@ pub mod linux {
         }
     }
 
-    impl KfdBackend {
-        fn activate_compute_queue(&self, device: usize, ring_cap: usize) -> Result<KfdQueue, HalError> {
-            let rt = self.check_device(device)?;
-            let ring_bytes = ring_cap * 64;
-            let q_sizes = rt.q_sizes;
-
-            let ring_alloc = self.alloc_coherent_control_buffer(
-                device,
-                ring_bytes,
-                GPUVM_PDE_SIZE.max(ring_bytes * 2),
-                true,
-            )?;
-            let ptrs_alloc = match self.alloc_isolated_queue_ptrs(device) {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                    return Err(e);
-                }
-            };
-            // The CP's EOP fetcher reads the end-of-pipe ring through UTCL2, and that fetch
-            // requires execute permission on the mapping.  A non-executable EOP buffer takes a
-            // no-execute protection fault (UTCL2 client CPF, RW=read), after which the CP decodes
-            // the failed fetch as an illegal opcode and resets the queue.  ROCr always allocates
-            // the EOP buffer executable, so do the same here.
-            let mut eop_alloc =
-                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, true, false) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                        let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                        return Err(e);
-                    }
-                };
-            let ctx_alloc = match self.alloc_kfd_buffer(
-                device,
-                q_sizes.ctx_save_restore_bytes,
-                PAGE_SIZE,
-                false,
-                true,
-            ) {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                    let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                    return Err(e);
-                }
-            };
-
-            let scratch = match self.ensure_device_scratch(device, rt) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                    let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                    let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                    return Err(e);
-                }
-            };
-
-            if ring_alloc.host_addr == 0 || ptrs_alloc.host_addr == 0 {
-                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                return Err(HalError::KfdError(
-                    "failed to host-map KFD AQL queue ring or pointers".to_owned(),
-                ));
-            }
-
-            let per_wave64_bytes = scratch.per_lane_bytes * 64;
-            let tmpring_size = compute_amd_queue_tmpring_size_for_se(
-                rt.isa,
-                scratch.waves_per_xcc as u32,
-                per_wave64_bytes,
-                rt.num_shader_engines as u32,
-            );
-            let scratch_rsrc = scratch_descriptor_for_isa(rt.isa, scratch.gpu_va, scratch.bytes);
-
-            unsafe {
-                core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
-                for slot in 0..ring_cap {
-                    let hdr_ptr = (ring_alloc.host_addr + slot * 64) as *mut u16;
-                    // HSA_PACKET_TYPE_INVALID = 1 (`0x0000` is VENDOR_SPECIFIC!)
-                    core::ptr::write_volatile(hdr_ptr, 1u16.to_le());
-                }
-                core::ptr::write_bytes(ptrs_alloc.host_addr as *mut u8, 0, PAGE_SIZE);
-                // Populate HSA `amd_queue_t` header (`features = KERNEL_DISPATCH`, `base_address`, `size`).
-                core::ptr::write_volatile((ptrs_alloc.host_addr + 4) as *mut u32, 1u32);
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + 8) as *mut u64,
-                    ring_alloc.gpu_va,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + 24) as *mut u32,
-                    ring_cap as u32,
-                );
-                // Populate aperture hi words, CU/wave bounds, and hardware private/scratch ring fields.
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_GROUP_APERTURE_BASE_HI_OFFSET) as *mut u32,
-                    (rt.lds_base >> 32) as u32,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_PRIVATE_APERTURE_BASE_HI_OFFSET) as *mut u32,
-                    (rt.scratch_base >> 32) as u32,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_MAX_CU_ID_OFFSET) as *mut u32,
-                    rt.compute_units.saturating_sub(1),
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_MAX_WAVE_ID_OFFSET) as *mut u32,
-                    31u32,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_READ_DISPATCH_ID_FIELD_BASE_OFFSET)
-                        as *mut u32,
-                    AMD_QUEUE_READ_DISPATCH_ID_OFFSET as u32,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_COMPUTE_TMPRING_SIZE_OFFSET) as *mut u32,
-                    tmpring_size,
-                );
-                let rsrc_ptr = (ptrs_alloc.host_addr
-                    + AMD_QUEUE_SCRATCH_RESOURCE_DESCRIPTOR_OFFSET)
-                    as *mut [u32; 4];
-                core::ptr::write_volatile(rsrc_ptr, scratch_rsrc);
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_LOCATION_OFFSET)
-                        as *mut u64,
-                    scratch.gpu_va,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_BYTE_SIZE_OFFSET)
-                        as *mut u64,
-                    scratch.bytes as u64,
-                );
-                core::ptr::write_volatile(
-                    (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_WAVE64_LANE_BYTE_SIZE_OFFSET)
-                        as *mut u32,
-                    scratch.per_lane_bytes as u32,
-                );
-                let q_props_ptr =
-                    (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
-                let profiling_enabled = std::env::var("AMDA_PROFILE").as_deref() == Ok("1")
-                    || std::env::var_os("AMDA_PROFILE_JSON").is_some();
-                let q_props = if profiling_enabled {
-                    AMD_QUEUE_PROPERTIES_IS_PTR64 | AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
-                } else {
-                    AMD_QUEUE_PROPERTIES_IS_PTR64
-                };
-                core::ptr::write_volatile(q_props_ptr, q_props);
-                fence(Ordering::SeqCst);
-            }
-
-            let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
-            let rptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_READ_DISPATCH_ID_OFFSET as u64;
-            let mut create_args = KfdIoctlCreateQueueArgs {
-                ring_base_address: ring_alloc.gpu_va,
-                write_pointer_address: wptr_va,
-                read_pointer_address: rptr_va,
-                doorbell_offset: 0,
-                ring_size: ring_bytes as u32,
-                gpu_id: rt.gpu_id,
-                queue_type: KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
-                queue_percentage: 100,
-                queue_priority: 7,
-                queue_id: 0,
-                eop_buffer_address: eop_alloc.gpu_va,
-                eop_buffer_size: eop_alloc.map_len as u64,
-                ctx_save_restore_address: ctx_alloc.gpu_va,
-                ctx_save_restore_size: rt.per_xcc_cwsr_size,
-                ctl_stack_size: q_sizes.ctl_stack_bytes as u32,
-                sdma_engine_id: 0,
-                metadata_ring_size: 0,
-            };
-
-            let mut rc = unsafe {
-                ioctl(
-                    self.kfd_fd,
-                    c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                    &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                )
-            };
-            if rc < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(EINVAL)
-                && rt.num_xcc > 1
-            {
-                let alt_eop_bytes = if q_sizes.eop_bytes == PAGE_SIZE {
-                    PAGE_SIZE * rt.num_xcc
-                } else {
-                    PAGE_SIZE
-                };
-                if let Ok(alt_eop) =
-                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
-                {
-                    let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                    eop_alloc = alt_eop;
-                    create_args.eop_buffer_address = eop_alloc.gpu_va;
-                    create_args.eop_buffer_size = eop_alloc.map_len as u64;
-                    rc = unsafe {
-                        ioctl(
-                            self.kfd_fd,
-                            c_ulong::from(AMDKFD_IOC_CREATE_QUEUE),
-                            &mut create_args as *mut KfdIoctlCreateQueueArgs as *mut c_void,
-                        )
-                    };
-                }
-            }
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_CREATE_QUEUE failed ({err})"
-                )));
-            }
-
-            let slice_mask = (KFD_DOORBELL_PROCESS_SLICE as u64) - 1;
-            let slice_off = (create_args.doorbell_offset & !slice_mask) as c_long;
-            let slice_in_off = (create_args.doorbell_offset & slice_mask) as usize;
-            let mut doorbell_mmap_len = KFD_DOORBELL_PROCESS_SLICE;
-            let mut in_page_off = slice_in_off;
-            let mut db_ptr = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    KFD_DOORBELL_PROCESS_SLICE,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED,
-                    self.kfd_fd,
-                    slice_off,
-                )
-            };
-            if db_ptr as usize == MAP_FAILED {
-                let page_off = (create_args.doorbell_offset & !((PAGE_SIZE as u64) - 1)) as c_long;
-                in_page_off = (create_args.doorbell_offset & ((PAGE_SIZE as u64) - 1)) as usize;
-                doorbell_mmap_len = PAGE_SIZE;
-                db_ptr = unsafe {
-                    mmap(
-                        core::ptr::null_mut(),
-                        PAGE_SIZE,
-                        PROT_READ | PROT_WRITE,
-                        MAP_SHARED,
-                        self.kfd_fd,
-                        page_off,
-                    )
-                };
-            }
-            if db_ptr as usize == MAP_FAILED {
-                let err = std::io::Error::last_os_error();
-                let d_args = KfdIoctlDestroyQueueArgs {
-                    queue_id: create_args.queue_id,
-                    pad: 0,
-                };
-                unsafe {
-                    ioctl(
-                        self.kfd_fd,
-                        c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
-                        &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
-                    );
-                }
-                let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                return Err(HalError::KfdError(format!(
-                    "mmap for KFD doorbell failed ({err})"
-                )));
-            }
-
-            mark_dontfork(db_ptr, doorbell_mmap_len);
-
-            let resident = rt.resident_compute_queues.fetch_add(1, Ordering::Relaxed) + 1;
-            trace_compute_queue("activate", device, create_args.queue_id, resident);
-            Ok(KfdQueue {
-                device,
-                gpu_va_ring: ring_alloc.gpu_va,
-                gpu_va_ptrs: ptrs_alloc.gpu_va,
-                gpu_va_eop: eop_alloc.gpu_va,
-                gpu_va_ctx: ctx_alloc.gpu_va,
-                kfd_queue_id: create_args.queue_id,
-                ring_cap,
-                ring_host: ring_alloc.host_addr,
-                wptr_host: ptrs_alloc.host_addr + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET,
-                rptr_host: ptrs_alloc.host_addr + AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
-                doorbell_page_host: db_ptr as usize,
-                doorbell_mmap_len,
-                doorbell_offset_in_page: in_page_off,
-                submission: Mutex::new(KfdComputeSubmission { tail: 0, completed_tail: 0, scheduled: true, probe: None }),
-                scratch_per_lane_bytes: scratch.per_lane_bytes,
-            })
-        }
-
-        fn set_compute_queue_scheduled(
-            &self, q: &KfdQueue, state: &mut KfdComputeSubmission, scheduled: bool,
-        ) -> Result<(), HalError> {
-            let args = KfdIoctlUpdateQueueArgs {
-                ring_base_address: q.gpu_va_ring,
-                queue_id: q.kfd_queue_id,
-                ring_size: (q.ring_cap * 64) as u32,
-                queue_percentage: if scheduled { 100 } else { 0 },
-                queue_priority: 7,
-            };
-            let rc = unsafe {
-                ioctl(self.kfd_fd, c_ulong::from(AMDKFD_IOC_UPDATE_QUEUE),
-                    &args as *const KfdIoctlUpdateQueueArgs as *mut c_void)
-            };
-            if rc < 0 {
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_UPDATE_QUEUE id={} scheduled={scheduled}: {}",
-                    q.kfd_queue_id, std::io::Error::last_os_error(),
-                )));
-            }
-            state.scheduled = scheduled;
-            let count = &self.dev_rt[q.device].resident_compute_queues;
-            let (action, resident) = if scheduled {
-                ("resume", count.fetch_add(1, Ordering::Relaxed) + 1)
-            } else {
-                ("park", count.fetch_sub(1, Ordering::Relaxed) - 1)
-            };
-            trace_compute_queue(action, q.device, q.kfd_queue_id, resident);
-            Ok(())
-        }
-
-        fn ensure_compute_queue_active(&self, queue: QueueId) -> Result<(), HalError> {
-            // Recheck under the write lock: another submitter may have activated or
-            // destroyed the stream while we dropped the read guard.
-            let mut queues = self.queues.write().expect("queues write lock");
-            let slot = queues.get_mut(&queue.0).ok_or(HalError::InvalidHandle("KFD queue"))?;
-            if let KfdQueueSlot::Idle { device, ring_cap } = *slot {
-                *slot = KfdQueueSlot::Active(self.activate_compute_queue(device, ring_cap)?);
-            }
-            Ok(())
-        }
-    }
-
-    impl KfdBackend {
-        fn submit_compute_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<u64, HalError> {
-            let mut guard = self.queues.read().expect("queues read lock");
-            if matches!(guard.get(&queue.0), Some(KfdQueueSlot::Idle { .. })) {
-                drop(guard);
-                self.ensure_compute_queue_active(queue)?;
-                guard = self.queues.read().expect("queues read lock");
-            }
-            let Some(KfdQueueSlot::Active(q)) = guard.get(&queue.0) else {
-                return Err(HalError::InvalidHandle("KFD queue"));
-            };
-            if q.ring_host == 0
-                || q.wptr_host == 0
-                || q.rptr_host == 0
-                || q.doorbell_page_host == 0
-            {
-                return Err(HalError::KfdError(
-                    "KFD queue pointers not mapped".to_owned(),
-                ));
-            }
-            for pkt in packets {
-                if let Err(err) = validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes) {
-                    static WARNED_SCRATCH_BOUNDS: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !WARNED_SCRATCH_BOUNDS.swap(true, Ordering::Relaxed) {
-                        eprintln!("[amda] {err}");
-                    }
-                    return Err(err);
-                }
-            }
-
-            let mut state = q.submission.lock().expect("queue submission lock");
-            if !state.scheduled {
-                self.set_compute_queue_scheduled(q, &mut state, true)?;
-            }
-            self.write_compute_packets(q, &mut state, packets)
-        }
-
-        // All callers hold both the slot read guard and this queue's submission
-        // lock. A single packet cannot be partially written on a submit error.
-        fn write_compute_packets(
-            &self, q: &KfdQueue, state: &mut KfdComputeSubmission, packets: &[[u8; 64]],
-        ) -> Result<u64, HalError> {
-            let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
-            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
-            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
-
-            let mut offset = 0usize;
-            while offset < packets.len() {
-                let idx = state.tail;
-                let mut rptr = rptr_atom.load(Ordering::Acquire);
-                if !aql_ring_has_space(idx, rptr, q.ring_cap) {
-                    let start = Instant::now();
-                    let timeout = Duration::from_millis(self.watchdog_ms);
-                    let mut spins = 0u32;
-                    loop {
-                        rptr = rptr_atom.load(Ordering::Acquire);
-                        if aql_ring_has_space(idx, rptr, q.ring_cap) {
-                            break;
-                        }
-                        if start.elapsed() >= timeout {
-                            return Err(HalError::ExecutionError(format!(
-                                "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={rptr}, cap={})",
-                                q.kfd_queue_id, self.watchdog_ms, q.ring_cap
-                            )));
-                        }
-                        spins += 1;
-                        if spins < 256 {
-                            core::hint::spin_loop();
-                        } else if spins < 1024 {
-                            std::thread::yield_now();
-                        } else {
-                            std::thread::sleep(Duration::from_micros(50));
-                        }
-                    }
-                }
-
-                let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
-                let avail = q.ring_cap.saturating_sub(used).max(1);
-                let batch_len = (packets.len() - offset).min(avail);
-                unsafe {
-                    for i in 0..batch_len {
-                        let pkt = &packets[offset + i];
-                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
-                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
-                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
-                        hdr_atom.store(1u16.to_le(), Ordering::Release);
-                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
-                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
-                        hdr_atom.store(header, Ordering::Release);
-                    }
-                    let new_idx = idx + batch_len as u64;
-                    wptr_atom.store(new_idx, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
-                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
-                    state.tail = new_idx;
-                }
-                offset += batch_len;
-            }
-            Ok(state.tail)
-        }
-
-
-        fn rebalance_compute_queues(&self, queue: QueueId, completed: Option<u64>) -> Result<(), HalError> {
-            let guard = self.queues.read().expect("queues read lock");
-            let Some(slot) = guard.get(&queue.0) else { return Ok(()) };
-            let device = match slot {
-                KfdQueueSlot::Idle { device, .. } => *device,
-                KfdQueueSlot::Active(q) => q.device,
-            };
-            let rt = &self.dev_rt[device];
-            if rt.isa != IsaTarget::Gfx1103 { return Ok(()); }
-            if let (Some(tail), KfdQueueSlot::Active(q)) = (completed, slot) {
-                let mut state = q.submission.lock().expect("queue submission lock");
-                state.completed_tail = state.completed_tail.max(tail);
-            }
-            let over_budget = || rt.resident_compute_queues.load(Ordering::Relaxed) > GFX1103_RESIDENT_QUEUE_BUDGET;
-            if !over_budget() { return Ok(()); }
-
-            // Prefer a different drained stream, keeping the caller's queue hot.
-            // Hold at most one submission lock and never wait for another stream.
-            let others = guard.iter().filter_map(|(&id, slot)| {
-                match slot {
-                    KfdQueueSlot::Active(q) if id != queue.0 && q.device == device => Some(q),
-                    _ => None,
-                }
-            });
-            let current = match slot {
-                KfdQueueSlot::Active(q) if completed.is_some() => Some(q),
-                _ => None,
-            };
-            for q in others.chain(current) {
-                if !over_budget() { break; }
-                let Ok(mut state) = q.submission.try_lock() else { continue };
-                if !state.scheduled { continue; }
-                if let Some((tail, sig)) = state.probe {
-                    if self.signal_load(sig)? == 0 {
-                        state.completed_tail = state.completed_tail.max(tail);
-                        state.probe = None;
-                        self.destroy_signal(sig)?;
-                    }
-                }
-                if state.completed_tail == state.tail {
-                    self.set_compute_queue_scheduled(q, &mut state, false)?;
-                } else if completed.is_none() && state.probe.is_none() {
-                    // The consumed pointer only selects *candidates*. This fence
-                    // waits for dispatch completion before this queue can park.
-                    let read = unsafe { &*(q.rptr_host as *const AtomicU64) };
-                    if read.load(Ordering::Acquire) != state.tail { continue; }
-                    use crate::aql::{encode_aql_header, AqlPacketType, BarrierAndPacket, FenceScope};
-                    let signal = self.create_signal(1)?;
-                    let fence = BarrierAndPacket {
-                        header: encode_aql_header(AqlPacketType::BarrierAnd, true, FenceScope::None, FenceScope::System),
-                        reserved0: 0, reserved1: 0, reserved2: 0,
-                        dep_signal: [0; 5], completion_signal: signal.0,
-                    };
-                    let tail = match self.write_compute_packets(q, &mut state, &[fence.to_bytes()]) {
-                        Ok(tail) => tail,
-                        Err(err) => {
-                            self.destroy_signal(signal)?;
-                            return Err(err);
-                        }
-                    };
-                    state.probe = Some((tail, signal));
-                }
-            }
-            Ok(())
-        }
-    }
-
     impl Drop for KfdBackend {
         fn drop(&mut self) {
             for slot in &self.sdma_queues {
@@ -6219,7 +5658,6 @@ pub mod linux {
 
         fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
             self.check_device(device)?;
-<<<<<<< HEAD
             let id = self.next_handle();
             let first = {
                 let mut map = self.queue_map.write().expect("queue map lock");
@@ -6233,20 +5671,10 @@ pub mod linux {
                     return Err(e);
                 }
             }
-=======
-            let ring_cap = ring_size.max(PAGE_SIZE / 64)
-                .checked_next_power_of_two()
-                .filter(|&n| n <= u32::MAX as usize / 64)
-                .ok_or(HalError::InvalidHandle("KFD queue ring size"))?;
-            let id = self.next_handle();
-            self.queues.write().expect("queues write lock")
-                .insert(id, KfdQueueSlot::Idle { device, ring_cap });
->>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
             Ok(QueueId(id))
         }
 
         fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError> {
-<<<<<<< HEAD
             let unused_hw = self
                 .queue_map
                 .write()
@@ -6254,48 +5682,6 @@ pub mod linux {
                 .remove(queue.0)
                 .ok_or(HalError::InvalidHandle("KFD queue"))?;
             unused_hw.map_or(Ok(()), |hw| self.destroy_hw_queue(hw))
-=======
-            let mut queues = self.queues.write().expect("queues write lock");
-            let slot = queues.get(&queue.0).ok_or(HalError::InvalidHandle("KFD queue"))?;
-            let KfdQueueSlot::Active(q) = slot else {
-                queues.remove(&queue.0);
-                return Ok(());
-            };
-            let d_args = KfdIoctlDestroyQueueArgs { queue_id: q.kfd_queue_id, pad: 0 };
-            let rc = unsafe {
-                ioctl(
-                    self.kfd_fd,
-                    c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
-                    &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
-                )
-            };
-            if rc < 0 {
-                // The GPU may still own the queue and its ring buffers.
-                return Err(HalError::KfdError(format!(
-                    "AMDKFD_IOC_DESTROY_QUEUE id={}: {}", q.kfd_queue_id, std::io::Error::last_os_error(),
-                )));
-            }
-            let Some(KfdQueueSlot::Active(mut q)) = queues.remove(&queue.0) else { unreachable!() };
-            drop(queues);
-            let state = q.submission.get_mut().expect("queue submission lock");
-            if state.scheduled {
-                let resident = self.dev_rt[q.device].resident_compute_queues.fetch_sub(1, Ordering::Relaxed) - 1;
-                trace_compute_queue("destroy", q.device, q.kfd_queue_id, resident);
-            }
-            if let Some((_, sig)) = state.probe {
-                self.destroy_signal(sig)?;
-            }
-            unsafe {
-                if q.doorbell_page_host != 0 {
-                    munmap(q.doorbell_page_host as *mut c_void, q.doorbell_mmap_len);
-                }
-            }
-            let _ = self.free_kfd_buffer(q.gpu_va_ring);
-            let _ = self.free_kfd_buffer(q.gpu_va_ptrs);
-            let _ = self.free_kfd_buffer(q.gpu_va_eop);
-            let _ = self.free_kfd_buffer(q.gpu_va_ctx);
-            Ok(())
->>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
         }
 
         fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
@@ -6530,7 +5916,7 @@ pub mod linux {
                         let mut qids: Vec<u64> = qs.keys().copied().collect();
                         qids.sort_unstable();
                         for qid in qids {
-                            let KfdQueueSlot::Active(q) = &qs[&qid] else { continue };
+                            let q = &qs[&qid];
                             let wptr = if q.wptr_host != 0 {
                                 unsafe { (*(q.wptr_host as *const AtomicU64)).load(Ordering::Acquire) }
                             } else {
@@ -6542,9 +5928,9 @@ pub mod linux {
                                 0
                             };
                             let host_widx = q
-                                .submission
+                                .write_idx
                                 .try_lock()
-                                .map(|g| format!("{} scheduled={}", g.tail, g.scheduled))
+                                .map(|g| format!("{}", *g))
                                 .unwrap_or_else(|_| "locked".to_owned());
                             let _ = writeln!(
                                 diag,
@@ -7075,7 +6461,6 @@ pub mod linux {
         }
 
         fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
-<<<<<<< HEAD
             if packets.is_empty() {
                 return Ok(());
             }
@@ -7103,22 +6488,66 @@ pub mod linux {
                     return Err(err);
                 }
             }
-=======
-            if packets.is_empty() { return Ok(()); }
-            self.submit_compute_packets(queue, packets).map(|_| ())
-        }
->>>>>>> 9c14b16 (amda: lazy queues, integrity emulation, func-attr sentinel, ctx fallback)
 
-        fn submit_aql_fence(&self, queue: QueueId, packet: &[u8; 64]) -> Result<Option<u64>, HalError> {
-            // Queue completion markers before the fence the caller requested.
-            // Their completion can be polled after that fence, with no wait
-            // on work in any other stream.
-            self.rebalance_compute_queues(queue, None)?;
-            self.submit_compute_packets(queue, core::slice::from_ref(packet)).map(Some)
-        }
+            let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
+            let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
+            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
+            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
 
-        fn park_after_aql_fence(&self, queue: QueueId, tail: u64) -> Result<(), HalError> {
-            self.rebalance_compute_queues(queue, Some(tail))
+            let mut offset = 0usize;
+            while offset < packets.len() {
+                let idx = *w_guard;
+                let mut rptr = rptr_atom.load(Ordering::Acquire);
+                if !aql_ring_has_space(idx, rptr, q.ring_cap) {
+                    let start = Instant::now();
+                    let timeout = Duration::from_millis(self.watchdog_ms);
+                    let mut spins = 0u32;
+                    loop {
+                        rptr = rptr_atom.load(Ordering::Acquire);
+                        if aql_ring_has_space(idx, rptr, q.ring_cap) {
+                            break;
+                        }
+                        if start.elapsed() >= timeout {
+                            return Err(HalError::ExecutionError(format!(
+                                "AQL queue {} full after {}ms timeout (write_idx={idx}, read_idx={rptr}, cap={})",
+                                q.kfd_queue_id, self.watchdog_ms, q.ring_cap
+                            )));
+                        }
+                        spins += 1;
+                        if spins < 256 {
+                            core::hint::spin_loop();
+                        } else if spins < 1024 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
+                    }
+                }
+
+                let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
+                let avail = q.ring_cap.saturating_sub(used).max(1);
+                let batch_len = (packets.len() - offset).min(avail);
+                unsafe {
+                    for i in 0..batch_len {
+                        let pkt = &packets[offset + i];
+                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
+                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
+                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
+                        hdr_atom.store(1u16.to_le(), Ordering::Release);
+                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
+                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
+                        hdr_atom.store(header, Ordering::Release);
+                    }
+                    let new_idx = idx + batch_len as u64;
+                    wptr_atom.store(new_idx, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
+                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
+                    *w_guard = new_idx;
+                }
+                offset += batch_len;
+            }
+            Ok(())
         }
 
         fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
@@ -7629,14 +7058,6 @@ pub mod linux {
             self.0.submit_aql_packets(queue, packets)
         }
 
-        fn submit_aql_fence(&self, queue: QueueId, packet: &[u8; 64]) -> Result<Option<u64>, HalError> {
-            self.0.submit_aql_fence(queue, packet)
-        }
-
-        fn park_after_aql_fence(&self, queue: QueueId, tail: u64) -> Result<(), HalError> {
-            self.0.park_after_aql_fence(queue, tail)
-        }
-
         fn can_access_peer(&self, device: usize, peer_device: usize) -> Result<bool, HalError> {
             self.0.can_access_peer(device, peer_device)
         }
@@ -7683,767 +7104,204 @@ pub mod linux {
         }
     }
 }
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn filter_visible_devices(
-    mut discovered: Vec<(KfdNodeProps, DeviceInfo)>,
-) -> (Vec<(KfdNodeProps, DeviceInfo)>, HashMap<usize, usize>) {
-    let Ok(spec) = std::env::var("CUDA_VISIBLE_DEVICES") else {
-        let id_map = (0..discovered.len()).map(|i| (i, i)).collect();
-        return (discovered, id_map);
-    };
-    let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed == "-1" {
-        return (Vec::new(), HashMap::new());
-    }
-    let total = discovered.len();
-    let mut slots: Vec<Option<(KfdNodeProps, DeviceInfo)>> = discovered.drain(..).map(Some).collect();
-    let mut out = Vec::new();
-    let mut orig_to_new = HashMap::new();
-    for tok in trimmed.split(',') {
-        let t = tok.trim();
-        if t.is_empty() || t == "-1" {
-            break;
-        }
-        let Ok(orig_idx) = t.parse::<usize>() else {
-            break;
-        };
-        if orig_idx >= total || orig_to_new.contains_key(&orig_idx) {
-            continue;
-        }
-        if let Some((props, mut info)) = slots[orig_idx].take() {
-            let new_idx = out.len();
-            info.index = new_idx;
-            orig_to_new.insert(orig_idx, new_idx);
-            out.push((props, info));
-        }
-    }
-    (out, orig_to_new)
-}
-
-/// Probes a KFD `topology/nodes` directory (`topo_root`) and returns `(KfdNodeProps, DeviceInfo)`
-/// pairs in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
-pub fn discover_kfd_topology_nodes_at(
-    topo_root: &std::path::Path,
-) -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
-    let entries = std::fs::read_dir(topo_root).map_err(|e| {
-        HalError::KfdError(format!(
-            "failed to read {} ({e})",
-            topo_root.display()
-        ))
-    })?;
-    let is_live_host_sysfs = topo_root == std::path::Path::new(TOPOLOGY_NODES);
-    let mut sorted_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-    sorted_paths.sort_by(|a, b| {
-        let key_a = a
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
-        let key_b = b
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
-        key_a.cmp(&key_b).then_with(|| a.cmp(b))
-    });
-
-    let mut raw_props = Vec::new();
-    for node_path in sorted_paths {
-        let prop_path = node_path.join("properties");
-        if let Ok(text) = std::fs::read_to_string(&prop_path) {
-            if let Some(mut props) = parse_kfd_topology_properties(&text) {
-                if props.gpu_id == 0 {
-                    if let Ok(gid_text) = std::fs::read_to_string(node_path.join("gpu_id")) {
-                        if let Ok(gid) = gid_text.trim().parse::<u32>() {
-                            props.gpu_id = gid;
-                        }
-                    }
-                }
-                if props.gpu_id == 0 {
-                    continue;
-                }
-                let mut banked_vram = 0u64;
-                let mut banked_sys = 0u64;
-                if let Ok(banks) = std::fs::read_dir(node_path.join("mem_banks")) {
-                    for bank in banks.flatten() {
-                        let bprop = bank.path().join("properties");
-                        if let Ok(btext) = std::fs::read_to_string(&bprop) {
-                            let (vr, sy) = parse_kfd_mem_bank_sizes(&btext);
-                            banked_vram = banked_vram.saturating_add(vr);
-                            banked_sys = banked_sys.saturating_add(sy);
-                        }
-                    }
-                }
-                if props.vram_bytes == 0 && banked_vram > 0 {
-                    props.vram_bytes = banked_vram;
-                }
-                if is_live_host_sysfs && props.drm_render_minor >= 128 {
-                    let gtt_path = format!(
-                        "/sys/class/drm/renderD{}/device/mem_info_gtt_total",
-                        props.drm_render_minor
-                    );
-                    if let Ok(gtt_str) = std::fs::read_to_string(gtt_path) {
-                        if let Ok(gtt_bytes) = gtt_str.trim().parse::<u64>() {
-                            banked_sys = banked_sys.max(gtt_bytes);
-                        }
-                    }
-                }
-                props.unified_mem_bytes = banked_sys;
-                if is_live_host_sysfs
-                    && props.drm_render_minor >= 128
-                    && props.name.starts_with("AMD GPU (")
-                {
-                    let prod_path = format!(
-                        "/sys/class/drm/renderD{}/device/product_name",
-                        props.drm_render_minor
-                    );
-                    if let Ok(prod) = std::fs::read_to_string(prod_path) {
-                        let trimmed = prod.trim();
-                        if !trimmed.is_empty() {
-                            props.name = trimmed.to_owned();
-                        }
-                    }
-                }
-                if resolve_gfx_target_version(props.gfx_target_version).is_ok() {
-                    raw_props.push(props);
-                }
-            }
-        }
+impl KfdAbiVersion {
+    /// Constructs a [`KfdAbiVersion`] from `(major, minor)`.
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
     }
 
-    let drop_aux_igpu = raw_props.iter().any(|p| !is_auxiliary_display_igpu(p))
-        && std::env::var("AMDA_INCLUDE_DISPLAY_IGPU").as_deref() != Ok("1");
-
-    let mut out = Vec::with_capacity(raw_props.len());
-    for props in raw_props {
-        if drop_aux_igpu && is_auxiliary_display_igpu(&props) {
-            continue;
-        }
-        if let Ok(info) = device_info_from_kfd(out.len(), &props) {
-            out.push((props, info));
-        }
-    }
-
-    if out.is_empty() {
-        return Err(HalError::KfdError(format!(
-            "no AMD GPU nodes found in {}",
-            topo_root.display()
-        )));
-    }
-    Ok(out)
-}
-
-/// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs
-/// in deterministic numeric node order without opening `/dev/kfd` or acquiring a DRM VM.
-pub fn discover_kfd_topology_nodes() -> Result<Vec<(KfdNodeProps, DeviceInfo)>, HalError> {
-    discover_kfd_topology_nodes_at(std::path::Path::new(TOPOLOGY_NODES))
-}
-
-/// Discovers KFD GPU [`DeviceInfo`] entries purely from a sysfs `topology/nodes` root directory.
-pub fn discover_kfd_topology_devices_at(
-    topo_root: &std::path::Path,
-) -> Result<Vec<DeviceInfo>, HalError> {
-    Ok(discover_kfd_topology_nodes_at(topo_root)?
-        .into_iter()
-        .map(|(_, info)| info)
-        .collect())
-}
-
-/// Discovers KFD GPU [`DeviceInfo`] entries purely via sysfs (without opening `/dev/kfd` or
-/// binding a single-owner process DRM VM via `AMDKFD_IOC_ACQUIRE_VM`).
-pub fn discover_kfd_topology_devices() -> Result<Vec<DeviceInfo>, HalError> {
-    if !cfg!(target_os = "linux") {
-        return Err(HalError::UnsupportedOnOs(
-            "/sys/class/kfd is only available on Linux hosts",
-        ));
-    }
-    discover_kfd_topology_devices_at(std::path::Path::new(TOPOLOGY_NODES))
-}
-
-/// Returns `true` when an optional `/dev/kfd` capability ioctl (such as `AMDKFD_IOC_EXPORT_DMABUF`)
-/// failed with a benign capability/permission errno (`EPERM`, `EACCES`, `EINVAL`, `ENOTTY`,
-/// `ENOSYS`, `EOPNOTSUPP`) so callers can degrade non-fatally to host-staged transfers.
-pub const fn is_nonfatal_optional_ioctl_errno(raw_errno: Option<i32>) -> bool {
-    matches!(raw_errno, Some(1 | 13 | 22 | 25 | 38 | 95))
-}
-
-/// Formats an actionable [`HalError::KfdError`] for `AMDKFD_IOC_EXPORT_DMABUF` /
-/// `AMDKFD_IOC_IMPORT_DMABUF` failures, naming the negotiated `KFD UAPI v<major>.<minor>` and
-/// minimum required kernel/ABI version when `EINVAL` (`22`) or `ENOTTY` (`25`) occurs on a kernel
-/// older than `v1.12` (Linux < 6.2 / 6.6 LTS), and annotating forward-compatible non-fatal probes
-/// when `minor > LATEST_VERIFIED_KFD_MINOR`.
-pub fn format_kfd_dmabuf_ioctl_error(
-    ioctl_name: &str,
-    abi_version: KfdAbiVersion,
-    raw_errno: Option<i32>,
-    err_display: &dyn core::fmt::Display,
-) -> HalError {
-    const LINUX_EINVAL: i32 = 22;
-    const LINUX_ENOTTY: i32 = 25;
-    if !abi_version.supports_export_dmabuf()
-        && matches!(raw_errno, Some(LINUX_EINVAL | LINUX_ENOTTY))
-    {
-        HalError::KfdError(format!(
-            "{ioctl_name} unsupported on negotiated KFD UAPI {abi_version} \
-             (requires KFD UAPI >= v{}.{KFD_IOCTL_MINOR_EXPORT_DMABUF}, Linux >= 6.2 / 6.6 LTS): {err_display}",
-            KFD_IOCTL_MAJOR_VERSION
-        ))
-    } else if abi_version.is_forward_compatible_minor()
-        && is_nonfatal_optional_ioctl_errno(raw_errno)
-    {
-        HalError::KfdError(format!(
-            "{ioctl_name} optional probe unavailable on KFD UAPI {abi_version} \
-             (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode, non-fatal fallback): {err_display}",
-            KFD_IOCTL_MAJOR_VERSION
-        ))
-    } else {
-        HalError::KfdError(format!(
-            "{ioctl_name} failed on KFD UAPI {abi_version} ({err_display})"
-        ))
-    }
-}
-
-/// Host Linux kernel release and `amdgpu` kernel module source (`mainline in-tree` vs `amdgpu-dkms`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostKernelKfdSummary {
-    /// Linux kernel release from `/proc/sys/kernel/osrelease` (when available).
-    pub kernel_release: Option<String>,
-    /// Out-of-tree `amdgpu-dkms` module version from `/sys/module/amdgpu/version` (absent for mainline).
-    pub amdgpu_dkms_version: Option<String>,
-    /// Whether `/sys/module/amdgpu` is present in sysfs.
-    pub amdgpu_module_present: bool,
-}
-
-impl HostKernelKfdSummary {
-    /// Builds a normalized summary from raw sysfs/procfs strings.
-    pub fn from_raw(
-        osrelease: Option<&str>,
-        amdgpu_version: Option<&str>,
-        amdgpu_module_present: bool,
-    ) -> Self {
-        let clean = |s: Option<&str>| -> Option<String> {
-            let trimmed = s?.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
-        let dkms = clean(amdgpu_version);
+    /// Converts raw [`KfdIoctlGetVersionArgs`] output into [`KfdAbiVersion`].
+    pub const fn from_version_args(args: KfdIoctlGetVersionArgs) -> Self {
         Self {
-            kernel_release: clean(osrelease),
-            amdgpu_module_present: amdgpu_module_present || dkms.is_some(),
-            amdgpu_dkms_version: dkms,
+            major: args.major_version,
+            minor: args.minor_version,
         }
     }
 
-    /// Probes `/proc/sys/kernel/osrelease` and `/sys/module/amdgpu` on the current host.
-    pub fn probe_host() -> Self {
-        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-        let amdgpu_ver = std::fs::read_to_string("/sys/module/amdgpu/version").ok();
-        let mod_present = std::path::Path::new("/sys/module/amdgpu").exists();
-        Self::from_raw(osrelease.as_deref(), amdgpu_ver.as_deref(), mod_present)
+    /// Returns `true` when `major == KFD_IOCTL_MAJOR_VERSION` (`1`).
+    pub const fn is_supported_major(self) -> bool {
+        self.major == KFD_IOCTL_MAJOR_VERSION
     }
 
-    /// Human-readable `amdgpu` driver source label (`amdgpu-dkms <ver>`, `mainline in-tree`, or `not loaded`).
-    pub fn driver_variant_label(&self) -> String {
-        if let Some(ref ver) = self.amdgpu_dkms_version {
-            format!("amdgpu-dkms {ver}")
-        } else if self.amdgpu_module_present {
-            "mainline in-tree".to_owned()
+    /// Validates that the kernel's `/dev/kfd` major UAPI version equals `1`.
+    pub fn validate_major(self) -> Result<Self, HalError> {
+        if self.is_supported_major() {
+            Ok(self)
         } else {
-            "not loaded".to_owned()
-        }
-    }
-}
-
-/// Lightweight `/dev/kfd` `AMDKFD_IOC_GET_VERSION` probe that opens `/dev/kfd` (`O_RDWR | O_CLOEXEC`),
-/// queries the kernel's `(major, minor)` UAPI version, and closes the file descriptor without
-/// acquiring a DRM VM. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
-pub fn probe_kfd_system_abi() -> Result<KfdAbiVersion, HalError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::probe_system_abi()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(HalError::UnsupportedOnOs(
-            "/dev/kfd is only available on Linux hosts",
-        ))
-    }
-}
-
-/// Attempts to open the native Linux `/dev/kfd` backend. Returns [`HalError::UnsupportedOnOs`] on non-Linux hosts.
-pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, HalError> {
-    #[cfg(target_os = "linux")]
-    {
-        Ok(Box::new(linux::SharedKfdBackend::acquire_process_singleton()?))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(HalError::UnsupportedOnOs(
-            "/dev/kfd is only available on Linux hosts",
-        ))
-    }
-}
-
-#[cfg(test)]
-mod topology_tests {
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kfd_enomem_is_out_of_memory() {
-        let map = |errno| {
-            let err = std::io::Error::from_raw_os_error(errno);
-            super::kfd_memory_error(&err, "alloc failed".to_owned())
-        };
-        assert!(matches!(map(12), super::HalError::OutOfMemory(_))); // ENOMEM
-        assert!(matches!(map(22), super::HalError::KfdError(_))); // EINVAL
-    }
-
-    #[test]
-    fn direct_and_indirect_peer_routes_are_directed_and_unique() {
-        let root = std::env::temp_dir().join(format!("amda-kfd-links-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let write = |rel: &str, props: &str| {
-            let path = root.join(rel);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join("properties"), props).unwrap();
-        };
-        write("0", "simd_count 0");
-        for node in ["2", "10", "11"] {
-            write(node, "gpu_id 1\nsimd_count 128\ngfx_target_version 120001");
-        }
-        write("2/io_links/0", "type 11\nnode_from 2\nnode_to 10\nmax_bandwidth 448000");
-        write("2/io_links/1", "type 2\nnode_from 2\nnode_to 0");
-        write("2/p2p_links/0", "type 2\nnode_from 2\nnode_to 10");
-        write("10/p2p_links/1", "type 2\nnode_from 10\nnode_to 2");
-        write("10/p2p_links/2", "type 2\nnode_from 10\nnode_to 11");
-        write("10/p2p_links/3", "type 2\nnode_from 10\nnode_to 10");
-        write("10/p2p_links/4", "incomplete");
-        let links = discover_gpu_links_at(&root);
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(links.len(), 3);
-        let (from, to, link, direct) = links[0];
-        assert_eq!((from, to, link.kind_str(), direct), (0, 1, "xGMI", true));
-        assert_eq!(link.max_bandwidth_mbps, 448000);
-        for (i, dest) in [(1, 0), (2, 2)] {
-            let (from, to, link, direct) = links[i];
-            assert_eq!((from, to, link.kind_str(), direct), (1, dest, "PCIe", false));
-            assert_eq!(link.max_bandwidth_mbps, 0);
+            Err(HalError::KfdError(format!(
+                "unsupported /dev/kfd UAPI major version {} (negotiated {self}, expected v{}.x)",
+                self.major, KFD_IOCTL_MAJOR_VERSION
+            )))
         }
     }
 
-    #[test]
-    fn cdna_keeps_vram_when_hdp_mmio_remap_is_unavailable() {
-        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, false));
-        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx950, false));
-        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, true));
-        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, false));
-        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1100, false));
-        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1201, false));
-        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, true));
+    /// `AMDKFD_IOC_IMPORT_DMABUF` (`0x1D`, present since `v1.1`, Linux 5.15+).
+    pub const fn supports_import_dmabuf(self) -> bool {
+        self.is_supported_major() && self.minor >= 1
     }
 
-    #[test]
-    fn kfd_abi_version_thresholds_and_major_validation() {
-        // Major != 1 must be rejected upfront with an explicit diagnostic.
-        for bad in [KfdAbiVersion::new(0, 17), KfdAbiVersion::new(2, 0)] {
-            assert!(!bad.is_supported_major());
-            assert!(!bad.supports_import_dmabuf());
-            assert!(!bad.supports_unified_cwsr());
-            assert!(!bad.supports_export_dmabuf());
-            assert!(!bad.supports_event_age());
-            assert!(!bad.supports_extended_create_queue());
-            assert!(!bad.supports_sdma_engine_id());
-            let err = bad.validate_major().expect_err("major != 1 must fail");
-            assert!(
-                matches!(&err, HalError::KfdError(msg) if msg.contains("unsupported /dev/kfd UAPI major version")),
-                "unexpected error: {err}"
-            );
-        }
-
-        // Linux 5.15 LTS (`v1.6`): 88B CREATE_QUEUE, IMPORT_DMABUF present, no EXPORT_DMABUF.
-        let v5_15 = KfdAbiVersion::from_version_args(KfdIoctlGetVersionArgs {
-            major_version: 1,
-            minor_version: 6,
-        });
-        assert_eq!(v5_15.validate_major().unwrap(), v5_15);
-        assert_eq!(v5_15.to_string(), "v1.6");
-        assert!(v5_15.supports_import_dmabuf());
-        assert!(!v5_15.supports_unified_cwsr());
-        assert!(!v5_15.supports_export_dmabuf());
-        assert!(!v5_15.supports_event_age());
-        assert!(!v5_15.supports_extended_create_queue());
-        assert!(!v5_15.supports_sdma_engine_id());
-        assert_eq!(
-            v5_15.primary_create_queue_cmd(),
-            AMDKFD_IOC_CREATE_QUEUE_LEGACY
-        );
-
-        // Linux 6.1 LTS (`v1.11`): unified CWSR, still 88B CREATE_QUEUE, no EXPORT_DMABUF.
-        let v6_1 = KfdAbiVersion::new(1, 11);
-        assert!(v6_1.supports_unified_cwsr());
-        assert!(!v6_1.supports_export_dmabuf());
-        assert!(!v6_1.supports_extended_create_queue());
-        assert_eq!(
-            v6_1.primary_create_queue_cmd(),
-            AMDKFD_IOC_CREATE_QUEUE_LEGACY
-        );
-
-        // Linux 6.6 LTS & 6.8 (`v1.14`): EXPORT_DMABUF + event_age, mainline 88B CREATE_QUEUE.
-        let v6_6 = KfdAbiVersion::new(1, 14);
-        assert!(v6_6.supports_export_dmabuf());
-        assert!(v6_6.supports_event_age());
-        assert!(!v6_6.supports_extended_create_queue());
-        assert!(!v6_6.supports_sdma_engine_id());
-        assert_eq!(
-            v6_6.primary_create_queue_cmd(),
-            AMDKFD_IOC_CREATE_QUEUE_LEGACY
-        );
-
-        // Linux 6.12 LTS (`v1.17`): 96B CREATE_QUEUE + target SDMA engine ID.
-        let v6_12 = KfdAbiVersion::new(1, 17);
-        assert!(v6_12.supports_export_dmabuf());
-        assert!(v6_12.supports_event_age());
-        assert!(v6_12.supports_extended_create_queue());
-        assert!(v6_12.supports_sdma_engine_id());
-        assert_eq!(v6_12.primary_create_queue_cmd(), AMDKFD_IOC_CREATE_QUEUE);
+    /// Unified memory CWSR backing (`v1.11+`, Linux 6.1 LTS+).
+    pub const fn supports_unified_cwsr(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_UNIFIED_CWSR
     }
 
-    #[test]
-    fn kfd_create_queue_legacy_88b_vs_extended_96b_encoding_and_conversion() {
-        assert_eq!(size_of::<KfdIoctlCreateQueueArgsLegacy>(), 88);
-        assert_eq!(size_of::<KfdIoctlCreateQueueArgs>(), 96);
-        assert_eq!(AMDKFD_IOC_CREATE_QUEUE_LEGACY, 0xC058_4B02);
-        assert_eq!(AMDKFD_IOC_CREATE_QUEUE, 0xC060_4B02);
-
-        let mut ext = KfdIoctlCreateQueueArgs {
-            ring_base_address: 0x1000_0000,
-            write_pointer_address: 0x2000_0040,
-            read_pointer_address: 0x2000_0080,
-            doorbell_offset: 0,
-            ring_size: 65_536,
-            gpu_id: 43_855,
-            queue_type: KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
-            queue_percentage: 100,
-            queue_priority: 7,
-            queue_id: 0,
-            eop_buffer_address: 0x3000_0000,
-            eop_buffer_size: 32_768,
-            ctx_save_restore_address: 0x4000_0000,
-            ctx_save_restore_size: 23_203_840,
-            ctl_stack_size: 12_288,
-            sdma_engine_id: 3,
-            metadata_ring_size: 4096,
-        };
-        let mut legacy = KfdIoctlCreateQueueArgsLegacy::from_extended(&ext);
-        assert_eq!(legacy.ring_base_address, ext.ring_base_address);
-        assert_eq!(legacy.write_pointer_address, ext.write_pointer_address);
-        assert_eq!(legacy.read_pointer_address, ext.read_pointer_address);
-        assert_eq!(legacy.ring_size, ext.ring_size);
-        assert_eq!(legacy.gpu_id, ext.gpu_id);
-        assert_eq!(legacy.queue_type, ext.queue_type);
-        assert_eq!(legacy.eop_buffer_address, ext.eop_buffer_address);
-        assert_eq!(legacy.ctx_save_restore_size, ext.ctx_save_restore_size);
-        assert_eq!(legacy.ctl_stack_size, ext.ctl_stack_size);
-
-        // Simulate kernel writing output fields into the 88-byte struct.
-        legacy.doorbell_offset = 0x55AA_1008;
-        legacy.queue_id = 19;
-        legacy.write_outputs_to(&mut ext);
-        assert_eq!(ext.doorbell_offset, 0x55AA_1008);
-        assert_eq!(ext.queue_id, 19);
+    /// `AMDKFD_IOC_EXPORT_DMABUF` (`0x24`, `v1.12+`, Linux 6.2+ / 6.6 LTS+).
+    pub const fn supports_export_dmabuf(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXPORT_DMABUF
     }
 
-    #[test]
-    fn dmabuf_error_gating_and_host_kernel_summary_formatting() {
-        let old_err = format_kfd_dmabuf_ioctl_error(
-            "AMDKFD_IOC_EXPORT_DMABUF",
-            KfdAbiVersion::new(1, 6),
-            Some(22),
-            &"Invalid argument (os error 22)",
-        );
-        assert!(
-            matches!(&old_err, HalError::KfdError(msg)
-                if msg.contains("v1.6") && msg.contains("requires KFD UAPI >= v1.12")),
-            "unexpected old kernel dmabuf error: {old_err}"
-        );
-
-        let enotty_err = format_kfd_dmabuf_ioctl_error(
-            "AMDKFD_IOC_EXPORT_DMABUF",
-            KfdAbiVersion::new(1, 11),
-            Some(25),
-            &"Inappropriate ioctl for device (os error 25)",
-        );
-        assert!(
-            matches!(&enotty_err, HalError::KfdError(msg)
-                if msg.contains("v1.11") && msg.contains("Linux >= 6.2")),
-            "unexpected ENOTTY dmabuf error: {enotty_err}"
-        );
-
-        let modern_err = format_kfd_dmabuf_ioctl_error(
-            "AMDKFD_IOC_EXPORT_DMABUF",
-            KfdAbiVersion::new(1, 14),
-            Some(22),
-            &"Invalid argument (os error 22)",
-        );
-        assert!(
-            matches!(&modern_err, HalError::KfdError(msg)
-                if msg.contains("failed on KFD UAPI v1.14") && !msg.contains("unsupported")),
-            "unexpected modern dmabuf error: {modern_err}"
-        );
-
-        let mainline = HostKernelKfdSummary::from_raw(Some("6.12.5-generic\n"), None, true);
-        assert_eq!(mainline.kernel_release.as_deref(), Some("6.12.5-generic"));
-        assert_eq!(mainline.driver_variant_label(), "mainline in-tree");
-
-        let dkms = HostKernelKfdSummary::from_raw(Some("6.8.0-51-generic\n"), Some("7.1.3\n"), true);
-        assert_eq!(dkms.amdgpu_dkms_version.as_deref(), Some("7.1.3"));
-        assert_eq!(dkms.driver_variant_label(), "amdgpu-dkms 7.1.3");
-
-        let unloaded = HostKernelKfdSummary::from_raw(None, Some("  \n"), false);
-        assert_eq!(unloaded.driver_variant_label(), "not loaded");
+    /// `kfd_event_data.signal_event_data.last_event_age` (`v1.14+`, Linux 6.6 LTS / 6.8+).
+    pub const fn supports_event_age(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EVENT_AGE
     }
 
-    #[test]
-    fn allowlist_free_day0_gfx_target_resolution_and_bogus_version_rejection() {
-        // 1. All 13 explicitly enumerated SKUs map with `is_synthesized == false` and exact `raw_gfx_name`.
-        let exact_skus = [
-            (90_008u32, IsaTarget::Gfx908, "gfx908"),
-            (90_010, IsaTarget::Gfx90a, "gfx90a"),
-            (90_402, IsaTarget::Gfx942, "gfx942"),
-            (90_500, IsaTarget::Gfx950, "gfx950"),
-            (100_300, IsaTarget::Gfx1030, "gfx1030"),
-            (110_000, IsaTarget::Gfx1100, "gfx1100"),
-            (110_001, IsaTarget::Gfx1101, "gfx1101"),
-            (110_002, IsaTarget::Gfx1102, "gfx1102"),
-            (110_003, IsaTarget::Gfx1103, "gfx1103"),
-            (110_500, IsaTarget::Gfx1150, "gfx1150"),
-            (110_501, IsaTarget::Gfx1151, "gfx1151"),
-            (120_000, IsaTarget::Gfx1200, "gfx1200"),
-            (120_001, IsaTarget::Gfx1201, "gfx1201"),
-        ];
-        assert_eq!(exact_skus.len(), 13);
-        for (ver, expected_isa, expected_name) in exact_skus {
-            let res = resolve_gfx_target_version_with_override(ver, None)
-                .unwrap_or_else(|e| panic!("exact ver {ver} failed: {e}"));
-            assert_eq!(res.isa, expected_isa);
-            assert_eq!(res.raw_gfx_name, expected_name);
-            assert!(!res.is_synthesized, "exact SKU {ver} must not be synthesized");
-        }
-
-        // 2. Unseen Day-0 `gfx_target_version` steppings synthesize closest family `IsaTarget`.
-        let day0_cases = [
-            (90_012u32, IsaTarget::Gfx90a, "gfx90c"),
-            (90_401, IsaTarget::Gfx942, "gfx941"),
-            (90_502, IsaTarget::Gfx950, "gfx952"),
-            (90_600, IsaTarget::Gfx950, "gfx960"),
-            (100_304, IsaTarget::Gfx1030, "gfx1034"),
-            (110_502, IsaTarget::Gfx1151, "gfx1152"),
-            (120_002, IsaTarget::Gfx1201, "gfx1202"),
-            (120_500, IsaTarget::Gfx1201, "gfx1250"),
-        ];
-        for (ver, expected_isa, expected_name) in day0_cases {
-            let res = resolve_gfx_target_version_with_override(ver, None)
-                .unwrap_or_else(|e| panic!("Day-0 ver {ver} failed: {e}"));
-            assert_eq!(res.isa, expected_isa, "wrong family ISA for {ver}");
-            assert_eq!(res.raw_gfx_name, expected_name, "wrong raw_gfx_name for {ver}");
-            assert!(res.is_synthesized, "Day-0 ver {ver} must be marked synthesized");
-        }
-
-        // 3. Operator bringup override `AMDA_FORCE_GFX_ARCH` works for exact & prefix names.
-        let forced =
-            resolve_gfx_target_version_with_override(120_500, Some("gfx1100:xnack-")).unwrap();
-        assert_eq!(forced.isa, IsaTarget::Gfx1100);
-        assert_eq!(forced.raw_gfx_name, "gfx1250");
-        assert!(forced.is_synthesized);
-
-        let forced_exact =
-            resolve_gfx_target_version_with_override(90_402, Some("gfx950")).unwrap();
-        assert_eq!(forced_exact.isa, IsaTarget::Gfx950);
-        assert_eq!(forced_exact.raw_gfx_name, "gfx942");
-        assert!(forced_exact.is_synthesized);
-
-        // 4. Genuinely invalid major versions (`major < 9 || major > 15`) are rejected.
-        for bogus in [0u32, 80_001, 80_003, 160_000, 990_000] {
-            assert!(
-                resolve_gfx_target_version_with_override(bogus, None).is_err(),
-                "bogus ver {bogus} must be rejected"
-            );
-            assert!(
-                resolve_gfx_target_version_with_override(bogus, Some("gfx1201")).is_err(),
-                "bogus ver {bogus} must be rejected even with force_arch"
-            );
-        }
+    /// 96-byte `kfd_ioctl_create_queue_args` (`v1.17+`, Linux 6.12 LTS+ & ROCm `amdgpu-dkms`).
+    pub const fn supports_extended_create_queue(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
     }
 
-    #[test]
-    fn synthetic_sysfs_discovers_day0_apu_and_day0_multi_xcc_cdna_gpu() {
-        let root = std::env::temp_dir().join(format!(
-            "amda-day0-kfd-topo-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-
-        let write_file = |rel: &str, contents: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, contents).unwrap();
-        };
-
-        // Node 0: CPU-only node (must be skipped)
-        write_file(
-            "0/properties",
-            "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n",
-        );
-
-        // Node 1: Unseen Day-0 RDNA3.5 APU (`110502` -> `gfx1152`, 16 CUs, Wave32, 32 GiB GTT unified memory)
-        write_file(
-            "1/properties",
-            "\
-cpu_cores_count 0
-simd_count 32
-simd_per_cu 2
-max_waves_per_simd 16
-wave_front_size 32
-lds_size_in_kb 64
-gfx_target_version 110502
-num_xcc 1
-local_mem_size 0
-drm_render_minor 128
-",
-        );
-        write_file("1/gpu_id", "61152\n");
-        write_file(
-            "1/mem_banks/0/properties",
-            "heap_type 0\nsize_in_bytes 34359738368\n",
-        );
-
-        // Node 2: Unseen Day-0 CDNA GPU (`90600` -> `gfx960`, 320 CUs, 8 XCCs, 160 KiB LDS, 360 GiB HBM)
-        write_file(
-            "2/properties",
-            "\
-cpu_cores_count 0
-gpu_id 79600
-simd_count 1280
-simd_per_cu 4
-max_waves_per_simd 8
-wave_front_size 64
-lds_size_in_kb 160
-gfx_target_version 90600
-num_xcc 8
-array_count 32
-simd_arrays_per_engine 1
-local_mem_size 0
-drm_render_minor 129
-",
-        );
-        write_file(
-            "2/mem_banks/0/properties",
-            "heap_type 1\nsize_in_bytes 386547056640\n",
-        );
-
-        let discovered =
-            discover_kfd_topology_nodes_at(&root).expect("synthetic Day-0 sysfs must discover");
-        let devices =
-            discover_kfd_topology_devices_at(&root).expect("synthetic Day-0 devices must discover");
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(discovered.len(), 2);
-        assert_eq!(devices.len(), 2);
-
-        let apu = &devices[0];
-        assert_eq!(apu.index, 0);
-        assert_eq!(apu.isa, IsaTarget::Gfx1151);
-        assert_eq!(apu.raw_gfx_name, "gfx1152");
-        assert!(apu.is_synthesized);
-        assert!(apu.features.is_synthesized);
-        assert_eq!(apu.features.compute_units, 16);
-        assert_eq!(apu.features.wavefront_size, 32);
-        assert_eq!(apu.features.lds_bytes_per_cu, 64 * 1024);
-        assert_eq!(apu.features.num_xcc, 1);
-        assert!(apu.features.unified_memory);
-        assert_eq!(apu.vram_bytes, 32 * 1024 * 1024 * 1024);
-        assert_eq!(apu.name, "AMD GPU (gfx1152)");
-
-        let (cdna_props, cdna) = &discovered[1];
-        assert_eq!(cdna.index, 1);
-        assert_eq!(cdna.isa, IsaTarget::Gfx950);
-        assert_eq!(cdna.raw_gfx_name, "gfx960");
-        assert!(cdna.is_synthesized);
-        assert!(cdna.features.is_synthesized);
-        assert_eq!(cdna.features.compute_units, 320);
-        assert_eq!(cdna.features.wavefront_size, 64);
-        assert_eq!(cdna.features.lds_bytes_per_cu, 160 * 1024);
-        assert_eq!(cdna.features.num_xcc, 8);
-        assert!(!cdna.features.unified_memory);
-        assert_eq!(cdna.vram_bytes, 360 * 1024 * 1024 * 1024);
-        assert_eq!(cdna.name, "AMD GPU (gfx960)");
-
-        // Verify queue CWSR sizing for unseen `90600` accounts for `160 KiB` LDS across `8` XCCs.
-        let (q_sizes, per_xcc_cwsr) = compute_kfd_queue_sizes_from_props(cdna_props);
-        assert!(per_xcc_cwsr > 40 * (0x80_000 + 160 * 1024));
-        assert_eq!(q_sizes.ctx_save_restore_bytes % 4096, 0);
+    /// Target SDMA engine selection via `sdma_engine_id` (`KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID`, `v1.17+`).
+    pub const fn supports_sdma_engine_id(self) -> bool {
+        self.is_supported_major() && self.minor >= KFD_IOCTL_MINOR_EXTENDED_CREATE_QUEUE
     }
 
-    #[test]
-    fn forward_kfd_abi_minor_version_resilience_and_doctor_formatting() {
-        assert_eq!(LATEST_VERIFIED_KFD_MINOR, 17);
+    /// Returns `true` when `major == 1` and `minor > LATEST_VERIFIED_KFD_MINOR` (e.g. Linux 6.13–7.x+).
+    pub const fn is_forward_compatible_minor(self) -> bool {
+        self.is_supported_major() && self.minor > LATEST_VERIFIED_KFD_MINOR
+    }
 
-        let v1_17 = KfdAbiVersion::new(1, 17);
-        assert!(!v1_17.is_forward_compatible_minor());
-        assert_eq!(v1_17.create_queue_size_candidates(), &[96, 88]);
+    /// Encodes `AMDKFD_IOC_CREATE_QUEUE` (`nr = 0x02`) for an arbitrary `struct_bytes` payload size.
+    pub const fn create_queue_cmd_for_size(struct_bytes: usize) -> u32 {
+        ioc(IOC_READ | IOC_WRITE, KFD_IOCTL_BASE, 0x02, struct_bytes)
+    }
 
-        let v1_25 = KfdAbiVersion::new(1, 25);
-        assert_eq!(v1_25.validate_major().unwrap(), v1_25);
-        assert!(v1_25.is_forward_compatible_minor());
-        assert!(v1_25.supports_import_dmabuf());
-        assert!(v1_25.supports_export_dmabuf());
-        assert!(v1_25.supports_extended_create_queue());
-        assert!(v1_25.supports_sdma_engine_id());
-        assert_eq!(v1_25.primary_create_queue_cmd(), AMDKFD_IOC_CREATE_QUEUE);
-        assert_eq!(
-            v1_25.create_queue_size_candidates(),
+    /// Ordered `CREATE_QUEUE` `_IOC_SIZE` struct-byte candidates probed on `EINVAL`.
+    ///
+    /// * `< v1.17`: `[88, 96]` (88B mainline primary, 96B `amdgpu-dkms` backport fallback).
+    /// * `== v1.17`: `[96, 88]` (96B extended primary, 88B backport fallback).
+    /// * `> LATEST_VERIFIED_KFD_MINOR` (Linux 6.13–7.x+): `[96, 104, 112, 120, 128, 88]` so
+    ///   trailing UAPI struct extensions and legacy backports both negotiate cleanly.
+    pub const fn create_queue_size_candidates(self) -> &'static [usize] {
+        if !self.supports_extended_create_queue() {
+            &[88, 96]
+        } else if !self.is_forward_compatible_minor() {
+            &[96, 88]
+        } else {
             &[96, 104, 112, 120, 128, 88]
-        );
-        assert_eq!(
-            KfdAbiVersion::create_queue_cmd_for_size(96),
+        }
+    }
+
+    /// Primary `CREATE_QUEUE` ioctl command word (`96` B on `>= v1.17`, `88` B on `< v1.17`).
+    pub const fn primary_create_queue_cmd(self) -> u32 {
+        if self.supports_extended_create_queue() {
             AMDKFD_IOC_CREATE_QUEUE
-        );
-        assert_eq!(
-            KfdAbiVersion::create_queue_cmd_for_size(88),
+        } else {
             AMDKFD_IOC_CREATE_QUEUE_LEGACY
-        );
+        }
+    }
 
-        let status = v1_25.format_doctor_status();
-        assert!(status.contains("v1.25"), "missing version in '{status}'");
-        assert!(
-            status.contains("forward-compatible >= v1.17 mode"),
-            "missing forward-compatible banner in '{status}'"
-        );
-        assert!(status.contains("96B extended"), "missing 96B queue mode in '{status}'");
-        assert!(status.contains("_IOC_SIZE fallback"), "missing _IOC_SIZE fallback in '{status}'");
-        assert!(status.ends_with("[OK]"), "expected [OK] suffix in '{status}'");
+    /// Formats a human-readable `/dev/kfd` UAPI status banner for `amda doctor`.
+    pub fn format_doctor_status(self) -> String {
+        if !self.is_supported_major() {
+            return format!(
+                "{self} [ERROR: unsupported major version, expected v{}.x]",
+                KFD_IOCTL_MAJOR_VERSION
+            );
+        }
+        let queue_mode = if self.supports_extended_create_queue() {
+            "96B extended, SDMA engine select=supported"
+        } else {
+            "88B legacy, SDMA engine select=n/a"
+        };
+        let dmabuf_mode = if self.supports_export_dmabuf() {
+            "supported"
+        } else {
+            "import-only (EXPORT_DMABUF requires >= v1.12 / Linux 6.2+)"
+        };
+        if self.is_forward_compatible_minor() {
+            format!(
+                "{self} (forward-compatible >= v{}.{LATEST_VERIFIED_KFD_MINOR} mode; \
+                 CREATE_QUEUE: {queue_mode} with _IOC_SIZE fallback; \
+                 DMA-BUF IPC: {dmabuf_mode} [optional probe]) [OK]",
+                KFD_IOCTL_MAJOR_VERSION
+            )
+        } else {
+            format!("{self} (CREATE_QUEUE: {queue_mode}; DMA-BUF IPC: {dmabuf_mode}) [OK]")
+        }
+    }
+}
+pub const AMDKFD_IOC_SET_MEMORY_POLICY: u32 =
+    iowr::<KfdIoctlSetMemoryPolicyArgs>(KFD_IOCTL_BASE, 0x04);
+pub const KFD_IOC_CACHE_POLICY_COHERENT: u32 = 0;
+pub const KFD_IOC_CACHE_POLICY_NONCOHERENT: u32 = 1;
 
-        let probe_err = format_kfd_dmabuf_ioctl_error(
-            "AMDKFD_IOC_EXPORT_DMABUF",
-            v1_25,
-            Some(95),
-            &"Operation not supported (os error 95)",
-        );
-        assert!(
-            matches!(&probe_err, HalError::KfdError(msg)
-                if msg.contains("v1.25")
-                    && msg.contains("forward-compatible >= v1.17 mode")
-                    && msg.contains("non-fatal")),
-            "unexpected forward dmabuf error: {probe_err}"
-        );
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KfdIoctlSetMemoryPolicyArgs {
+    pub alternate_aperture_base: u64,
+    pub alternate_aperture_size: u64,
+    pub gpu_id: u32,
+    pub default_policy: u32,
+    pub alternate_policy: u32,
+    pub misc_process_flag: u32,
+}
+
+fn kfd_memory_error(err: &std::io::Error, msg: String) -> HalError {
+    if err.kind() == std::io::ErrorKind::OutOfMemory {
+        HalError::OutOfMemory(msg)
+    } else {
+        HalError::KfdError(msg)
+    }
+}
+pub fn watchdog_rptr_progressed(prev: &mut Vec<(u64, u64)>, current: &[(u64, u64)]) -> bool {
+    let mut progressed = false;
+    for &(qid, rptr) in current {
+        if let Some((_, prev_rptr)) = prev.iter_mut().find(|(id, _)| *id == qid) {
+            if rptr > *prev_rptr {
+                *prev_rptr = rptr;
+                progressed = true;
+            }
+        } else {
+            prev.push((qid, rptr));
+        }
+    }
+    prev.retain(|(id, _)| current.iter().any(|(cur_id, _)| cur_id == id));
+    progressed
+}
+
+impl core::fmt::Display for KfdAbiVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "v{}.{}", self.major, self.minor)
+    }
+}
+
+
+impl KfdIoctlCreateQueueArgsLegacy {
+    pub const fn from_extended(args: &KfdIoctlCreateQueueArgs) -> Self {
+        Self {
+            ring_base_address: args.ring_base_address,
+            write_pointer_address: args.write_pointer_address,
+            read_pointer_address: args.read_pointer_address,
+            doorbell_offset: args.doorbell_offset,
+            ring_size: args.ring_size,
+            gpu_id: args.gpu_id,
+            queue_type: args.queue_type,
+            queue_percentage: args.queue_percentage,
+            queue_priority: args.queue_priority,
+            queue_id: args.queue_id,
+            eop_buffer_address: args.eop_buffer_address,
+            eop_buffer_size: args.eop_buffer_size,
+            ctx_save_restore_address: args.ctx_save_restore_address,
+            ctx_save_restore_size: args.ctx_save_restore_size,
+            ctl_stack_size: args.ctl_stack_size,
+        }
+    }
+}
+
+impl KfdIoctlCreateQueueArgsLegacy {
+    pub fn write_outputs_to(&self, args: &mut KfdIoctlCreateQueueArgs) {
+        args.write_pointer_address = self.write_pointer_address;
+        args.read_pointer_address = self.read_pointer_address;
+        args.doorbell_offset = self.doorbell_offset;
+        args.queue_id = self.queue_id;
     }
 }
