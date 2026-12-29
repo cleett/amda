@@ -741,3 +741,16 @@ Full-clock live `/dev/kfd` verification of **M15 Native AMDA Triton Backend** (P
 | Triton GEMM BF16 `4096³` `s=4` (`96 KiB`) | `56.61` | `55.89` | `2.975` (`46.20`) | `OutOfResources` | **Runs (ROCm OOR)** | `0.8×` |
 | `compile_sft` (native Inductor, 50-step BF16) | — | — | **`262,430.1 tok/s`** (`|Δloss|=2.16e-5`, `cos=0.999998`) | `264,672.7 tok/s` | **`0.9915×`** | `AmdaTritonDriver` |
 | `liger_sft` (50-step BF16) | — | — | **`244,656.0 tok/s`** (`|Δloss|=2.08e-4`, `cos=0.999998`) | `223,647.0 tok/s` | **`1.0939×` WIN** | `AmdaTritonDriver` |
+
+### 27. M15b `amda-nvrtc` HSACO-first, Inductor AMD Heuristics & `#287` Fix on live `1× MI300X` (`4907896`, Runs 1–3)
+
+Full-clock live `/dev/kfd` verification of PRs [`#289`](https://github.com/cleett/amda/pull/289)–[`#293`](https://github.com/cleett/amda/pull/293) (`+0 B` `core_builtin.amda-aot` at `11,704,589 B`, `M15B_TAR_BYTES=17,146,125 B` `16.35 MiB`, `M15B_BAD_LDD=0`, `bad_maps=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`, `M15B_DMESG_DELTA=0`): Run 1 (`6e1d9cb`, droplet `635135908`, `505s`, `$0.2792`, `ROCM_SANITY=608.81`), Run 2 (`ed05aa1`, droplet `635142479`, `508s`, `$0.2808`, `570.24`), and Run 3 (`4907896`, droplet `635151052`, `505s`, `$0.2792`, `541.93`, **5/5 PASS**). Full tables, Run 3 warm-cache caveat, and NHWC/TF32 note: [`gfx942-20261229-4907896.md`](hardware_reports/gfx942-20261229-4907896.md).
+
+| Workload (`4907896`, BF16) | AMDA | Stock ROCm 10.2 | Ratio / Notes |
+| --- | ---: | ---: | --- |
+| `torch._nccl_ep` `amda audit` (`#287`) | `passed=true` (`11/11` symbols) | — | `zero-day-canary.yml` [`52536896030`](https://github.com/cleett/amda/actions/runs/52536896030) `7/7 GREEN` |
+| `libnvrtc.so.13` `saxpy.cu` / fallback / `FORCE_PTX` | `4,080 B` HSACO / `1,214 B` PTX / `1,136 B` PTX | — | `max_err=2.38e-7 / 0.0 / 2.38e-7`, `bad_maps=0` |
+| FlexAttention fwd / fwdbwd (`B4×H16×S2048×D128`) | **`2.2841 ms` (`30.09 TF/s`)** / **`9.8006 ms` (`24.54 TF/s`)** | `1.5077 ms` / `2.6062 ms` | **`10.8×` / `11.3×`** vs R1–R2 cold untuned; `0.660×` / `0.266×` ROCm (`origami` off) |
+| `max_autotune` `4096³` `mm` (`TRITON` / `DEFAULT`) | `0.3606` (`381.10`) / `0.3396 ms` (`404.76 TF/s`) | `0.3176` / `0.2964 ms` | `0.881×` / `0.873×` (`cos=1.0`) |
+| `max_autotune` `conv2d` (`32×128×64×64`, `3×3 p1`) | **`0.2230 ms` (`173.31 TF/s`)** | `0.2337 ms` (`165.41 TF/s`) | **`1.048×` WIN** (AMDA NHWC `ALLOW_TF32=True` vs ROCm NCHW, `cos=0.99999994`) |
+| `compile_sft` / `liger_sft` (50-step BF16) | **`255,504.3`** / **`238,565.3 tok/s`** | `255,307.3` / `216,430.8 tok/s` | **`1.0008×` WIN** / **`1.1023×` WIN** (`cos=0.999998`, `AmdaTritonDriver`) |

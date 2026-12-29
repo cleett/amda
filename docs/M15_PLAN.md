@@ -32,6 +32,8 @@ At the same time, the upstream PyPI `triton 3.9` wheel already ships a complete 
 | Env Var | Default | Effect |
 | --- | --- | --- |
 | `AMDA_DISABLE_TRITON_BACKEND=1` | unset (enabled) | Opt out completely; reverts to `CudaDriver` (PTX → `amda ptxas`). |
+| `AMDA_DISABLE_INDUCTOR_AMD_TUNING=1` | unset (enabled) | Opt out of M15b native AMD TorchInductor/FlexAttention heuristics (`DeviceProperties.type`/`cc`, `ROCm*` heuristic classes); leaves `AmdaTritonDriver` active. |
+| `AMDA_NVRTC_FORCE_PTX=1` / `AMDA_NVRTC_MODE=ptx` | unset (HSACO-first) | Bypass M15b `amda-nvrtc` native COv5 `.hsaco`-first compilation and emit PTX directly. |
 | `AMDA_TRITON_LDS_SPILL_FALLBACK=0` | enabled | Disable automatic `> 64 KiB` LDS-spill fallback to PTX → `__amda_ldsspill` (raises `OutOfResources` like Stock ROCm). |
 | `AMDA_TRACE_TRITON_BACKEND=1` | unset | Log driver activation, stripped NVIDIA-only kwargs (deduplicated), and LDS-spill fallback transitions. |
 
@@ -53,3 +55,15 @@ Full live telemetry, Run 1–3 hygiene gates, and 12-row kernel tables live in [
 | Native Inductor `compile_sft` (50-step BF16) | `AmdaTritonDriver` active, `0` breaks | **`262,430.1 tok/s`** (**`0.9915×`** ROCm `264,672.7`, `|Δloss|=2.16e-5`, `cos=0.999998`, `graph_breaks=0`) | PASS |
 | `liger_sft` (50-step BF16) | `AmdaTritonDriver` active, beats ROCm | **`244,656.0 tok/s`** (**`1.0939×` WIN** vs ROCm `223,647.0`, `|Δloss|=2.08e-4`, `cos=0.999998`) | PASS |
 | Contract suite (`m15_triton_suite.py`) | Tests 0–8 PASS | Tests 0–5 PASS live; Test 6 `AmdaTritonDriver` active (`fp32` `2e-6`, `cos=1.0`; `bf16` `cos=0.999997`, 1-ULP `0.0625` outlier tripped `atol=2e-2`); Test 7 `bad_maps=0` verified in `inductor_liger_bench`; Test 8 opt-out verified offline | PASS *(with BF16 tolerance note)* |
+
+---
+
+## 5. M15b Follow-On: `#287`, `amda-nvrtc` HSACO-first & Native Inductor AMD Heuristics (`#289`–`#293`, `4907896`)
+
+Full live `1× MI300X` tables, caveats, and Runs 1–3 fixes live in [`gfx942-20261229-4907896.md`](hardware_reports/gfx942-20261229-4907896.md) (release **`261229.289`**, `16.35 MiB` tarball, `+0 B` `core_builtin.amda-aot`).
+
+| PR | Merge | Scope | Verified Live Result (`1× MI300X`, `4907896`) |
+| --- | --- | --- | --- |
+| [`#289`](https://github.com/cleett/amda/pull/289) | `36840cd` | Fix `#287`: `libnccl_ep.so.0` stubs + PTX 9.4 `sm_120` `.b128` / single-CTA `clusterlaunchcontrol` / `cp.async.bulk.{ignore_oob,cp_mask}` | `zero-day-canary.yml` [`52536896030`](https://github.com/cleett/amda/actions/runs/52536896030) **`7/7 GREEN`** (`#287` closed); `torch._nccl_ep` `amda audit` `passed=true` (`11/11` symbols) |
+| [`#290`](https://github.com/cleett/amda/pull/290) | `b7656ff` | `amda-nvrtc` COv5 `.hsaco`-first compilation, transparent PTX fallback, `AMDA_NVRTC_FORCE_PTX=1` / `AMDA_NVRTC_MODE=ptx`, allowlist-free KFD target synthesis | `saxpy.cu` → `4,080 B` `\x7fELF` HSACO (`max_err=2.38e-7`); inline NVPTX fallback (`1,214 B` PTX, `max_err=0.0`); `FORCE_PTX` (`1,136 B` PTX) |
+| [`#291`](https://github.com/cleett/amda/pull/291)–[`#293`](https://github.com/cleett/amda/pull/293) | `6e1d9cb`–`4907896` | Native AMD TorchInductor/FlexAttention heuristics (`NamedTuple._replace()`, `cc=amd["arch"]`, ordered `.cc` guards, `_origami_enabled() -> False`; `hip=None`, `is_rocm()=False`) | FlexAttention BF16 **`2.28 ms` / `9.80 ms`** (`10.8×` fwd / `11.3×` fwdbwd vs Run 1–2 cold untuned; `0.66×` / `0.27×` ROCm 10.2); `max_autotune` `conv2d` **`1.048×`** (NHWC, `ALLOW_TF32=True`), `mm` `0.873×–0.881×`; `compile_sft` **`1.0008×`**, `liger_sft` **`1.1023×`** |
