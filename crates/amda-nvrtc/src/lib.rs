@@ -162,31 +162,138 @@ struct CompiledNvrtcOutput {
     log: String,
 }
 
-fn decode_kfd_gfx_target_version(ver: u32) -> Option<IsaTarget> {
-    match ver {
-        90008 => Some(IsaTarget::Gfx908),
-        90010 => Some(IsaTarget::Gfx90a),
-        90400..=90402 => Some(IsaTarget::Gfx942),
-        90500..=90509 => Some(IsaTarget::Gfx950),
-        100300..=100306 => Some(IsaTarget::Gfx1030),
-        110000 => Some(IsaTarget::Gfx1100),
-        110001 => Some(IsaTarget::Gfx1101),
-        110002 => Some(IsaTarget::Gfx1102),
-        110003 => Some(IsaTarget::Gfx1103),
-        110500 => Some(IsaTarget::Gfx1150),
-        110501..=110503 => Some(IsaTarget::Gfx1151),
-        120000 => Some(IsaTarget::Gfx1200),
-        120001 => Some(IsaTarget::Gfx1201),
-        _ => None,
+fn parse_gfx_arch_override(raw: &str) -> Option<IsaTarget> {
+    let base = raw
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base.starts_with("gfx") || base.len() < 4 {
+        return None;
+    }
+    if let Ok(exact) = base.parse::<IsaTarget>() {
+        return Some(exact);
+    }
+    if base == "gfx908" || base == "gfx909" {
+        Some(IsaTarget::Gfx908)
+    } else if base.starts_with("gfx90") {
+        Some(IsaTarget::Gfx90a)
+    } else if base.starts_with("gfx91")
+        || base.starts_with("gfx92")
+        || base.starts_with("gfx93")
+        || base.starts_with("gfx94")
+    {
+        Some(IsaTarget::Gfx942)
+    } else if base.starts_with("gfx9") {
+        Some(IsaTarget::Gfx950)
+    } else if base.starts_with("gfx10") {
+        Some(IsaTarget::Gfx1030)
+    } else if base.starts_with("gfx115") {
+        Some(IsaTarget::Gfx1151)
+    } else if base.starts_with("gfx11") {
+        Some(IsaTarget::Gfx1100)
+    } else if base.starts_with("gfx12")
+        || base.starts_with("gfx13")
+        || base.starts_with("gfx14")
+        || base.starts_with("gfx15")
+    {
+        Some(IsaTarget::Gfx1201)
+    } else {
+        None
     }
 }
 
-fn resolve_nvrtc_hsaco_target_from(env_target: Option<&str>, kfd_nodes_root: &Path) -> IsaTarget {
+fn decode_kfd_gfx_target_version_with_override(
+    ver: u32,
+    force_arch: Option<&str>,
+) -> Option<IsaTarget> {
+    let major = ver / 10_000;
+    let minor = (ver / 100) % 100;
+    let step = ver % 100;
+    if !(9..=15).contains(&major) {
+        return None;
+    }
+    let exact = match ver {
+        90_008 => Some(IsaTarget::Gfx908),
+        90_010 => Some(IsaTarget::Gfx90a),
+        90_402 => Some(IsaTarget::Gfx942),
+        90_500 => Some(IsaTarget::Gfx950),
+        100_300 => Some(IsaTarget::Gfx1030),
+        110_000 => Some(IsaTarget::Gfx1100),
+        110_001 => Some(IsaTarget::Gfx1101),
+        110_002 => Some(IsaTarget::Gfx1102),
+        110_003 => Some(IsaTarget::Gfx1103),
+        110_500 => Some(IsaTarget::Gfx1150),
+        110_501 => Some(IsaTarget::Gfx1151),
+        120_000 => Some(IsaTarget::Gfx1200),
+        120_001 => Some(IsaTarget::Gfx1201),
+        _ => None,
+    };
+    let mut isa = exact.unwrap_or_else(|| match (major, minor, step) {
+        (9, 0, 8) => IsaTarget::Gfx908,
+        (9, 0, 10..=19) => IsaTarget::Gfx90a,
+        (9, 0, 0..=9) => IsaTarget::Gfx908,
+        (9, 0, _) => IsaTarget::Gfx90a,
+        (9, 1..=4, _) => IsaTarget::Gfx942,
+        (9, _, _) => IsaTarget::Gfx950,
+        (10, _, _) => IsaTarget::Gfx1030,
+        (11, 5, _) => IsaTarget::Gfx1151,
+        (11, _, _) => IsaTarget::Gfx1100,
+        (12..=15, _, _) => IsaTarget::Gfx1201,
+        _ => unreachable!("major range 9..=15 validated above"),
+    });
+    if let Some(forced) = force_arch.and_then(parse_gfx_arch_override) {
+        isa = forced;
+    }
+    Some(isa)
+}
+
+fn read_kfd_node_vram_bytes(node_dir: &Path, local_mem_size: u64) -> u64 {
+    if local_mem_size > 0 {
+        return local_mem_size;
+    }
+    let Ok(banks) = fs::read_dir(node_dir.join("mem_banks")) else {
+        return 0;
+    };
+    let mut vram = 0u64;
+    for entry in banks.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path().join("properties")) else {
+            continue;
+        };
+        let mut heap_type: Option<u32> = None;
+        let mut size_in_bytes = 0u64;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            match k {
+                "heap_type" => heap_type = v.parse().ok(),
+                "size_in_bytes" => size_in_bytes = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if matches!(heap_type, Some(1 | 2)) {
+            vram = vram.saturating_add(size_in_bytes);
+        }
+    }
+    vram
+}
+
+fn resolve_nvrtc_hsaco_target_from(
+    env_target: Option<&str>,
+    force_arch: Option<&str>,
+    kfd_nodes_root: &Path,
+) -> IsaTarget {
     if let Some(raw) = env_target.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(isa) = IsaTarget::from_str(raw) {
             return isa;
         }
     }
+    let mut primary_isa: Option<IsaTarget> = None;
+    let mut aux_isa: Option<IsaTarget> = None;
     if let Ok(entries) = fs::read_dir(kfd_nodes_root) {
         let mut nodes: Vec<(u32, PathBuf)> = entries
             .flatten()
@@ -201,8 +308,10 @@ fn resolve_nvrtc_hsaco_target_from(env_target: Option<&str>, kfd_nodes_root: &Pa
                 continue;
             };
             let mut simd_count = 0u32;
+            let mut simd_per_cu = 0u32;
             let mut render_minor = 0u32;
             let mut gfx_ver = 0u32;
+            let mut local_mem_size = 0u64;
             for line in props.lines() {
                 let mut parts = line.split_whitespace();
                 let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
@@ -210,74 +319,170 @@ fn resolve_nvrtc_hsaco_target_from(env_target: Option<&str>, kfd_nodes_root: &Pa
                 };
                 match k {
                     "simd_count" => simd_count = v.parse().unwrap_or(0),
+                    "simd_per_cu" => simd_per_cu = v.parse().unwrap_or(0),
                     "drm_render_minor" => render_minor = v.parse().unwrap_or(0),
                     "gfx_target_version" => gfx_ver = v.parse().unwrap_or(0),
+                    "local_mem_size" => local_mem_size = v.parse().unwrap_or(0),
                     _ => {}
                 }
             }
-            if simd_count > 0 && render_minor > 0 {
-                if let Some(isa) = decode_kfd_gfx_target_version(gfx_ver) {
-                    return isa;
-                }
+            if simd_count == 0 || render_minor == 0 {
+                continue;
+            }
+            let Some(isa) = decode_kfd_gfx_target_version_with_override(gfx_ver, force_arch) else {
+                continue;
+            };
+            let cus = simd_count / simd_per_cu.max(1);
+            let vram_bytes = read_kfd_node_vram_bytes(&node_dir, local_mem_size);
+            let is_aux_igpu = cus <= 2 && vram_bytes == 0;
+            if is_aux_igpu {
+                aux_isa.get_or_insert(isa);
+            } else {
+                primary_isa = Some(isa);
+                break;
             }
         }
     }
-    IsaTarget::Gfx942
+    primary_isa
+        .or(aux_isa)
+        .or_else(|| force_arch.and_then(parse_gfx_arch_override))
+        .unwrap_or(IsaTarget::Gfx942)
 }
 
 fn resolve_nvrtc_hsaco_target() -> IsaTarget {
     let env_target = env::var("AMDA_TARGET").ok();
+    let force_arch = env::var("AMDA_FORCE_GFX_ARCH").ok();
     resolve_nvrtc_hsaco_target_from(
         env_target.as_deref(),
+        force_arch.as_deref(),
         Path::new("/sys/class/kfd/kfd/topology/nodes"),
     )
+}
+
+fn nvrtc_force_ptx_from(force_ptx: Option<&str>, mode: Option<&str>) -> bool {
+    force_ptx.is_some_and(|v| v.trim() == "1")
+        || mode.is_some_and(|v| v.trim().eq_ignore_ascii_case("ptx"))
+}
+
+fn nvrtc_force_ptx() -> bool {
+    let force_ptx = env::var("AMDA_NVRTC_FORCE_PTX").ok();
+    let mode = env::var("AMDA_NVRTC_MODE").ok();
+    nvrtc_force_ptx_from(force_ptx.as_deref(), mode.as_deref())
+}
+
+fn try_load_cached_hsaco(
+    dir: &Path,
+    key: &str,
+    hsaco_target: IsaTarget,
+) -> Option<CompiledNvrtcOutput> {
+    let hsaco_path = dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str()));
+    let bin = fs::read(&hsaco_path).ok()?;
+    if !is_plausible_elf64_hsaco(&bin) {
+        return None;
+    }
+    let parsed = parse_hsaco(&bin).ok()?;
+    if parsed.isa != hsaco_target {
+        return None;
+    }
+    let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
+    Some(CompiledNvrtcOutput {
+        ptx: None,
+        cubin: bin,
+        kernels,
+        log: String::new(),
+    })
+}
+
+fn try_load_cached_ptx(dir: &Path, key: &str) -> Option<CompiledNvrtcOutput> {
+    // Check .bin FIRST and .ptx SECOND (matching the reverse atomic publish order) so a lock-free
+    // reader never observes .bin without its already-published .ptx companion.
+    let bin_path = dir.join(format!("{key}.bin"));
+    let ptx_path = dir.join(format!("{key}.ptx"));
+    let cubin = fs::read(&bin_path).ok()?;
+    if cubin.is_empty() {
+        return None;
+    }
+    let ptx = fs::read_to_string(&ptx_path).ok()?;
+    if ptx.is_empty() {
+        return None;
+    }
+    let kernels = parse_ptx(&ptx)
+        .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
+        .unwrap_or_default();
+    Some(CompiledNvrtcOutput {
+        ptx: Some(ptx),
+        cubin,
+        kernels,
+        log: String::new(),
+    })
 }
 
 fn try_load_cached_nvrtc(
     dir: &Path,
     key: &str,
     hsaco_target: IsaTarget,
+    force_ptx: bool,
 ) -> Option<CompiledNvrtcOutput> {
-    // Check .bin FIRST and .ptx SECOND (matching the reverse atomic publish order) so a lock-free
-    // reader never observes .bin without its already-published .ptx companion.
-    let bin_path = dir.join(format!("{key}.bin"));
-    let ptx_path = dir.join(format!("{key}.ptx"));
-    if let Ok(cubin) = fs::read(&bin_path) {
-        if !cubin.is_empty() {
-            if let Ok(ptx) = fs::read_to_string(&ptx_path) {
-                if !ptx.is_empty() {
-                    let kernels = parse_ptx(&ptx)
-                        .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
-                        .unwrap_or_default();
-                    return Some(CompiledNvrtcOutput {
-                        ptx: Some(ptx),
-                        cubin,
-                        kernels,
-                        log: String::new(),
-                    });
-                }
-            }
+    if force_ptx {
+        return try_load_cached_ptx(dir, key);
+    }
+    try_load_cached_hsaco(dir, key, hsaco_target).or_else(|| try_load_cached_ptx(dir, key))
+}
+
+fn compile_and_cache_hsaco(
+    cu_path: &Path,
+    hsaco_target: IsaTarget,
+    cxx_std: &str,
+    opt_level: &str,
+    extra: &[String],
+    cdir: Option<&Path>,
+    key: &str,
+) -> Result<CompiledNvrtcOutput, String> {
+    let hsaco = compile_cu_to_hsaco(cu_path, hsaco_target, cxx_std, opt_level, extra)
+        .map_err(|e| e.to_string())?;
+    if !is_plausible_elf64_hsaco(&hsaco) {
+        return Err("Clang AMDGPU backend emitted a non-ELF or truncated HSACO".to_owned());
+    }
+    let parsed = parse_hsaco(&hsaco).map_err(|e| format!("invalid emitted HSACO: {e}"))?;
+    let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
+    if let Some(dir) = cdir {
+        let hsaco_name = format!("{key}.{}.hsaco", hsaco_target.as_str());
+        let _ = write_bytes_atomic(dir, &hsaco_name, &hsaco);
+    }
+    Ok(CompiledNvrtcOutput {
+        ptx: None,
+        cubin: hsaco,
+        kernels,
+        log: String::new(),
+    })
+}
+
+fn compile_and_cache_ptx(
+    cu_path: &Path,
+    cxx_std: &str,
+    opt_level: &str,
+    extra: &[String],
+    cdir: Option<&Path>,
+    key: &str,
+) -> Result<CompiledNvrtcOutput, String> {
+    let ptx = compile_cu_to_ptx(cu_path, cxx_std, opt_level, extra).map_err(|e| e.to_string())?;
+    let kernels = parse_ptx(&ptx)
+        .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
+        .unwrap_or_default();
+    let cubin = build_lz4_ptx_fatbin(&ptx);
+    if let Some(dir) = cdir {
+        // Publish <key>.ptx FIRST and <key>.bin SECOND so lock-free readers checking
+        // .bin then .ptx never observe .bin without .ptx.
+        if write_bytes_atomic(dir, &format!("{key}.ptx"), ptx.as_bytes()).is_ok() {
+            let _ = write_bytes_atomic(dir, &format!("{key}.bin"), &cubin);
         }
     }
-
-    let hsaco_path = dir.join(format!("{key}.{}.hsaco", hsaco_target.as_str()));
-    if let Ok(bin) = fs::read(&hsaco_path) {
-        if is_plausible_elf64_hsaco(&bin) {
-            if let Ok(parsed) = parse_hsaco(&bin) {
-                if parsed.isa == hsaco_target {
-                    let kernels = parsed.kernels.into_iter().map(|k| k.name).collect();
-                    return Some(CompiledNvrtcOutput {
-                        ptx: None,
-                        cubin: bin,
-                        kernels,
-                        log: String::new(),
-                    });
-                }
-            }
-        }
-    }
-
-    None
+    Ok(CompiledNvrtcOutput {
+        ptx: Some(ptx),
+        cubin,
+        kernels,
+        log: String::new(),
+    })
 }
 
 fn compile_nvrtc_program(
@@ -302,11 +507,12 @@ fn compile_nvrtc_program(
     }
     let key = hex_sha256(&cache_key_input);
     let hsaco_target = resolve_nvrtc_hsaco_target();
+    let force_ptx = nvrtc_force_ptx();
     let cdir = nvrtc_cache_dir();
 
     // 1. Lock-free fast path.
     if let Some(dir) = &cdir {
-        if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target) {
+        if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target, force_ptx) {
             return Ok(cached);
         }
     }
@@ -317,7 +523,7 @@ fn compile_nvrtc_program(
         .and_then(|dir| acquire_single_flight_lock(dir, &key));
     if lock_guard.is_some() {
         if let Some(dir) = &cdir {
-            if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target) {
+            if let Some(cached) = try_load_cached_nvrtc(dir, &key, hsaco_target, force_ptx) {
                 return Ok(cached);
             }
         }
@@ -355,51 +561,51 @@ fn compile_nvrtc_program(
     let (cxx_std, opt_level, mut extra) = sanitize_options(raw_opts);
     extra.insert(0, format!("-I{}", tmp_dir.display()));
 
-    let res = match compile_cu_to_ptx(&cu_path, &cxx_std, &opt_level, &extra) {
-        Ok(ptx) => {
-            let kernels = parse_ptx(&ptx)
-                .map(|m| m.kernels.into_iter().map(|k| k.name).collect())
-                .unwrap_or_default();
-            let cubin = build_lz4_ptx_fatbin(&ptx);
-            if let Some(dir) = &cdir {
-                // Publish <key>.ptx FIRST and <key>.bin SECOND so lock-free readers checking
-                // .bin then .ptx never observe .bin without .ptx.
-                if write_bytes_atomic(dir, &format!("{key}.ptx"), ptx.as_bytes()).is_ok() {
-                    let _ = write_bytes_atomic(dir, &format!("{key}.bin"), &cubin);
-                }
+    let res = if force_ptx {
+        match compile_and_cache_ptx(&cu_path, &cxx_std, &opt_level, &extra, cdir.as_deref(), &key) {
+            Ok(out) => Ok(out),
+            Err(ptx_err)
+                if ptx_err.contains("nvptx64") || ptx_err.contains("No available targets") =>
+            {
+                compile_and_cache_hsaco(
+                    &cu_path,
+                    hsaco_target,
+                    &cxx_std,
+                    &opt_level,
+                    &extra,
+                    cdir.as_deref(),
+                    &key,
+                )
             }
-            Ok(CompiledNvrtcOutput {
-                ptx: Some(ptx),
-                cubin,
-                kernels,
-                log: String::new(),
-            })
+            Err(ptx_err) => Err(ptx_err),
         }
-        Err(ptx_err) => {
-            // If Clang lacks NVPTX backend (AMDGPU-only LLVM), compile directly to active ISA HSACO ELF.
-            let msg = ptx_err.to_string();
-            if msg.contains("nvptx64") || msg.contains("No available targets") {
-                match compile_cu_to_hsaco(&cu_path, hsaco_target, &cxx_std, &opt_level, &extra) {
-                    Ok(hsaco) => {
-                        let kernels = parse_hsaco(&hsaco)
-                            .map(|h| h.kernels.into_iter().map(|k| k.name).collect())
-                            .unwrap_or_default();
-                        if let Some(dir) = &cdir {
-                            let hsaco_name = format!("{key}.{}.hsaco", hsaco_target.as_str());
-                            let _ = write_bytes_atomic(dir, &hsaco_name, &hsaco);
-                        }
-                        Ok(CompiledNvrtcOutput {
-                            ptx: None,
-                            cubin: hsaco,
-                            kernels,
-                            log: String::new(),
-                        })
-                    }
-                    Err(hsaco_err) => Err(hsaco_err.to_string()),
+    } else {
+        match compile_and_cache_hsaco(
+            &cu_path,
+            hsaco_target,
+            &cxx_std,
+            &opt_level,
+            &extra,
+            cdir.as_deref(),
+            &key,
+        ) {
+            Ok(out) => Ok(out),
+            Err(hsaco_err) => match compile_and_cache_ptx(
+                &cu_path,
+                &cxx_std,
+                &opt_level,
+                &extra,
+                cdir.as_deref(),
+                &key,
+            ) {
+                Ok(mut out) => {
+                    out.log = format!("amda-nvrtc: HSACO compile fell back to PTX: {hsaco_err}");
+                    Ok(out)
                 }
-            } else {
-                Err(msg)
-            }
+                Err(ptx_err) => Err(format!(
+                    "HSACO compile failed:\n{hsaco_err}\nPTX fallback failed:\n{ptx_err}"
+                )),
+            },
         }
     };
 
@@ -906,18 +1112,94 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            resolve_nvrtc_hsaco_target_from(None, &tmp),
+            resolve_nvrtc_hsaco_target_from(None, None, &tmp),
             IsaTarget::Gfx950
         );
         assert_eq!(
-            resolve_nvrtc_hsaco_target_from(Some("gfx1201"), &tmp),
+            resolve_nvrtc_hsaco_target_from(Some("gfx1201"), None, &tmp),
             IsaTarget::Gfx1201
         );
         let missing = tmp.join("missing");
         assert_eq!(
-            resolve_nvrtc_hsaco_target_from(None, &missing),
+            resolve_nvrtc_hsaco_target_from(None, None, &missing),
             IsaTarget::Gfx942
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvrtc_allowlist_free_kfd_override_igpu_skip_and_mode_parsing() {
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(90_502, None),
+            Some(IsaTarget::Gfx950)
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(110_502, None),
+            Some(IsaTarget::Gfx1151)
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(120_002, None),
+            Some(IsaTarget::Gfx1201)
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(130_000, None),
+            Some(IsaTarget::Gfx1201)
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(80_300, None),
+            None
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version_with_override(90_402, Some("gfx1151:xnack-")),
+            Some(IsaTarget::Gfx1151)
+        );
+
+        let tmp = env::temp_dir().join(format!("amda_nvrtc_igpu_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // Node 1: 2-CU zero-VRAM auxiliary display iGPU (gfx1030).
+        fs::create_dir_all(tmp.join("1/mem_banks/0")).unwrap();
+        fs::write(
+            tmp.join("1/properties"),
+            "simd_count 4\nsimd_per_cu 2\ndrm_render_minor 128\ngfx_target_version 100306\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("1/mem_banks/0/properties"),
+            "heap_type 0\nsize_in_bytes 68719476736\n",
+        )
+        .unwrap();
+        // Node 2: discrete compute GPU (gfx1201) with FB_PUBLIC VRAM bank.
+        fs::create_dir_all(tmp.join("2/mem_banks/0")).unwrap();
+        fs::write(
+            tmp.join("2/properties"),
+            "simd_count 128\nsimd_per_cu 2\ndrm_render_minor 129\ngfx_target_version 120002\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("2/mem_banks/0/properties"),
+            "heap_type 1\nsize_in_bytes 17179869184\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(None, None, &tmp),
+            IsaTarget::Gfx1201
+        );
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(None, Some("gfx950"), &tmp),
+            IsaTarget::Gfx950
+        );
+        // Single auxiliary iGPU node remains usable when no primary GPU exists.
+        fs::remove_dir_all(tmp.join("2")).unwrap();
+        assert_eq!(
+            resolve_nvrtc_hsaco_target_from(None, None, &tmp),
+            IsaTarget::Gfx1030
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(!nvrtc_force_ptx_from(None, None));
+        assert!(!nvrtc_force_ptx_from(Some("0"), Some("hsaco")));
+        assert!(nvrtc_force_ptx_from(Some("1"), None));
+        assert!(nvrtc_force_ptx_from(None, Some("PTX")));
     }
 }
