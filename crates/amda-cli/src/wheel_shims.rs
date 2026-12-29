@@ -702,6 +702,8 @@ pub fn install_python_wheel_op_shims(
 const WHEEL_SHIMS_PY_BODY: &str = r#"
 from collections import defaultdict
 import ctypes
+import dataclasses
+import functools
 import importlib.abc
 import importlib.machinery
 import importlib.util
@@ -4174,6 +4176,377 @@ def _patch_inductor_static_triton_launcher(mod):
     return mod
 
 
+_AMDA_INDUCTOR_AMD_PROPS_CACHE = {}
+
+
+class _AmdaAmdDevicePropsCStruct(ctypes.Structure):
+    _fields_ = [
+        ("max_shared_mem", ctypes.c_int),
+        ("max_num_regs", ctypes.c_int),
+        ("multiprocessor_count", ctypes.c_int),
+        ("sm_clock_rate", ctypes.c_int),
+        ("mem_clock_rate", ctypes.c_int),
+        ("mem_bus_width", ctypes.c_int),
+        ("warp_size", ctypes.c_int),
+        ("max_threads_per_sm", ctypes.c_int),
+        ("cooperative_launch", ctypes.c_int),
+        ("arch", ctypes.c_char * 64),
+    ]
+
+
+def _amda_inductor_amd_tuning_active():
+    if os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") == "1":
+        return False
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return False
+    selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
+    if selected and selected not in ("amd", "hip"):
+        return False
+    return bool(_amda_native_triton_available())
+
+
+def _amda_inductor_amd_props(device=0):
+    try:
+        if isinstance(device, int):
+            dev_idx = device
+        else:
+            idx = getattr(device, "index", None)
+            dev_idx = 0 if idx is None else int(idx)
+        cached = _AMDA_INDUCTOR_AMD_PROPS_CACHE.get(dev_idx)
+        if cached is not None:
+            return cached
+
+        raw = None
+        if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
+            raw = _AMDA_TRITON_TEST_UTILS_FACTORY().get_device_properties(dev_idx)
+        elif _AMDA_TRITON_DRIVER_INSTANCE is not None:
+            raw = _AMDA_TRITON_DRIVER_INSTANCE.utils.get_device_properties(dev_idx)
+        else:
+            libcuda_path = _find_amda_libcuda_path()
+            if not libcuda_path:
+                return None
+            mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
+            lib = ctypes.CDLL(libcuda_path, mode=mode)
+            fn = getattr(lib, "amda_get_device_amd_props", None)
+            if fn is None:
+                return None
+            fn.argtypes = [ctypes.c_int, ctypes.POINTER(_AmdaAmdDevicePropsCStruct)]
+            fn.restype = ctypes.c_int
+            st = _AmdaAmdDevicePropsCStruct()
+            if fn(ctypes.c_int(dev_idx), ctypes.byref(st)) != 0:
+                return None
+            raw = {
+                "arch": st.arch.decode("utf-8", errors="ignore").split("\x00", 1)[0],
+                "warpSize": int(st.warp_size),
+                "max_shared_mem": int(st.max_shared_mem),
+                "multiprocessor_count": int(st.multiprocessor_count),
+            }
+
+        if not isinstance(raw, dict):
+            return None
+        arch = str(raw.get("arch", "") or "").split(":", 1)[0].strip()
+        ws = raw.get("warpSize")
+        if ws is None:
+            ws = raw.get("warp_size")
+        warp_size = int(ws) if ws else (64 if arch.startswith("gfx9") else 32)
+        if not arch:
+            return None
+        norm = {
+            "arch": arch,
+            "warp_size": warp_size,
+            "max_shared_mem": int(raw.get("max_shared_mem", 0) or 0),
+            "multiprocessor_count": int(raw.get("multiprocessor_count", 0) or 0),
+        }
+        _AMDA_INDUCTOR_AMD_PROPS_CACHE[dev_idx] = norm
+        return norm
+    except Exception:
+        return None
+
+
+def _patch_inductor_runtime_hints(mod):
+    if getattr(mod, "__amda_inductor_hints_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    dp_cls = getattr(mod, "DeviceProperties", None)
+    if dp_cls is None:
+        return mod
+    raw_create = dp_cls.__dict__.get("create")
+    orig_fn = raw_create.__func__ if isinstance(raw_create, classmethod) else raw_create
+    if not callable(orig_fn):
+        return mod
+    if hasattr(orig_fn, "cache_clear"):
+        orig_fn.cache_clear()
+
+    @functools.cache
+    def _cached_create(cls, device):
+        props = orig_fn(cls, device)
+        if _amda_inductor_amd_tuning_active() and getattr(props, "type", None) == "cuda":
+            amd = _amda_inductor_amd_props(device)
+            if amd is not None:
+                if dataclasses.is_dataclass(props):
+                    return dataclasses.replace(props, type="hip", warp_size=amd["warp_size"])
+                props.type = "hip"
+                props.warp_size = amd["warp_size"]
+        return props
+
+    def _amda_create(cls, device):
+        return _cached_create(cls, device)
+
+    _amda_create.cache_clear = _cached_create.cache_clear
+    _amda_create.cache_info = _cached_create.cache_info
+    dp_cls.create = classmethod(_amda_create)
+    mod.__amda_inductor_hints_shimmed__ = True
+    _trace_triton("patched torch._inductor.runtime.hints.DeviceProperties.create")
+    return mod
+
+
+def _patch_inductor_utils(mod):
+    if getattr(mod, "__amda_inductor_utils_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+
+    orig_rocm_gfx_arch = getattr(mod, "rocm_gfx_arch", None)
+    if callable(orig_rocm_gfx_arch):
+        def _amda_rocm_gfx_arch():
+            if _amda_inductor_amd_tuning_active():
+                amd = _amda_inductor_amd_props(0)
+                if amd and amd.get("arch"):
+                    return amd["arch"]
+            return orig_rocm_gfx_arch()
+
+        mod.rocm_gfx_arch = _amda_rocm_gfx_arch
+
+    orig_default_kpack = getattr(mod, "get_default_kpack", None)
+    if callable(orig_default_kpack):
+        def _amda_get_default_kpack(block_k=16):
+            if _amda_inductor_amd_tuning_active():
+                arch_fn = getattr(mod, "rocm_gfx_arch", None)
+                arch = arch_fn() if callable(arch_fn) else ""
+                if arch:
+                    if arch == "gfx942" and block_k <= 16:
+                        return 1
+                    kpack_fn = getattr(mod, "kpack_supported", None)
+                    if callable(kpack_fn) and kpack_fn() and block_k >= 16:
+                        return 2
+                    return 1
+            return orig_default_kpack(block_k)
+
+        mod.get_default_kpack = _amda_get_default_kpack
+
+    orig_num_stages = getattr(mod, "get_backend_num_stages", None)
+    if callable(orig_num_stages):
+        if hasattr(orig_num_stages, "cache_clear"):
+            orig_num_stages.cache_clear()
+
+        @functools.cache
+        def _cached_num_stages():
+            if _amda_inductor_amd_tuning_active():
+                try:
+                    from torch._inductor.runtime.triton_helpers import get_backend_options
+                    options = get_backend_options()
+                    if isinstance(options, dict):
+                        return options.get("num_stages", 2)
+                except Exception:
+                    pass
+                return 2
+            return orig_num_stages()
+
+        def _amda_get_backend_num_stages():
+            return _cached_num_stages()
+
+        _amda_get_backend_num_stages.cache_clear = _cached_num_stages.cache_clear
+        _amda_get_backend_num_stages.cache_info = _cached_num_stages.cache_info
+        mod.get_backend_num_stages = _amda_get_backend_num_stages
+
+    orig_rocm_ver = getattr(mod, "_rocm_version_tuple", None)
+    if callable(orig_rocm_ver):
+        def _amda_rocm_version_tuple(*args, **kwargs):
+            try:
+                return orig_rocm_ver(*args, **kwargs)
+            except Exception:
+                return None
+
+        mod._rocm_version_tuple = _amda_rocm_version_tuple
+
+    # Intentionally leave mod.is_rocm untouched (False) and torch.version.hip = None.
+    mod.__amda_inductor_utils_shimmed__ = True
+    _trace_triton("patched torch._inductor.utils AMD tuning helpers (is_rocm unchanged)")
+    return mod
+
+
+def _patch_inductor_choices(mod):
+    if getattr(mod, "__amda_inductor_choices_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    choices_cls = getattr(mod, "InductorChoices", None)
+    orig_get = getattr(choices_cls, "get_config_heuristics", None) if choices_cls is not None else None
+    if not callable(orig_get):
+        return mod
+
+    def _amda_get_config_heuristics(self, device_type="cuda"):
+        if _amda_inductor_amd_tuning_active() and device_type in ("cuda", "hip"):
+            rocm_cls = getattr(mod, "ROCmConfigHeuristic", None)
+            if rocm_cls is not None:
+                return rocm_cls()
+        return orig_get(self, device_type)
+
+    choices_cls.get_config_heuristics = _amda_get_config_heuristics
+    mod.__amda_inductor_choices_shimmed__ = True
+    _trace_triton("patched torch._inductor.choices.InductorChoices.get_config_heuristics")
+    return mod
+
+
+def _get_inductor_heuristic_registry():
+    reg_mod = sys.modules.get("torch._inductor.heuristics.registry")
+    if reg_mod is None:
+        try:
+            reg_mod = importlib.import_module("torch._inductor.heuristics.registry")
+        except Exception:
+            return None
+    return reg_mod
+
+
+def _patch_inductor_template_triton(mod):
+    if getattr(mod, "__amda_inductor_template_triton_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+
+    utils_mod = sys.modules.get("torch._inductor.utils")
+    if utils_mod is not None:
+        if not getattr(utils_mod, "__amda_inductor_utils_shimmed__", False):
+            _patch_inductor_utils(utils_mod)
+        for attr in ("rocm_gfx_arch", "get_default_kpack", "get_backend_num_stages", "_rocm_version_tuple"):
+            fn = getattr(utils_mod, attr, None)
+            if fn is not None:
+                setattr(mod, attr, fn)
+
+    mod.IS_ROCM = True
+    if hasattr(mod, "_origami_enabled"):
+        mod._origami_enabled = lambda: False
+
+    reg_mod = _get_inductor_heuristic_registry()
+    if reg_mod is not None:
+        reg = getattr(reg_mod, "_HEURISTIC_REGISTRY", None)
+        cache = getattr(reg_mod, "_HEURISTIC_CACHE", None)
+        if isinstance(reg, dict):
+            def _reg(tpl_attr, device_type, op_name, cls_name):
+                cls = getattr(mod, cls_name, None)
+                if cls is None:
+                    return
+                if tpl_attr == "mm-ah":
+                    uid = "mm-ah"
+                else:
+                    tpl = getattr(mod, tpl_attr, None)
+                    uid = getattr(tpl, "uid", None)
+                if uid is None:
+                    return
+                reg[(uid, device_type, op_name)] = cls
+
+            _reg("mm_template", "cuda", None, "ROCmMMTemplateConfigHeuristic")
+            _reg("bmm_template", "cuda", None, "ROCmMMTemplateConfigHeuristic")
+            _reg("mm_template", "cuda", "addmm", "ROCmAddMMTemplateConfigHeuristic")
+            _reg("bmm_template", "cuda", "baddbmm", "ROCmAddMMTemplateConfigHeuristic")
+            pers_cls = getattr(mod, "PersistentMMTemplateConfigHeuristic", None)
+            rocm_cfg_cls = getattr(mod, "ROCmConfigHeuristic", None)
+            if (
+                isinstance(pers_cls, type)
+                and isinstance(rocm_cfg_cls, type)
+                and issubclass(pers_cls, rocm_cfg_cls)
+            ):
+                _reg("persistent_mm_template", "cuda", None, "PersistentMMTemplateConfigHeuristic")
+            _reg("persistent_mm_template", "cuda", "addmm", "ROCmAddMMPersistentTemplateConfigHeuristic")
+            _reg("mm-ah", "cuda", None, "ROCmMMAHTemplateConfigHeuristic")
+            _reg("mm_template", "cuda", "scaled_mm", "ROCmScaledMMTemplateConfigHeuristic")
+            _reg("mm_template", "cuda", "int_mm", "ROCmInt8MMTemplateConfigHeuristic")
+            _reg("mm_plus_mm_template", "cuda", None, "ROCmMMPlusMMTemplateConfigHeuristic")
+            _reg("triton_grouped_mm_template", "cuda", None, "ROCmGroupedMMTemplateConfigHeuristic")
+            _reg("triton_scaled_grouped_mm_template", "cuda", None, "ROCmGroupedMMTemplateConfigHeuristic")
+        if hasattr(cache, "clear"):
+            cache.clear()
+
+    mod.__amda_inductor_template_triton_shimmed__ = True
+    _trace_triton("patched torch._inductor.heuristics.template.triton (ROCm* registered, origami disabled)")
+    return mod
+
+
+def _patch_inductor_codegen_pointwise(mod):
+    if getattr(mod, "__amda_inductor_pointwise_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    cls = getattr(mod, "ROCmPointwiseHeuristic", None)
+    reg_mod = _get_inductor_heuristic_registry()
+    if cls is None or reg_mod is None:
+        return mod
+    reg = getattr(reg_mod, "_HEURISTIC_REGISTRY", None)
+    cache = getattr(reg_mod, "_HEURISTIC_CACHE", None)
+    if isinstance(reg, dict):
+        reg[("pointwise", "hip", None)] = cls
+    if hasattr(cache, "clear"):
+        cache.clear()
+    mod.__amda_inductor_pointwise_shimmed__ = True
+    _trace_triton("registered ROCmPointwiseHeuristic for ('pointwise', 'hip', None)")
+    return mod
+
+
+def _patch_inductor_codegen_reduction(mod):
+    if getattr(mod, "__amda_inductor_reduction_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    cls = getattr(mod, "ROCmReductionHeuristic", None)
+    reg_mod = _get_inductor_heuristic_registry()
+    if cls is None or reg_mod is None:
+        return mod
+    reg = getattr(reg_mod, "_HEURISTIC_REGISTRY", None)
+    cache = getattr(reg_mod, "_HEURISTIC_CACHE", None)
+    if isinstance(reg, dict):
+        reg[("reduction", "hip", None)] = cls
+    if hasattr(cache, "clear"):
+        cache.clear()
+    mod.__amda_inductor_reduction_shimmed__ = True
+    _trace_triton("registered ROCmReductionHeuristic for ('reduction', 'hip', None)")
+    return mod
+
+
+def _patch_inductor_codegen_triton(mod):
+    if getattr(mod, "__amda_inductor_codegen_triton_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    patched_any = False
+    for obj in list(mod.__dict__.values()):
+        if not isinstance(obj, type):
+            continue
+        orig_fn = obj.__dict__.get("inductor_meta_common")
+        if not callable(orig_fn):
+            continue
+
+        def _make_wrapper(fn):
+            def _amda_inductor_meta_common(self, *args, **kwargs):
+                meta = fn(self, *args, **kwargs)
+                if _amda_inductor_amd_tuning_active() and isinstance(meta, dict):
+                    dev_type = meta.get("device_type")
+                    if dev_type is None:
+                        dev_type = getattr(self, "device_type", None)
+                    if dev_type in (None, "cuda", "hip"):
+                        meta["is_hip"] = True
+                return meta
+
+            return _amda_inductor_meta_common
+
+        obj.inductor_meta_common = _make_wrapper(orig_fn)
+        patched_any = True
+    if patched_any:
+        mod.__amda_inductor_codegen_triton_shimmed__ = True
+        _trace_triton("patched torch._inductor.codegen.triton inductor_meta_common is_hip=True")
+    return mod
+
+
 # ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
@@ -4481,6 +4854,20 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_inductor_triton_helpers
         elif fullname in ("torch._inductor.runtime.static_triton_launcher", "torch._inductor.runtime.static_cuda_launcher") and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
             hook = _patch_inductor_static_triton_launcher
+        elif fullname == "torch._inductor.utils" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_utils
+        elif fullname == "torch._inductor.runtime.hints" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_runtime_hints
+        elif fullname == "torch._inductor.choices" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_choices
+        elif fullname == "torch._inductor.heuristics.template.triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_template_triton
+        elif fullname == "torch._inductor.heuristics.triton_codegen.pointwise" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_codegen_pointwise
+        elif fullname == "torch._inductor.heuristics.triton_codegen.reduction" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_codegen_reduction
+        elif fullname == "torch._inductor.codegen.triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_codegen_triton
 
         if hook is None:
             return None
@@ -4558,6 +4945,18 @@ def install():
         for sl_mod in ("torch._inductor.runtime.static_triton_launcher", "torch._inductor.runtime.static_cuda_launcher"):
             if sl_mod in sys.modules:
                 _patch_inductor_static_triton_launcher(sys.modules[sl_mod])
+        if os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            for mod_name, patch_fn in (
+                ("torch._inductor.utils", _patch_inductor_utils),
+                ("torch._inductor.runtime.hints", _patch_inductor_runtime_hints),
+                ("torch._inductor.choices", _patch_inductor_choices),
+                ("torch._inductor.heuristics.template.triton", _patch_inductor_template_triton),
+                ("torch._inductor.heuristics.triton_codegen.pointwise", _patch_inductor_codegen_pointwise),
+                ("torch._inductor.heuristics.triton_codegen.reduction", _patch_inductor_codegen_reduction),
+                ("torch._inductor.codegen.triton", _patch_inductor_codegen_triton),
+            ):
+                if mod_name in sys.modules:
+                    patch_fn(sys.modules[mod_name])
     return True
 "#;
 
@@ -5368,6 +5767,332 @@ print(inc)
                 String::from_utf8_lossy(&cc_out.stderr)
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m15_inductor_amd_heuristics_hooks_validate_offline() {
+        let tmp = std::env::temp_dir().join(format!("amda_m15_ind_heur_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sp = tmp.join("site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        let mock_root = tmp.join("mock_ind_sp");
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+
+        let py_file = sp.join(WHEEL_SHIM_MODULE_FILENAME);
+        fs::write(&py_file, render_wheel_shims_py_with_cuda_home(&amda_lib, None)).unwrap();
+
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        for rel in [
+            "torch/_inductor/runtime",
+            "torch/_inductor/heuristics/template",
+            "torch/_inductor/heuristics/triton_codegen",
+            "torch/_inductor/codegen",
+        ] {
+            fs::create_dir_all(mock_root.join(rel)).unwrap();
+        }
+        fs::write(
+            mock_root.join("torch/__init__.py"),
+            "import types\nversion = types.SimpleNamespace(hip=None)\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("torch/_inductor/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("torch/_inductor/runtime/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/runtime/triton_helpers.py"),
+            "def get_backend_options():\n    return {}\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/runtime/hints.py"),
+            r#"
+import dataclasses, functools, types
+@dataclasses.dataclass(frozen=True)
+class DeviceProperties:
+    type: str
+    index: int | None
+    multi_processor_count: int
+    cc: int
+    warp_size: int | None = None
+    @classmethod
+    @functools.cache
+    def create(cls, device):
+        return cls(type=device.type, index=device.index, multi_processor_count=304, cc=90, warp_size=32)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/utils.py"),
+            r#"
+import functools, torch
+def is_rocm():
+    return torch.version.hip is not None
+def rocm_gfx_arch():
+    return ""
+def kpack_supported():
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
+def mfma_supported():
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
+def get_default_kpack(block_k=16):
+    if not torch.version.hip:
+        return 0
+    return 2 if kpack_supported() and block_k >= 16 else 1
+@functools.cache
+def get_backend_num_stages():
+    return 2 if torch.version.hip else 3
+def _rocm_version_tuple():
+    return tuple(int(x) for x in torch.version.hip.split("."))
+"#,
+        )
+        .unwrap();
+        fs::write(mock_root.join("torch/_inductor/heuristics/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/heuristics/registry.py"),
+            "_HEURISTIC_REGISTRY = {}\n_HEURISTIC_CACHE = {'stale': object()}\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("torch/_inductor/heuristics/template/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/heuristics/template/triton.py"),
+            r#"
+import types, torch
+from torch._inductor.utils import (
+    rocm_gfx_arch, get_default_kpack, get_backend_num_stages, _rocm_version_tuple
+)
+IS_ROCM = torch.version.hip is not None
+def _origami_enabled():
+    return True
+class ROCmConfigHeuristic: pass
+class CUDAConfigHeuristic: pass
+mm_template = types.SimpleNamespace(uid="mm")
+bmm_template = types.SimpleNamespace(uid="bmm")
+persistent_mm_template = types.SimpleNamespace(uid="persistent_mm")
+mm_plus_mm_template = types.SimpleNamespace(uid="mm_plus_mm")
+triton_grouped_mm_template = types.SimpleNamespace(uid="triton_grouped_mm")
+triton_scaled_grouped_mm_template = types.SimpleNamespace(uid="triton_scaled_grouped_mm")
+class ROCmMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmAddMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class PersistentMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmAddMMPersistentTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmMMAHTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmScaledMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmInt8MMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmMMPlusMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmGroupedMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmPersistentTDMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmAddMMPersistentTDMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/choices.py"),
+            r#"
+import torch
+from torch._inductor.heuristics.template.triton import CUDAConfigHeuristic, ROCmConfigHeuristic
+class InductorChoices:
+    def get_config_heuristics(self, device_type="cuda"):
+        if device_type == "cuda":
+            return CUDAConfigHeuristic() if torch.version.hip is None else ROCmConfigHeuristic()
+        return object()
+"#,
+        )
+        .unwrap();
+        fs::write(mock_root.join("torch/_inductor/heuristics/triton_codegen/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/heuristics/triton_codegen/pointwise.py"),
+            "class ROCmPointwiseHeuristic: pass\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/heuristics/triton_codegen/reduction.py"),
+            "class ROCmReductionHeuristic: pass\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("torch/_inductor/codegen/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/codegen/triton.py"),
+            r#"
+class TritonKernel:
+    def inductor_meta_common(self):
+        return {"device_type": "cuda"}
+class CPUKernel:
+    def inductor_meta_common(self):
+        return {"device_type": "cpu"}
+"#,
+        )
+        .unwrap();
+
+        let py_path = format!("{}:{}", sp.display(), mock_root.display());
+
+        // 1. Verify both opt-out env vars leave all Inductor modules untouched.
+        for env_key in ["AMDA_DISABLE_INDUCTOR_AMD_TUNING", "AMDA_DISABLE_TRITON_BACKEND"] {
+            let opt_out = Command::new("python3")
+                .env("PYTHONPATH", &py_path)
+                .env(env_key, "1")
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .env_remove("TRITON_DEFAULT_BACKEND")
+                .args([
+                    "-c",
+                    r#"
+import types, amda_wheel_shims as ws
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(
+    get_device_properties=lambda d: {"arch": "gfx942:sramecc+", "warpSize": 64}
+)
+assert ws.install() is True
+import torch
+import torch._inductor.utils as u
+import torch._inductor.runtime.hints as h
+import torch._inductor.choices as c
+import torch._inductor.heuristics.template.triton as tt
+import torch._inductor.heuristics.registry as reg
+import torch._inductor.heuristics.triton_codegen.pointwise as pw
+import torch._inductor.heuristics.triton_codegen.reduction as rd
+import torch._inductor.codegen.triton as ct
+assert torch.version.hip is None
+assert u.is_rocm() is False
+assert not getattr(u, "__amda_inductor_utils_shimmed__", False)
+assert not getattr(h, "__amda_inductor_hints_shimmed__", False)
+assert not getattr(c, "__amda_inductor_choices_shimmed__", False)
+assert not getattr(tt, "__amda_inductor_template_triton_shimmed__", False)
+assert not getattr(pw, "__amda_inductor_pointwise_shimmed__", False)
+assert not getattr(rd, "__amda_inductor_reduction_shimmed__", False)
+assert not getattr(ct, "__amda_inductor_codegen_triton_shimmed__", False)
+assert tt.IS_ROCM is False
+assert tt._origami_enabled() is True
+assert u.rocm_gfx_arch() == ""
+assert u.get_backend_num_stages() == 3
+assert type(c.InductorChoices().get_config_heuristics("cuda")).__name__ == "CUDAConfigHeuristic"
+assert ("pointwise", "hip", None) not in reg._HEURISTIC_REGISTRY
+assert "is_hip" not in ct.TritonKernel().inductor_meta_common()
+"#,
+                ])
+                .output()
+                .expect("opt-out check");
+            assert!(
+                opt_out.status.success(),
+                "{env_key}=1 failed:\n{}",
+                String::from_utf8_lossy(&opt_out.stderr)
+            );
+        }
+
+        // 2. Verify all 6 hook groups on CDNA (gfx942, warpSize=64) and RDNA (gfx1201, warpSize=32).
+        let active_chk = Command::new("python3")
+            .env("PYTHONPATH", &py_path)
+            .env_remove("AMDA_DISABLE_INDUCTOR_AMD_TUNING")
+            .env_remove("AMDA_DISABLE_TRITON_BACKEND")
+            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+            .env_remove("TRITON_DEFAULT_BACKEND")
+            .args([
+                "-c",
+                r#"
+import types, amda_wheel_shims as ws
+state = {"arch": "gfx942:sramecc+:xnack-", "warpSize": 64}
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(
+    get_device_properties=lambda d: dict(state)
+)
+assert ws.install() is True
+import torch
+import torch._inductor.utils as u
+import torch._inductor.runtime.hints as h
+import torch._inductor.choices as c
+import torch._inductor.heuristics.template.triton as tt
+import torch._inductor.heuristics.registry as reg
+import torch._inductor.heuristics.triton_codegen.pointwise as pw
+import torch._inductor.heuristics.triton_codegen.reduction as rd
+import torch._inductor.codegen.triton as ct
+
+# Never spoof torch.version.hip or is_rocm()
+assert torch.version.hip is None
+assert u.is_rocm() is False
+
+# 1. hints.DeviceProperties.create (CDNA)
+from collections import namedtuple
+_Dev = namedtuple("_Dev", ["type", "index"])
+dp_cuda = h.DeviceProperties.create(_Dev("cuda", 0))
+assert (dp_cuda.type, dp_cuda.warp_size) == ("hip", 64), dp_cuda
+dp_cpu = h.DeviceProperties.create(_Dev("cpu", None))
+assert (dp_cpu.type, dp_cpu.warp_size) == ("cpu", 32), dp_cpu
+assert callable(h.DeviceProperties.create.cache_clear)
+assert callable(h.DeviceProperties.create.cache_info)
+
+# 2. utils
+assert u.rocm_gfx_arch() == "gfx942"
+assert u.mfma_supported() is True
+assert u.kpack_supported() is True
+assert u.get_default_kpack(16) == 1
+assert u.get_default_kpack(32) == 2
+assert u.get_backend_num_stages() == 2
+assert u._rocm_version_tuple() is None
+assert callable(u.get_backend_num_stages.cache_clear)
+
+# 3. choices
+assert isinstance(c.InductorChoices().get_config_heuristics("cuda"), tt.ROCmConfigHeuristic)
+assert type(c.InductorChoices().get_config_heuristics("cpu")) is object
+
+# 4. heuristics.template.triton + registry (no TDM classes!)
+assert tt.IS_ROCM is True
+assert tt._origami_enabled() is False
+assert tt.rocm_gfx_arch() == "gfx942"
+assert tt.get_default_kpack(32) == 2
+assert tt.get_backend_num_stages() == 2
+assert tt._rocm_version_tuple() is None
+assert reg._HEURISTIC_CACHE == {}
+expected = {
+    ("mm", "cuda", None): tt.ROCmMMTemplateConfigHeuristic,
+    ("bmm", "cuda", None): tt.ROCmMMTemplateConfigHeuristic,
+    ("mm", "cuda", "addmm"): tt.ROCmAddMMTemplateConfigHeuristic,
+    ("bmm", "cuda", "baddbmm"): tt.ROCmAddMMTemplateConfigHeuristic,
+    ("persistent_mm", "cuda", None): tt.PersistentMMTemplateConfigHeuristic,
+    ("persistent_mm", "cuda", "addmm"): tt.ROCmAddMMPersistentTemplateConfigHeuristic,
+    ("mm-ah", "cuda", None): tt.ROCmMMAHTemplateConfigHeuristic,
+    ("mm", "cuda", "scaled_mm"): tt.ROCmScaledMMTemplateConfigHeuristic,
+    ("mm", "cuda", "int_mm"): tt.ROCmInt8MMTemplateConfigHeuristic,
+    ("mm_plus_mm", "cuda", None): tt.ROCmMMPlusMMTemplateConfigHeuristic,
+    ("triton_grouped_mm", "cuda", None): tt.ROCmGroupedMMTemplateConfigHeuristic,
+    ("triton_scaled_grouped_mm", "cuda", None): tt.ROCmGroupedMMTemplateConfigHeuristic,
+    ("pointwise", "hip", None): pw.ROCmPointwiseHeuristic,
+    ("reduction", "hip", None): rd.ROCmReductionHeuristic,
+}
+for k, cls in expected.items():
+    assert reg._HEURISTIC_REGISTRY.get(k) is cls, (k, reg._HEURISTIC_REGISTRY.get(k))
+assert all("TDM" not in getattr(v, "__name__", "") for v in reg._HEURISTIC_REGISTRY.values())
+
+# 6. codegen.triton inductor_meta_common
+assert ct.TritonKernel().inductor_meta_common()["is_hip"] is True
+assert "is_hip" not in ct.CPUKernel().inductor_meta_common()
+
+# Switch to RDNA (gfx1201, warpSize=32)
+state["arch"] = "gfx1201"
+state["warpSize"] = 32
+ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
+h.DeviceProperties.create.cache_clear()
+dp_rdna = h.DeviceProperties.create(_Dev("cuda", 0))
+assert (dp_rdna.type, dp_rdna.warp_size) == ("hip", 32), dp_rdna
+assert u.rocm_gfx_arch() == "gfx1201"
+assert u.mfma_supported() is False
+assert u.kpack_supported() is False
+assert u.get_default_kpack(32) == 1
+assert torch.version.hip is None
+assert u.is_rocm() is False
+"#,
+            ])
+            .output()
+            .expect("inductor amd heuristics hook check");
+        assert!(
+            active_chk.status.success(),
+            "inductor amd heuristics check failed:\n{}",
+            String::from_utf8_lossy(&active_chk.stderr)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
