@@ -4118,6 +4118,62 @@ def _patch_triton_runtime_jit(mod):
     return mod
 
 
+def _patch_inductor_triton_helpers(mod):
+    if getattr(mod, "__amda_inductor_helpers_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    orig_set_gpu = getattr(mod, "set_driver_to_gpu", None)
+    if orig_set_gpu is None:
+        return mod
+
+    def _amda_set_driver_to_gpu():
+        skip_var = getattr(mod, "_skip_gpu_driver_setup", None)
+        if skip_var is not None and skip_var.get():
+            return
+        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
+        if (not selected or selected in ("amd", "hip")) and _amda_native_triton_available():
+            import triton.runtime.driver as rt_drv
+            inst = _get_or_create_amda_triton_driver()
+            drv_cfg = getattr(rt_drv, "driver", None)
+            if drv_cfg is not None:
+                drv_cfg._default = inst
+                drv_cfg.set_active(inst)
+            return
+        return orig_set_gpu()
+
+    mod.set_driver_to_gpu = _amda_set_driver_to_gpu
+    mod.__amda_inductor_helpers_shimmed__ = True
+    _trace_triton("patched torch._inductor.runtime.triton_helpers.set_driver_to_gpu")
+    return mod
+
+
+def _patch_inductor_static_triton_launcher(mod):
+    if getattr(mod, "__amda_static_launcher_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    cls = getattr(mod, "StaticallyLaunchedCudaKernel", None)
+    if cls is None:
+        return mod
+    orig_init = getattr(cls, "__init__", None)
+    if orig_init is None:
+        return mod
+
+    def _amda_static_init(self, kernel):
+        asm = getattr(kernel, "asm", None)
+        if isinstance(asm, dict) and "hsaco" in asm and _amda_native_triton_available():
+            raise NotImplementedError(
+                "AMDA native Triton HSACO kernels use AmdaTritonDriver (native wave_size & COv5 scratch ABI)"
+            )
+        return orig_init(self, kernel)
+
+    cls.__init__ = _amda_static_init
+    mod.__amda_static_launcher_shimmed__ = True
+    _trace_triton("patched StaticallyLaunchedCudaKernel to skip native HSACO kernels")
+    return mod
+
+
 # ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
@@ -4421,6 +4477,10 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_triton_runtime_autotuner
         elif fullname == "triton.runtime.jit" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
             hook = _patch_triton_runtime_jit
+        elif fullname == "torch._inductor.runtime.triton_helpers" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_inductor_triton_helpers
+        elif fullname in ("torch._inductor.runtime.static_triton_launcher", "torch._inductor.runtime.static_cuda_launcher") and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_inductor_static_triton_launcher
 
         if hook is None:
             return None
@@ -4493,6 +4553,11 @@ def install():
             _patch_triton_runtime_autotuner(sys.modules["triton.runtime.autotuner"])
         if "triton.runtime.jit" in sys.modules:
             _patch_triton_runtime_jit(sys.modules["triton.runtime.jit"])
+        if "torch._inductor.runtime.triton_helpers" in sys.modules:
+            _patch_inductor_triton_helpers(sys.modules["torch._inductor.runtime.triton_helpers"])
+        for sl_mod in ("torch._inductor.runtime.static_triton_launcher", "torch._inductor.runtime.static_cuda_launcher"):
+            if sl_mod in sys.modules:
+                _patch_inductor_static_triton_launcher(sys.modules[sl_mod])
     return True
 "#;
 
@@ -4928,6 +4993,7 @@ assert "fa_bwd" in recorded and "fa_varlen_bwd" in recorded and "bnb_q" in recor
             "triton/compiler",
             "triton/language/extra/hip",
             "triton/runtime",
+            "torch/_inductor/runtime",
         ] {
             fs::create_dir_all(mock_root.join(rel)).unwrap();
         }
@@ -4998,6 +5064,29 @@ class HIPBackend:
         )
         .unwrap();
         fs::write(mock_root.join("triton/runtime/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("torch/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("torch/_inductor/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("torch/_inductor/runtime/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/runtime/triton_helpers.py"),
+            r#"
+from triton.runtime.driver import driver
+from triton.backends.nvidia.driver import CudaDriver
+def set_driver_to_gpu():
+    driver.set_active(CudaDriver())
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/runtime/static_triton_launcher.py"),
+            r#"
+class StaticallyLaunchedCudaKernel:
+    def __init__(self, kernel):
+        self.ok = True
+        self.asm = kernel.asm
+"#,
+        )
+        .unwrap();
         fs::write(
             mock_root.join("triton/runtime/errors.py"),
             "class OutOfResources(Exception):\n    def __init__(self, required, limit, name):\n        super().__init__(f'out of resource: {name}, Required: {required}, Hardware limit: {limit}')\n",
@@ -5089,6 +5178,10 @@ assert not getattr(td, "__amda_triton_driver_shimmed__", False)
 assert not getattr(ac, "__amda_triton_compiler_shimmed__", False)
 assert not getattr(tj, "__amda_triton_jit_shimmed__", False)
 assert not getattr(ta, "__amda_triton_autotuner_shimmed__", False)
+import torch._inductor.runtime.triton_helpers as th
+import torch._inductor.runtime.static_triton_launcher as stl
+assert not getattr(th, "__amda_inductor_helpers_shimmed__", False)
+assert not getattr(stl, "__amda_static_launcher_shimmed__", False)
 assert type(td.driver.active).__name__ == "CudaDriver"
 "#,
             ])
@@ -5197,6 +5290,20 @@ try:
     raise AssertionError("expected OutOfResources")
 except OutOfResources:
     pass
+
+# Inductor set_driver_to_gpu preserves AmdaTritonDriver; static launcher skips hsaco and keeps cubin
+import torch._inductor.runtime.triton_helpers as ind_th
+import torch._inductor.runtime.static_triton_launcher as ind_stl
+ind_th.set_driver_to_gpu()
+assert rt_drv.driver.active is act
+assert rt_drv.driver._default is act
+try:
+    ind_stl.StaticallyLaunchedCudaKernel(types.SimpleNamespace(asm={"hsaco": b"elf"}))
+    raise AssertionError("expected NotImplementedError for hsaco")
+except NotImplementedError:
+    pass
+cubin_k = ind_stl.StaticallyLaunchedCudaKernel(types.SimpleNamespace(asm={"cubin": b"cubin"}))
+assert cubin_k.ok is True
 "#,
             ])
             .output()
