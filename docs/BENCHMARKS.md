@@ -726,3 +726,18 @@ Full-clock live `/dev/kfd` verification of **M14 Battle-Hardened Ranking** (PRs 
 | `amda_fa2_fwd_train_d256_bf16` | Rank 3 ([`#279`](https://github.com/cleett/amda/pull/279)) | `134.21 µs` (`32 KiB` LDS) | **`117.23 µs` (`16 KiB` LDS)** | **`-12.6%`** (`-17.0 µs`/call, `0` spills) |
 | `silu_backward` / `silu_forward` (`__amda_tc4`) | Rank 3 ([`#279`](https://github.com/cleett/amda/pull/279)) | `29.44` / `22.80 µs` (base) | **`26.29` / `21.12 µs`** (`lora128`) | **`-10.7%` / `-7.4%`** (`lora256`: `-10.3%` / `-8.2%`) |
 | `liger_sft` / `compile_sft` / `lora128` / `lora256` | Ranks 1–3 ([`#277`](https://github.com/cleett/amda/pull/277)–[`#279`](https://github.com/cleett/amda/pull/279)) | `220.2` / `117.6 ms` | **`220.1` / `116.6 ms`** | **`1.0864×`** / **`0.9906×`** / **`0.9645×`** / **`0.9053×`** (`cos>=0.999987`) |
+
+### 26. M15 Native AMDA Triton Backend on live `1× MI300X` (`0c76e1c`, Runs 1–3)
+
+Full-clock live `/dev/kfd` verification of **M15 Native AMDA Triton Backend** (PRs [`#283`](https://github.com/cleett/amda/pull/283)–[`#286`](https://github.com/cleett/amda/pull/286), **`+0 B` `core_builtin.amda-aot` at `11,704,589 B`**, zero `/opt/rocm`, zero `libamdhip64.so`, `M15_TAR_BYTES=17,090,148 B` `16.30 MiB`): Run 1 (`49e618e`, droplet `635094113`, `509s`, `$0.2814`, `ROCM_SANITY_GEMM_TFLOPS=591.81`), Run 2 (`b116d6e`, droplet `635100539`, `394s`, `$0.2178`, `588.18`, `AMDA_TRITON_RC=0`), and Run 3 (`0c76e1c`, droplet `635107734`, `499s`, `$0.2758`, `563.69`, `AMDA_TRITON_RC=0`, `M15_SFT_RC=0`), all with `M15_BAD_LDD=0`, `bad_maps=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`, and `M15_DMESG_DELTA=0`. Full tables: [`gfx942-20261229-0c76e1c.md`](hardware_reports/gfx942-20261229-0c76e1c.md).
+
+| Workload | M14 Run C (`TF/s`) | M15 Run 2 AMDA (`TF/s`) | M15 Run 3 AMDA (`ms` / `TF/s`) | Stock ROCm 10.2 R3 (`TF/s`) | R3 / ROCm | R3 / M14 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Triton FA2 FP16 `128x64 w4` `s=1/2/3` | `13.14 / 7.20 / 5.99` | `296.74 / 301.15 / 296.00` | `0.461 / 0.454 / 0.481` (`298.25 / 302.85 / 285.82`) | `288.93 / 318.33 / 291.48` | **`1.03× / 0.95× / 0.98×`** | **`22.7×–47.7×`** |
+| Triton FA2 BF16 `128x64 w4` `s=1/2/3` | `12.86 / 7.08 / 5.64` | `335.71 / 273.27 / 283.69` | `0.414 / 0.521 / 0.484` (`332.08 / 264.02 / 284.02`) | `330.33 / 262.02 / 285.56` | **`1.01× / 1.01× / 1.00×`** | **`25.8×–50.4×`** |
+| Triton GEMM FP16 `4096³` `s=2/3` | `90.17 / 90.19` | `349.48 / 305.39` | `0.404 / 0.466` (`339.96 / 294.95`) | `338.58 / 327.08` | **`1.00× / 0.90×`** | **`3.3×–3.8×`** |
+| Triton GEMM FP16 `4096³` `s=4` (`96 KiB`) | `56.38` | `55.71` | `3.008` (`45.69`) | `OutOfResources` | **Runs (ROCm OOR)** | `0.8×` |
+| Triton GEMM BF16 `4096³` `s=2/3` | `90.42 / 89.84` | `363.12 / 314.33` | `0.382 / 0.435` (`359.48 / 315.97`) | `361.68 / 340.87` | **`0.99× / 0.93×`** | **`3.5×–4.0×`** |
+| Triton GEMM BF16 `4096³` `s=4` (`96 KiB`) | `56.61` | `55.89` | `2.975` (`46.20`) | `OutOfResources` | **Runs (ROCm OOR)** | `0.8×` |
+| `compile_sft` (native Inductor, 50-step BF16) | — | — | **`262,430.1 tok/s`** (`|Δloss|=2.16e-5`, `cos=0.999998`) | `264,672.7 tok/s` | **`0.9915×`** | `AmdaTritonDriver` |
+| `liger_sft` (50-step BF16) | — | — | **`244,656.0 tok/s`** (`|Δloss|=2.08e-4`, `cos=0.999998`) | `223,647.0 tok/s` | **`1.0939×` WIN** | `AmdaTritonDriver` |
