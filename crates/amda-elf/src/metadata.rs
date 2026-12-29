@@ -151,8 +151,76 @@ pub fn encode_amdhsa_metadata(kernels: &[KernelMetadata]) -> Vec<u8> {
     out
 }
 
-/// Decodes an `amdhsa` MessagePack payload into a list of [`KernelMetadata`] records.
-pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfError> {
+/// Semantic kind of a compiler-generated `hidden_*` implicit kernel argument in COv4/COv5 metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HiddenArgKind {
+    BlockCountX,
+    BlockCountY,
+    BlockCountZ,
+    GroupSizeX,
+    GroupSizeY,
+    GroupSizeZ,
+    RemainderX,
+    RemainderY,
+    RemainderZ,
+    GridDims,
+    GlobalOffsetX,
+    GlobalOffsetY,
+    GlobalOffsetZ,
+    DynamicLdsSize,
+    SharedBase,
+    PrivateBase,
+    Other,
+}
+
+impl HiddenArgKind {
+    fn from_value_kind(s: &str) -> Self {
+        match s {
+            "hidden_block_count_x" => Self::BlockCountX,
+            "hidden_block_count_y" => Self::BlockCountY,
+            "hidden_block_count_z" => Self::BlockCountZ,
+            "hidden_group_size_x" => Self::GroupSizeX,
+            "hidden_group_size_y" => Self::GroupSizeY,
+            "hidden_group_size_z" => Self::GroupSizeZ,
+            "hidden_remainder_x" => Self::RemainderX,
+            "hidden_remainder_y" => Self::RemainderY,
+            "hidden_remainder_z" => Self::RemainderZ,
+            "hidden_grid_dims" => Self::GridDims,
+            "hidden_global_offset_x" => Self::GlobalOffsetX,
+            "hidden_global_offset_y" => Self::GlobalOffsetY,
+            "hidden_global_offset_z" => Self::GlobalOffsetZ,
+            "hidden_dynamic_lds_size" => Self::DynamicLdsSize,
+            "hidden_shared_base" => Self::SharedBase,
+            "hidden_private_base" => Self::PrivateBase,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// One compiler-generated `hidden_*` implicit argument slot inside the `kernarg` segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenKernelArg {
+    /// Byte offset from the start of the `kernarg` buffer.
+    pub offset: u32,
+    /// Size of the implicit argument in bytes.
+    pub size: u32,
+    /// Semantic kind of the implicit argument.
+    pub kind: HiddenArgKind,
+}
+
+/// Auxiliary AMDGPU Code Object metadata stored alongside [`KernelMetadata`] without altering its layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelExtraMetadata {
+    /// Hardware VGPR allocation reported by `.vgpr_count` (`0` when absent).
+    pub vgpr_count: u32,
+    /// Compiler-generated `hidden_*` implicit kernarg slots (COv4/COv5).
+    pub hidden_args: Vec<HiddenKernelArg>,
+}
+
+/// Decodes an `amdhsa` MessagePack payload into parallel [`KernelMetadata`] and [`KernelExtraMetadata`] lists.
+pub fn decode_amdhsa_metadata_with_extras(
+    bytes: &[u8],
+) -> Result<(Vec<KernelMetadata>, Vec<KernelExtraMetadata>), ElfError> {
     let mut reader = MsgPackReader::new(bytes);
     let root = reader.read_value()?;
     let root_map = match root {
@@ -177,6 +245,7 @@ pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfEr
     };
 
     let mut kernels = Vec::with_capacity(kernels_arr.len());
+    let mut extras = Vec::with_capacity(kernels_arr.len());
     for entry in kernels_arr {
         let map = match entry {
             MsgPackValue::Map(m) => m,
@@ -195,8 +264,10 @@ pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfEr
             find_u32(map, ".private_segment_fixed_size")?.unwrap_or(0);
         let wavefront_size = find_u32(map, ".wavefront_size")?.unwrap_or(32);
         let max_flat_workgroup_size = find_u32(map, ".max_flat_workgroup_size")?.unwrap_or(1024);
+        let vgpr_count = find_u32(map, ".vgpr_count")?.unwrap_or(0);
 
         let mut args = Vec::new();
+        let mut hidden_args = Vec::new();
         if let Some(args_val) = find_map_entry(map, ".args") {
             let args_arr = match args_val {
                 MsgPackValue::Array(arr) => arr,
@@ -220,6 +291,11 @@ pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfEr
                 let size = expect_u32(arg_map, ".size")?;
                 let vk_str = expect_str(arg_map, ".value_kind")?;
                 if vk_str.starts_with("hidden_") {
+                    hidden_args.push(HiddenKernelArg {
+                        offset,
+                        size,
+                        kind: HiddenArgKind::from_value_kind(&vk_str),
+                    });
                     continue;
                 }
                 let value_kind = ValueKind::from_str(&vk_str).unwrap_or(ValueKind::ByValue);
@@ -242,9 +318,18 @@ pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfEr
             max_flat_workgroup_size,
             args,
         });
+        extras.push(KernelExtraMetadata {
+            vgpr_count,
+            hidden_args,
+        });
     }
 
-    Ok(kernels)
+    Ok((kernels, extras))
+}
+
+/// Decodes an `amdhsa` MessagePack payload into a list of [`KernelMetadata`] records.
+pub fn decode_amdhsa_metadata(bytes: &[u8]) -> Result<Vec<KernelMetadata>, ElfError> {
+    decode_amdhsa_metadata_with_extras(bytes).map(|(kernels, _)| kernels)
 }
 
 fn find_map_entry<'a>(map: &'a [(String, MsgPackValue)], key: &str) -> Option<&'a MsgPackValue> {

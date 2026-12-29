@@ -33,7 +33,9 @@ pub use memory::{
     VmmAccessProt, VmmMapping, VmmPhysicalHandle, VmmRegistry, VmmReservation, ALIAS_ALIGNMENT,
     VMM_GRANULARITY,
 };
-pub use module::{effective_group_segment_size, pack_kernargs, KernelFunction, LoadedModule};
+pub use module::{
+    effective_group_segment_size, fill_hidden_kernargs, pack_kernargs, KernelFunction, LoadedModule,
+};
 pub use profile::{
     gpu_profile_enabled, gpu_profile_snapshot, parse_profile_every, parse_profile_flag,
     record_kernel_profile_sample, GpuProfilerState, KernelProfileStats, ProfileKey, ProfileRow,
@@ -7781,6 +7783,7 @@ mod tests {
             moe_weighted_reduction_symbol: None,
             ssm_conv_state_symbol: None,
             metadata: fa_meta,
+            extra: amda_elf::KernelExtraMetadata::default(),
             ir_kernel: None,
             tier: amda_compiler::CompileTier::Tier1Optimizing,
             regalloc: None,

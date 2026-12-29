@@ -3631,6 +3631,82 @@ pub(crate) fn load_module_from_slice(bytes: &[u8]) -> Result<CUmodule, CUresult>
     Ok(mod_id as CUmodule)
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AmdaAmdDeviceProps {
+    pub max_shared_mem: c_int,
+    pub max_num_regs: c_int,
+    pub multiprocessor_count: c_int,
+    pub sm_clock_rate: c_int,
+    pub mem_clock_rate: c_int,
+    pub mem_bus_width: c_int,
+    pub warp_size: c_int,
+    pub max_threads_per_sm: c_int,
+    pub cooperative_launch: c_int,
+    pub arch: [c_char; 64],
+}
+
+#[no_mangle]
+pub extern "C" fn amda_get_device_amd_props(
+    device: c_int,
+    out: *mut AmdaAmdDeviceProps,
+) -> CUresult {
+    ffi_try(|| {
+        if out.is_null() || device < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rt = get_or_init_runtime()?;
+        let dev = rt
+            .devices()
+            .get(device as usize)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let mut arch = [0 as c_char; 64];
+        let arch_bytes = dev.isa.as_str().as_bytes();
+        let copy_len = arch_bytes.len().min(63);
+        for (dst, &b) in arch[..copy_len].iter_mut().zip(&arch_bytes[..copy_len]) {
+            *dst = b as c_char;
+        }
+        let props = AmdaAmdDeviceProps {
+            max_shared_mem: dev.features.lds_bytes_per_cu as c_int,
+            max_num_regs: 65_536,
+            multiprocessor_count: dev.features.compute_units as c_int,
+            sm_clock_rate: 2_100_000,
+            mem_clock_rate: 1_300_000,
+            mem_bus_width: 8192,
+            warp_size: dev.features.wavefront_size as c_int,
+            max_threads_per_sm: dev
+                .features
+                .max_waves_per_cu
+                .saturating_mul(dev.features.wavefront_size) as c_int,
+            cooperative_launch: 1,
+            arch,
+        };
+        unsafe {
+            *out = props;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn amda_module_load_data_sized(
+    module: *mut CUmodule,
+    image: *const c_void,
+    image_size: usize,
+) -> CUresult {
+    ffi_try(|| {
+        if module.is_null() || image.is_null() || image_size == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(image as *const u8, image_size) };
+        let hmod = load_module_from_slice(bytes)?;
+        unsafe {
+            *module = hmod;
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult {
     ffi_try(|| {
@@ -5163,6 +5239,7 @@ pub(crate) struct FunctionInfo {
     pub max_thr: u32,
     pub static_smem: u32,
     pub local_bytes: u32,
+    pub num_regs: u32,
     pub lds_limit: usize,
     pub native_max_dyn_smem: Option<usize>,
     /// Largest dynamic shared size a program may opt in to, including the part kept in VRAM.
@@ -5205,6 +5282,11 @@ pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresu
         max_thr: meta.max_flat_workgroup_size,
         static_smem: meta.group_segment_fixed_size,
         local_bytes: meta.private_segment_fixed_size,
+        num_regs: if func.extra.vgpr_count > 0 {
+            func.extra.vgpr_count
+        } else {
+            32
+        },
         lds_limit: lds,
         native_max_dyn_smem,
         allowed_dyn_smem,
@@ -5240,6 +5322,7 @@ pub extern "C" fn cuFuncGetAttribute(
             max_thr,
             static_smem,
             local_bytes,
+            num_regs,
             lds_limit,
             native_max_dyn_smem,
             opted_in_dyn_smem,
@@ -5254,7 +5337,7 @@ pub extern "C" fn cuFuncGetAttribute(
             CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => static_smem as c_int,
             CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
             CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => local_bytes as c_int,
-            CU_FUNC_ATTRIBUTE_NUM_REGS => 32,
+            CU_FUNC_ATTRIBUTE_NUM_REGS => num_regs as c_int,
             CU_FUNC_ATTRIBUTE_PTX_VERSION => ptx_arch.unwrap_or(90),
             CU_FUNC_ATTRIBUTE_BINARY_VERSION => 90,
             CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
@@ -7504,5 +7587,60 @@ mod pci_identity_tests {
             Some(v) => std::env::set_var("AMDA_ALLOW_LDS_SPILL", v),
             None => std::env::remove_var("AMDA_ALLOW_LDS_SPILL"),
         }
+    }
+
+    #[test]
+    fn amda_device_amd_props_and_sized_module_load_and_num_regs() {
+        let mut props = AmdaAmdDeviceProps {
+            max_shared_mem: 0,
+            max_num_regs: 0,
+            multiprocessor_count: 0,
+            sm_clock_rate: 0,
+            mem_clock_rate: 0,
+            mem_bus_width: 0,
+            warp_size: 0,
+            max_threads_per_sm: 0,
+            cooperative_launch: 0,
+            arch: [0; 64],
+        };
+        assert_eq!(amda_get_device_amd_props(0, std::ptr::null_mut()), CUresult::CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(amda_get_device_amd_props(-1, &mut props), CUresult::CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(amda_get_device_amd_props(0, &mut props), CUresult::CUDA_SUCCESS);
+        let arch = unsafe { CStr::from_ptr(props.arch.as_ptr()).to_str().unwrap() };
+        assert!(arch.starts_with("gfx"), "expected gfx* arch, got {arch}");
+        assert!(props.warp_size == 32 || props.warp_size == 64);
+        assert!(props.max_shared_mem >= 65_536);
+        assert!(props.multiprocessor_count > 0);
+        assert_eq!(props.cooperative_launch, 1);
+
+        let mut hmod: CUmodule = std::ptr::null_mut();
+        assert_eq!(
+            amda_module_load_data_sized(&mut hmod, std::ptr::null(), 16),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            amda_module_load_data_sized(&mut hmod, b"x".as_ptr() as *const c_void, 0),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+
+        let _ = ensure_initialized_and_context(0).expect("ctx");
+        let ptx = b".version 8.0\n.target sm_80\n.address_size 64\n\
+            .visible .entry m15_sized_k(.param .u64 p) { ret; }\n";
+        assert_eq!(
+            amda_module_load_data_sized(&mut hmod, ptx.as_ptr() as *const c_void, ptx.len()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut hfunc: CUfunction = std::ptr::null_mut();
+        assert_eq!(
+            cuModuleGetFunction(&mut hfunc, hmod, c"m15_sized_k".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut regs: c_int = 0;
+        assert_eq!(
+            cuFuncGetAttribute(&mut regs, CU_FUNC_ATTRIBUTE_NUM_REGS, hfunc),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(regs, 32);
+        assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
     }
 }

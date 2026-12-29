@@ -2,7 +2,7 @@
 
 use crate::descriptor::AmdhsaKernelDescriptor;
 use crate::error::ElfError;
-use crate::metadata::{decode_amdhsa_metadata, encode_amdhsa_metadata, KernelMetadata};
+use crate::metadata::{decode_amdhsa_metadata_with_extras, encode_amdhsa_metadata, KernelMetadata};
 use core::fmt;
 
 /// ELF identification magic (`\x7FELF`).
@@ -315,6 +315,8 @@ pub struct HsacoImage {
     pub isa: IsaTarget,
     /// Decoded `amdhsa.kernels` metadata records from `PT_NOTE` / `.note`.
     pub kernels: Vec<KernelMetadata>,
+    /// Parallel auxiliary COv4/COv5 metadata (`.vgpr_count` and `hidden_*` implicit args).
+    pub kernel_extras: Vec<crate::metadata::KernelExtraMetadata>,
     /// Decoded 64-byte `amdhsa_kernel_descriptor_t` entries from `.rodata` (if present).
     pub kernel_descriptors: Vec<AmdhsaKernelDescriptor>,
     /// Parsed ELF sections.
@@ -415,7 +417,7 @@ pub fn parse_hsaco(bytes: &[u8]) -> Result<HsacoImage, ElfError> {
     let isa = IsaTarget::from_elf_flags(e_flags)?;
 
     // Parse program headers and locate PT_NOTE if present.
-    let mut kernels: Option<Vec<KernelMetadata>> = None;
+    let mut kernels: Option<ParsedNoteMetadata> = None;
     if e_phnum > 0 {
         if e_phentsize < ELF64_PHDR_SIZE {
             return Err(ElfError::Truncated);
@@ -515,11 +517,12 @@ pub fn parse_hsaco(bytes: &[u8]) -> Result<HsacoImage, ElfError> {
         });
     }
 
-    let kernels = kernels.ok_or(ElfError::MissingMetadata)?;
+    let (kernels, kernel_extras) = kernels.ok_or(ElfError::MissingMetadata)?;
 
     Ok(HsacoImage {
         isa,
         kernels,
+        kernel_extras,
         kernel_descriptors,
         sections,
         amda_ir_payload,
@@ -961,7 +964,12 @@ fn build_amdgpu_note(desc: &[u8]) -> Vec<u8> {
     note
 }
 
-fn parse_note_segment(note: &[u8]) -> Result<Option<Vec<KernelMetadata>>, ElfError> {
+type ParsedNoteMetadata = (
+    Vec<KernelMetadata>,
+    Vec<crate::metadata::KernelExtraMetadata>,
+);
+
+fn parse_note_segment(note: &[u8]) -> Result<Option<ParsedNoteMetadata>, ElfError> {
     let mut pos = 0usize;
     while pos + 12 <= note.len() {
         let namesz = read_u32_le(note, pos)? as usize;
@@ -986,8 +994,8 @@ fn parse_note_segment(note: &[u8]) -> Result<Option<Vec<KernelMetadata>>, ElfErr
         let name_slice = &note[pos..name_end];
         let trimmed_name = name_slice.strip_suffix(b"\0").unwrap_or(name_slice);
         if n_type == NT_AMDGPU_METADATA && trimmed_name == b"AMDGPU" {
-            let kernels = decode_amdhsa_metadata(&note[desc_start..desc_end])?;
-            return Ok(Some(kernels));
+            let parsed = decode_amdhsa_metadata_with_extras(&note[desc_start..desc_end])?;
+            return Ok(Some(parsed));
         }
 
         pos = next_pos.min(note.len());

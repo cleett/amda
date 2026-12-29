@@ -501,6 +501,7 @@ pub struct KernelFunction {
     pub moe_weighted_reduction_symbol: Option<ParsedGgmlMoeWeightedReductionSymbol>,
     pub ssm_conv_state_symbol: Option<ParsedGgmlSsmConvStateSymbol>,
     pub metadata: KernelMetadata,
+    pub extra: amda_elf::KernelExtraMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
     pub regalloc: Option<RegAllocSummary>,
@@ -569,6 +570,7 @@ impl KernelFunction {
             moe_weighted_reduction_symbol: None,
             ssm_conv_state_symbol: None,
             metadata,
+            extra: amda_elf::KernelExtraMetadata::default(),
             ir_kernel: None,
             tier: CompileTier::Tier1Optimizing,
             regalloc: None,
@@ -1011,6 +1013,7 @@ impl LoadedModule {
                 parse_ggml_moe_weighted_reduction_symbol(&resolved_meta.name, &resolved_meta);
             let ssm_conv_state_symbol =
                 parse_ggml_ssm_conv_state_symbol(&resolved_meta.name, &resolved_meta);
+            let extra = backend.get_kernel_extra(handle).unwrap_or_default();
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -1043,6 +1046,7 @@ impl LoadedModule {
                     moe_weighted_reduction_symbol,
                     ssm_conv_state_symbol,
                     metadata: resolved_meta,
+                    extra,
                     ir_kernel,
                     tier: artifact.tier,
                     regalloc,
@@ -1294,6 +1298,7 @@ impl LoadedModule {
             parse_ggml_moe_weighted_reduction_symbol(&resolved_meta.name, &resolved_meta);
         let ssm_conv_state_symbol =
             parse_ggml_ssm_conv_state_symbol(&resolved_meta.name, &resolved_meta);
+        let extra = lazy.backend.get_kernel_extra(handle).unwrap_or_default();
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
@@ -1324,6 +1329,7 @@ impl LoadedModule {
             moe_weighted_reduction_symbol,
             ssm_conv_state_symbol,
             metadata: resolved_meta,
+            extra,
             ir_kernel,
             tier: artifact.tier,
             regalloc,
@@ -1414,6 +1420,81 @@ pub fn pack_kernargs_into(
         dst[start..start + copy_len].copy_from_slice(&bytes[..copy_len]);
     }
     Ok(())
+}
+
+/// Populates AMDGPU COv4/COv5 compiler-generated `hidden_*` implicit arguments in `dst`.
+///
+/// Fast-returns immediately when `extra.hidden_args` is empty (zero overhead for non-COv5 kernels).
+pub fn fill_hidden_kernargs(
+    extra: &amda_elf::KernelExtraMetadata,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    dynamic_lds_bytes: u32,
+    apertures: (u64, u64),
+    dst: &mut [u8],
+) {
+    use amda_elf::HiddenArgKind;
+    if extra.hidden_args.is_empty() {
+        return;
+    }
+    let write_val = |buf: &mut [u8], off: usize, size: usize, val: u64| {
+        let Some(end) = off.checked_add(size) else {
+            return;
+        };
+        if end > buf.len() {
+            return;
+        }
+        match size {
+            2 => buf[off..end].copy_from_slice(&(val as u16).to_le_bytes()),
+            4 => buf[off..end].copy_from_slice(&(val as u32).to_le_bytes()),
+            8 => buf[off..end].copy_from_slice(&val.to_le_bytes()),
+            _ => {}
+        }
+    };
+    let grid_dims: u64 = if grid_dim[2] > 1 {
+        3
+    } else if grid_dim[1] > 1 {
+        2
+    } else {
+        1
+    };
+    for h in &extra.hidden_args {
+        let off = h.offset as usize;
+        let sz = h.size as usize;
+        match h.kind {
+            HiddenArgKind::BlockCountX => write_val(dst, off, sz, u64::from(grid_dim[0])),
+            HiddenArgKind::BlockCountY => write_val(dst, off, sz, u64::from(grid_dim[1])),
+            HiddenArgKind::BlockCountZ => write_val(dst, off, sz, u64::from(grid_dim[2])),
+            HiddenArgKind::GroupSizeX => write_val(dst, off, sz, u64::from(block_dim[0])),
+            HiddenArgKind::GroupSizeY => write_val(dst, off, sz, u64::from(block_dim[1])),
+            HiddenArgKind::GroupSizeZ => write_val(dst, off, sz, u64::from(block_dim[2])),
+            HiddenArgKind::RemainderX
+            | HiddenArgKind::RemainderY
+            | HiddenArgKind::RemainderZ
+            | HiddenArgKind::GlobalOffsetX
+            | HiddenArgKind::GlobalOffsetY
+            | HiddenArgKind::GlobalOffsetZ => write_val(dst, off, sz, 0),
+            HiddenArgKind::GridDims => write_val(dst, off, sz, grid_dims),
+            HiddenArgKind::DynamicLdsSize => write_val(dst, off, sz, u64::from(dynamic_lds_bytes)),
+            HiddenArgKind::SharedBase => {
+                let v = if sz == 8 {
+                    apertures.0
+                } else {
+                    apertures.0 >> 32
+                };
+                write_val(dst, off, sz, v);
+            }
+            HiddenArgKind::PrivateBase => {
+                let v = if sz == 8 {
+                    apertures.1
+                } else {
+                    apertures.1 >> 32
+                };
+                write_val(dst, off, sz, v);
+            }
+            HiddenArgKind::Other => {}
+        }
+    }
 }
 
 pub fn pack_kernargs(meta: &KernelMetadata, arg_slices: &[&[u8]]) -> Result<Vec<u8>, RuntimeError> {
@@ -1801,5 +1882,53 @@ mod tests {
             ctx.free(d_out).expect("free");
             ctx.unload_module(module).expect("unload");
         }
+    }
+
+    #[test]
+    fn fill_hidden_kernargs_populates_cov5_fields_and_respects_bounds() {
+        use amda_elf::{HiddenArgKind, HiddenKernelArg, KernelExtraMetadata};
+        let extra = KernelExtraMetadata {
+            vgpr_count: 96,
+            hidden_args: vec![
+                HiddenKernelArg { offset: 0, size: 4, kind: HiddenArgKind::BlockCountX },
+                HiddenKernelArg { offset: 4, size: 4, kind: HiddenArgKind::BlockCountY },
+                HiddenKernelArg { offset: 8, size: 4, kind: HiddenArgKind::BlockCountZ },
+                HiddenKernelArg { offset: 12, size: 2, kind: HiddenArgKind::GroupSizeX },
+                HiddenKernelArg { offset: 14, size: 2, kind: HiddenArgKind::GroupSizeY },
+                HiddenKernelArg { offset: 16, size: 2, kind: HiddenArgKind::GroupSizeZ },
+                HiddenKernelArg { offset: 18, size: 2, kind: HiddenArgKind::RemainderX },
+                HiddenKernelArg { offset: 20, size: 2, kind: HiddenArgKind::RemainderY },
+                HiddenKernelArg { offset: 22, size: 2, kind: HiddenArgKind::RemainderZ },
+                HiddenKernelArg { offset: 24, size: 2, kind: HiddenArgKind::GridDims },
+                HiddenKernelArg { offset: 32, size: 8, kind: HiddenArgKind::GlobalOffsetX },
+                HiddenKernelArg { offset: 40, size: 4, kind: HiddenArgKind::DynamicLdsSize },
+                HiddenKernelArg { offset: 44, size: 4, kind: HiddenArgKind::SharedBase },
+                HiddenKernelArg { offset: 48, size: 4, kind: HiddenArgKind::PrivateBase },
+                HiddenKernelArg { offset: 96, size: 8, kind: HiddenArgKind::BlockCountX }, // out of bounds
+            ],
+        };
+        let mut buf = vec![0xFFu8; 56];
+        fill_hidden_kernargs(
+            &extra,
+            [17, 3, 1],
+            [256, 2, 1],
+            8192,
+            (0x0000_0001_0000_0000, 0x0000_0002_0000_0000),
+            &mut buf,
+        );
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 17);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(buf[12..14].try_into().unwrap()), 256);
+        assert_eq!(u16::from_le_bytes(buf[14..16].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(buf[16..18].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(buf[18..20].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(buf[20..22].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(buf[22..24].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(buf[24..26].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(buf[32..40].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(buf[40..44].try_into().unwrap()), 8192);
+        assert_eq!(u32::from_le_bytes(buf[44..48].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[48..52].try_into().unwrap()), 2);
     }
 }

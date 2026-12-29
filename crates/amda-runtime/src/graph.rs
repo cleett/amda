@@ -5857,6 +5857,22 @@ impl ExecutionGraph {
                                 metadata.name
                             )));
                         }
+                        if let Some(extra) = backend.get_kernel_extra(kernel_handle) {
+                            if !extra.hidden_args.is_empty() {
+                                let min_len = metadata.kernarg_segment_size as usize;
+                                if kernarg_bytes.len() < min_len {
+                                    kernarg_bytes.resize(min_len, 0);
+                                }
+                                crate::module::fill_hidden_kernargs(
+                                    &extra,
+                                    grid_dim,
+                                    block_dim,
+                                    shared_mem,
+                                    backend.aperture_bases(device),
+                                    &mut kernarg_bytes,
+                                );
+                            }
+                        }
                         let cap = (metadata.kernarg_segment_size as usize).max(kernarg_bytes.len());
                         let ka_off = reserve_ka_slot(cap);
                         let pkt = encode_kernel_dispatch_packet_no_ka(
@@ -13753,9 +13769,6 @@ impl ExecutableGraph {
                                     }
                                     new_ka[off..off + 8].copy_from_slice(&new_ptr.to_le_bytes());
                                 }
-                                if !write_ka(&new_ka) {
-                                    return Ok(Some(false));
-                                }
                                 let (final_h, final_grid, final_block, final_smem) =
                                     apply_graph_warp_pack(
                                         self.warp_pack_allowed,
@@ -13765,6 +13778,25 @@ impl ExecutableGraph {
                                         *block_dim,
                                         *shared_mem,
                                     );
+                                if let Some(extra) = self.backend.get_kernel_extra(final_h) {
+                                    if !extra.hidden_args.is_empty() {
+                                        let min_len = active_meta.kernarg_segment_size as usize;
+                                        if new_ka.len() < min_len {
+                                            new_ka.resize(min_len, 0);
+                                        }
+                                        crate::module::fill_hidden_kernargs(
+                                            &extra,
+                                            final_grid,
+                                            final_block,
+                                            final_smem,
+                                            self.backend.aperture_bases(self.device),
+                                            &mut new_ka,
+                                        );
+                                    }
+                                }
+                                if !write_ka(&new_ka) {
+                                    return Ok(Some(false));
+                                }
                                 patch_packet_geometry_and_ka(
                                     pkt,
                                     final_h,

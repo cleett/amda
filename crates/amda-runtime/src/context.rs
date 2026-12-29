@@ -2300,9 +2300,30 @@ impl Context {
             let ka_len = active_meta.kernarg_segment_size as usize;
             if ka_len <= STACK_KERNARG_BYTES {
                 pack_kernargs_into(active_meta, arg_slices, &mut stack_kernarg_buf[..ka_len])?;
+                if !func.extra.hidden_args.is_empty() {
+                    crate::module::fill_hidden_kernargs(
+                        &func.extra,
+                        grid_dim,
+                        block_dim,
+                        shared_mem,
+                        self.backend.aperture_bases(self.device_index),
+                        &mut stack_kernarg_buf[..ka_len],
+                    );
+                }
                 &stack_kernarg_buf[..ka_len]
             } else {
-                heap_kernarg_buf = pack_kernargs(active_meta, arg_slices)?;
+                let mut ka_buf = pack_kernargs(active_meta, arg_slices)?;
+                if !func.extra.hidden_args.is_empty() {
+                    crate::module::fill_hidden_kernargs(
+                        &func.extra,
+                        grid_dim,
+                        block_dim,
+                        shared_mem,
+                        self.backend.aperture_bases(self.device_index),
+                        &mut ka_buf,
+                    );
+                }
+                heap_kernarg_buf = ka_buf;
                 &heap_kernarg_buf
             }
         };

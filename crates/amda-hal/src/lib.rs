@@ -700,6 +700,7 @@ size_in_bytes 65536
         let lld_image = HsacoImage {
             isa: IsaTarget::Gfx942,
             kernels: vec![kmeta.clone()],
+            kernel_extras: Vec::new(),
             kernel_descriptors: Vec::new(),
             amda_ir_payload: None,
             sections: vec![
@@ -737,6 +738,7 @@ size_in_bytes 65536
         let unlinked_image = HsacoImage {
             isa: IsaTarget::Gfx1100,
             kernels: vec![kmeta],
+            kernel_extras: Vec::new(),
             kernel_descriptors: Vec::new(),
             amda_ir_payload: None,
             sections: vec![

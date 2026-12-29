@@ -338,6 +338,7 @@ impl VirtualMmu {
 struct LoadedKernel {
     device: usize,
     ir: Arc<IrKernel>,
+    extra: amda_elf::KernelExtraMetadata,
 }
 
 struct MockQueue {
@@ -2506,13 +2507,22 @@ impl DeviceBackend for MockBackend {
         let mut kernel_ids = Vec::with_capacity(ir_mod.kernels.len());
         {
             let mut kguard = self.kernels.write().expect("kernels write lock");
-            for k in ir_mod.kernels {
+            for (idx, k) in ir_mod.kernels.into_iter().enumerate() {
+                let extra = image
+                    .kernels
+                    .iter()
+                    .position(|m| m.name == k.name)
+                    .and_then(|pos| image.kernel_extras.get(pos))
+                    .or_else(|| image.kernel_extras.get(idx))
+                    .cloned()
+                    .unwrap_or_default();
                 let kid = self.alloc_id();
                 kguard.insert(
                     kid,
                     LoadedKernel {
                         device,
                         ir: Arc::new(k),
+                        extra,
                     },
                 );
                 kernel_ids.push(kid);
@@ -2561,6 +2571,14 @@ impl DeviceBackend for MockBackend {
             }
         }
         Err(HalError::KernelNotFound(name.to_owned()))
+    }
+
+    fn get_kernel_extra(&self, handle: KernelHandle) -> Option<amda_elf::KernelExtraMetadata> {
+        self.kernels
+            .read()
+            .expect("kernels read lock")
+            .get(&handle.0)
+            .map(|lk| lk.extra.clone())
     }
 
     fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {

@@ -17,7 +17,9 @@ pub use elf64::{
 };
 pub use error::ElfError;
 pub use metadata::{
-    decode_amdhsa_metadata, encode_amdhsa_metadata, KernelArgMetadata, KernelMetadata, ValueKind,
+    decode_amdhsa_metadata, decode_amdhsa_metadata_with_extras, encode_amdhsa_metadata,
+    HiddenArgKind, HiddenKernelArg, KernelArgMetadata, KernelExtraMetadata, KernelMetadata,
+    ValueKind,
 };
 
 #[cfg(test)]
@@ -348,11 +350,99 @@ mod tests {
         push_str(&mut raw, ".value_kind");
         push_str(&mut raw, "hidden_block_count_x");
 
-        let decoded = decode_amdhsa_metadata(&raw).expect("LLVM 18 MsgPack metadata must decode");
+        let (decoded, extras) = decode_amdhsa_metadata_with_extras(&raw)
+            .expect("LLVM 18 MsgPack metadata must decode");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].name, "row_softmax");
         assert_eq!(decoded[0].args.len(), 1);
         assert_eq!(decoded[0].args[0].name, "in_ptr");
         assert_eq!(decoded[0].args[0].value_kind, ValueKind::GlobalBuffer);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].hidden_args.len(), 1);
+        assert_eq!(extras[0].hidden_args[0].offset, 16);
+        assert_eq!(extras[0].hidden_args[0].size, 4);
+        assert_eq!(extras[0].hidden_args[0].kind, HiddenArgKind::BlockCountX);
+    }
+
+    #[test]
+    fn decodes_cov5_vgpr_count_and_all_hidden_args() {
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            if s.len() < 32 {
+                b.push(0xa0 | (s.len() as u8));
+            } else {
+                b.push(0xd9);
+                b.push(s.len() as u8);
+            }
+            b.extend_from_slice(s.as_bytes());
+        };
+        let hidden_defs: &[(&str, u8, u8, HiddenArgKind)] = &[
+            ("hidden_block_count_x", 16, 4, HiddenArgKind::BlockCountX),
+            ("hidden_block_count_y", 20, 4, HiddenArgKind::BlockCountY),
+            ("hidden_block_count_z", 24, 4, HiddenArgKind::BlockCountZ),
+            ("hidden_group_size_x", 28, 2, HiddenArgKind::GroupSizeX),
+            ("hidden_group_size_y", 30, 2, HiddenArgKind::GroupSizeY),
+            ("hidden_group_size_z", 32, 2, HiddenArgKind::GroupSizeZ),
+            ("hidden_remainder_x", 34, 2, HiddenArgKind::RemainderX),
+            ("hidden_remainder_y", 36, 2, HiddenArgKind::RemainderY),
+            ("hidden_remainder_z", 38, 2, HiddenArgKind::RemainderZ),
+            ("hidden_grid_dims", 40, 2, HiddenArgKind::GridDims),
+            ("hidden_global_offset_x", 48, 8, HiddenArgKind::GlobalOffsetX),
+            ("hidden_global_offset_y", 56, 8, HiddenArgKind::GlobalOffsetY),
+            ("hidden_global_offset_z", 64, 8, HiddenArgKind::GlobalOffsetZ),
+            ("hidden_dynamic_lds_size", 72, 4, HiddenArgKind::DynamicLdsSize),
+            ("hidden_shared_base", 76, 4, HiddenArgKind::SharedBase),
+            ("hidden_private_base", 80, 4, HiddenArgKind::PrivateBase),
+            ("hidden_multigrid_sync_arg", 88, 8, HiddenArgKind::Other),
+        ];
+
+        let mut raw = Vec::new();
+        raw.push(0x82); // map(2)
+        push_str(&mut raw, "amdhsa.version");
+        raw.extend_from_slice(&[0x92, 0x01, 0x02]);
+        push_str(&mut raw, "amdhsa.kernels");
+        raw.push(0x91); // array(1)
+        raw.push(0x84); // map(4)
+        push_str(&mut raw, ".name");
+        push_str(&mut raw, "triton_k");
+        push_str(&mut raw, ".kernarg_segment_size");
+        raw.push(96);
+        push_str(&mut raw, ".vgpr_count");
+        raw.push(0xcc);
+        raw.push(128);
+        push_str(&mut raw, ".args");
+        raw.push(0xdc); // array16
+        let total_args = (1 + hidden_defs.len()) as u16;
+        raw.extend_from_slice(&total_args.to_be_bytes());
+
+        raw.push(0x84);
+        push_str(&mut raw, ".name");
+        push_str(&mut raw, "x");
+        push_str(&mut raw, ".offset");
+        raw.push(0);
+        push_str(&mut raw, ".size");
+        raw.push(8);
+        push_str(&mut raw, ".value_kind");
+        push_str(&mut raw, "global_buffer");
+
+        for &(vk, off, sz, _) in hidden_defs {
+            raw.push(0x83);
+            push_str(&mut raw, ".offset");
+            raw.push(off);
+            push_str(&mut raw, ".size");
+            raw.push(sz);
+            push_str(&mut raw, ".value_kind");
+            push_str(&mut raw, vk);
+        }
+
+        let (metas, extras) = decode_amdhsa_metadata_with_extras(&raw).expect("COv5 metadata");
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].args.len(), 1);
+        assert_eq!(extras[0].vgpr_count, 128);
+        assert_eq!(extras[0].hidden_args.len(), hidden_defs.len());
+        for (got, &(_, off, sz, kind)) in extras[0].hidden_args.iter().zip(hidden_defs.iter()) {
+            assert_eq!(got.offset, u32::from(off));
+            assert_eq!(got.size, u32::from(sz));
+            assert_eq!(got.kind, kind);
+        }
     }
 }

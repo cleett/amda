@@ -185,6 +185,16 @@ pub trait DeviceBackend: Send + Sync {
     /// Looks up a kernel entry point and its AMDGPU metadata inside `obj`.
     fn get_kernel(&self, obj: CodeObjectId, name: &str) -> Result<(KernelHandle, KernelMetadata), HalError>;
 
+    /// Returns auxiliary COv4/COv5 metadata (`.vgpr_count` and `hidden_*` implicit args) for `handle`.
+    fn get_kernel_extra(&self, _handle: KernelHandle) -> Option<amda_elf::KernelExtraMetadata> {
+        None
+    }
+
+    /// Returns `(shared_lds_aperture_base, private_scratch_aperture_base)` for `device`.
+    fn aperture_bases(&self, _device: usize) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Publishes a 64-byte AQL packet into `queue`'s ring buffer and rings its doorbell.
     fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError>;
 

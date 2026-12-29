@@ -2769,6 +2769,7 @@ pub mod linux {
     struct KfdKernelEntry {
         kd_gpu_va: u64,
         metadata: KernelMetadata,
+        extra: amda_elf::KernelExtraMetadata,
     }
 
     /// Direct Linux `/dev/kfd` + DRM + user-space AQL/SDMA queue + doorbell backend.
@@ -6366,19 +6367,24 @@ pub mod linux {
                     }
                 }
 
-                patched_entries.push((kd_gpu_va, meta.clone()));
+                patched_entries.push((
+                    kd_gpu_va,
+                    meta.clone(),
+                    image.kernel_extras.get(idx).cloned().unwrap_or_default(),
+                ));
             }
 
             publish_host_write(self.dev_rt[device].hdp.as_ref().filter(|_| alloc.is_vram));
             let mut kernel_ids = Vec::with_capacity(patched_entries.len());
             let mut kguard = self.kernels.write().expect("kernels write lock");
-            for (kd_gpu_va, metadata) in patched_entries {
+            for (kd_gpu_va, metadata, extra) in patched_entries {
                 let kid = self.next_handle();
                 kguard.insert(
                     kid,
                     KfdKernelEntry {
                         kd_gpu_va,
                         metadata,
+                        extra,
                     },
                 );
                 kernel_ids.push(kid);
@@ -6445,6 +6451,20 @@ pub mod linux {
                 }
             }
             Err(HalError::KernelNotFound(name.to_owned()))
+        }
+
+        fn get_kernel_extra(&self, handle: KernelHandle) -> Option<amda_elf::KernelExtraMetadata> {
+            let kguard = self.kernels.read().expect("kernels read lock");
+            kguard
+                .values()
+                .find(|entry| entry.kd_gpu_va == handle.0)
+                .map(|entry| entry.extra.clone())
+        }
+
+        fn aperture_bases(&self, device: usize) -> (u64, u64) {
+            self.dev_rt
+                .get(device)
+                .map_or((0, 0), |rt| (rt.lds_base, rt.scratch_base))
         }
 
         fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
@@ -7031,6 +7051,14 @@ pub mod linux {
             name: &str,
         ) -> Result<(KernelHandle, KernelMetadata), HalError> {
             self.0.get_kernel(obj, name)
+        }
+
+        fn get_kernel_extra(&self, handle: KernelHandle) -> Option<amda_elf::KernelExtraMetadata> {
+            self.0.get_kernel_extra(handle)
+        }
+
+        fn aperture_bases(&self, device: usize) -> (u64, u64) {
+            self.0.aperture_bases(device)
         }
 
         fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
