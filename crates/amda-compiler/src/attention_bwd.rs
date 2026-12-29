@@ -28,13 +28,13 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v9";
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v10";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v9";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v10";
 
 fn lds_only_barrier(target: IsaTarget) -> &'static str {
     // FA2 training kernels synchronize exclusively through LDS (never cross-wave global memory),
@@ -3046,10 +3046,10 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
-         \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.y()\n\
-         \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
-         \x20 %b = add i32 %wgz, %batch_offset\n\
+         \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wgy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_tile = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %b = add i32 %wgy, %batch_offset\n\
          \x20 %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
          \x20 %l16 = and i32 %lane, 15\n\
@@ -3087,7 +3087,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %vt_co_1 = shl nuw i32 %vt_c8_1, 2\n\
          \x20 %vt_base_0 = add nuw i32 %vt_l16_r, %vt_co_0\n\
          \x20 %vt_base_1 = add nuw i32 %vt_l16_r, %vt_co_1\n\
-         \x20 %raw_q_tile = shl i32 %wgx, 6\n\
+         \x20 %raw_q_tile = shl i32 %wg_tile, 6\n\
          \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
@@ -3129,10 +3129,14 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          k_resolve:\n\
          \x20 %sq_pad = add i32 %seqlen_q_b, 63\n\
          \x20 %act_tiles = lshr i32 %sq_pad, 6\n\
+         \x20 %half_tiles = lshr i32 %act_tiles, 1\n\
+         \x20 %in_first = icmp ult i32 %wg_tile, %half_tiles\n\
          \x20 %at_m1 = sub i32 %act_tiles, 1\n\
-         \x20 %wgx_rev = sub i32 %at_m1, %wgx\n\
+         \x20 %rev_first = sub i32 %at_m1, %wg_tile\n\
+         \x20 %rev_second = sub i32 %wg_tile, %half_tiles\n\
+         \x20 %tile_lpt = select i1 %in_first, i32 %rev_first, i32 %rev_second\n\
          \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
-         \x20 %wgx_eff = select i1 %caus_nz, i32 %wgx_rev, i32 %wgx\n\
+         \x20 %wgx_eff = select i1 %caus_nz, i32 %tile_lpt, i32 %wg_tile\n\
          \x20 %q_tile_start = shl i32 %wgx_eff, 6\n\
          \x20 %wave_q_off = shl nuw i32 %wave, 4\n\
          \x20 %q_wave_base = add i32 %q_tile_start, %wave_q_off\n\
@@ -3192,7 +3196,20 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %cmax_raw = add i32 %center_i, %eff_wr\n\
          \x20 %cmax_cl = call i32 @llvm.smin.i32(i32 %cmax_raw, i32 %sk_m1)\n\
          \x20 %c_max = select i1 %wr_ge0, i32 %cmax_cl, i32 %sk_m1\n\
+         \x20 %q_wave_hi = add i32 %q_wave_base, 15\n\
+         \x20 %w_qok = icmp ult i32 %q_wave_hi, %seqlen_q_b\n\
+         \x20 %w_ctr_hi = add i32 %q_wave_hi, %delta_sk_sq\n\
+         \x20 %w_cmn_r = sub i32 %w_ctr_hi, %window_left\n\
+         \x20 %w_cmn_c = call i32 @llvm.smax.i32(i32 %w_cmn_r, i32 0)\n\
+         \x20 %w_cmin = select i1 %wl_ge0, i32 %w_cmn_c, i32 0\n\
+         \x20 %w_ctr_lo = add i32 %q_wave_base, %delta_sk_sq\n\
+         \x20 %w_cmx_r = add i32 %w_ctr_lo, %eff_wr\n\
+         \x20 %w_cmx_c = call i32 @llvm.smin.i32(i32 %w_cmx_r, i32 %sk_m1)\n\
+         \x20 %w_cmax = select i1 %wr_ge0, i32 %w_cmx_c, i32 %sk_m1\n\
          \x20 %has_scap = fcmp ogt float %softcap, 0.0\n\
+         \x20 %no_scap = fcmp ole float %softcap, 0.0\n\
+         \x20 %w_fast_en = and i1 %w_qok, %no_scap\n\
+         \x20 %scale_lg2 = fmul float %softmax_scale, {log2_e}\n\
          \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
          \x20 %hkv = udiv i32 %hq, %gqa_ratio\n\
          \x20 %hkv64 = zext i32 %hkv to i64\n\
@@ -3372,17 +3389,58 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %s1_raw_vec = phi <4 x float> [ %s1_h_{last_dt}, %qk_f16 ], [ %s1_b_{last_dt}, %qk_bf16 ]\n"
     );
 
-    // Step 2: Online softmax across all 32 keys (8 scores/lane) with a single hoisted softcap branch.
+    // Step 2: Online softmax with wave-uniform unmasked interior fast-path (log2_e FMA).
     for e in 0..8u32 {
-        let (sv, lane_e, col_base) = if e < 4 {
-            ("%s0_raw_vec", e, 0)
+        let (sv, lane_e) = if e < 4 {
+            ("%s0_raw_vec", e)
         } else {
-            ("%s1_raw_vec", e - 4, 16)
+            ("%s1_raw_vec", e - 4)
         };
+        let _ = writeln!(out, "  %sr_{e} = extractelement <4 x float> {sv}, i32 {lane_e}");
+    }
+    out.push_str(
+        "  %kt_hi_f = add i32 %k_tile_base, 31\n\
+         \x20 %u0_f = icmp sge i32 %k_tile_base, %w_cmin\n\
+         \x20 %u1_f = icmp sle i32 %kt_hi_f, %w_cmax\n\
+         \x20 %u2_f = icmp sle i32 %kt_hi_f, %k_max\n\
+         \x20 %u01_f = and i1 %u0_f, %u1_f\n\
+         \x20 %u012_f = and i1 %u01_f, %u2_f\n\
+         \x20 %is_unmasked_f = and i1 %w_fast_en, %u012_f\n\
+         \x20 br i1 %is_unmasked_f, label %sm_fast, label %sm_masked\n\n\
+         sm_fast:\n\
+         \x20 %fml01 = call float @llvm.maxnum.f32(float %sr_0, float %sr_1)\n\
+         \x20 %fml23 = call float @llvm.maxnum.f32(float %sr_2, float %sr_3)\n\
+         \x20 %fml45 = call float @llvm.maxnum.f32(float %sr_4, float %sr_5)\n\
+         \x20 %fml67 = call float @llvm.maxnum.f32(float %sr_6, float %sr_7)\n\
+         \x20 %fml03 = call float @llvm.maxnum.f32(float %fml01, float %fml23)\n\
+         \x20 %fml47 = call float @llvm.maxnum.f32(float %fml45, float %fml67)\n\
+         \x20 %m_loc_f = call float @llvm.maxnum.f32(float %fml03, float %fml47)\n\
+         \x20 %m_tile_raw = call float @__amda_wave64_lg_max4(float %m_loc_f, i32 %bperm32_addr)\n\
+         \x20 %m_tile_f = fmul float %m_tile_raw, %softmax_scale\n\
+         \x20 %m_new_f = call float @llvm.maxnum.f32(float %m_prev, float %m_tile_f)\n",
+    );
+    let _ = write!(
+        out,
+        "  %mdiff_rf = fsub float %m_prev, %m_new_f\n\
+         \x20 %mdiff_cf = call float @llvm.maxnum.f32(float %mdiff_rf, float {neg_128})\n\
+         \x20 %mdiff_lf = fmul float %mdiff_cf, {log2_e}\n\
+         \x20 %alpha_f = call float @llvm.exp2.f32(float %mdiff_lf)\n\
+         \x20 %m_lg2_f = fmul float %m_new_f, {log2_e}\n\
+         \x20 %neg_m_lg2_f = fneg float %m_lg2_f\n"
+    );
+    for e in 0..8u32 {
         let _ = write!(
             out,
-            "  %sr_{e} = extractelement <4 x float> {sv}, i32 {lane_e}\n\
-             \x20 %lke_{e} = add nuw i32 %lk, {}\n\
+            "  %pe_f_{e} = call float @llvm.fma.f32(float %sr_{e}, float %scale_lg2, float %neg_m_lg2_f)\n\
+             \x20 %p_f_{e} = call float @llvm.exp2.f32(float %pe_f_{e})\n"
+        );
+    }
+    out.push_str("  br label %sm_done\n\nsm_masked:\n");
+    for e in 0..8u32 {
+        let (lane_e, col_base) = if e < 4 { (e, 0) } else { (e - 4, 16) };
+        let _ = write!(
+            out,
+            "  %lke_{e} = add nuw i32 %lk, {}\n\
              \x20 %jcol_{e} = add i32 %k_tile_base, %lke_{e}\n\
              \x20 %jok_{e} = icmp sle i32 %jcol_{e}, %k_max\n\
              \x20 %ge_cm_{e} = icmp sge i32 %jcol_{e}, %c_min\n\
@@ -3420,25 +3478,38 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %ml47 = call float @llvm.maxnum.f32(float %ml45, float %ml67)\n\
          \x20 %m_loc = call float @llvm.maxnum.f32(float %ml03, float %ml47)\n\
          \x20 %m_tile = call float @__amda_wave64_lg_max4(float %m_loc, i32 %bperm32_addr)\n\
-         \x20 %m_new = call float @llvm.maxnum.f32(float %m_prev, float %m_tile)\n\
-         \x20 %mdiff_raw = fsub float %m_prev, %m_new\n\
+         \x20 %m_new_m = call float @llvm.maxnum.f32(float %m_prev, float %m_tile)\n\
+         \x20 %mdiff_raw = fsub float %m_prev, %m_new_m\n\
          \x20 %mdiff_cl = call float @llvm.maxnum.f32(float %mdiff_raw, float {neg_128})\n\
          \x20 %mdiff_lg2 = fmul float %mdiff_cl, {log2_e}\n\
-         \x20 %alpha = call float @llvm.exp2.f32(float %mdiff_lg2)\n\
-         \x20 %av0 = insertelement <4 x float> poison, float %alpha, i32 0\n\
-         \x20 %alpha_v4 = shufflevector <4 x float> %av0, <4 x float> poison, <4 x i32> zeroinitializer\n"
+         \x20 %alpha_m = call float @llvm.exp2.f32(float %mdiff_lg2)\n"
     );
     for e in 0..8u32 {
         let _ = write!(
             out,
-            "  %sd_raw_{e} = fsub float %sij_{e}, %m_new\n\
+            "  %sd_raw_{e} = fsub float %sij_{e}, %m_new_m\n\
              \x20 %sd_cl_{e} = call float @llvm.maxnum.f32(float %sd_raw_{e}, float {neg_128})\n\
              \x20 %sd_safe_{e} = select i1 %val_{e}, float %sd_cl_{e}, float {neg_128}\n\
              \x20 %sd_lg2_{e} = fmul float %sd_safe_{e}, {log2_e}\n\
              \x20 %p_exp_{e} = call float @llvm.exp2.f32(float %sd_lg2_{e})\n\
-             \x20 %p_{e} = select i1 %val_{e}, float %p_exp_{e}, float 0.0\n"
+             \x20 %p_m_{e} = select i1 %val_{e}, float %p_exp_{e}, float 0.0\n"
         );
     }
+    out.push_str(
+        "  br label %sm_done\n\nsm_done:\n\
+         \x20 %m_new = phi float [ %m_new_f, %sm_fast ], [ %m_new_m, %scores_ready ]\n\
+         \x20 %alpha = phi float [ %alpha_f, %sm_fast ], [ %alpha_m, %scores_ready ]\n",
+    );
+    for e in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %p_{e} = phi float [ %p_f_{e}, %sm_fast ], [ %p_m_{e}, %scores_ready ]"
+        );
+    }
+    out.push_str(
+        "  %av0 = insertelement <4 x float> poison, float %alpha, i32 0\n\
+         \x20 %alpha_v4 = shufflevector <4 x float> %av0, <4 x float> poison, <4 x i32> zeroinitializer\n",
+    );
     out.push_str(
         "  %ps01 = fadd float %p_0, %p_1\n\
          \x20 %ps23 = fadd float %p_2, %p_3\n\
@@ -3633,10 +3704,10 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
-         \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.y()\n\
-         \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
-         \x20 %b = add i32 %wgz, %batch_offset\n\
+         \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wgy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_tile = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %b = add i32 %wgy, %batch_offset\n\
          \x20 %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
          \x20 %l16 = and i32 %lane, 15\n\
@@ -3672,7 +3743,7 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 %t16_c8x = xor i32 %lg, %t16_d2\n\
          \x20 %t16_c8o = shl nuw i32 %t16_c8x, 2\n\
          \x20 %t16_base = add nuw i32 %t16_l16_r, %t16_c8o\n\
-         \x20 %raw_q_tile = shl i32 %wgx, 6\n\
+         \x20 %raw_q_tile = shl i32 %wg_tile, 6\n\
          \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %b64 = zext i32 %b to i64\n\
          \x20 %hq64 = zext i32 %hq to i64\n\
@@ -3711,10 +3782,14 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          k_resolve:\n\
          \x20 %sq_pad = add i32 %seqlen_q_b, 63\n\
          \x20 %act_tiles = lshr i32 %sq_pad, 6\n\
+         \x20 %half_tiles = lshr i32 %act_tiles, 1\n\
+         \x20 %in_first = icmp ult i32 %wg_tile, %half_tiles\n\
          \x20 %at_m1 = sub i32 %act_tiles, 1\n\
-         \x20 %wgx_rev = sub i32 %at_m1, %wgx\n\
+         \x20 %rev_first = sub i32 %at_m1, %wg_tile\n\
+         \x20 %rev_second = sub i32 %wg_tile, %half_tiles\n\
+         \x20 %tile_lpt = select i1 %in_first, i32 %rev_first, i32 %rev_second\n\
          \x20 %caus_nz = icmp ne i32 %is_causal, 0\n\
-         \x20 %wgx_eff = select i1 %caus_nz, i32 %wgx_rev, i32 %wgx\n\
+         \x20 %wgx_eff = select i1 %caus_nz, i32 %tile_lpt, i32 %wg_tile\n\
          \x20 %q_tile_start = shl i32 %wgx_eff, 6\n\
          \x20 %wave_q_off = shl nuw i32 %wave, 4\n\
          \x20 %q_wave_base = add i32 %q_tile_start, %wave_q_off\n\
@@ -3767,7 +3842,20 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 %cmax_raw = add i32 %center_i, %eff_wr\n\
          \x20 %cmax_cl = call i32 @llvm.smin.i32(i32 %cmax_raw, i32 %sk_m1)\n\
          \x20 %c_max = select i1 %wr_ge0, i32 %cmax_cl, i32 %sk_m1\n\
+         \x20 %q_wave_hi = add i32 %q_wave_base, 15\n\
+         \x20 %w_qok = icmp ult i32 %q_wave_hi, %seqlen_q_b\n\
+         \x20 %w_ctr_hi = add i32 %q_wave_hi, %delta_sk_sq\n\
+         \x20 %w_cmn_r = sub i32 %w_ctr_hi, %window_left\n\
+         \x20 %w_cmn_c = call i32 @llvm.smax.i32(i32 %w_cmn_r, i32 0)\n\
+         \x20 %w_cmin = select i1 %wl_ge0, i32 %w_cmn_c, i32 0\n\
+         \x20 %w_ctr_lo = add i32 %q_wave_base, %delta_sk_sq\n\
+         \x20 %w_cmx_r = add i32 %w_ctr_lo, %eff_wr\n\
+         \x20 %w_cmx_c = call i32 @llvm.smin.i32(i32 %w_cmx_r, i32 %sk_m1)\n\
+         \x20 %w_cmax = select i1 %wr_ge0, i32 %w_cmx_c, i32 %sk_m1\n\
          \x20 %has_scap = fcmp ogt float %softcap, 0.0\n\
+         \x20 %no_scap = fcmp ole float %softcap, 0.0\n\
+         \x20 %w_fast_en = and i1 %w_qok, %no_scap\n\
+         \x20 %scale_lg2 = fmul float %softmax_scale, {log2_e}\n\
          \x20 %gqa_ratio = udiv i32 %num_heads_q, %num_heads_kv\n\
          \x20 %hkv = udiv i32 %hq, %gqa_ratio\n\
          \x20 %hkv64 = zext i32 %hkv to i64\n\
@@ -3819,7 +3907,8 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
         let _ = writeln!(out, "  %ldc_{p} = add nuw i32 %ld_col0, {col_off}");
     }
 
-    out.push_str(
+    let _ = write!(
+        out,
         "  br i1 %q_valid, label %do_ld_lsed, label %zero_ld_lsed\n\n\
          do_ld_lsed:\n\
          \x20 %lse_gp = getelementptr inbounds float, ptr addrspace(1) %lse_ptr, i64 %lse_idx\n\
@@ -3832,9 +3921,11 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          lsed_ready:\n\
          \x20 %lse_i = phi float [ %lse_gv, %do_ld_lsed ], [ 0.0, %zero_ld_lsed ]\n\
          \x20 %d_i = phi float [ %d_gv, %do_ld_lsed ], [ 0.0, %zero_ld_lsed ]\n\
+         \x20 %lse_lg2_i = fmul float %lse_i, {log2_e}\n\
+         \x20 %neg_lse_lg2 = fneg float %lse_lg2_i\n\
          \x20 br label %kt_loop\n\n\
          kt_loop:\n\
-         \x20 %k_tile_base = phi i32 [ %k_min, %lsed_ready ], [ %kt_next, %kt_latch ]\n",
+         \x20 %k_tile_base = phi i32 [ %k_min, %lsed_ready ], [ %kt_next, %kt_latch ]\n"
     );
     for dt in 0..n_dt {
         let _ = writeln!(
@@ -3961,13 +4052,39 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 %dp_vec = phi <4 x float> [ %dp_h_{last_dt}, %sdp_f16 ], [ %dp_b_{last_dt}, %sdp_bf16 ]\n"
     );
 
-    // Step 3: unscaled dS with a single hoisted softcap branch.
+    // Step 3: unscaled dS with wave-uniform unmasked interior fast-path (pre-scaled log2_e FMA).
     for e in 0..4u32 {
         let _ = write!(
             out,
             "  %sr_{e} = extractelement <4 x float> %s_vec, i32 {e}\n\
-             \x20 %dpr_{e} = extractelement <4 x float> %dp_vec, i32 {e}\n\
-             \x20 %lke_{e} = add nuw i32 %lk, {e}\n\
+             \x20 %dpr_{e} = extractelement <4 x float> %dp_vec, i32 {e}\n"
+        );
+    }
+    out.push_str(
+        "  %kt_hi_dq = add i32 %k_tile_base, 15\n\
+         \x20 %u0_dq = icmp sge i32 %k_tile_base, %w_cmin\n\
+         \x20 %u1_dq = icmp sle i32 %kt_hi_dq, %w_cmax\n\
+         \x20 %u2_dq = icmp sle i32 %kt_hi_dq, %k_max\n\
+         \x20 %u01_dq = and i1 %u0_dq, %u1_dq\n\
+         \x20 %u012_dq = and i1 %u01_dq, %u2_dq\n\
+         \x20 %is_unmasked_dq = and i1 %w_fast_en, %u012_dq\n\
+         \x20 br i1 %is_unmasked_dq, label %dq_sm_fast, label %dq_sm_masked\n\n\
+         dq_sm_fast:\n",
+    );
+    for e in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %dq_ef_{e} = call float @llvm.fma.f32(float %sr_{e}, float %scale_lg2, float %neg_lse_lg2)\n\
+             \x20 %dq_pf_{e} = call float @llvm.exp2.f32(float %dq_ef_{e})\n\
+             \x20 %dq_dmf_{e} = fsub float %dpr_{e}, %d_i\n\
+             \x20 %ds_f_{e} = fmul float %dq_pf_{e}, %dq_dmf_{e}\n"
+        );
+    }
+    out.push_str("  br label %dq_ds_done\n\ndq_sm_masked:\n");
+    for e in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %lke_{e} = add nuw i32 %lk, {e}\n\
              \x20 %jcol_{e} = add i32 %k_tile_base, %lke_{e}\n\
              \x20 %jok_{e} = icmp sle i32 %jcol_{e}, %k_max\n\
              \x20 %ge_cm_{e} = icmp sge i32 %jcol_{e}, %c_min\n\
@@ -4011,7 +4128,14 @@ fn emit_bwd_dq_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
              \x20 %dp_md_{e} = fsub float %dpr_{e}, %d_sf_{e}\n\
              \x20 %ds_t1_{e} = fmul float %p_{e}, %dp_md_{e}\n\
              \x20 %ds_raw_{e} = fmul float %ds_t1_{e}, %sech2_{e}\n\
-             \x20 %ds_{e} = select i1 %val_{e}, float %ds_raw_{e}, float 0.0\n"
+             \x20 %ds_m_{e} = select i1 %val_{e}, float %ds_raw_{e}, float 0.0\n"
+        );
+    }
+    out.push_str("  br label %dq_ds_done\n\ndq_ds_done:\n");
+    for e in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %ds_{e} = phi float [ %ds_f_{e}, %dq_sm_fast ], [ %ds_m_{e}, %ds_ready ]"
         );
     }
 
@@ -4162,10 +4286,10 @@ fn emit_bwd_dkv_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 float %softcap, i32 %dtype) {fn_attr} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
-         \x20 %wgx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %wgy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
-         \x20 %wgz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
-         \x20 %b = add i32 %wgz, %batch_offset\n\
+         \x20 %wgy = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_yb = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_tile = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %b = add i32 %wg_yb, %batch_offset\n\
          \x20 %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
          \x20 %l16 = and i32 %lane, 15\n\
@@ -4180,10 +4304,7 @@ fn emit_bwd_dkv_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          \x20 %lds_row_lk = add nuw i32 %lds_r_l16, %lk\n\
          \x20 %lds_c_lk = mul nuw i32 %lk, {lds_stride}\n\
          \x20 %lds_lk_l16 = add nuw i32 %lds_c_lk, %l16\n\
-         \x20 %k_tile_start = shl i32 %wgx, 6\n\
-         \x20 %wave_k_off = shl nuw i32 %wave, 4\n\
-         \x20 %k_wave_base = add i32 %k_tile_start, %wave_k_off\n\
-         \x20 %k_col = add i32 %k_wave_base, %l16\n\
+         \x20 %raw_k_tile = shl i32 %wg_tile, 6\n\
          \x20 %is_f16 = {is_f16_expr}\n\
          \x20 %gqa_ws_i = ptrtoint ptr addrspace(1) %dq_accum_ptr to i64\n\
          \x20 %is_gqa_split = icmp ne i64 %gqa_ws_i, 0\n\
@@ -4222,9 +4343,23 @@ fn emit_bwd_dkv_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_>) {
          k_bounds:\n\
          \x20 %k_start = phi i32 [ %ks_v, %ld_cuk ], [ 0, %const_k ]\n\
          \x20 %seqlen_k_b = phi i32 [ %skl_v, %ld_cuk ], [ %seqlen_k_const, %const_k ]\n\
-         \x20 %tile_oob = icmp uge i32 %k_tile_start, %seqlen_k_b\n\
+         \x20 %tile_oob = icmp uge i32 %raw_k_tile, %seqlen_k_b\n\
          \x20 br i1 %tile_oob, label %exit, label %load_kv\n\n\
          load_kv:\n\
+         \x20 %sk_pad = add i32 %seqlen_k_b, 63\n\
+         \x20 %act_ktiles = lshr i32 %sk_pad, 6\n\
+         \x20 %half_ktiles = lshr i32 %act_ktiles, 1\n\
+         \x20 %k_in_first = icmp ult i32 %wg_tile, %half_ktiles\n\
+         \x20 %akt_m1 = sub i32 %act_ktiles, 1\n\
+         \x20 %k_off2 = sub i32 %wg_tile, %half_ktiles\n\
+         \x20 %k_rev2 = sub i32 %akt_m1, %k_off2\n\
+         \x20 %k_tile_lpt = select i1 %k_in_first, i32 %wg_tile, i32 %k_rev2\n\
+         \x20 %caus_nz_k = icmp ne i32 %is_causal, 0\n\
+         \x20 %kwgx_eff = select i1 %caus_nz_k, i32 %k_tile_lpt, i32 %wg_tile\n\
+         \x20 %k_tile_start = shl i32 %kwgx_eff, 6\n\
+         \x20 %wave_k_off = shl nuw i32 %wave, 4\n\
+         \x20 %k_wave_base = add i32 %k_tile_start, %wave_k_off\n\
+         \x20 %k_col = add i32 %k_wave_base, %l16\n\
          \x20 %k_valid = icmp ult i32 %k_col, %seqlen_k_b\n\
          \x20 %kg32 = add i32 %k_start, %k_col\n\
          \x20 %kg64 = zext i32 %kg32 to i64\n\
@@ -5223,6 +5358,33 @@ mod tests {
             ir12.contains("s_wait_dscnt 0") && !ir12.contains("fence syncscope(\"workgroup\")"),
             "expected s_wait_dscnt 0 without workgroup fences on gfx1201"
         );
+    }
+
+    #[test]
+    fn fa2_lpt_bijection_covers_every_tile_once() {
+        for act_tiles in 1u32..=32 {
+            let half = act_tiles / 2;
+            let mut fwd_seen = vec![false; act_tiles as usize];
+            let mut dkv_seen = vec![false; act_tiles as usize];
+            for wg_tile in 0..act_tiles {
+                let fwd_tile = if wg_tile < half {
+                    act_tiles - 1 - wg_tile
+                } else {
+                    wg_tile - half
+                };
+                let dkv_tile = if wg_tile < half {
+                    wg_tile
+                } else {
+                    act_tiles - 1 - (wg_tile - half)
+                };
+                assert!(!fwd_seen[fwd_tile as usize], "dup fwd {fwd_tile} for N={act_tiles}");
+                assert!(!dkv_seen[dkv_tile as usize], "dup dkv {dkv_tile} for N={act_tiles}");
+                fwd_seen[fwd_tile as usize] = true;
+                dkv_seen[dkv_tile as usize] = true;
+            }
+            assert!(fwd_seen.into_iter().all(|v| v));
+            assert!(dkv_seen.into_iter().all(|v| v));
+        }
     }
 
     #[test]

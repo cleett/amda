@@ -1528,9 +1528,15 @@ impl Context {
             RuntimeError::InvalidArgument("internal DtoD kernel missing".to_owned())
         })?;
         let items = (bulk / item_bytes) as u64;
-        let blocks = items
-            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
-            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let blocks = if kernel == DTOD_KERNEL_NAME {
+            items
+                .div_ceil(u64::from(DTOD_BLOCK_THREADS) * 4)
+                .clamp(1, 1216) as u32
+        } else {
+            items
+                .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+                .clamp(1, DTOD_MAX_BLOCKS) as u32
+        };
         let dst_b = dst.to_le_bytes();
         let src_b = src.to_le_bytes();
         let n_b = items.to_le_bytes();

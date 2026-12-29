@@ -21,7 +21,16 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v9\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v10\0";
+
+#[inline]
+fn fa2_launch_grid(is_cdna_mfma64: bool, n_tiles: u32, heads: u32, batch_chunk: u32) -> (u32, u32, u32) {
+    if is_cdna_mfma64 {
+        (heads, batch_chunk, n_tiles)
+    } else {
+        (n_tiles, heads, batch_chunk)
+    }
+}
 const MAX_GQA_SPLIT_WS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;
@@ -2174,11 +2183,12 @@ pub(crate) fn try_launch_tier1_fa2_train_fwd(
             (&mut scap as *mut f32).cast(),
             (&mut dt as *mut u32).cast(),
         ];
+        let (gx_l, gy_l, gz_l) = fa2_launch_grid(m.is_cdna_mfma64, gx, num_heads_q, chunk);
         let rc = (api.cu_launch_kernel)(
             func as CUfunction,
-            gx,
-            num_heads_q,
-            chunk,
+            gx_l,
+            gy_l,
+            gz_l,
             FA2_BWD_BLOCK_THREADS,
             1,
             1,
@@ -2332,6 +2342,7 @@ fn launch_bwd_main_chunked(
     dtype: u32,
     max_seqlen_k: u32,
     tile_bc: u32,
+    is_cdna_mfma64: bool,
     stream: CudaStreamT,
 ) -> Result<(), CublasStatusT> {
     if batch_size == 0 || max_seqlen_k == 0 || num_heads_kv == 0 {
@@ -2433,11 +2444,12 @@ fn launch_bwd_main_chunked(
         } else {
             num_heads_kv
         };
+        let (gx_l, gy_l, gz_l) = fa2_launch_grid(is_cdna_mfma64, gx, gy, chunk);
         let rc = (api.cu_launch_kernel)(
             func as CUfunction,
-            gx,
-            gy,
-            chunk,
+            gx_l,
+            gy_l,
+            gz_l,
             FA2_BWD_BLOCK_THREADS,
             1,
             1,
@@ -2583,6 +2595,7 @@ fn launch_bwd_dq_chunked(
     dtype: u32,
     max_seqlen_q: u32,
     tile_br: u32,
+    is_cdna_mfma64: bool,
     stream: CudaStreamT,
 ) -> Result<(), CublasStatusT> {
     if batch_size == 0 || max_seqlen_q == 0 || num_heads_q == 0 {
@@ -2669,11 +2682,12 @@ fn launch_bwd_dq_chunked(
             (&mut scap as *mut f32).cast(),
             (&mut dt as *mut u32).cast(),
         ];
+        let (gx_l, gy_l, gz_l) = fa2_launch_grid(is_cdna_mfma64, gx, num_heads_q, chunk);
         let rc = (api.cu_launch_kernel)(
             func as CUfunction,
-            gx,
-            num_heads_q,
-            chunk,
+            gx_l,
+            gy_l,
+            gz_l,
             FA2_BWD_BLOCK_THREADS,
             1,
             1,
@@ -3071,6 +3085,7 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             dt_u32,
             sk_u32,
             tile_bc,
+            m.is_cdna_mfma64,
             stream,
         )?;
 
@@ -3141,6 +3156,7 @@ pub extern "C" fn amdaWheelFlashAttnBwd(
             dt_u32,
             sq_u32,
             tile_br,
+            m.is_cdna_mfma64,
             stream,
         )
     })
@@ -3520,6 +3536,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             dt_u32,
             msk_u32,
             tile_bc,
+            m.is_cdna_mfma64,
             stream,
         )?;
 
@@ -3590,6 +3607,7 @@ pub extern "C" fn amdaWheelFlashAttnVarlenBwd(
             dt_u32,
             msq_u32,
             tile_br,
+            m.is_cdna_mfma64,
             stream,
         )
     })
@@ -4572,6 +4590,14 @@ mod tests {
                 "varlen zero_tensors failed to zero padded dV tail"
             );
         }
+    }
+
+    #[test]
+    fn fa2_launch_grid_swaps_axes_only_on_cdna_mfma64() {
+        assert_eq!(fa2_launch_grid(true, 16, 16, 2), (16, 2, 16));
+        assert_eq!(fa2_launch_grid(true, 8, 2, 4), (2, 4, 8));
+        assert_eq!(fa2_launch_grid(false, 16, 16, 2), (16, 16, 2));
+        assert_eq!(fa2_launch_grid(false, 8, 2, 4), (8, 2, 4));
     }
 
     #[test]
