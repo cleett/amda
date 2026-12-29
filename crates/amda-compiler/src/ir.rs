@@ -12143,6 +12143,10 @@ struct LdMatrixOrigin {
     dsts: Vec<u32>,
     addr_ssa: String,
     trans: bool,
+    /// Wave-uniform `i1`: every valid lane's `[addr_ssa, addr_ssa + 16)` fits in hardware LDS.
+    all_in_lds: Option<String>,
+    /// Wave-uniform `i1`: every valid lane's `[addr_ssa, addr_ssa + 16)` lives in VRAM spill slot.
+    all_in_vram: Option<String>,
 }
 
 type CdnaACacheEntry = ((MmaSyncKind, [u32; 4]), [String; 2]);
@@ -13416,9 +13420,71 @@ impl<'a> LlvmEmitter<'a> {
         space: AddressSpace,
         base: &IrOperand,
         offset: i64,
+        access_bytes: u32,
         access: impl Fn(&mut Self, String, &str),
     ) {
         let eff_space = self.resolved_mem_space(space, base);
+        if self.lds_spill && eff_space == AddressSpace::Shared {
+            let limit = crate::lds_spill::LDS_SPILL_LIMIT_BYTES;
+            let span = access_bytes.max(1);
+            let max_lds_start = limit.saturating_sub(span);
+            let max_vram_span = u32::MAX - limit - (span - 1);
+            let const_off = match base {
+                IrOperand::SharedOffset(s) => Some((*s).wrapping_add(offset as u32)),
+                IrOperand::ImmU64(v) => Some((*v as u32).wrapping_add(offset as u32)),
+                IrOperand::ImmI64(v) => Some((*v as u32).wrapping_add(offset as u32)),
+                _ => None,
+            };
+            if let Some(c) = const_off {
+                let c_str = c.to_string();
+                if c <= max_lds_start {
+                    let ptr = self.emit_shared_direct_lds_ptr(&c_str);
+                    access(self, ptr, "ptr addrspace(3)");
+                    return;
+                }
+                if c >= limit && c.wrapping_sub(limit) <= max_vram_span {
+                    let ptr = self.emit_shared_direct_vram_ptr(&c_str);
+                    access(self, ptr, "ptr addrspace(1)");
+                    return;
+                }
+            }
+            let base32 = self.eval_operand(base, IrType::U32);
+            let off32 = if offset != 0 {
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = add i32 {base32}, {offset}");
+                t
+            } else {
+                base32
+            };
+            if access_bytes >= 4 {
+                let (all_lds, all_vram) = self.emit_lds_spill_wave_bounds(&off32, access_bytes, None);
+                let lds_bb = self.next_bb("sh_lds");
+                let chk_bb = self.next_bb("sh_chk");
+                let vram_bb = self.next_bb("sh_vram");
+                let flat_bb = self.next_bb("sh_flat");
+                let done_bb = self.next_bb("sh_done");
+                let _ = writeln!(self.out, "  br i1 {all_lds}, label %{lds_bb}, label %{chk_bb}");
+                let _ = writeln!(self.out, "\n{lds_bb}:");
+                let p_lds = self.emit_shared_direct_lds_ptr(&off32);
+                access(self, p_lds, "ptr addrspace(3)");
+                let _ = writeln!(self.out, "  br label %{done_bb}");
+                let _ = writeln!(self.out, "\n{chk_bb}:");
+                let _ = writeln!(self.out, "  br i1 {all_vram}, label %{vram_bb}, label %{flat_bb}");
+                let _ = writeln!(self.out, "\n{vram_bb}:");
+                let p_vram = self.emit_shared_direct_vram_ptr(&off32);
+                access(self, p_vram, "ptr addrspace(1)");
+                let _ = writeln!(self.out, "  br label %{done_bb}");
+                let _ = writeln!(self.out, "\n{flat_bb}:");
+                let (p_flat, p_ty) = self.emit_shared_ptr_from_off32(&off32);
+                access(self, p_flat, p_ty);
+                let _ = writeln!(self.out, "  br label %{done_bb}");
+                let _ = writeln!(self.out, "\n{done_bb}:");
+                return;
+            }
+            let (ptr, pty) = self.emit_shared_ptr_from_off32(&off32);
+            access(self, ptr, pty);
+            return;
+        }
         if eff_space != AddressSpace::Generic || self.kernel.private_bytes == 0 || !self.local_escaped
         {
             let (ptr, ty) = self.emit_addr_ptr(eff_space, base, offset);
@@ -14250,7 +14316,7 @@ impl<'a> LlvmEmitter<'a> {
                         return;
                     }
                 }
-                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                self.emit_memory(*space, base, *offset, ty.byte_size(), |this, ptr_val, ptr_ty_str| {
                     let lt = ty.llvm_ty();
                     let eff_space = this.resolved_mem_space(*space, base);
                     let unaligned_param_load = eff_space == AddressSpace::Constant
@@ -14303,14 +14369,22 @@ impl<'a> LlvmEmitter<'a> {
                         return;
                     }
                 }
-                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
-                    let is_zero_imm = matches!(src, IrOperand::ImmU64(0) | IrOperand::ImmI64(0));
-                    if *space == AddressSpace::Private
-                        && this.kernel.private_bytes > 0
-                        && this.kernel.private_bytes <= 128
-                        && ty.byte_size() >= 4
-                        && is_zero_imm
-                    {
+                let is_zero_imm = matches!(src, IrOperand::ImmU64(0) | IrOperand::ImmI64(0));
+                let is_priv_zero = *space == AddressSpace::Private
+                    && self.kernel.private_bytes > 0
+                    && self.kernel.private_bytes <= 128
+                    && ty.byte_size() >= 4
+                    && is_zero_imm;
+                let pre_val = (!is_priv_zero).then(|| self.eval_operand(src, *ty));
+                self.emit_memory(*space, base, *offset, ty.byte_size(), |this, ptr_val, ptr_ty_str| {
+                    if let Some(val) = &pre_val {
+                        let lt = ty.llvm_ty();
+                        let align = ty.byte_size().max(1);
+                        let _ = writeln!(
+                            this.out,
+                            "  store {lt} {val}, {ptr_ty_str} {ptr_val}, align {align}"
+                        );
+                    } else {
                         let nbytes = ty.byte_size();
                         for b in 0..nbytes {
                             if b == 0 {
@@ -14330,14 +14404,6 @@ impl<'a> LlvmEmitter<'a> {
                                 );
                             }
                         }
-                    } else {
-                        let val = this.eval_operand(src, *ty);
-                        let lt = ty.llvm_ty();
-                        let align = ty.byte_size().max(1);
-                        let _ = writeln!(
-                            this.out,
-                            "  store {lt} {val}, {ptr_ty_str} {ptr_val}, align {align}"
-                        );
                     }
                 });
             }
@@ -16107,9 +16173,9 @@ impl<'a> LlvmEmitter<'a> {
         base_r: &str,
         addr_ssa: &str,
         col_off: &str,
+        bounds: Option<(&str, &str)>,
     ) -> [String; 2] {
-        let mut h = [String::new(), String::new(), String::new(), String::new()];
-        for (r, slot) in h.iter_mut().enumerate() {
+        let eas: [String; 4] = core::array::from_fn(|r| {
             let s_lane = if r == 0 {
                 base_r.to_owned()
             } else {
@@ -16120,22 +16186,66 @@ impl<'a> LlvmEmitter<'a> {
             let ra = self.emit_bpermute_lane(&s_lane, addr_ssa);
             let ea = self.next_tmp();
             let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {col_off}");
-            let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-            let v16 = self.next_tmp();
-            let v32 = self.next_tmp();
-            let _ = writeln!(self.out, "  {v16} = load i16, {pty} {ptr}, align 2");
-            let _ = writeln!(self.out, "  {v32} = zext i16 {v16} to i32");
-            *slot = v32;
+            ea
+        });
+        let emit_loads_and_pack = |this: &mut Self, mode: Option<bool>| -> [String; 2] {
+            let mut h = [String::new(), String::new(), String::new(), String::new()];
+            for (r, slot) in h.iter_mut().enumerate() {
+                let (ptr, pty) = match mode {
+                    Some(true) => (this.emit_shared_direct_lds_ptr(&eas[r]), "ptr addrspace(3)"),
+                    Some(false) => (this.emit_shared_direct_vram_ptr(&eas[r]), "ptr addrspace(1)"),
+                    None => this.emit_shared_ptr_from_off32(&eas[r]),
+                };
+                let v16 = this.next_tmp();
+                let v32 = this.next_tmp();
+                let _ = writeln!(this.out, "  {v16} = load i16, {pty} {ptr}, align 2");
+                let _ = writeln!(this.out, "  {v32} = zext i16 {v16} to i32");
+                *slot = v32;
+            }
+            let hi0 = this.next_tmp();
+            let w0 = this.next_tmp();
+            let hi1 = this.next_tmp();
+            let w1 = this.next_tmp();
+            let _ = writeln!(this.out, "  {hi0} = shl i32 {}, 16", h[1]);
+            let _ = writeln!(this.out, "  {w0} = or i32 {}, {hi0}", h[0]);
+            let _ = writeln!(this.out, "  {hi1} = shl i32 {}, 16", h[3]);
+            let _ = writeln!(this.out, "  {w1} = or i32 {}, {hi1}", h[2]);
+            [w0, w1]
+        };
+        if let Some((all_lds, all_vram)) = bounds.filter(|_| self.lds_spill) {
+            let lds_bb = self.next_bb("ldm_tr_lds");
+            let chk_bb = self.next_bb("ldm_tr_chk");
+            let vram_bb = self.next_bb("ldm_tr_vram");
+            let flat_bb = self.next_bb("ldm_tr_flat");
+            let done_bb = self.next_bb("ldm_tr_done");
+            let _ = writeln!(self.out, "  br i1 {all_lds}, label %{lds_bb}, label %{chk_bb}");
+            let _ = writeln!(self.out, "\n{lds_bb}:");
+            let w_lds = emit_loads_and_pack(self, Some(true));
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{chk_bb}:");
+            let _ = writeln!(self.out, "  br i1 {all_vram}, label %{vram_bb}, label %{flat_bb}");
+            let _ = writeln!(self.out, "\n{vram_bb}:");
+            let w_vram = emit_loads_and_pack(self, Some(false));
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{flat_bb}:");
+            let w_flat = emit_loads_and_pack(self, None);
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{done_bb}:");
+            let w0 = self.next_tmp();
+            let w1 = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {w0} = phi i32 [ {}, %{lds_bb} ], [ {}, %{vram_bb} ], [ {}, %{flat_bb} ]",
+                w_lds[0], w_vram[0], w_flat[0]
+            );
+            let _ = writeln!(
+                self.out,
+                "  {w1} = phi i32 [ {}, %{lds_bb} ], [ {}, %{vram_bb} ], [ {}, %{flat_bb} ]",
+                w_lds[1], w_vram[1], w_flat[1]
+            );
+            return [w0, w1];
         }
-        let hi0 = self.next_tmp();
-        let w0 = self.next_tmp();
-        let hi1 = self.next_tmp();
-        let w1 = self.next_tmp();
-        let _ = writeln!(self.out, "  {hi0} = shl i32 {}, 16", h[1]);
-        let _ = writeln!(self.out, "  {w0} = or i32 {}, {hi0}", h[0]);
-        let _ = writeln!(self.out, "  {hi1} = shl i32 {}, 16", h[3]);
-        let _ = writeln!(self.out, "  {w1} = or i32 {}, {hi1}", h[2]);
-        [w0, w1]
+        emit_loads_and_pack(self, None)
     }
 
     fn emit_cdna_cluster_a_ops(
@@ -16157,6 +16267,7 @@ impl<'a> LlvmEmitter<'a> {
             .find(|o| o.dsts.as_slice() == a.as_slice())
             .cloned();
         if let Some(orig) = ldm_x4 {
+            let bounds = orig.all_in_lds.as_deref().zip(orig.all_in_vram.as_deref());
             let mut out = [String::new(), String::new()];
             if !orig.trans {
                 // Case A1: x4 !trans -> 1 ds_bpermute + 1 ds_read_b64 per subwarp (2 total).
@@ -16164,9 +16275,7 @@ impl<'a> LlvmEmitter<'a> {
                     let ra = self.emit_bpermute_lane(&geom.a_ldm_lane_sw[sw], &orig.addr_ssa);
                     let ea = self.next_tmp();
                     let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
-                    let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-                    let v2 = self.next_tmp();
-                    let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+                    let v2 = self.emit_lds_spill_load_val(&ea, "<2 x i32>", 8, bounds);
                     *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
                 }
             } else {
@@ -16185,8 +16294,12 @@ impl<'a> LlvmEmitter<'a> {
                         let _ = writeln!(self.out, "  {bs} = or i32 {r_base}, 32");
                         bs
                     };
-                    let words =
-                        self.emit_cdna_ldm_trans_pair(&base_sw, &orig.addr_ssa, &geom.ldm_trans_col_off);
+                    let words = self.emit_cdna_ldm_trans_pair(
+                        &base_sw,
+                        &orig.addr_ssa,
+                        &geom.ldm_trans_col_off,
+                        bounds,
+                    );
                     let v2 = self.emit_i32_vec_from_words(&words);
                     *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
                 }
@@ -16208,6 +16321,21 @@ impl<'a> LlvmEmitter<'a> {
             .find(|o| !o.trans && o.dsts.as_slice() == &a[2..4])
             .cloned();
         if let (Some(o0), Some(o1)) = (ldm_lo, ldm_hi) {
+            let bounds = if let (Some(l0), Some(v0), Some(l1), Some(v1)) = (
+                o0.all_in_lds.as_deref(),
+                o0.all_in_vram.as_deref(),
+                o1.all_in_lds.as_deref(),
+                o1.all_in_vram.as_deref(),
+            ) {
+                let bl = self.next_tmp();
+                let bv = self.next_tmp();
+                let _ = writeln!(self.out, "  {bl} = and i1 {l0}, {l1}");
+                let _ = writeln!(self.out, "  {bv} = and i1 {v0}, {v1}");
+                Some((bl, bv))
+            } else {
+                None
+            };
+            let bounds_ref = bounds.as_ref().map(|(l, v)| (l.as_str(), v.as_str()));
             let mut out = [String::new(), String::new()];
             for (sw, out_sw) in out.iter_mut().enumerate() {
                 let ra0 = self.emit_bpermute_lane(&geom.a_ldm_lane_x2_sw[sw], &o0.addr_ssa);
@@ -16216,9 +16344,7 @@ impl<'a> LlvmEmitter<'a> {
                 let ea = self.next_tmp();
                 let _ = writeln!(self.out, "  {ra} = select i1 {}, i32 {ra1}, i32 {ra0}", geom.k_hi);
                 let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
-                let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-                let v2 = self.next_tmp();
-                let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+                let v2 = self.emit_lds_spill_load_val(&ea, "<2 x i32>", 8, bounds_ref);
                 *out_sw = self.emit_cdna_mfma_operand_cast(kind, &v2);
             }
             caches.a_cache.push(((kind, a), out.clone()));
@@ -16302,6 +16428,7 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {mo} = or i32 {}, 16", geom.k_hi8);
                 mo
             };
+            let bounds = orig.all_in_lds.as_deref().zip(orig.all_in_vram.as_deref());
             let words: [String; 2] = if !orig.trans {
                 // Case B1: !trans -> 1 ds_bpermute + 1 ds_read_b64.
                 let lane_0 = self.next_tmp();
@@ -16311,11 +16438,9 @@ impl<'a> LlvmEmitter<'a> {
                 let ra = self.emit_bpermute_lane(&addr_lane, &orig.addr_ssa);
                 let ea = self.next_tmp();
                 let _ = writeln!(self.out, "  {ea} = add i32 {ra}, {}", geom.ldm_byte_off8);
-                let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-                let v2 = self.next_tmp();
+                let v2 = self.emit_lds_spill_load_val(&ea, "<2 x i32>", 8, bounds);
                 let w0 = self.next_tmp();
                 let w1 = self.next_tmp();
-                let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
                 let _ = writeln!(self.out, "  {w0} = extractelement <2 x i32> {v2}, i32 0");
                 let _ = writeln!(self.out, "  {w1} = extractelement <2 x i32> {v2}, i32 1");
                 [w0, w1]
@@ -16325,7 +16450,12 @@ impl<'a> LlvmEmitter<'a> {
                 let base_r = self.next_tmp();
                 let _ = writeln!(self.out, "  {base_0} = or i32 {b_sw_off}, {mat_off}");
                 let _ = writeln!(self.out, "  {base_r} = or i32 {base_0}, {}", geom.ldm_trans_r0);
-                self.emit_cdna_ldm_trans_pair(&base_r, &orig.addr_ssa, &geom.ldm_trans_col_off)
+                self.emit_cdna_ldm_trans_pair(
+                    &base_r,
+                    &orig.addr_ssa,
+                    &geom.ldm_trans_col_off,
+                    bounds,
+                )
             };
             if odd {
                 caches.b_odd_cache.push((b, words.clone()));
@@ -16768,7 +16898,7 @@ impl<'a> LlvmEmitter<'a> {
         active_loop: Option<&LoopCarriedMmaPlan>,
     ) {
         let allow_k_chain = true;
-        let max_cluster_chains: usize = 32;
+        let max_cluster_chains: usize = if self.lds_spill { 16 } else { 32 };
         self.ensure_open_block();
         self.flush_all_mma_chains();
 
@@ -16835,6 +16965,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 self.flush_cluster_chains_overlapping(&mut chains, &check, None, &geom);
                 let addr_ssa = self.emit_ldmatrix_addr32(addr, *offset);
+                let (all_in_lds, all_in_vram) = self.emit_ldm_origin_bounds(dsts.len(), &addr_ssa);
                 let elide = self.can_elide_ldmatrix_in_cluster(idx, end_pc, dsts, span_by_start);
                 caches.invalidate_regs(dsts);
                 if !elide {
@@ -16844,6 +16975,8 @@ impl<'a> LlvmEmitter<'a> {
                     dsts: dsts.clone(),
                     addr_ssa,
                     trans: *trans,
+                    all_in_lds,
+                    all_in_vram,
                 });
                 idx += 1;
                 continue;
@@ -17620,7 +17753,12 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
-    fn emit_rdna_load_v4_shared(&mut self, addr_ssa: &str, byte_off: i32) -> [String; 4] {
+    fn emit_rdna_load_v4_shared(
+        &mut self,
+        addr_ssa: &str,
+        byte_off: i32,
+        bounds: Option<(&str, &str)>,
+    ) -> [String; 4] {
         let ea = if byte_off == 0 {
             addr_ssa.to_owned()
         } else {
@@ -17628,9 +17766,7 @@ impl<'a> LlvmEmitter<'a> {
             let _ = writeln!(self.out, "  {t} = add i32 {addr_ssa}, {byte_off}");
             t
         };
-        let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-        let v4 = self.next_tmp();
-        let _ = writeln!(self.out, "  {v4} = load <4 x i32>, {pty} {ptr}, align 8");
+        let v4 = self.emit_lds_spill_load_val(&ea, "<4 x i32>", 8, bounds);
         core::array::from_fn(|k| {
             let w = self.next_tmp();
             let _ = writeln!(self.out, "  {w} = extractelement <4 x i32> {v4}, i32 {k}");
@@ -17638,12 +17774,15 @@ impl<'a> LlvmEmitter<'a> {
         })
     }
 
-    fn emit_rdna_load_v2_shared(&mut self, addr_ssa: &str, byte_off_ssa: &str) -> [String; 2] {
+    fn emit_rdna_load_v2_shared(
+        &mut self,
+        addr_ssa: &str,
+        byte_off_ssa: &str,
+        bounds: Option<(&str, &str)>,
+    ) -> [String; 2] {
         let ea = self.next_tmp();
         let _ = writeln!(self.out, "  {ea} = add i32 {addr_ssa}, {byte_off_ssa}");
-        let (ptr, pty) = self.emit_shared_ptr_from_off32(&ea);
-        let v2 = self.next_tmp();
-        let _ = writeln!(self.out, "  {v2} = load <2 x i32>, {pty} {ptr}, align 8");
+        let v2 = self.emit_lds_spill_load_val(&ea, "<2 x i32>", 8, bounds);
         core::array::from_fn(|k| {
             let w = self.next_tmp();
             let _ = writeln!(self.out, "  {w} = extractelement <2 x i32> {v2}, i32 {k}");
@@ -17669,18 +17808,19 @@ impl<'a> LlvmEmitter<'a> {
             .find(|o| !o.trans && o.dsts.as_slice() == a.as_slice())
             .cloned();
         let words = if let Some(orig) = ldm_x4 {
+            let bounds = orig.all_in_lds.as_deref().zip(orig.all_in_vram.as_deref());
             if !geom.is_gfx12 {
                 // gfx11: 2 ds_bpermute + 2 ds_read_b128 -> 8 words.
                 let lane_hi = self.next_tmp();
                 let _ = writeln!(self.out, "  {lane_hi} = or i32 {}, 16", geom.l16);
                 let ra0 = self.emit_bpermute_lane(&geom.l16, &orig.addr_ssa);
                 let ra1 = self.emit_bpermute_lane(&lane_hi, &orig.addr_ssa);
-                let lo = self.emit_rdna_load_v4_shared(&ra0, 0);
-                let hi = self.emit_rdna_load_v4_shared(&ra1, 0);
+                let lo = self.emit_rdna_load_v4_shared(&ra0, 0, bounds);
+                let hi = self.emit_rdna_load_v4_shared(&ra1, 0, bounds);
                 lo.into_iter().chain(hi).collect()
             } else if !is_s8 {
                 // gfx12 f16/bf16: lane hw_lane ALREADY holds its own row address (0 ds_bpermute!).
-                self.emit_rdna_load_v4_shared(&orig.addr_ssa, 0).into_iter().collect()
+                self.emit_rdna_load_v4_shared(&orig.addr_ssa, 0, bounds).into_iter().collect()
             } else {
                 // gfx12 s8: half_k=0 uses matrix m_hi, half_k=1 uses matrix 2+m_hi; offset = 8*lg.
                 let lane_hi = self.next_tmp();
@@ -17689,8 +17829,8 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {off8} = shl i32 {}, 3", geom.lg);
                 let ra0 = self.emit_bpermute_lane(&geom.l16, &orig.addr_ssa);
                 let ra1 = self.emit_bpermute_lane(&lane_hi, &orig.addr_ssa);
-                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8);
-                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8);
+                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8, bounds);
+                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8, bounds);
                 lo.into_iter().chain(hi).collect()
             }
         } else {
@@ -17781,6 +17921,7 @@ impl<'a> LlvmEmitter<'a> {
             }
         });
         let words = if let Some((orig, m0)) = ldm_b {
+            let bounds = orig.all_in_lds.as_deref().zip(orig.all_in_vram.as_deref());
             let l0 = m0 * 8;
             let l1 = (m0 + 1) * 8;
             if !geom.is_gfx12 {
@@ -17790,8 +17931,8 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {sl1} = or i32 {}, {l1}", geom.g_a);
                 let ra0 = self.emit_bpermute_lane(&sl0, &orig.addr_ssa);
                 let ra1 = self.emit_bpermute_lane(&sl1, &orig.addr_ssa);
-                let lo = self.emit_rdna_load_v4_shared(&ra0, 0);
-                let hi = self.emit_rdna_load_v4_shared(&ra1, 0);
+                let lo = self.emit_rdna_load_v4_shared(&ra0, 0, bounds);
+                let hi = self.emit_rdna_load_v4_shared(&ra1, 0, bounds);
                 lo.into_iter().chain(hi).collect()
             } else if !is_s8 {
                 let m_base = self.next_tmp();
@@ -17799,7 +17940,7 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {m_base} = select i1 {}, i32 {l1}, i32 {l0}", geom.lg_nz);
                 let _ = writeln!(self.out, "  {sl} = or i32 {m_base}, {}", geom.g_a);
                 let ra = self.emit_bpermute_lane(&sl, &orig.addr_ssa);
-                self.emit_rdna_load_v4_shared(&ra, 0).into_iter().collect()
+                self.emit_rdna_load_v4_shared(&ra, 0, bounds).into_iter().collect()
             } else {
                 let sl0 = self.next_tmp();
                 let sl1 = self.next_tmp();
@@ -17809,8 +17950,8 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {off8} = shl i32 {}, 3", geom.lg);
                 let ra0 = self.emit_bpermute_lane(&sl0, &orig.addr_ssa);
                 let ra1 = self.emit_bpermute_lane(&sl1, &orig.addr_ssa);
-                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8);
-                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8);
+                let lo = self.emit_rdna_load_v2_shared(&ra0, &off8, bounds);
+                let hi = self.emit_rdna_load_v2_shared(&ra1, &off8, bounds);
                 lo.into_iter().chain(hi).collect()
             }
         } else {
@@ -18097,7 +18238,7 @@ impl<'a> LlvmEmitter<'a> {
         end_pc: usize,
         span_by_start: &HashMap<u32, &LlvmSpan>,
     ) {
-        let max_cluster_chains: usize = 16;
+        let max_cluster_chains: usize = if self.lds_spill { 8 } else { 16 };
         self.ensure_open_block();
         self.flush_all_mma_chains();
 
@@ -18157,6 +18298,11 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 self.flush_rdna_chains_overlapping(&mut chains, &check, None, &geom);
                 let addr_ssa = self.emit_ldmatrix_addr32(addr, *offset);
+                let (all_in_lds, all_in_vram) = if !*trans {
+                    self.emit_ldm_origin_bounds(dsts.len(), &addr_ssa)
+                } else {
+                    (None, None)
+                };
                 let elide = !*trans
                     && self.can_elide_ldmatrix_in_cluster(idx, end_pc, dsts, span_by_start);
                 caches.invalidate_regs(dsts);
@@ -18168,6 +18314,8 @@ impl<'a> LlvmEmitter<'a> {
                         dsts: dsts.clone(),
                         addr_ssa,
                         trans: false,
+                        all_in_lds,
+                        all_in_vram,
                     });
                 }
                 idx += 1;
@@ -18699,7 +18847,6 @@ impl<'a> LlvmEmitter<'a> {
         const MAX_ACTIVE_MMA_CHAINS: usize = 4;
         if hw_supported
             && !wave32
-            && !self.lds_spill
             && cur_inst_pred.is_none()
             && dsts_distinct
             && !ab_overlap_dsts
@@ -19292,9 +19439,162 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn shared_lds_symbol(&self) -> String {
+        if self.warp_pack64 {
+            format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
+        } else {
+            format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
+        }
+    }
+
+    fn emit_shared_direct_lds_ptr(&mut self, off32: &str) -> String {
+        let lds_sym = self.shared_lds_symbol();
+        let ptr = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {ptr} = getelementptr i8, ptr addrspace(3) {lds_sym}, i32 {off32}"
+        );
+        ptr
+    }
+
+    fn emit_shared_direct_vram_ptr(&mut self, off32: &str) -> String {
+        let off64 = self.next_tmp();
+        let ptr = self.next_tmp();
+        let _ = writeln!(self.out, "  {off64} = zext i32 {off32} to i64");
+        let _ = writeln!(
+            self.out,
+            "  {ptr} = getelementptr i8, ptr addrspace(1) %__amda_spill_base, i64 {off64}"
+        );
+        ptr
+    }
+
+    fn emit_wave_none_true(&mut self, bad_i1: &str) -> String {
+        let (intr, int_ty) = if self.kernel.metadata.wavefront_size == 32 {
+            ("@llvm.amdgcn.ballot.i32", "i32")
+        } else {
+            ("@llvm.amdgcn.ballot.i64", "i64")
+        };
+        let mask = self.next_tmp();
+        let ok = self.next_tmp();
+        let _ = writeln!(self.out, "  {mask} = call {int_ty} {intr}(i1 {bad_i1})");
+        let _ = writeln!(self.out, "  {ok} = icmp eq {int_ty} {mask}, 0");
+        ok
+    }
+
+    fn emit_lds_spill_wave_bounds(
+        &mut self,
+        off32: &str,
+        access_bytes: u32,
+        valid_lane: Option<&str>,
+    ) -> (String, String) {
+        let limit = crate::lds_spill::LDS_SPILL_LIMIT_BYTES;
+        let span = access_bytes.max(1);
+        let max_lds_start = limit.saturating_sub(span);
+        let out_lds_raw = self.next_tmp();
+        let _ = writeln!(self.out, "  {out_lds_raw} = icmp ugt i32 {off32}, {max_lds_start}");
+        let out_lds = if let Some(valid) = valid_lane {
+            let masked = self.next_tmp();
+            let _ = writeln!(self.out, "  {masked} = and i1 {valid}, {out_lds_raw}");
+            masked
+        } else {
+            out_lds_raw
+        };
+        let all_in_lds = self.emit_wave_none_true(&out_lds);
+
+        let vram_off = self.next_tmp();
+        let max_vram_span = u32::MAX - limit - (span - 1);
+        let out_vram_raw = self.next_tmp();
+        let _ = writeln!(self.out, "  {vram_off} = sub i32 {off32}, {limit}");
+        let _ = writeln!(self.out, "  {out_vram_raw} = icmp ugt i32 {vram_off}, {max_vram_span}");
+        let out_vram = if let Some(valid) = valid_lane {
+            let masked = self.next_tmp();
+            let _ = writeln!(self.out, "  {masked} = and i1 {valid}, {out_vram_raw}");
+            masked
+        } else {
+            out_vram_raw
+        };
+        let all_in_vram = self.emit_wave_none_true(&out_vram);
+        (all_in_lds, all_in_vram)
+    }
+
+    fn emit_lds_spill_load_val(
+        &mut self,
+        ea: &str,
+        llvm_ty: &str,
+        align: u32,
+        bounds: Option<(&str, &str)>,
+    ) -> String {
+        if let Some((all_lds, all_vram)) = bounds.filter(|_| self.lds_spill) {
+            let lds_bb = self.next_bb("ldm_lds");
+            let chk_bb = self.next_bb("ldm_chk");
+            let vram_bb = self.next_bb("ldm_vram");
+            let flat_bb = self.next_bb("ldm_flat");
+            let done_bb = self.next_bb("ldm_done");
+            let _ = writeln!(self.out, "  br i1 {all_lds}, label %{lds_bb}, label %{chk_bb}");
+            let _ = writeln!(self.out, "\n{lds_bb}:");
+            let p_lds = self.emit_shared_direct_lds_ptr(ea);
+            let v_lds = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {v_lds} = load {llvm_ty}, ptr addrspace(3) {p_lds}, align {align}"
+            );
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{chk_bb}:");
+            let _ = writeln!(self.out, "  br i1 {all_vram}, label %{vram_bb}, label %{flat_bb}");
+            let _ = writeln!(self.out, "\n{vram_bb}:");
+            let p_vram = self.emit_shared_direct_vram_ptr(ea);
+            let v_vram = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {v_vram} = load {llvm_ty}, ptr addrspace(1) {p_vram}, align {align}"
+            );
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{flat_bb}:");
+            let (p_flat, p_ty) = self.emit_shared_ptr_from_off32(ea);
+            let v_flat = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {v_flat} = load {llvm_ty}, {p_ty} {p_flat}, align {align}"
+            );
+            let _ = writeln!(self.out, "  br label %{done_bb}");
+            let _ = writeln!(self.out, "\n{done_bb}:");
+            let res = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {res} = phi {llvm_ty} [ {v_lds}, %{lds_bb} ], [ {v_vram}, %{vram_bb} ], [ {v_flat}, %{flat_bb} ]"
+            );
+            return res;
+        }
+        let (ptr, pty) = self.emit_shared_ptr_from_off32(ea);
+        let val = self.next_tmp();
+        let _ = writeln!(self.out, "  {val} = load {llvm_ty}, {pty} {ptr}, align {align}");
+        val
+    }
+
+    fn emit_ldm_origin_bounds(
+        &mut self,
+        dsts_len: usize,
+        addr_ssa: &str,
+    ) -> (Option<String>, Option<String>) {
+        if !self.lds_spill {
+            return (None, None);
+        }
+        let (all_lds, all_vram) = if dsts_len < 4 {
+            let hw_lane = self.get_or_emit_hw_lane();
+            let ptx_lane = self.next_tmp();
+            let valid = self.next_tmp();
+            let _ = writeln!(self.out, "  {ptx_lane} = and i32 {hw_lane}, 31");
+            let _ = writeln!(self.out, "  {valid} = icmp ult i32 {ptx_lane}, {}", 8 * dsts_len);
+            self.emit_lds_spill_wave_bounds(addr_ssa, 16, Some(&valid))
+        } else {
+            self.emit_lds_spill_wave_bounds(addr_ssa, 16, None)
+        };
+        (Some(all_lds), Some(all_vram))
+    }
+
     fn emit_shared_ptr_from_off32(&mut self, off32: &str) -> (String, &'static str) {
         let mut eff_off32 = off32.to_owned();
-        let lds_sym = if self.warp_pack64 {
+        if self.warp_pack64 {
             let stride = warp_pack64_subwarp_lds_stride(self.kernel);
             if stride > 0 {
                 let hw_tid = self.next_tmp();
@@ -19318,10 +19618,8 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {shifted} = add i32 {eff_off32}, {sub_off}");
                 eff_off32 = shifted;
             }
-            format!("@__amda_lds_{}{WARP_PACK64_SUFFIX}", self.kernel.name)
-        } else {
-            format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
-        };
+        }
+        let lds_sym = self.shared_lds_symbol();
         if self.lds_spill {
             let tmps = std::array::from_fn(|_| self.next_tmp());
             let ptr = self.next_tmp();
@@ -20155,7 +20453,7 @@ impl<'a> LlvmEmitter<'a> {
                 let n = dsts.len();
                 let lt = ty.llvm_ty();
                 let span_pc = self.current_span_start_pc;
-                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                self.emit_memory(*space, base, *offset, ty.byte_size() * (n as u32), |this, ptr_val, ptr_ty_str| {
                     let eff_space = this.resolved_mem_space(*space, base);
                     let unaligned_param_load = eff_space == AddressSpace::Constant
                         || matches!(
@@ -20224,7 +20522,7 @@ impl<'a> LlvmEmitter<'a> {
                     );
                     vec_val = next_vec;
                 }
-                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                self.emit_memory(*space, base, *offset, ty.byte_size() * (n as u32), |this, ptr_val, ptr_ty_str| {
                     let eff_space = this.resolved_mem_space(*space, base);
                     let unaligned_param_load = eff_space == AddressSpace::Constant
                         || matches!(
@@ -24019,9 +24317,6 @@ fn find_mma_cluster_end_common(
     start_pc: usize,
     is_rdna: bool,
 ) -> Option<usize> {
-    if crate::lds_spill::is_lds_spill_kernel(kernel) {
-        return None;
-    }
     let hw_ok = |kind: MmaSyncKind| -> bool {
         if is_rdna {
             !kind.is_fp8()
@@ -24139,7 +24434,7 @@ fn detect_cdna_loop_carried_mma(
     target: IsaTarget,
     span_by_start: &HashMap<u32, &LlvmSpan>,
 ) -> Vec<LoopCarriedMmaPlan> {
-    if target.native_wave_size() != 64 || crate::lds_spill::is_lds_spill_kernel(kernel) {
+    if target.native_wave_size() != 64 {
         return Vec::new();
     }
     let hw_ok = |kind: MmaSyncKind| -> bool {

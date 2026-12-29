@@ -262,14 +262,46 @@ mod tests {
         assert_eq!(body.matches("ret void").count(), 0, "returns must release the slot:\n{body}");
         assert_eq!(tail.matches("ret void").count(), 1);
         assert_eq!(body.matches("fence syncscope(\"workgroup\") acquire").count(), 2);
-        for line in body.lines().filter(|l| l.contains("addrspace(3)")) {
-            assert!(
-                line.contains("getelementptr") || line.contains("addrspacecast")
-                    || line.contains("__amda_spill_slot_ptr"),
-                "direct LDS access: {line}"
-            );
-        }
+        assert!(body.contains("icmp ugt i32") && body.contains(", 65504"), "{body}");
+        assert!(body.contains("icmp ugt i32") && body.contains(", 65516"), "{body}");
+        assert!(body.contains("sub i32") && body.contains(", 65520"), "{body}");
+        assert!(body.contains("@llvm.amdgcn.ballot.i32("), "{body}");
+        assert!(body.contains("select i1") && body.contains("addrspacecast ptr addrspace(3)"), "{body}");
+        assert!(body.contains("getelementptr i8, ptr addrspace(1) %__amda_spill_base, i64"), "{body}");
+        assert!(body.contains("store <4 x i32>") && body.contains("ptr addrspace(3)"), "{body}");
+        assert!(body.contains("store <4 x i32>") && body.contains("ptr addrspace(1)"), "{body}");
+        assert!(body.contains("load i32, ptr addrspace(3)"), "{body}");
+        assert!(body.contains("load i32, ptr addrspace(1)"), "{body}");
+        assert!(body.contains("atomicrmw add ptr "), "{body}");
+        assert!(!body.contains("atomicrmw add ptr addrspace(3)"), "{body}");
         assert!(!ll.contains("readonly %arg___amda_lds_spill_slab"), "{ll}");
+    }
+
+    #[test]
+    fn m14p5_const_shared_offsets_bypass_flat_select_in_lds_spill() {
+        let ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\
+                   .shared .align 16 .b8 sbuf[72000];\n\
+                   .visible .entry k_const(.param .u64 out) {\n\
+                   .reg .b32 %r<4>;\n.reg .b64 %rd<4>;\n\
+                   ld.param.u64 %rd1, [out];\n\
+                   cvta.to.global.u64 %rd2, %rd1;\n\
+                   ld.shared.u32 %r1, [sbuf];\n\
+                   st.shared.u32 [sbuf+70000], %r1;\n\
+                   st.global.u32 [%rd2], %r1;\n\
+                   ret;\n}\n";
+        let module = lower_ptx_to_ir(&parse_ptx(ptx).expect("ptx"), IsaTarget::Gfx942).expect("ir");
+        let spill = lds_spill_kernel(&module.kernels[0]).expect("eligible");
+        let ll = emit_llvm_ir(
+            &IrModule { target: IsaTarget::Gfx942, kernels: vec![spill] },
+            IsaTarget::Gfx942,
+        );
+        crate::ir::validate_llvm_ir(&ll).expect("valid LLVM IR");
+        let (_, body) = ll.split_once("__amda_spill_claimed:").expect("claim code");
+        let (body, _) = body.split_once("__amda_spill_exit:").expect("exit code");
+        assert!(body.contains("load i32, ptr addrspace(3)"), "{body}");
+        assert!(body.contains("store i32") && body.contains("ptr addrspace(1)"), "{body}");
+        assert!(!body.contains("select i1"), "const offsets must avoid flat select:\n{body}");
+        assert!(!body.contains("addrspacecast"), "const offsets must avoid addrspacecast:\n{body}");
     }
 
     #[test]

@@ -2706,14 +2706,17 @@ fn cdna_wave64_mma_cluster_npair_fusion_ssa_and_lds_spill() {
     let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
     validate_llvm_ir(&llvm).expect("mma_cluster_2x4x2 + ldsspill LLVM IR must validate");
 
-    {
-        let kname = "mma_cluster_2x4x2";
+    for kname in ["mma_cluster_2x4x2", "mma_cluster_2x4x2__amda_ldsspill"] {
         let fn_start = llvm
             .find(&format!("define amdgpu_kernel void @{kname}("))
             .expect("kernel def");
         let fn_end = llvm[fn_start..].find("\n}\n").expect("kernel end") + fn_start;
         let kir = &llvm[fn_start..fn_end];
-        let hw_kir = kir.split("\nmma_cluster_fb_").next().unwrap_or(kir);
+        let hw_kir = kir
+            .split("\nmma_cluster_hw_")
+            .nth(1)
+            .and_then(|s| s.split("\nmma_cluster_fb_").next())
+            .unwrap_or_else(|| panic!("{kname}: expected mma_cluster_hw_ block:\n{kir}"));
         let mfma_calls = hw_kir.matches("@llvm.amdgcn.mfma.f32.16x16x16f16").count();
         let bperms = hw_kir.matches("@llvm.amdgcn.ds.bpermute").count();
         // 16 mma.sync ops (8 N-pairs) -> exactly 16 MFMAs (down from 32 = 2x reduction!).
@@ -3277,4 +3280,204 @@ $L_LOOP:
             );
         }
     }
+}
+
+#[test]
+fn m14p5_triton_fa2_lds_spill_mma_cluster_staged_fast_path() {
+    let fa2_ptx = r#"
+.version 8.0
+.target sm_89
+.address_size 64
+
+.extern .shared .align 16 .b8 global_smem[];
+
+.visible .entry triton_fa2_rep(
+    .param .u64 q_ptr,
+    .param .u64 k_ptr,
+    .param .u64 o_ptr,
+    .param .u32 n_iters,
+    .param .u32 src_sz
+) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<16>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd0, [q_ptr];
+    ld.param.u64 %rd1, [k_ptr];
+    ld.param.u64 %rd2, [o_ptr];
+    ld.param.u32 %r0, [n_iters];
+    ld.param.u32 %r1, [src_sz];
+
+    mov.u32 %r2, %tid.x;
+    shl.b32 %r3, %r2, 4;
+    mov.u32 %r4, global_smem;
+    add.u32 %r5, %r4, %r3;
+    mul.wide.u32 %rd3, %r2, 16;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r6, 0;
+
+$L_FA2_LOOP:
+    cp.async.cg.shared.global [%r5], [%rd4], 16, %r1;
+    cp.async.cg.shared.global [%r5 + 2048], [%rd5], 16, %r1;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r5];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r5 + 2048];
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1, %f2, %f3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%f0, %f1, %f2, %f3};
+
+    ex2.approx.ftz.f32 %f4, %f0;
+    add.f32 %f0, %f0, %f4;
+
+    add.u64 %rd4, %rd4, 4096;
+    add.u64 %rd5, %rd5, 4096;
+    add.u32 %r6, %r6, 1;
+    setp.lt.u32 %p0, %r6, %r0;
+    @%p0 bra $L_FA2_LOOP;
+
+    mul.wide.u32 %rd6, %r2, 16;
+    add.u64 %rd7, %rd2, %rd6;
+    st.global.v4.f32 [%rd7], {%f0, %f1, %f2, %f3};
+    ret;
+}
+"#;
+    let parsed = parse_ptx(fa2_ptx).expect("parse triton_fa2_rep");
+    let mut ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower triton_fa2_rep");
+    let spill_k =
+        amda_compiler::lds_spill::lds_spill_kernel(&ir.kernels[0]).expect("lds_spill variant");
+    ir.kernels = vec![spill_k];
+    let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
+    validate_llvm_ir(&llvm).expect("triton_fa2_rep__amda_ldsspill LLVM IR must validate");
+
+    let fn_start = llvm
+        .find("define amdgpu_kernel void @triton_fa2_rep__amda_ldsspill(")
+        .expect("spill kernel def");
+    let fn_end = llvm[fn_start..].find("\n}\n").expect("spill kernel end") + fn_start;
+    let kir = &llvm[fn_start..fn_end];
+    assert!(kir.contains("mma_cluster_hw_"), "expected MMA clustering on lds_spill:\n{kir}");
+    assert!(
+        kir.contains("fence syncscope(\"workgroup\") release")
+            && kir.contains("fence syncscope(\"workgroup\") acquire"),
+        "CDNA3 vL1D coherence fence must remain on lds_spill barrier:\n{kir}"
+    );
+    assert!(kir.contains("load <2 x i32>, ptr addrspace(3)"), "missing direct LDS fast path:\n{kir}");
+    assert!(kir.contains("load <2 x i32>, ptr addrspace(1)"), "missing direct VRAM fast path:\n{kir}");
+    assert!(kir.contains("store <4 x i32>") && kir.contains("ptr addrspace(3)"), "{kir}");
+    assert!(kir.contains("store <4 x i32>") && kir.contains("ptr addrspace(1)"), "{kir}");
+
+    let rdna_ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .shared .align 16 .b8 smem[];
+.visible .entry rdna_wmma_spill(.param .u64 out_p) {
+    .reg .b32 %r<4>;
+    .reg .b32 %a<4>;
+    .reg .b32 %b<4>;
+    .reg .f32 %d<8>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 4;
+    mov.u32 %r2, smem;
+    add.u32 %r2, %r2, %r1;
+    add.u32 %r3, %r2, 512;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r2];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%r3];
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mov.f32 %d4, 0f00000000;
+    mov.f32 %d5, 0f00000000;
+    mov.f32 %d6, 0f00000000;
+    mov.f32 %d7, 0f00000000;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0 + 16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#;
+    let rdna_parsed = parse_ptx(rdna_ptx).expect("parse rdna_wmma_spill");
+    let mut rdna_ir = lower_ptx_to_ir(&rdna_parsed, IsaTarget::Gfx1200).expect("lower rdna");
+    let rdna_spill =
+        amda_compiler::lds_spill::lds_spill_kernel(&rdna_ir.kernels[0]).expect("rdna spill");
+    rdna_ir.kernels = vec![rdna_spill];
+    let rdna_llvm = amda_compiler::emit_llvm_ir(&rdna_ir, IsaTarget::Gfx1200);
+    validate_llvm_ir(&rdna_llvm).expect("rdna_wmma_spill__amda_ldsspill LLVM IR must validate");
+    assert!(rdna_llvm.contains("wmma_cluster_hw_"), "{rdna_llvm}");
+    assert!(rdna_llvm.contains("load <4 x i32>, ptr addrspace(3)"), "{rdna_llvm}");
+    assert!(rdna_llvm.contains("load <4 x i32>, ptr addrspace(1)"), "{rdna_llvm}");
+
+    let tools = LlvmToolchain::discover();
+    if !(tools.has_codegen_tools() && tools.objdump.is_some()) {
+        return;
+    }
+
+    let hsaco = compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942)
+        .expect("compile triton_fa2_rep__amda_ldsspill HSACO");
+    let elf = amda_elf::parse_hsaco(&hsaco).expect("parse spill HSACO");
+    let meta = elf
+        .kernels
+        .iter()
+        .find(|m| m.name == "triton_fa2_rep__amda_ldsspill")
+        .expect("spill metadata");
+    assert_eq!(
+        meta.private_segment_fixed_size, 0,
+        "triton_fa2_rep__amda_ldsspill: expected 0 spills, got {}",
+        meta.private_segment_fixed_size
+    );
+    let disasm = disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
+        .expect("disassemble spill")
+        .expect("objdump output");
+    let ks = disasm
+        .find("<triton_fa2_rep__amda_ldsspill>:")
+        .expect("spill symbol");
+    let k_asm = &disasm[ks..];
+    let ke = k_asm[1..].find("\n\n").map(|o| o + 1).unwrap_or(k_asm.len());
+    let k_asm = &k_asm[..ke];
+    let isa_mfma = k_asm.matches("v_mfma_f32_16x16x16").count();
+    let isa_bperm = k_asm.matches("ds_bpermute_b32").count();
+    assert!(isa_mfma >= 8, "expected >= 8 MFMAs, got {isa_mfma}");
+    assert!(k_asm.contains("ds_read_b64"), "expected ds_read_b64:\n{k_asm}");
+    assert!(k_asm.contains("global_load_dwordx2"), "expected global_load_dwordx2:\n{k_asm}");
+    assert!(k_asm.contains("ds_write_b128"), "expected ds_write_b128:\n{k_asm}");
+    assert!(k_asm.contains("buffer_inv"), "expected buffer_inv fence:\n{k_asm}");
+    assert!(
+        isa_bperm < 80,
+        "expected < 80 ds_bpermute_b32 on triton_fa2_rep__amda_ldsspill, got {isa_bperm}"
+    );
+    eprintln!(
+        "triton_fa2_rep__amda_ldsspill gfx942: spills={}, mfma={}, isa_bperm={}",
+        meta.private_segment_fixed_size, isa_mfma, isa_bperm
+    );
+
+    let rdna_hsaco = compile_llvm_ir_to_hsaco(&rdna_llvm, IsaTarget::Gfx1200)
+        .expect("compile rdna_wmma_spill__amda_ldsspill HSACO");
+    let rdna_elf = amda_elf::parse_hsaco(&rdna_hsaco).expect("parse rdna spill HSACO");
+    let rdna_meta = rdna_elf
+        .kernels
+        .iter()
+        .find(|m| m.name == "rdna_wmma_spill__amda_ldsspill")
+        .expect("rdna spill metadata");
+    assert_eq!(
+        rdna_meta.private_segment_fixed_size, 0,
+        "rdna_wmma_spill__amda_ldsspill: expected 0 spills, got {}",
+        rdna_meta.private_segment_fixed_size
+    );
 }
