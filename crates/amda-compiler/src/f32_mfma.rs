@@ -4,7 +4,7 @@
 //! lazily-JIT-compiled module (`; AMDA_F32_MFMA_MODULE`) cached in [`crate::ArtifactCache`] so
 //! adding or tuning it never bumps `TILE_GEMM_AOT_TAG` or invalidates `core_builtin.amda-aot`.
 //!
-//! Kernels (`; AMDA_F32_MFMA_MODULE v9`):
+//! Kernels (`; AMDA_F32_MFMA_MODULE v10`):
 //! * `amda_f32_mfma_gemm_64x64_splitk` — `64×64` output tile, `BK = 16`, 4 Wave64s (256 threads),
 //!   double-buffered `16 KiB` LDS, LDS-only barriers (`0` workgroup L1/L2 fences), branchless
 //!   single-basic-block full-tile `TN` & `NN` software-pipelined `<4 x float>` loops, 2-stage
@@ -21,11 +21,11 @@
 //! * `amda_f32_mfma_m16x32_nt_lsu4` / `amda_f32_mfma_32xn16_nt_lsu4` — 4-Wave64 (`LocalSplitU=4`,
 //!   `256` threads, `0 B` LDS in K-loop, `6 KiB` epilogue reduction) layout-specialized `NT`
 //!   LoRA gradient kernels with 2-stage software pipelining and zero-`buffer_wbl2` single-pass
-//!   inline-ASM Split-K (with unrolled 1-wait `sp_sk2`/`sp_sk4` fast paths).
-//! * `amda_f32_mfma_m16x32_tn_lsu4` — 4-Wave64 (`LocalSplitU=4`, `256` threads, double-buffered
-//!   `24 KiB` per-wave private LDS, `0` K-loop `s_barrier`s) `TN` skinny LoRA contraction kernel.
-//! * `amda_f32_mfma_m16x32_nn_lsu4` — 4-Wave64 (`LocalSplitU=4`, `256` threads, double-buffered
-//!   `16 KiB` per-wave private LDS for `B` only, `0` LDS for `A`, `0` K-loop `s_barrier`s) `NN` kernel.
+//!   inline-ASM Split-K.
+//! * `amda_f32_mfma_m16x32_tn_lsu4` — 4-Wave64 (`LocalSplitU=4`, `256` threads, `12 KiB`
+//!   per-wave private LDS, `0` K-loop `s_barrier`s) `TN` skinny LoRA contraction kernel.
+//! * `amda_f32_mfma_m16x32_nn_lsu4` — 4-Wave64 (`LocalSplitU=4`, `256` threads, `8 KiB`
+//!   per-wave private LDS for `B` only, `0` LDS for `A`, `0` K-loop `s_barrier`s) `NN` kernel.
 //! * `amda_f32_splitk_reduce_flat` — 1-Wave64/WG (`64` threads) cached-L2 Pass-2 Split-K reduction
 //!   for `64×64` Split-K with power-of-two `m / 4` shift/mask indexing and unrolled trees.
 
@@ -35,7 +35,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the FP32 MFMA module.
 pub const F32_MFMA_MODULE_SENTINEL: &str = "; AMDA_F32_MFMA_MODULE";
 /// Artifact-cache key tag for [`emit_f32_mfma_module_llvm_ir`].
-pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v9";
+pub const F32_MFMA_CACHE_TAG: &[u8] = b"; AMDA_F32_MFMA_MODULE v10";
 /// Kernel name for the `64×64` FP32 MFMA Split-K GEMM.
 pub const F32_MFMA_GEMM_64X64_SPLITK: &str = "amda_f32_mfma_gemm_64x64_splitk";
 /// Kernel name for the `128×128`, exact `K = 16` (`tb = 0`, `ta ∈ {0, 1}`) FP32 MFMA GEMM.
@@ -66,16 +66,16 @@ pub const F32_SPLITK_REDUCE_THREADS: u32 = 64;
 pub const F32_MFMA_TILE_MN: u32 = 64;
 /// Static LDS bytes used by [`F32_MFMA_GEMM_64X64_SPLITK`] (`2 × 2 × 64 × 16 × 4 B`).
 pub const F32_MFMA_LDS_BYTES: u32 = 16 * 1024;
+/// Static LDS bytes used by the `128×64`, exact `K = 16` kernel (`(2048 + 1024) × 4 B`).
+pub const F32_MFMA_128X64_K16_LDS_BYTES: u32 = 12 * 1024;
 /// Static LDS bytes used by the 1-Wave64 skinny `16×32` and `32×16` kernels (`2 × (256 + 512) × 4 B`).
 pub const F32_MFMA_SKINNY16_LDS_BYTES: u32 = 6 * 1024;
 /// Static LDS bytes used by the `LocalSplitU=4` `NT` kernels (`3 × 128 × 16 B`, epilogue only).
 pub const F32_MFMA_LSU4_NT_LDS_BYTES: u32 = 6 * 1024;
-/// Static LDS bytes used by the `LocalSplitU=4` `NN` kernel (double-buffered `2 × 4 × 512 × 4 B`).
-pub const F32_MFMA_LSU4_NN_LDS_BYTES: u32 = 16 * 1024;
-/// Static LDS bytes used by the `LocalSplitU=4` `TN` kernel (double-buffered `2 × 4 × (256 + 512) × 4 B`).
-pub const F32_MFMA_LSU4_TN_LDS_BYTES: u32 = 24 * 1024;
-/// Static LDS bytes used by [`F32_MFMA_GEMM_128X64_K16`] (`(2048 + 1024) × 4 B`).
-pub const F32_MFMA_128X64_K16_LDS_BYTES: u32 = 12 * 1024;
+/// Static LDS bytes used by the `LocalSplitU=4` `NN` kernel (`4 × 512 × 4 B`, reused in epilogue).
+pub const F32_MFMA_LSU4_NN_LDS_BYTES: u32 = 8 * 1024;
+/// Static LDS bytes used by the `LocalSplitU=4` `TN` kernel (`4 × (256 + 512) × 4 B`).
+pub const F32_MFMA_LSU4_TN_LDS_BYTES: u32 = 12 * 1024;
 /// Kernarg size for the FP32 MFMA GEMM kernels (16 args, 84 B rounded to 88 B).
 pub const F32_MFMA_GEMM_KERNARG_BYTES: u32 = 88;
 /// Kernarg size for [`F32_SPLITK_REDUCE_FLAT`] (8 args, 40 B).
@@ -2131,10 +2131,11 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool, c
          \x20 %sp_q01 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 64\n\
          \x20 %sp_q10 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 128\n\
          \x20 %sp_q11 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 192\n\
-         \x20 %sp_v00 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_p2)\n\
-         \x20 %sp_v01 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q01)\n\
-         \x20 %sp_v10 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q10)\n\
-         \x20 %sp_v11 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q11)\n\
+         \x20 %sp_quad = call {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} asm sideeffect \"global_load_dwordx4 $0, $4, off {coh}\\0Aglobal_load_dwordx4 $1, $5, off {coh}\\0Aglobal_load_dwordx4 $2, $6, off {coh}\\0Aglobal_load_dwordx4 $3, $7, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,=&v,=&v,=&v,v,v,v,v,~{{memory}}\"(ptr addrspace(1) %sp_p2, ptr addrspace(1) %sp_q01, ptr addrspace(1) %sp_q10, ptr addrspace(1) %sp_q11)\n\
+         \x20 %sp_v00 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 0\n\
+         \x20 %sp_v01 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 1\n\
+         \x20 %sp_v10 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 2\n\
+         \x20 %sp_v11 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 3\n\
          \x20 %sp_u0 = fadd <4 x float> %sp_v00, %sp_v10\n\
          \x20 %sp_u1 = fadd <4 x float> %sp_v01, %sp_v11\n\
          \x20 %sp_a0n = fadd <4 x float> %sp_a0, %sp_u0\n\
@@ -2152,8 +2153,9 @@ fn emit_f32_mfma_skinny16_splitk(out: &mut String, name: &str, skinny_m: bool, c
          \x20 br i1 %sp_has1, label %sp_tail1, label %epi_post_sp\n\n\
          sp_tail1:\n\
          \x20 %sp_tq1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_tp, i64 64\n\
-         \x20 %sp_tv0 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_tp)\n\
-         \x20 %sp_tv1 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_tq1)\n\
+         \x20 %sp_pair = call {{ <4 x float>, <4 x float> }} asm sideeffect \"global_load_dwordx4 $0, $2, off {coh}\\0Aglobal_load_dwordx4 $1, $3, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,=&v,v,v,~{{memory}}\"(ptr addrspace(1) %sp_tp, ptr addrspace(1) %sp_tq1)\n\
+         \x20 %sp_tv0 = extractvalue {{ <4 x float>, <4 x float> }} %sp_pair, 0\n\
+         \x20 %sp_tv1 = extractvalue {{ <4 x float>, <4 x float> }} %sp_pair, 1\n\
          \x20 %sp_fa0 = fadd <4 x float> %sp_ta0, %sp_tv0\n\
          \x20 %sp_fa1 = fadd <4 x float> %sp_ta1, %sp_tv1\n\
          \x20 br label %epi_post_sp\n\n\
@@ -2682,61 +2684,22 @@ fn emit_skinny16_lsu4_epilogue(
          \x20 %sp_boff = shl i64 %sp_tb64, 7\n\
          \x20 %sp_bi0 = add i64 %sp_boff, %sp_tid64\n\
          \x20 %sp_bp0 = getelementptr inbounds <4 x float>, ptr addrspace(1) %ws, i64 %sp_bi0\n\
-         \x20 %sp_is_sk2 = icmp eq i32 %active_splits, 2\n\
-         \x20 br i1 %sp_is_sk2, label %sp_sk2, label %sp_chk_sk4\n\n\
-         sp_sk2:\n\
-         \x20 %sp2_oth = xor i32 %bz, 1\n\
-         \x20 %sp2_o64 = zext i32 %sp2_oth to i64\n\
-         \x20 %sp2_sh = shl i64 %sp2_o64, 7\n\
-         \x20 %sp2_p0 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 %sp2_sh\n\
-         \x20 %sp2_p1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp2_p0, i64 64\n\
-         \x20 %sp2_v0 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp2_p0)\n\
-         \x20 %sp2_v1 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp2_p1)\n\
-         \x20 %sp2_a0 = fadd <4 x float> %ep_raw0, %sp2_v0\n\
-         \x20 %sp2_a1 = fadd <4 x float> %ep_raw1, %sp2_v1\n\
-         \x20 br label %epi_post_sp\n\n\
-         sp_chk_sk4:\n\
-         \x20 %sp_is_sk4 = icmp eq i32 %active_splits, 4\n\
-         \x20 br i1 %sp_is_sk4, label %sp_sk4, label %sp_generic_hdr\n\n\
-         sp_sk4:\n\
-         \x20 %sp4_01 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 64\n\
-         \x20 %sp4_10 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 128\n\
-         \x20 %sp4_11 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 192\n\
-         \x20 %sp4_20 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 256\n\
-         \x20 %sp4_21 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 320\n\
-         \x20 %sp4_30 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 384\n\
-         \x20 %sp4_31 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_bp0, i64 448\n\
-         \x20 %sp4_v00 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_bp0)\n\
-         \x20 %sp4_v01 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_01)\n\
-         \x20 %sp4_v10 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_10)\n\
-         \x20 %sp4_v11 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_11)\n\
-         \x20 %sp4_v20 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_20)\n\
-         \x20 %sp4_v21 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_21)\n\
-         \x20 %sp4_v30 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_30)\n\
-         \x20 %sp4_v31 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp4_31)\n\
-         \x20 %sp4_s01_0 = fadd <4 x float> %sp4_v00, %sp4_v10\n\
-         \x20 %sp4_s23_0 = fadd <4 x float> %sp4_v20, %sp4_v30\n\
-         \x20 %sp4_a0 = fadd <4 x float> %sp4_s01_0, %sp4_s23_0\n\
-         \x20 %sp4_s01_1 = fadd <4 x float> %sp4_v01, %sp4_v11\n\
-         \x20 %sp4_s23_1 = fadd <4 x float> %sp4_v21, %sp4_v31\n\
-         \x20 %sp4_a1 = fadd <4 x float> %sp4_s01_1, %sp4_s23_1\n\
-         \x20 br label %epi_post_sp\n\n\
-         sp_generic_hdr:\n\
          \x20 %sp_pairs = and i32 %active_splits, -2\n\
          \x20 %sp_has2 = icmp uge i32 %active_splits, 2\n\
          \x20 br i1 %sp_has2, label %sp_loop2, label %sp_tail_chk\n\n\
          sp_loop2:\n\
-         \x20 %sp_s2 = phi i32 [ 0, %sp_generic_hdr ], [ %sp_s2n, %sp_loop2 ]\n\
-         \x20 %sp_p2 = phi ptr addrspace(1) [ %sp_bp0, %sp_generic_hdr ], [ %sp_p2n, %sp_loop2 ]\n\
-         \x20 %sp_a0 = phi <4 x float> [ zeroinitializer, %sp_generic_hdr ], [ %sp_a0n, %sp_loop2 ]\n\
-         \x20 %sp_a1 = phi <4 x float> [ zeroinitializer, %sp_generic_hdr ], [ %sp_a1n, %sp_loop2 ]\n\
+         \x20 %sp_s2 = phi i32 [ 0, %sp_red_hdr ], [ %sp_s2n, %sp_loop2 ]\n\
+         \x20 %sp_p2 = phi ptr addrspace(1) [ %sp_bp0, %sp_red_hdr ], [ %sp_p2n, %sp_loop2 ]\n\
+         \x20 %sp_a0 = phi <4 x float> [ zeroinitializer, %sp_red_hdr ], [ %sp_a0n, %sp_loop2 ]\n\
+         \x20 %sp_a1 = phi <4 x float> [ zeroinitializer, %sp_red_hdr ], [ %sp_a1n, %sp_loop2 ]\n\
          \x20 %sp_q01 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 64\n\
          \x20 %sp_q10 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 128\n\
          \x20 %sp_q11 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_p2, i64 192\n\
-         \x20 %sp_v00 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_p2)\n\
-         \x20 %sp_v01 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q01)\n\
-         \x20 %sp_v10 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q10)\n\
-         \x20 %sp_v11 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_q11)\n\
+         \x20 %sp_quad = call {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} asm sideeffect \"global_load_dwordx4 $0, $4, off {coh}\\0Aglobal_load_dwordx4 $1, $5, off {coh}\\0Aglobal_load_dwordx4 $2, $6, off {coh}\\0Aglobal_load_dwordx4 $3, $7, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,=&v,=&v,=&v,v,v,v,v,~{{memory}}\"(ptr addrspace(1) %sp_p2, ptr addrspace(1) %sp_q01, ptr addrspace(1) %sp_q10, ptr addrspace(1) %sp_q11)\n\
+         \x20 %sp_v00 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 0\n\
+         \x20 %sp_v01 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 1\n\
+         \x20 %sp_v10 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 2\n\
+         \x20 %sp_v11 = extractvalue {{ <4 x float>, <4 x float>, <4 x float>, <4 x float> }} %sp_quad, 3\n\
          \x20 %sp_u0 = fadd <4 x float> %sp_v00, %sp_v10\n\
          \x20 %sp_u1 = fadd <4 x float> %sp_v01, %sp_v11\n\
          \x20 %sp_a0n = fadd <4 x float> %sp_a0, %sp_u0\n\
@@ -2746,22 +2709,23 @@ fn emit_skinny16_lsu4_epilogue(
          \x20 %sp_m2 = icmp ult i32 %sp_s2n, %sp_pairs\n\
          \x20 br i1 %sp_m2, label %sp_loop2, label %sp_tail_chk\n\n\
          sp_tail_chk:\n\
-         \x20 %sp_ts = phi i32 [ 0, %sp_generic_hdr ], [ %sp_s2n, %sp_loop2 ]\n\
-         \x20 %sp_tp = phi ptr addrspace(1) [ %sp_bp0, %sp_generic_hdr ], [ %sp_p2n, %sp_loop2 ]\n\
-         \x20 %sp_ta0 = phi <4 x float> [ zeroinitializer, %sp_generic_hdr ], [ %sp_a0n, %sp_loop2 ]\n\
-         \x20 %sp_ta1 = phi <4 x float> [ zeroinitializer, %sp_generic_hdr ], [ %sp_a1n, %sp_loop2 ]\n\
+         \x20 %sp_ts = phi i32 [ 0, %sp_red_hdr ], [ %sp_s2n, %sp_loop2 ]\n\
+         \x20 %sp_tp = phi ptr addrspace(1) [ %sp_bp0, %sp_red_hdr ], [ %sp_p2n, %sp_loop2 ]\n\
+         \x20 %sp_ta0 = phi <4 x float> [ zeroinitializer, %sp_red_hdr ], [ %sp_a0n, %sp_loop2 ]\n\
+         \x20 %sp_ta1 = phi <4 x float> [ zeroinitializer, %sp_red_hdr ], [ %sp_a1n, %sp_loop2 ]\n\
          \x20 %sp_has1 = icmp ult i32 %sp_ts, %active_splits\n\
          \x20 br i1 %sp_has1, label %sp_tail1, label %epi_post_sp\n\n\
          sp_tail1:\n\
          \x20 %sp_tq1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %sp_tp, i64 64\n\
-         \x20 %sp_tv0 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_tp)\n\
-         \x20 %sp_tv1 = call <4 x float> asm sideeffect \"global_load_dwordx4 $0, $1, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,v,~{{memory}}\"(ptr addrspace(1) %sp_tq1)\n\
+         \x20 %sp_pair = call {{ <4 x float>, <4 x float> }} asm sideeffect \"global_load_dwordx4 $0, $2, off {coh}\\0Aglobal_load_dwordx4 $1, $3, off {coh}\\0As_waitcnt vmcnt(0)\", \"=&v,=&v,v,v,~{{memory}}\"(ptr addrspace(1) %sp_tp, ptr addrspace(1) %sp_tq1)\n\
+         \x20 %sp_tv0 = extractvalue {{ <4 x float>, <4 x float> }} %sp_pair, 0\n\
+         \x20 %sp_tv1 = extractvalue {{ <4 x float>, <4 x float> }} %sp_pair, 1\n\
          \x20 %sp_fa0 = fadd <4 x float> %sp_ta0, %sp_tv0\n\
          \x20 %sp_fa1 = fadd <4 x float> %sp_ta1, %sp_tv1\n\
          \x20 br label %epi_post_sp\n\n\
          epi_post_sp:\n\
-         \x20 %ep0 = phi <4 x float> [ %ep_raw0, %w0_red ], [ %sp2_a0, %sp_sk2 ], [ %sp4_a0, %sp_sk4 ], [ %sp_ta0, %sp_tail_chk ], [ %sp_fa0, %sp_tail1 ]\n\
-         \x20 %ep1 = phi <4 x float> [ %ep_raw1, %w0_red ], [ %sp2_a1, %sp_sk2 ], [ %sp4_a1, %sp_sk4 ], [ %sp_ta1, %sp_tail_chk ], [ %sp_fa1, %sp_tail1 ]\n\
+         \x20 %ep0 = phi <4 x float> [ %ep_raw0, %w0_red ], [ %sp_ta0, %sp_tail_chk ], [ %sp_fa0, %sp_tail1 ]\n\
+         \x20 %ep1 = phi <4 x float> [ %ep_raw1, %w0_red ], [ %sp_ta1, %sp_tail_chk ], [ %sp_fa1, %sp_tail1 ]\n\
          \x20 %m64 = zext i32 %m to i64\n\
          \x20 %n64 = zext i32 %n to i64\n\
          \x20 %bz64 = zext i32 %bz to i64\n\
@@ -3081,13 +3045,12 @@ fn emit_private_vec4_lds_store(
     }
 }
 
-/// Emits `LocalSplitU=4` `TN` (`ta=1, tb=0`) skinny `16×32` kernel (double-buffered `24 KiB`
-/// per-wave private LDS, 1 `s_waitcnt lgkmcnt(0)` per K-step, 0 `s_barrier`s in K-loop).
+/// Emits `LocalSplitU=4` `TN` (`ta=1, tb=0`) skinny `16×32` kernel (`12 KiB` per-wave private LDS).
 fn emit_f32_mfma_m16x32_tn_lsu4(out: &mut String, name: &str, coh: &str) {
     let _ = write!(
         out,
-        "@{name}.lds_s = internal addrspace(3) global [2048 x float] undef, align 16\n\
-         @{name}.lds_w = internal addrspace(3) global [4096 x float] undef, align 16\n\n"
+        "@{name}.lds_s = internal addrspace(3) global [1024 x float] undef, align 16\n\
+         @{name}.lds_w = internal addrspace(3) global [2048 x float] undef, align 16\n\n"
     );
     emit_skinny16_lsu4_prologue(out, name, true);
     emit_lsu4_swz_w_offsets(out);
@@ -3120,10 +3083,8 @@ fn emit_f32_mfma_m16x32_tn_lsu4(out: &mut String, name: &str, coh: &str) {
          \x20 %lx24 = xor i32 %lane, 24\n\
          \x20 %soff_3 = add i32 %lx24, 192\n\
          \x20 %w_sbase = shl i32 %wave, 8\n\
-         \x20 %ls_b0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_s, i32 %w_sbase\n\
-         \x20 %ls_b1 = getelementptr inbounds float, ptr addrspace(3) %ls_b0, i32 1024\n\
-         \x20 %lw_b0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_w, i32 %w_wbase\n\
-         \x20 %lw_b1 = getelementptr inbounds float, ptr addrspace(3) %lw_b0, i32 2048\n\
+         \x20 %ls_base = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_s, i32 %w_sbase\n\
+         \x20 %lw_base = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_w, i32 %w_wbase\n\
          \x20 %has_it = icmp ult i32 %k0_w, %k_end\n\
          \x20 br i1 %has_it, label %tn_pro, label %tn_done\n\n\
          tn_pro:\n\
@@ -3139,9 +3100,9 @@ fn emit_f32_mfma_m16x32_tn_lsu4(out: &mut String, name: &str, coh: &str) {
          \x20 %pw0 = load <4 x float>, ptr addrspace(1) %wp00, align 16\n\
          \x20 %pw1 = load <4 x float>, ptr addrspace(1) %wp10, align 16\n"
     );
-    emit_private_vec4_lds_store(out, "tnps", "%ls_b0", "%ps", ["%s_tw0", "%s_tw1", "%s_tw2", "%s_tw3"]);
-    emit_private_vec4_lds_store(out, "tnpw0", "%lw_b0", "%pw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "tnpw1", "%lw_b0", "%pw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
+    emit_private_vec4_lds_store(out, "tnps", "%ls_base", "%ps", ["%s_tw0", "%s_tw1", "%s_tw2", "%s_tw3"]);
+    emit_private_vec4_lds_store(out, "tnpw0", "%lw_base", "%pw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
+    emit_private_vec4_lds_store(out, "tnpw1", "%lw_base", "%pw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
     out.push_str(
         "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
          \x20 %tn_kn0 = add i32 %k0_w, 64\n\
@@ -3149,101 +3110,74 @@ fn emit_f32_mfma_m16x32_tn_lsu4(out: &mut String, name: &str, coh: &str) {
          \x20 %wp0_n0 = getelementptr float, ptr addrspace(1) %wp00, i64 64\n\
          \x20 %wp1_n0 = getelementptr float, ptr addrspace(1) %wp10, i64 64\n\
          \x20 %tn_more0 = icmp ult i32 %tn_kn0, %k_end\n\
-         \x20 br i1 %tn_more0, label %tn_pipe0, label %tn_last0\n\n",
+         \x20 br i1 %tn_more0, label %tn_pipe, label %tn_last\n\n\
+         tn_pipe:\n\
+         \x20 %pk = phi i32 [ %tn_kn0, %tn_pro ], [ %pkn, %tn_pipe ]\n\
+         \x20 %psp = phi ptr addrspace(1) [ %sp_n0, %tn_pro ], [ %pspn, %tn_pipe ]\n\
+         \x20 %pwp0 = phi ptr addrspace(1) [ %wp0_n0, %tn_pro ], [ %pwp0n, %tn_pipe ]\n\
+         \x20 %pwp1 = phi ptr addrspace(1) [ %wp1_n0, %tn_pro ], [ %pwp1n, %tn_pipe ]\n\
+         \x20 %a0 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm0, %tn_pipe ]\n\
+         \x20 %a1 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm1, %tn_pipe ]\n\
+         \x20 %ns = load <4 x float>, ptr addrspace(1) %psp, align 16\n\
+         \x20 %nw0 = load <4 x float>, ptr addrspace(1) %pwp0, align 16\n\
+         \x20 %nw1 = load <4 x float>, ptr addrspace(1) %pwp1, align 16\n",
     );
-    let emit_tn_mfmas =
-        |out: &mut String, tag: &str, ls_sym: &str, lw_sym: &str, acc_in: (&str, &str), out_pfx: &str| {
-            let (mut c0, mut c1) = (acc_in.0.to_owned(), acc_in.1.to_owned());
-            for ks in 0..4u32 {
-                let _ = write!(
-                    out,
-                    "  %{tag}_sp{ks} = getelementptr inbounds float, ptr addrspace(3) {ls_sym}, i32 %soff_{ks}\n\
-                     \x20 %{tag}_wp0_{ks} = getelementptr inbounds float, ptr addrspace(3) {lw_sym}, i32 %wo0_{ks}\n\
-                     \x20 %{tag}_wp1_{ks} = getelementptr inbounds float, ptr addrspace(3) {lw_sym}, i32 %wo1_{ks}\n\
-                     \x20 %{tag}_sf{ks} = load float, ptr addrspace(3) %{tag}_sp{ks}, align 4\n\
-                     \x20 %{tag}_wf0_{ks} = load float, ptr addrspace(3) %{tag}_wp0_{ks}, align 4\n\
-                     \x20 %{tag}_wf1_{ks} = load float, ptr addrspace(3) %{tag}_wp1_{ks}, align 4\n"
-                );
-            }
-            for ks in 0..4u32 {
-                let d0 = if ks == 3 {
-                    format!("%{out_pfx}0")
-                } else {
-                    format!("%{tag}_m{ks}_0")
-                };
-                let d1 = if ks == 3 {
-                    format!("%{out_pfx}1")
-                } else {
-                    format!("%{tag}_m{ks}_1")
-                };
-                let _ = write!(
-                    out,
-                    "  {d0} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x4f32(float %{tag}_sf{ks}, float %{tag}_wf0_{ks}, <4 x float> {c0}, i32 0, i32 0, i32 0)\n\
-                     \x20 {d1} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x4f32(float %{tag}_sf{ks}, float %{tag}_wf1_{ks}, <4 x float> {c1}, i32 0, i32 0, i32 0)\n"
-                );
-                c0 = d0;
-                c1 = d1;
-            }
-        };
-    out.push_str(
-        "tn_pipe0:\n\
-         \x20 %pk0 = phi i32 [ %tn_kn0, %tn_pro ], [ %pk1n, %tn_pipe1 ]\n\
-         \x20 %psp0 = phi ptr addrspace(1) [ %sp_n0, %tn_pro ], [ %psp1n, %tn_pipe1 ]\n\
-         \x20 %pwp00 = phi ptr addrspace(1) [ %wp0_n0, %tn_pro ], [ %pwp01n, %tn_pipe1 ]\n\
-         \x20 %pwp10 = phi ptr addrspace(1) [ %wp1_n0, %tn_pro ], [ %pwp11n, %tn_pipe1 ]\n\
-         \x20 %a00 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm10, %tn_pipe1 ]\n\
-         \x20 %a01 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm11, %tn_pipe1 ]\n\
-         \x20 %ns0 = load <4 x float>, ptr addrspace(1) %psp0, align 16\n\
-         \x20 %nw00 = load <4 x float>, ptr addrspace(1) %pwp00, align 16\n\
-         \x20 %nw10 = load <4 x float>, ptr addrspace(1) %pwp10, align 16\n",
-    );
-    emit_tn_mfmas(out, "tnp0", "%ls_b0", "%lw_b0", ("%a00", "%a01"), "pm0");
-    emit_private_vec4_lds_store(out, "tnn0s", "%ls_b1", "%ns0", ["%s_tw0", "%s_tw1", "%s_tw2", "%s_tw3"]);
-    emit_private_vec4_lds_store(out, "tnn0w0", "%lw_b1", "%nw00", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "tnn0w1", "%lw_b1", "%nw10", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
+    let emit_tn_mfmas = |out: &mut String, tag: &str, acc_in: (&str, &str), out_pfx: &str| {
+        let (mut c0, mut c1) = (acc_in.0.to_owned(), acc_in.1.to_owned());
+        for ks in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{tag}_sp{ks} = getelementptr inbounds float, ptr addrspace(3) %ls_base, i32 %soff_{ks}\n\
+                 \x20 %{tag}_wp0_{ks} = getelementptr inbounds float, ptr addrspace(3) %lw_base, i32 %wo0_{ks}\n\
+                 \x20 %{tag}_wp1_{ks} = getelementptr inbounds float, ptr addrspace(3) %lw_base, i32 %wo1_{ks}\n\
+                 \x20 %{tag}_sf{ks} = load float, ptr addrspace(3) %{tag}_sp{ks}, align 4\n\
+                 \x20 %{tag}_wf0_{ks} = load float, ptr addrspace(3) %{tag}_wp0_{ks}, align 4\n\
+                 \x20 %{tag}_wf1_{ks} = load float, ptr addrspace(3) %{tag}_wp1_{ks}, align 4\n"
+            );
+        }
+        for ks in 0..4u32 {
+            let d0 = if ks == 3 {
+                format!("%{out_pfx}0")
+            } else {
+                format!("%{tag}_m{ks}_0")
+            };
+            let d1 = if ks == 3 {
+                format!("%{out_pfx}1")
+            } else {
+                format!("%{tag}_m{ks}_1")
+            };
+            let _ = write!(
+                out,
+                "  {d0} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x4f32(float %{tag}_sf{ks}, float %{tag}_wf0_{ks}, <4 x float> {c0}, i32 0, i32 0, i32 0)\n\
+                 \x20 {d1} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x4f32(float %{tag}_sf{ks}, float %{tag}_wf1_{ks}, <4 x float> {c1}, i32 0, i32 0, i32 0)\n"
+            );
+            c0 = d0;
+            c1 = d1;
+        }
+    };
+    emit_tn_mfmas(out, "tnpm", ("%a0", "%a1"), "pm");
+    out.push_str("  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n");
+    emit_private_vec4_lds_store(out, "tnns", "%ls_base", "%ns", ["%s_tw0", "%s_tw1", "%s_tw2", "%s_tw3"]);
+    emit_private_vec4_lds_store(out, "tnnw0", "%lw_base", "%nw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
+    emit_private_vec4_lds_store(out, "tnnw1", "%lw_base", "%nw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
     out.push_str(
         "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
-         \x20 %pk0n = add i32 %pk0, 64\n\
-         \x20 %psp0n = getelementptr float, ptr addrspace(1) %psp0, i64 64\n\
-         \x20 %pwp00n = getelementptr float, ptr addrspace(1) %pwp00, i64 64\n\
-         \x20 %pwp10n = getelementptr float, ptr addrspace(1) %pwp10, i64 64\n\
-         \x20 %pm0more = icmp ult i32 %pk0n, %k_end\n\
-         \x20 br i1 %pm0more, label %tn_pipe1, label %tn_last1\n\n\
-         tn_pipe1:\n\
-         \x20 %pk1 = phi i32 [ %pk0n, %tn_pipe0 ]\n\
-         \x20 %psp1 = phi ptr addrspace(1) [ %psp0n, %tn_pipe0 ]\n\
-         \x20 %pwp01 = phi ptr addrspace(1) [ %pwp00n, %tn_pipe0 ]\n\
-         \x20 %pwp11 = phi ptr addrspace(1) [ %pwp10n, %tn_pipe0 ]\n\
-         \x20 %a10 = phi <4 x float> [ %pm00, %tn_pipe0 ]\n\
-         \x20 %a11 = phi <4 x float> [ %pm01, %tn_pipe0 ]\n\
-         \x20 %ns1 = load <4 x float>, ptr addrspace(1) %psp1, align 16\n\
-         \x20 %nw01 = load <4 x float>, ptr addrspace(1) %pwp01, align 16\n\
-         \x20 %nw11 = load <4 x float>, ptr addrspace(1) %pwp11, align 16\n",
+         \x20 %pkn = add i32 %pk, 64\n\
+         \x20 %pspn = getelementptr float, ptr addrspace(1) %psp, i64 64\n\
+         \x20 %pwp0n = getelementptr float, ptr addrspace(1) %pwp0, i64 64\n\
+         \x20 %pwp1n = getelementptr float, ptr addrspace(1) %pwp1, i64 64\n\
+         \x20 %pmore = icmp ult i32 %pkn, %k_end\n\
+         \x20 br i1 %pmore, label %tn_pipe, label %tn_last\n\n\
+         tn_last:\n\
+         \x20 %la0 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm0, %tn_pipe ]\n\
+         \x20 %la1 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm1, %tn_pipe ]\n",
     );
-    emit_tn_mfmas(out, "tnp1", "%ls_b1", "%lw_b1", ("%a10", "%a11"), "pm1");
-    emit_private_vec4_lds_store(out, "tnn1s", "%ls_b0", "%ns1", ["%s_tw0", "%s_tw1", "%s_tw2", "%s_tw3"]);
-    emit_private_vec4_lds_store(out, "tnn1w0", "%lw_b0", "%nw01", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "tnn1w1", "%lw_b0", "%nw11", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
-    out.push_str(
-        "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
-         \x20 %pk1n = add i32 %pk1, 64\n\
-         \x20 %psp1n = getelementptr float, ptr addrspace(1) %psp1, i64 64\n\
-         \x20 %pwp01n = getelementptr float, ptr addrspace(1) %pwp01, i64 64\n\
-         \x20 %pwp11n = getelementptr float, ptr addrspace(1) %pwp11, i64 64\n\
-         \x20 %pm1more = icmp ult i32 %pk1n, %k_end\n\
-         \x20 br i1 %pm1more, label %tn_pipe0, label %tn_last0\n\n\
-         tn_last0:\n\
-         \x20 %la00 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm10, %tn_pipe1 ]\n\
-         \x20 %la01 = phi <4 x float> [ zeroinitializer, %tn_pro ], [ %pm11, %tn_pipe1 ]\n",
-    );
-    emit_tn_mfmas(out, "tnlm0", "%ls_b0", "%lw_b0", ("%la00", "%la01"), "lm0");
-    out.push_str("  br label %tn_done\n\ntn_last1:\n");
-    emit_tn_mfmas(out, "tnlm1", "%ls_b1", "%lw_b1", ("%pm00", "%pm01"), "lm1");
+    emit_tn_mfmas(out, "tnlm", ("%la0", "%la1"), "lm");
     out.push_str(
         "  br label %tn_done\n\n\
          tn_done:\n\
-         \x20 %fin0 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm00, %tn_last0 ], [ %lm10, %tn_last1 ]\n\
-         \x20 %fin1 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm01, %tn_last0 ], [ %lm11, %tn_last1 ]\n",
+         \x20 %fin0 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm0, %tn_last ]\n\
+         \x20 %fin1 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm1, %tn_last ]\n",
     );
     emit_skinny16_lsu4_epilogue(
         out,
@@ -3255,19 +3189,17 @@ fn emit_f32_mfma_m16x32_tn_lsu4(out: &mut String, name: &str, coh: &str) {
     );
 }
 
-/// Emits `LocalSplitU=4` `NN` (`ta=0, tb=0`) skinny `16×32` kernel (double-buffered `16 KiB`
-/// per-wave private LDS for `B` only, 1 `s_waitcnt lgkmcnt(0)` per K-step, 0 `s_barrier`s).
+/// Emits `LocalSplitU=4` `NN` (`ta=0, tb=0`) skinny `16×32` kernel (`8 KiB` private LDS for `B` only).
 fn emit_f32_mfma_m16x32_nn_lsu4(out: &mut String, name: &str, coh: &str) {
     let _ = writeln!(
         out,
-        "@{name}.lds_w = internal addrspace(3) global [4096 x float] undef, align 16\n"
+        "@{name}.lds_w = internal addrspace(3) global [2048 x float] undef, align 16\n"
     );
     emit_skinny16_lsu4_prologue(out, name, true);
     emit_lsu4_swz_w_offsets(out);
     let _ = write!(
         out,
-        "  %lw_b0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_w, i32 %w_wbase\n\
-         \x20 %lw_b1 = getelementptr inbounds float, ptr addrspace(3) %lw_b0, i32 2048\n\
+        "  %lw_base = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_w, i32 %w_wbase\n\
          \x20 %k0_l = add i32 %k0_w, %lg\n\
          \x20 %k0_l64 = zext i32 %k0_l to i64\n\
          \x20 %ll64 = zext i32 %ll to i64\n\
@@ -3296,7 +3228,7 @@ fn emit_f32_mfma_m16x32_nn_lsu4(out: &mut String, name: &str, coh: &str) {
                 let prev = if s == 1 {
                     ap_sym.to_owned()
                 } else {
-                    format!("%{tag}_ap{}", s - 1)
+                    format!("%{tag}_ap{s_prev}", s_prev = s - 1)
                 };
                 let _ = writeln!(
                     out,
@@ -3308,8 +3240,8 @@ fn emit_f32_mfma_m16x32_nn_lsu4(out: &mut String, name: &str, coh: &str) {
         }
     };
     emit_nn_a_loads(out, "nnp", "%ap0");
-    emit_private_vec4_lds_store(out, "nnpw0", "%lw_b0", "%pw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "nnpw1", "%lw_b0", "%pw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
+    emit_private_vec4_lds_store(out, "nnpw0", "%lw_base", "%pw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
+    emit_private_vec4_lds_store(out, "nnpw1", "%lw_base", "%pw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
     out.push_str(
         "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
          \x20 %nn_kn0 = add i32 %k0_w, 64\n\
@@ -3317,16 +3249,30 @@ fn emit_f32_mfma_m16x32_nn_lsu4(out: &mut String, name: &str, coh: &str) {
          \x20 %wp0_n0 = getelementptr float, ptr addrspace(1) %wp00, i64 64\n\
          \x20 %wp1_n0 = getelementptr float, ptr addrspace(1) %wp10, i64 64\n\
          \x20 %nn_more0 = icmp ult i32 %nn_kn0, %k_end\n\
-         \x20 br i1 %nn_more0, label %nn_pipe0, label %nn_last0\n\n",
+         \x20 br i1 %nn_more0, label %nn_pipe, label %nn_last\n\n\
+         nn_pipe:\n\
+         \x20 %pk = phi i32 [ %nn_kn0, %nn_pro ], [ %pkn, %nn_pipe ]\n\
+         \x20 %pap = phi ptr addrspace(1) [ %ap_n0, %nn_pro ], [ %papn, %nn_pipe ]\n\
+         \x20 %pwp0 = phi ptr addrspace(1) [ %wp0_n0, %nn_pro ], [ %pwp0n, %nn_pipe ]\n\
+         \x20 %pwp1 = phi ptr addrspace(1) [ %wp1_n0, %nn_pro ], [ %pwp1n, %nn_pipe ]\n\
+         \x20 %a0 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm0, %nn_pipe ]\n\
+         \x20 %a1 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm1, %nn_pipe ]\n\
+         \x20 %cur_a0 = phi float [ %nnp_a0, %nn_pro ], [ %nnn_a0, %nn_pipe ]\n\
+         \x20 %cur_a1 = phi float [ %nnp_a1, %nn_pro ], [ %nnn_a1, %nn_pipe ]\n\
+         \x20 %cur_a2 = phi float [ %nnp_a2, %nn_pro ], [ %nnn_a2, %nn_pipe ]\n\
+         \x20 %cur_a3 = phi float [ %nnp_a3, %nn_pro ], [ %nnn_a3, %nn_pipe ]\n\
+         \x20 %nw0 = load <4 x float>, ptr addrspace(1) %pwp0, align 16\n\
+         \x20 %nw1 = load <4 x float>, ptr addrspace(1) %pwp1, align 16\n",
     );
+    emit_nn_a_loads(out, "nnn", "%pap");
     let emit_nn_mfmas =
-        |out: &mut String, tag: &str, lw_sym: &str, a_pfx: &str, acc_in: (&str, &str), out_pfx: &str| {
+        |out: &mut String, tag: &str, a_pfx: &str, acc_in: (&str, &str), out_pfx: &str| {
             let (mut c0, mut c1) = (acc_in.0.to_owned(), acc_in.1.to_owned());
             for ks in 0..4u32 {
                 let _ = write!(
                     out,
-                    "  %{tag}_wp0_{ks} = getelementptr inbounds float, ptr addrspace(3) {lw_sym}, i32 %wo0_{ks}\n\
-                     \x20 %{tag}_wp1_{ks} = getelementptr inbounds float, ptr addrspace(3) {lw_sym}, i32 %wo1_{ks}\n\
+                    "  %{tag}_wp0_{ks} = getelementptr inbounds float, ptr addrspace(3) %lw_base, i32 %wo0_{ks}\n\
+                     \x20 %{tag}_wp1_{ks} = getelementptr inbounds float, ptr addrspace(3) %lw_base, i32 %wo1_{ks}\n\
                      \x20 %{tag}_wf0_{ks} = load float, ptr addrspace(3) %{tag}_wp0_{ks}, align 4\n\
                      \x20 %{tag}_wf1_{ks} = load float, ptr addrspace(3) %{tag}_wp1_{ks}, align 4\n"
                 );
@@ -3351,75 +3297,32 @@ fn emit_f32_mfma_m16x32_nn_lsu4(out: &mut String, name: &str, coh: &str) {
                 c1 = d1;
             }
         };
-    out.push_str(
-        "nn_pipe0:\n\
-         \x20 %pk0 = phi i32 [ %nn_kn0, %nn_pro ], [ %pk1n, %nn_pipe1 ]\n\
-         \x20 %pap0 = phi ptr addrspace(1) [ %ap_n0, %nn_pro ], [ %pap1n, %nn_pipe1 ]\n\
-         \x20 %pwp00 = phi ptr addrspace(1) [ %wp0_n0, %nn_pro ], [ %pwp01n, %nn_pipe1 ]\n\
-         \x20 %pwp10 = phi ptr addrspace(1) [ %wp1_n0, %nn_pro ], [ %pwp11n, %nn_pipe1 ]\n\
-         \x20 %a00 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm10, %nn_pipe1 ]\n\
-         \x20 %a01 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm11, %nn_pipe1 ]\n\
-         \x20 %cur0_a0 = phi float [ %nnp_a0, %nn_pro ], [ %nnn1_a0, %nn_pipe1 ]\n\
-         \x20 %cur0_a1 = phi float [ %nnp_a1, %nn_pro ], [ %nnn1_a1, %nn_pipe1 ]\n\
-         \x20 %cur0_a2 = phi float [ %nnp_a2, %nn_pro ], [ %nnn1_a2, %nn_pipe1 ]\n\
-         \x20 %cur0_a3 = phi float [ %nnp_a3, %nn_pro ], [ %nnn1_a3, %nn_pipe1 ]\n\
-         \x20 %nw00 = load <4 x float>, ptr addrspace(1) %pwp00, align 16\n\
-         \x20 %nw10 = load <4 x float>, ptr addrspace(1) %pwp10, align 16\n",
-    );
-    emit_nn_a_loads(out, "nnn0", "%pap0");
-    emit_nn_mfmas(out, "nnp0", "%lw_b0", "cur0", ("%a00", "%a01"), "pm0");
-    emit_private_vec4_lds_store(out, "nnn0w0", "%lw_b1", "%nw00", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "nnn0w1", "%lw_b1", "%nw10", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
+    emit_nn_mfmas(out, "nnpm", "cur", ("%a0", "%a1"), "pm");
+    out.push_str("  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n");
+    emit_private_vec4_lds_store(out, "nnnw0", "%lw_base", "%nw0", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
+    emit_private_vec4_lds_store(out, "nnnw1", "%lw_base", "%nw1", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
     out.push_str(
         "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
-         \x20 %pk0n = add i32 %pk0, 64\n\
-         \x20 %pap0n = getelementptr float, ptr addrspace(1) %pap0, i64 %a_step64\n\
-         \x20 %pwp00n = getelementptr float, ptr addrspace(1) %pwp00, i64 64\n\
-         \x20 %pwp10n = getelementptr float, ptr addrspace(1) %pwp10, i64 64\n\
-         \x20 %pm0more = icmp ult i32 %pk0n, %k_end\n\
-         \x20 br i1 %pm0more, label %nn_pipe1, label %nn_last1\n\n\
-         nn_pipe1:\n\
-         \x20 %pk1 = phi i32 [ %pk0n, %nn_pipe0 ]\n\
-         \x20 %pap1 = phi ptr addrspace(1) [ %pap0n, %nn_pipe0 ]\n\
-         \x20 %pwp01 = phi ptr addrspace(1) [ %pwp00n, %nn_pipe0 ]\n\
-         \x20 %pwp11 = phi ptr addrspace(1) [ %pwp10n, %nn_pipe0 ]\n\
-         \x20 %a10 = phi <4 x float> [ %pm00, %nn_pipe0 ]\n\
-         \x20 %a11 = phi <4 x float> [ %pm01, %nn_pipe0 ]\n\
-         \x20 %cur1_a0 = phi float [ %nnn0_a0, %nn_pipe0 ]\n\
-         \x20 %cur1_a1 = phi float [ %nnn0_a1, %nn_pipe0 ]\n\
-         \x20 %cur1_a2 = phi float [ %nnn0_a2, %nn_pipe0 ]\n\
-         \x20 %cur1_a3 = phi float [ %nnn0_a3, %nn_pipe0 ]\n\
-         \x20 %nw01 = load <4 x float>, ptr addrspace(1) %pwp01, align 16\n\
-         \x20 %nw11 = load <4 x float>, ptr addrspace(1) %pwp11, align 16\n",
+         \x20 %pkn = add i32 %pk, 64\n\
+         \x20 %papn = getelementptr float, ptr addrspace(1) %pap, i64 %a_step64\n\
+         \x20 %pwp0n = getelementptr float, ptr addrspace(1) %pwp0, i64 64\n\
+         \x20 %pwp1n = getelementptr float, ptr addrspace(1) %pwp1, i64 64\n\
+         \x20 %pmore = icmp ult i32 %pkn, %k_end\n\
+         \x20 br i1 %pmore, label %nn_pipe, label %nn_last\n\n\
+         nn_last:\n\
+         \x20 %la0 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm0, %nn_pipe ]\n\
+         \x20 %la1 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm1, %nn_pipe ]\n\
+         \x20 %last_a0 = phi float [ %nnp_a0, %nn_pro ], [ %nnn_a0, %nn_pipe ]\n\
+         \x20 %last_a1 = phi float [ %nnp_a1, %nn_pro ], [ %nnn_a1, %nn_pipe ]\n\
+         \x20 %last_a2 = phi float [ %nnp_a2, %nn_pro ], [ %nnn_a2, %nn_pipe ]\n\
+         \x20 %last_a3 = phi float [ %nnp_a3, %nn_pro ], [ %nnn_a3, %nn_pipe ]\n",
     );
-    emit_nn_a_loads(out, "nnn1", "%pap1");
-    emit_nn_mfmas(out, "nnp1", "%lw_b1", "cur1", ("%a10", "%a11"), "pm1");
-    emit_private_vec4_lds_store(out, "nnn1w0", "%lw_b0", "%nw01", ["%w0_tw0", "%w0_tw1", "%w0_tw2", "%w0_tw3"]);
-    emit_private_vec4_lds_store(out, "nnn1w1", "%lw_b0", "%nw11", ["%w1_tw0", "%w1_tw1", "%w1_tw2", "%w1_tw3"]);
-    out.push_str(
-        "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
-         \x20 %pk1n = add i32 %pk1, 64\n\
-         \x20 %pap1n = getelementptr float, ptr addrspace(1) %pap1, i64 %a_step64\n\
-         \x20 %pwp01n = getelementptr float, ptr addrspace(1) %pwp01, i64 64\n\
-         \x20 %pwp11n = getelementptr float, ptr addrspace(1) %pwp11, i64 64\n\
-         \x20 %pm1more = icmp ult i32 %pk1n, %k_end\n\
-         \x20 br i1 %pm1more, label %nn_pipe0, label %nn_last0\n\n\
-         nn_last0:\n\
-         \x20 %la00 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm10, %nn_pipe1 ]\n\
-         \x20 %la01 = phi <4 x float> [ zeroinitializer, %nn_pro ], [ %pm11, %nn_pipe1 ]\n\
-         \x20 %last0_a0 = phi float [ %nnp_a0, %nn_pro ], [ %nnn1_a0, %nn_pipe1 ]\n\
-         \x20 %last0_a1 = phi float [ %nnp_a1, %nn_pro ], [ %nnn1_a1, %nn_pipe1 ]\n\
-         \x20 %last0_a2 = phi float [ %nnp_a2, %nn_pro ], [ %nnn1_a2, %nn_pipe1 ]\n\
-         \x20 %last0_a3 = phi float [ %nnp_a3, %nn_pro ], [ %nnn1_a3, %nn_pipe1 ]\n",
-    );
-    emit_nn_mfmas(out, "nnlm0", "%lw_b0", "last0", ("%la00", "%la01"), "lm0");
-    out.push_str("  br label %nn_done\n\nnn_last1:\n");
-    emit_nn_mfmas(out, "nnlm1", "%lw_b1", "nnn0", ("%pm00", "%pm01"), "lm1");
+    emit_nn_mfmas(out, "nnlm", "last", ("%la0", "%la1"), "lm");
     out.push_str(
         "  br label %nn_done\n\n\
          nn_done:\n\
-         \x20 %fin0 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm00, %nn_last0 ], [ %lm10, %nn_last1 ]\n\
-         \x20 %fin1 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm01, %nn_last0 ], [ %lm11, %nn_last1 ]\n",
+         \x20 %fin0 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm0, %nn_last ]\n\
+         \x20 %fin1 = phi <4 x float> [ zeroinitializer, %setup ], [ %lm1, %nn_last ]\n",
     );
     emit_skinny16_lsu4_epilogue(
         out,
@@ -3829,10 +3732,55 @@ mod tests {
                     };
                     check_occ(F32_MFMA_GEMM_M16X32_NT_LSU4, 6);
                     check_occ(F32_MFMA_GEMM_32XN16_NT_LSU4, 6);
-                    check_occ(F32_MFMA_GEMM_M16X32_NN_LSU4, 4);
-                    check_occ(F32_MFMA_GEMM_M16X32_TN_LSU4, 2);
+                    check_occ(F32_MFMA_GEMM_M16X32_NN_LSU4, 6);
+                    check_occ(F32_MFMA_GEMM_M16X32_TN_LSU4, 5);
                     check_occ(F32_MFMA_GEMM_128X128_K16, 4);
                     check_occ(F32_MFMA_GEMM_128X64_K16, 4);
+                    // Regression guard: LLVM must never hoist fadd/v_pk_add_f32 between global loads
+                    // and `s_waitcnt vmcnt(0)` inside Split-K reduction blocks (`%sp_loop2`/`%sp_tail1`).
+                    for kname in [
+                        F32_MFMA_GEMM_M16X32_NT_LSU4,
+                        F32_MFMA_GEMM_32XN16_NT_LSU4,
+                        F32_MFMA_GEMM_M16X32_TN_LSU4,
+                        F32_MFMA_GEMM_M16X32_NN_LSU4,
+                    ] {
+                        let kstart = asm.find(&format!("{kname}:")).expect("kname");
+                        let krest = &asm[kstart..];
+                        let kend = krest
+                            .find(".end_amdgpu_metadata")
+                            .map_or(krest.len(), |r| r);
+                        let next_g = krest[1..]
+                            .find("\n\t.globl\t")
+                            .map_or(krest.len(), |r| 1 + r);
+                        let kslice = &krest[..next_g.min(kend)];
+                        for blk_tag in ["%sp_loop2", "%sp_tail1"] {
+                            let bstart = kslice
+                                .find(blk_tag)
+                                .unwrap_or_else(|| panic!("missing {blk_tag} in {kname}"));
+                            let brest = &kslice[bstart..];
+                            let mut seen_ld = false;
+                            let mut seen_wait = false;
+                            for line in brest.lines().skip(1) {
+                                let t = line.trim();
+                                if t.starts_with(".LBB") || t.starts_with("; %bb.") {
+                                    break;
+                                }
+                                if t.contains("global_load_dwordx4") {
+                                    seen_ld = true;
+                                } else if t.contains("s_waitcnt vmcnt(0)") {
+                                    seen_wait = true;
+                                } else if seen_ld
+                                    && !seen_wait
+                                    && (t.contains("v_pk_add_f32") || t.contains("v_add_f32"))
+                                {
+                                    panic!(
+                                        "hoisted add before s_waitcnt vmcnt(0) in {kname} {blk_tag}: {t}"
+                                    );
+                                }
+                            }
+                            assert!(seen_ld && seen_wait, "missing load/wait in {kname} {blk_tag}");
+                        }
+                    }
                 }
 
                 // Also verify full ELF object assembly (`-filetype=obj`), exercising MC encoding

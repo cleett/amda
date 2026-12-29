@@ -1,16 +1,14 @@
 //! Standalone lazily-JIT-compiled CDNA3 (`gfx942`) BF16/FP16 `.s` GEMM module
-//! (`; AMDA_CDNA3_BF16_DB_MODULE v6`, **`+0 B` `core_builtin.amda-aot` growth**).
+//! (`; AMDA_CDNA3_BF16_DB_MODULE v5`, **`+0 B` `core_builtin.amda-aot` growth**).
 //!
 //! Assembles purely via `llvm-mc` + `ld.lld` (no `opt`/`llc`) and caches on disk in
 //! [`crate::ArtifactCache`], sharing the exact 120-byte kernarg ABI
 //! ([`amda_asm_gemm_kernel_args`]) with [`crate::cdna3_asm_gemm`].
 //!
-//! Emits 12 (`BK=128B`) BF16/FP16 kernels:
+//! Emits 8 (`BK=128B`) BF16/FP16 kernels:
 //! * `amda_db_gemm_128x112_{f16,bf16}{,_nn}`: `4`-wave (`256` threads, `4×1`), double-buffered
 //!   `64 KiB` LDS (`2 × 32 KiB`, `1 WG/CU`, `1 s_barrier/iter`), `PGR3` (`vmcnt(8)`), `304/304` WGs
-//!   (`100.0%` CU fill, `split_k = 1`) on `2048×2048×2048`, `208` VGPRs, `56` AGPRs.
-//! * `amda_db_gemm_128x112_sb_{f16,bf16}{,_nn}`: `4`-wave (`256` threads, `4×1`), single-buffered
-//!   `32 KiB` LDS (`2 WGs/CU` -> `608` WGs, `split_k = 2` for `K >= 3072`), `176` VGPRs, `56` AGPRs.
+//!   (`100.0%` CU fill, `split_k = 1`) on `2048×2048`, `208` VGPRs, `56` AGPRs.
 //! * `amda_db_gemm_256x160_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`), single-buffered
 //!   `56 KiB` LDS (`1 WG/CU`, `PGR2 + SIA3`, `286/288` WGs = `94.7%` CU fill on `5632×2048` /
 //!   `2048×5632`), `196` VGPRs, `80` AGPRs.
@@ -25,9 +23,9 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 BF16/FP16 module.
 pub const CDNA3_BF16_DB_MODULE_SENTINEL: &str = "; AMDA_CDNA3_BF16_DB_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v6";
+pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v5";
 /// Number of kernels exported by [`emit_cdna3_bf16_db_module`].
-pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 12;
+pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 8;
 /// Maximum static LDS reserved across kernels in this module (`2 × 32 KiB = 64 KiB`).
 pub const CDNA3_BF16_DB_LDS_BYTES: u32 = 65_536;
 
@@ -44,7 +42,6 @@ pub fn is_cdna3_bf16_db_module_request(data: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cdna3DbShape {
     Tile128x112,
-    Tile128x112Sb,
     Tile256x160,
 }
 
@@ -52,21 +49,20 @@ impl Cdna3DbShape {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Tile128x112 => "128x112",
-            Self::Tile128x112Sb => "128x112_sb",
             Self::Tile256x160 => "256x160",
         }
     }
 
     pub const fn bm(self) -> u32 {
         match self {
-            Self::Tile128x112 | Self::Tile128x112Sb => 128,
+            Self::Tile128x112 => 128,
             Self::Tile256x160 => 256,
         }
     }
 
     pub const fn bn(self) -> u32 {
         match self {
-            Self::Tile128x112 | Self::Tile128x112Sb => 112,
+            Self::Tile128x112 => 112,
             Self::Tile256x160 => 160,
         }
     }
@@ -81,7 +77,7 @@ impl Cdna3DbShape {
 
     pub const fn wave_n(self) -> u32 {
         match self {
-            Self::Tile128x112 | Self::Tile128x112Sb => 1,
+            Self::Tile128x112 => 1,
             Self::Tile256x160 => 2,
         }
     }
@@ -129,7 +125,6 @@ impl Cdna3DbShape {
     pub const fn accum_offset(self) -> u32 {
         match self {
             Self::Tile128x112 => 152,
-            Self::Tile128x112Sb => 120,
             Self::Tile256x160 => 116,
         }
     }
@@ -165,23 +160,19 @@ pub fn cdna3_bf16_db_kernel_name(
     }
 }
 
-/// Canonical `(shape, dtype, is_nn)` kernel list (12 kernels).
+/// Canonical `(shape, dtype, is_nn)` kernel list (8 kernels).
 pub const CDNA3_BF16_DB_VARIANTS: [(Cdna3DbShape, AsmGemmDtype, bool); CDNA3_BF16_DB_KERNEL_COUNT] = [
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::F16, false),
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::Bf16, false),
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::F16, true),
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::Bf16, true),
-    (Cdna3DbShape::Tile128x112Sb, AsmGemmDtype::F16, false),
-    (Cdna3DbShape::Tile128x112Sb, AsmGemmDtype::Bf16, false),
-    (Cdna3DbShape::Tile128x112Sb, AsmGemmDtype::F16, true),
-    (Cdna3DbShape::Tile128x112Sb, AsmGemmDtype::Bf16, true),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::F16, false),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, false),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::F16, true),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, true),
 ];
 
-/// Returns [`KernelMetadata`] entries for all 12 standalone CDNA3 BF16/FP16 kernels.
+/// Returns [`KernelMetadata`] entries for all 8 standalone CDNA3 BF16/FP16 kernels.
 pub fn cdna3_bf16_db_kernel_metadata_list() -> Vec<KernelMetadata> {
     let args = amda_asm_gemm_kernel_args();
     CDNA3_BF16_DB_VARIANTS
@@ -992,20 +983,15 @@ fn emit_single_db_kernel(
             let dsw = dsw_ops(0, 0, 0);
             interleave_ops(out, &mf1_0, &dsw);
             out.push_str("  s_setprio 0\n");
-            // Step 3: barrier after LDS write; MFMA(slot 1, h1) + (NN: r0-first, TN: g-first).
+            // Step 3: barrier after LDS write; MFMA(slot 1, h1) + [dsr(p0 -> slot 0) FIRST, gld].
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
             let mf1_1 = mfma_half_ops(1, 1);
             let r0 = dsr_ops(0, 0, 0);
             if do_gld {
                 let g = gld_ops(0);
                 let mut comb = Vec::with_capacity(r0.len() + g.len());
-                if is_nn {
-                    comb.extend(r0);
-                    comb.extend(g);
-                } else {
-                    comb.extend(g);
-                    comb.extend(r0);
-                }
+                comb.extend(r0);
+                comb.extend(g);
                 interleave_ops(out, &mf1_1, &comb);
             } else {
                 interleave_ops(out, &mf1_1, &r0);
@@ -1618,11 +1604,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_coalesced_epilogue_exact_and_inbounds_both_shapes() {
-        for shape in [
-            Cdna3DbShape::Tile128x112,
-            Cdna3DbShape::Tile128x112Sb,
-            Cdna3DbShape::Tile256x160,
-        ] {
+        for shape in [Cdna3DbShape::Tile128x112, Cdna3DbShape::Tile256x160] {
             let bm = shape.bm();
             let bn = shape.bn();
             let waves = shape.wave_m() * shape.wave_n();
@@ -1731,11 +1713,7 @@ mod tests {
         let s87 = 0x0706_0302u32;
         let encode = |m: u32, k: u32| -> u16 { (((m & 0xFF) << 8) | (k & 0xFF)) as u16 };
 
-        for shape in [
-            Cdna3DbShape::Tile128x112,
-            Cdna3DbShape::Tile128x112Sb,
-            Cdna3DbShape::Tile256x160,
-        ] {
+        for shape in [Cdna3DbShape::Tile128x112, Cdna3DbShape::Tile256x160] {
             let bm = shape.bm();
             let bn = shape.bn();
             let bk_bytes = shape.bk_bytes();
