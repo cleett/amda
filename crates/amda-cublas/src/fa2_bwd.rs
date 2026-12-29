@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v7\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v8\0";
 const MAX_GQA_SPLIT_WS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_GRID_Z_U32: u32 = 65_535;
 const FA2_BWD_BR: u32 = 8;

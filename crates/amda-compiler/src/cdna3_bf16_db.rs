@@ -1,13 +1,15 @@
-//! Standalone lazily-JIT-compiled CDNA3 (`gfx942`) double-buffered BF16/FP16 `.s` GEMM module
-//! (`; AMDA_CDNA3_BF16_DB_MODULE v3`, **`+0 B` `core_builtin.amda-aot` growth**).
+//! Standalone lazily-JIT-compiled CDNA3 (`gfx942`) single-buffered BF16/FP16 `.s` GEMM module
+//! (`; AMDA_CDNA3_BF16_DB_MODULE v4`, **`+0 B` `core_builtin.amda-aot` growth**).
 //!
 //! Assembles purely via `llvm-mc` + `ld.lld` (no `opt`/`llc`) and caches on disk in
 //! [`crate::ArtifactCache`], sharing the exact 120-byte kernarg ABI
 //! ([`amda_asm_gemm_kernel_args`]) with [`crate::cdna3_asm_gemm`].
 //!
-//! Emits 4 double-buffered (`64 KiB` LDS = `2 × 32 KiB`, **1 `s_barrier` per K-iteration**) kernels:
-//! * `amda_db_gemm_128x128_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`, `2` waves/SIMD),
-//!   `BK=128B`, `112` VGPRs, `32` AGPRs.
+//! Emits 8 single-buffered (`BK=128B`, `PGR2 + SIA3`) BF16/FP16 kernels:
+//! * `amda_db_gemm_128x128_{f16,bf16}{,_nn}`: `4`-wave (`256` threads, `2×2`, `32 KiB` LDS ->
+//!   `2 WGs/CU`, enabling `split_k = 2` on `2048×2048`), `176` VGPRs, `64` AGPRs.
+//! * `amda_db_gemm_256x160_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`, `56 KiB` LDS ->
+//!   `1 WG/CU`, `286/288` WGs = `94.7%` CU fill on `5632×2048` / `2048×5632`), `196` VGPRs, `80` AGPRs.
 
 use crate::cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, emit_vgpr_udiv_rem, interleave_ops, AsmGemmDtype,
@@ -16,14 +18,14 @@ use crate::cdna3_asm_gemm::{
 use amda_elf::KernelMetadata;
 use std::fmt::Write as _;
 
-/// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 DB BF16/FP16 module.
+/// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 BF16/FP16 module.
 pub const CDNA3_BF16_DB_MODULE_SENTINEL: &str = "; AMDA_CDNA3_BF16_DB_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v3";
+pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v4";
 /// Number of kernels exported by [`emit_cdna3_bf16_db_module`].
-pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 4;
-/// Static LDS reserved by every kernel in this module (`2 × 32 KiB = 64 KiB`).
-pub const CDNA3_BF16_DB_LDS_BYTES: u32 = 65_536;
+pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 8;
+/// Maximum static LDS reserved across kernels in this module (`(256 + 192) × 128 = 56 KiB`).
+pub const CDNA3_BF16_DB_LDS_BYTES: u32 = 57_344;
 
 /// Returns `true` when `data` begins with [`CDNA3_BF16_DB_MODULE_SENTINEL`].
 pub fn is_cdna3_bf16_db_module_request(data: &[u8]) -> bool {
@@ -34,40 +36,43 @@ pub fn is_cdna3_bf16_db_module_request(data: &[u8]) -> bool {
     trimmed.starts_with(CDNA3_BF16_DB_MODULE_SENTINEL.as_bytes())
 }
 
-/// Supported double-buffered CDNA3 tile shapes.
+/// Supported standalone CDNA3 BF16/FP16 tile shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cdna3DbShape {
     Tile128x128,
+    Tile256x160,
 }
 
 impl Cdna3DbShape {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Tile128x128 => "128x128",
+            Self::Tile256x160 => "256x160",
         }
     }
 
     pub const fn bm(self) -> u32 {
         match self {
             Self::Tile128x128 => 128,
+            Self::Tile256x160 => 256,
         }
     }
 
     pub const fn bn(self) -> u32 {
         match self {
             Self::Tile128x128 => 128,
+            Self::Tile256x160 => 160,
         }
     }
 
     pub const fn bk_bytes(self) -> u32 {
-        match self {
-            Self::Tile128x128 => 128,
-        }
+        128
     }
 
     pub const fn wave_m(self) -> u32 {
         match self {
-            Self::Tile128x128 => 4,
+            Self::Tile128x128 => 2,
+            Self::Tile256x160 => 4,
         }
     }
 
@@ -105,7 +110,8 @@ impl Cdna3DbShape {
 
     pub const fn accum_offset(self) -> u32 {
         match self {
-            Self::Tile128x128 => 80,
+            Self::Tile128x128 => 112,
+            Self::Tile256x160 => 116,
         }
     }
 
@@ -113,8 +119,9 @@ impl Cdna3DbShape {
         self.accum_offset() + self.acc_regs()
     }
 
-    pub const fn stage_bytes(self) -> u32 {
-        32_768
+    pub const fn lds_bytes(self) -> u32 {
+        let step_rows = self.threads() / (self.bk_bytes() / 16);
+        (self.bm() + self.bn().next_multiple_of(step_rows)) * self.bk_bytes()
     }
 
     pub const fn sb_off(self) -> u32 {
@@ -135,15 +142,19 @@ pub fn cdna3_bf16_db_kernel_name(
     }
 }
 
-/// Canonical `(shape, dtype, is_nn)` kernel list (4 kernels).
+/// Canonical `(shape, dtype, is_nn)` kernel list (8 kernels).
 pub const CDNA3_BF16_DB_VARIANTS: [(Cdna3DbShape, AsmGemmDtype, bool); CDNA3_BF16_DB_KERNEL_COUNT] = [
     (Cdna3DbShape::Tile128x128, AsmGemmDtype::F16, false),
     (Cdna3DbShape::Tile128x128, AsmGemmDtype::Bf16, false),
     (Cdna3DbShape::Tile128x128, AsmGemmDtype::F16, true),
     (Cdna3DbShape::Tile128x128, AsmGemmDtype::Bf16, true),
+    (Cdna3DbShape::Tile256x160, AsmGemmDtype::F16, false),
+    (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, false),
+    (Cdna3DbShape::Tile256x160, AsmGemmDtype::F16, true),
+    (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, true),
 ];
 
-/// Returns [`KernelMetadata`] entries for all 4 standalone CDNA3 double-buffered kernels.
+/// Returns [`KernelMetadata`] entries for all 8 standalone CDNA3 BF16/FP16 kernels.
 pub fn cdna3_bf16_db_kernel_metadata_list() -> Vec<KernelMetadata> {
     let args = amda_asm_gemm_kernel_args();
     CDNA3_BF16_DB_VARIANTS
@@ -154,7 +165,7 @@ pub fn cdna3_bf16_db_kernel_metadata_list() -> Vec<KernelMetadata> {
                 symbol: format!("{name}.kd"),
                 name,
                 kernarg_segment_size: AMDA_ASM_GEMM_KERNARG_BYTES,
-                group_segment_fixed_size: CDNA3_BF16_DB_LDS_BYTES,
+                group_segment_fixed_size: shape.lds_bytes(),
                 private_segment_fixed_size: 0,
                 wavefront_size: 64,
                 max_flat_workgroup_size: shape.threads(),
@@ -164,9 +175,9 @@ pub fn cdna3_bf16_db_kernel_metadata_list() -> Vec<KernelMetadata> {
         .collect()
 }
 
-/// Emits complete `gfx942` AMDGPU assembly for all 4 double-buffered BF16/FP16 GEMM kernels.
+/// Emits complete `gfx942` AMDGPU assembly for all 8 standalone BF16/FP16 GEMM kernels.
 pub fn emit_cdna3_bf16_db_module() -> String {
-    let mut out = String::with_capacity(128 * 1024);
+    let mut out = String::with_capacity(256 * 1024);
     out.push_str(".amdgcn_target \"amdgcn-amd-amdhsa--gfx942\"\n");
     for (idx, &(shape, dtype, is_nn)) in CDNA3_BF16_DB_VARIANTS.iter().enumerate() {
         emit_single_db_kernel(&mut out, idx, shape, dtype, is_nn);
@@ -209,7 +220,7 @@ fn emit_single_db_kernel(
     let acc_regs = shape.acc_regs();
     let accum_off = shape.accum_offset();
     let total_vregs = shape.total_vregs();
-    let stage_bytes = shape.stage_bytes();
+    let lds_bytes = shape.lds_bytes();
     let sb_off = shape.sb_off();
     let wtm = shape.wave_tile_m();
     let wtn = shape.wave_tile_n();
@@ -481,25 +492,30 @@ fn emit_single_db_kernel(
     let _ = writeln!(out, "  v_lshlrev_b32_e32 v{t1}, 4, v{t1}");
 
     if is_nn {
-        // 8-wave Tile128x128 (BK=128B, a_chunks=2, bm=128, threads=512), matching cdna3_asm_gemm NN.
-        // t2 = m_grp_lo (0..7), t3 = k_grp_lo (0..3), t4 = m_grp (0..15), t5 = k_grp_hi (0..7),
-        // t6 = k_row0 (0, 2, ..., 62).
+        debug_assert_eq!(a_chunks, 4);
+        // Native NN (`ta=0`) matching cdna3_asm_gemm for BK=128B, a_chunks=4:
+        // Tile128x128 (256t, bm=128): m_hi_bits=1, k_hi_shift=5.
+        // Tile256x160 (512t, bm=256): m_hi_bits=2, k_hi_shift=6.
+        let m_hi_count = bm / 64;
+        let m_hi_bits = m_hi_count.trailing_zeros();
+        let m_hi_mask = m_hi_count - 1;
+        let k_hi_shift = 4 + m_hi_bits;
         let _ = write!(
             out,
             "  v_and_b32_e32 v{t2}, 7, v0\n\
              \x20 v_lshrrev_b32_e32 v{t3}, 3, v0\n\
-             \x20 v_and_b32_e32 v{t3}, 3, v{t3}\n\
-             \x20 v_lshrrev_b32_e32 v{t4}, 5, v0\n\
-             \x20 v_and_b32_e32 v{t4}, 1, v{t4}\n\
+             \x20 v_and_b32_e32 v{t3}, 1, v{t3}\n\
+             \x20 v_lshrrev_b32_e32 v{t4}, 4, v0\n\
+             \x20 v_and_b32_e32 v{t4}, {m_hi_mask}, v{t4}\n\
              \x20 v_lshlrev_b32_e32 v{t4}, 3, v{t4}\n\
              \x20 v_or_b32_e32 v{t4}, v{t4}, v{t2}\n\
-             \x20 v_lshrrev_b32_e32 v{t5}, 6, v0\n\
-             \x20 v_lshlrev_b32_e32 v{t6}, 2, v{t5}\n\
+             \x20 v_lshrrev_b32_e32 v{t5}, {k_hi_shift}, v0\n\
+             \x20 v_lshlrev_b32_e32 v{t6}, 1, v{t5}\n\
              \x20 v_or_b32_e32 v{t6}, v{t6}, v{t3}\n\
-             \x20 v_lshlrev_b32_e32 v{t6}, 1, v{t6}\n\
+             \x20 v_lshlrev_b32_e32 v{t6}, 2, v{t6}\n\
              \x20 v_xor_b32_e32 v{ds_a_kxor}, v{t5}, v{t2}\n\
              \x20 v_lshlrev_b32_e32 v{t5}, 10, v{t4}\n\
-             \x20 v_lshlrev_b32_e32 v{t3}, 2, v{t3}\n\
+             \x20 v_lshlrev_b32_e32 v{t3}, 3, v{t3}\n\
              \x20 v_or_b32_e32 v{ds_a_base}, v{t5}, v{t3}\n\
              \x20 v_lshlrev_b32_e32 v{t4}, 3, v{t4}\n\
              \x20 v_add_u32_e32 v{t4}, s45, v{t4}\n\
@@ -676,12 +692,16 @@ fn emit_single_db_kernel(
             let scr = op_base + scratch_slot * pair_stride;
             let pt0 = scr;
             let pt1 = scr + 1;
-            let paddr = scr + 2;
-            let ptmp = scr + 3;
-            // 8-wave Tile128x128 (BK=128B, a_chunks=2): transpose 2x8 u16 -> 8x2 u16 per thread.
+            let pt2 = scr + 2;
+            let pt3 = scr + 3;
+            let paddr = scr + 4;
+            let ptmp = scr + 5;
+            // BK=128B, a_chunks=4: transpose 4x8 u16 -> 8x4 u16 per thread via ds_write_b64.
             for p in 0..4u32 {
                 let g0 = gld0_base + p;
                 let g1 = gld0_base + 4 + p;
+                let g2 = gld0_base + 8 + p;
+                let g3 = gld0_base + 12 + p;
                 let r0 = p * 2;
                 let r1 = r0 + 1;
                 let off0 = lds_base + r0 * bk_bytes;
@@ -690,15 +710,17 @@ fn emit_single_db_kernel(
                 let _ = write!(
                     blk,
                     "  v_perm_b32 v{pt0}, v{g1}, v{g0}, s86\n\
-                     \x20 v_perm_b32 v{pt1}, v{g1}, v{g0}, s87\n\
+                     \x20 v_perm_b32 v{pt1}, v{g3}, v{g2}, s86\n\
+                     \x20 v_perm_b32 v{pt2}, v{g1}, v{g0}, s87\n\
+                     \x20 v_perm_b32 v{pt3}, v{g3}, v{g2}, s87\n\
                      \x20 v_xor_b32_e32 v{ptmp}, {r0}, v{ds_a_kxor}\n\
                      \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
                      \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
-                     \x20 ds_write_b32 v{paddr}, v{pt0} offset:{off0}\n\
+                     \x20 ds_write_b64 v{paddr}, v[{pt0}:{pt1}] offset:{off0}\n\
                      \x20 v_xor_b32_e32 v{ptmp}, {r1}, v{ds_a_kxor}\n\
                      \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
                      \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
-                     \x20 ds_write_b32 v{paddr}, v{pt1} offset:{off1}\n"
+                     \x20 ds_write_b64 v{paddr}, v[{pt2}:{pt3}] offset:{off1}\n"
                 );
                 ops.push(blk);
             }
@@ -789,7 +811,7 @@ fn emit_single_db_kernel(
         ops
     };
 
-    // ==================== DOUBLE-BUFFERED K-LOOP (1 s_barrier / K-iter) ====================
+    // ==================== SINGLE-BUFFERED PGR2 + SIA3 K-LOOP ====================
     for op in gld_ops() {
         out.push_str(&op);
     }
@@ -805,7 +827,7 @@ fn emit_single_db_kernel(
     let _ = write!(
         out,
         "  s_cmp_eq_u32 s56, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_drain_s0\n"
+         \x20 s_cbranch_scc1 {lpfx}_drain\n"
     );
     for op in gld_ops() {
         out.push_str(&op);
@@ -815,31 +837,29 @@ fn emit_single_db_kernel(
         out,
         "  s_sub_u32 s56, s56, 1\n\
          \x20 s_cmp_eq_u32 s56, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_penult_s0\n\
+         \x20 s_cbranch_scc1 {lpfx}_penult\n\
          \x20 s_sub_u32 s56, s56, 1\n"
     );
 
     debug_assert_eq!(k_pairs, 2);
-    let emit_kp2_stage = |out: &mut String, cur_stage: u32, do_gld: bool| {
-        let nxt_lds = (cur_stage ^ 1) * stage_bytes;
-        let cur_lds = cur_stage * stage_bytes;
-        // Step 1: MFMA(slot 0, h0+h1) interleaved with dsr(cur_stage, p1 -> slot 1).
+    let emit_body_tail = |out: &mut String, do_gld: bool| {
+        // Step 1: MFMA(slot 0, h0+h1) interleaved with dsr(p1 -> slot 1).
         out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
         let mut mf0 = mfma_half_ops(0, 0);
         mf0.extend(mfma_half_ops(0, 1));
-        let r1 = dsr_ops(1, 1, cur_lds);
+        let r1 = dsr_ops(1, 1, 0);
         interleave_ops(out, &mf0, &r1);
         out.push_str("  s_setprio 0\n");
-        // Step 2: wait for gld (vmcnt) and dsr(p1) (lgkmcnt); MFMA(slot 1, h0) + dsw(nxt_lds, scratch=slot 0).
-        out.push_str("  s_waitcnt vmcnt(0) lgkmcnt(0)\n  s_setprio 1\n");
+        // Step 2: barrier before overwriting single LDS buffer; MFMA(slot 1, h0) + dsw(lds=0, scratch=slot 0).
+        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_waitcnt vmcnt(0)\n  s_setprio 1\n");
         let mf1_0 = mfma_half_ops(1, 0);
-        let dsw = dsw_ops(nxt_lds, 0);
+        let dsw = dsw_ops(0, 0);
         interleave_ops(out, &mf1_0, &dsw);
         out.push_str("  s_setprio 0\n");
-        // Step 3: wait for dsw (lgkmcnt), single s_barrier; MFMA(slot 1, h1) + [gld, dsr(nxt_lds, p0 -> slot 0)].
+        // Step 3: barrier after LDS write; MFMA(slot 1, h1) + [gld, dsr(p0 -> slot 0)].
         out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
         let mf1_1 = mfma_half_ops(1, 1);
-        let r0 = dsr_ops(0, 0, nxt_lds);
+        let r0 = dsr_ops(0, 0, 0);
         if do_gld {
             let g = gld_ops();
             let mut comb = Vec::with_capacity(g.len() + r0.len());
@@ -851,45 +871,29 @@ fn emit_single_db_kernel(
         }
         out.push_str("  s_setprio 0\n");
     };
-    let emit_kp2_drain = |out: &mut String, stage: u32| {
-        let lds = stage * stage_bytes;
-        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-        let mut mf0 = mfma_half_ops(0, 0);
-        mf0.extend(mfma_half_ops(0, 1));
-        let r1 = dsr_ops(1, 1, lds);
-        interleave_ops(out, &mf0, &r1);
-        out.push_str("  s_setprio 0\n  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-        let mut mf1 = mfma_half_ops(1, 0);
-        mf1.extend(mfma_half_ops(1, 1));
-        interleave_ops(out, &mf1, &[]);
-        out.push_str("  s_setprio 0\n");
-    };
 
-    let _ = writeln!(out, "{lpfx}_loop_s0:");
-    emit_kp2_stage(out, 0, true);
-    emit_advance(out);
-    let _ = write!(
-        out,
-        "  s_sub_u32 s56, s56, 1\n\
-         \x20 s_cmp_eq_u32 s56, 0\n\
-         \x20 s_cbranch_scc1 {lpfx}_penult_s1\n"
-    );
-    emit_kp2_stage(out, 1, true);
+    let _ = writeln!(out, "{lpfx}_loop:");
+    emit_body_tail(out, true);
     emit_advance(out);
     let _ = write!(
         out,
         "  s_sub_u32 s56, s56, 1\n\
          \x20 s_cmp_gt_u32 s56, 0\n\
-         \x20 s_cbranch_scc1 {lpfx}_loop_s0\n\
-         {lpfx}_penult_s0:\n"
+         \x20 s_cbranch_scc1 {lpfx}_loop\n\
+         {lpfx}_penult:\n"
     );
-    emit_kp2_stage(out, 0, false);
-    let _ = writeln!(out, "{lpfx}_drain_s1:");
-    emit_kp2_drain(out, 1);
-    let _ = write!(out, "  s_branch {lpfx}_epi\n{lpfx}_penult_s1:\n");
-    emit_kp2_stage(out, 1, false);
-    let _ = writeln!(out, "{lpfx}_drain_s0:");
-    emit_kp2_drain(out, 0);
+    emit_body_tail(out, false);
+    let _ = writeln!(out, "{lpfx}_drain:");
+    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+    let mut mf0 = mfma_half_ops(0, 0);
+    mf0.extend(mfma_half_ops(0, 1));
+    let r1 = dsr_ops(1, 1, 0);
+    interleave_ops(out, &mf0, &r1);
+    out.push_str("  s_setprio 0\n  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+    let mut mf1 = mfma_half_ops(1, 0);
+    mf1.extend(mfma_half_ops(1, 1));
+    interleave_ops(out, &mf1, &[]);
+    out.push_str("  s_setprio 0\n");
     let _ = writeln!(out, "  s_branch {lpfx}_epi");
 
     // ==================== EPILOGUE & SINGLE-PASS SPLIT-K REDUCTION ====================
@@ -1393,7 +1397,7 @@ fn emit_single_db_kernel(
          .rodata\n\
          .p2align 6\n\
          .amdhsa_kernel {name}\n\
-         \x20 .amdhsa_group_segment_fixed_size {CDNA3_BF16_DB_LDS_BYTES}\n\
+         \x20 .amdhsa_group_segment_fixed_size {lds_bytes}\n\
          \x20 .amdhsa_private_segment_fixed_size 0\n\
          \x20 .amdhsa_kernarg_size {AMDA_ASM_GEMM_KERNARG_BYTES}\n\
          \x20 .amdhsa_user_sgpr_count 2\n\
@@ -1422,7 +1426,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_descriptors_offsets_and_sentinel() {
-        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v3\0"));
+        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v4\0"));
         assert!(is_cdna3_bf16_db_module_request(b"  \n; AMDA_CDNA3_BF16_DB_MODULE"));
         assert!(!is_cdna3_bf16_db_module_request(b"; AMDA_F32_MFMA_MODULE v8\0"));
 
@@ -1430,113 +1434,131 @@ mod tests {
         assert_eq!(metas.len(), CDNA3_BF16_DB_KERNEL_COUNT);
         for (m, &(shape, dtype, is_nn)) in metas.iter().zip(CDNA3_BF16_DB_VARIANTS.iter()) {
             assert_eq!(m.name, cdna3_bf16_db_kernel_name(shape, dtype, is_nn));
-            assert_eq!(m.group_segment_fixed_size, CDNA3_BF16_DB_LDS_BYTES);
-            assert_eq!(m.max_flat_workgroup_size, 512);
+            assert_eq!(m.group_segment_fixed_size, shape.lds_bytes());
+            assert_eq!(m.max_flat_workgroup_size, shape.threads());
             assert_eq!(m.kernarg_segment_size, AMDA_ASM_GEMM_KERNARG_BYTES);
-            assert!(shape.total_vregs() <= 128);
+            assert!(shape.lds_bytes() <= CDNA3_BF16_DB_LDS_BYTES);
         }
+        assert_eq!(Cdna3DbShape::Tile128x128.lds_bytes(), 32_768);
+        assert_eq!(Cdna3DbShape::Tile128x128.threads(), 256);
+        assert_eq!(Cdna3DbShape::Tile128x128.accum_offset(), 112);
+        assert_eq!(Cdna3DbShape::Tile128x128.total_vregs(), 176);
+        assert_eq!(Cdna3DbShape::Tile256x160.lds_bytes(), 57_344);
+        assert_eq!(Cdna3DbShape::Tile256x160.threads(), 512);
+        assert_eq!(Cdna3DbShape::Tile256x160.accum_offset(), 116);
+        assert_eq!(Cdna3DbShape::Tile256x160.total_vregs(), 196);
 
         let asm = emit_cdna3_bf16_db_module();
         assert!(!asm.contains("amda_db_gemm_256x224"));
+        assert!(asm.contains("amda_db_gemm_128x128_bf16"));
+        assert!(asm.contains("amda_db_gemm_256x160_bf16"));
+        assert!(asm.contains("amda_db_gemm_256x160_bf16_nn"));
         for tok in asm.split("offset:").skip(1) {
             let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
             let off: u32 = digits.parse().expect("numeric offset immediate");
             assert!(off <= 65_535, "LDS/global offset {off} exceeds 16-bit immediate");
         }
-        assert!(asm.contains("s_waitcnt vmcnt(0) lgkmcnt(0)"));
-        assert!(asm.contains(".amdhsa_next_free_vgpr 112"));
-        assert!(asm.contains(".amdhsa_accum_offset 80"));
-        assert!(asm.contains("v_and_b32_e32 v22, 3, v2"));
-        assert!(asm.contains("v_lshrrev_b32_e32 v21, 2, v2"));
-        assert!(asm.contains("v_mov_b32_e32 v28, 16"));
+        assert!(asm.contains(".amdhsa_group_segment_fixed_size 32768"));
+        assert!(asm.contains(".amdhsa_group_segment_fixed_size 57344"));
+        assert!(asm.contains(".amdhsa_next_free_vgpr 176"));
+        assert!(asm.contains(".amdhsa_accum_offset 112"));
+        assert!(asm.contains(".amdhsa_next_free_vgpr 196"));
+        assert!(asm.contains(".amdhsa_accum_offset 116"));
+        assert!(asm.contains("v_and_b32_e32 v22, 7, v2"));
+        assert!(asm.contains("v_lshrrev_b32_e32 v21, 3, v2"));
+        assert!(asm.contains("v_mov_b32_e32 v28, 8"));
     }
 
     #[test]
-    fn cdna3_bf16_db_8wave_128x128_coalesced_epilogue_exact_and_inbounds() {
-        let shape = Cdna3DbShape::Tile128x128;
-        let bm = shape.bm();
-        let bn = shape.bn();
-        let wtm = shape.wave_tile_m();
-        let wtn = shape.wave_tile_n();
-        let m_sub = shape.m_subtiles();
-        let n_sub = shape.n_subtiles();
-        let wave_m_mask = shape.wave_m() - 1;
-        let wave_m_shift = shape.wave_m().trailing_zeros();
-        let col_stride = wtm * 2 + 8;
-        let wave_lds_bytes = 16 * col_stride;
-        let total_lds = 8 * wave_lds_bytes;
-        assert!(total_lds <= CDNA3_BF16_DB_LDS_BYTES);
+    fn cdna3_bf16_db_coalesced_epilogue_exact_and_inbounds_both_shapes() {
+        for shape in [Cdna3DbShape::Tile128x128, Cdna3DbShape::Tile256x160] {
+            let bm = shape.bm();
+            let bn = shape.bn();
+            let waves = shape.wave_m() * shape.wave_n();
+            let wtm = shape.wave_tile_m();
+            let wtn = shape.wave_tile_n();
+            let m_sub = shape.m_subtiles();
+            let n_sub = shape.n_subtiles();
+            let wave_m_mask = shape.wave_m() - 1;
+            let wave_m_shift = shape.wave_m().trailing_zeros();
+            let col_stride = wtm * 2 + 8;
+            let wave_lds_bytes = 16 * col_stride;
+            let total_lds = waves * wave_lds_bytes;
+            assert_eq!(wtm, 64);
+            assert!(total_lds <= shape.lds_bytes());
 
-        let mut lds = vec![0xDEADu16; (total_lds / 2) as usize];
-        let mut global = vec![0u16; (bm * bn) as usize];
-        let mut written = vec![0u32; (bm * bn) as usize];
+            let (lanes_per_col, lanes_shift, cols_per_pass, passes) = (8u32, 3u32, 8u32, 2u32);
+            let test_ns: &[u32] = if bn == 160 { &[bn, 128] } else { &[bn] };
+            for &n_lim in test_ns {
+                let mut lds = vec![0xDEADu16; (total_lds / 2) as usize];
+                let mut global = vec![0u16; (bm * n_lim) as usize];
+                let mut written = vec![0u32; (bm * n_lim) as usize];
 
-        let lanes_per_col = 4u32;
-        let lanes_shift = 2u32;
-        let cols_per_pass = 16u32;
-        let passes = 1u32;
-
-        for ni in 0..n_sub {
-            for wave in 0..8u32 {
-                let wm = wave & wave_m_mask;
-                let wn = wave >> wave_m_shift;
-                for lane in 0..64u32 {
-                    let l16 = lane & 15;
-                    let lg = lane >> 4;
-                    let v19 = wave * wave_lds_bytes + l16 * col_stride + lg * 8;
-                    for mi in 0..m_sub {
-                        let ds_off = mi * 16 * 2;
-                        let addr = v19 + ds_off;
-                        assert!(addr + 8 <= total_lds, "LDS write OOB: {addr}");
-                        let c = wn * wtn + ni * 16 + l16;
-                        for e in 0..4u32 {
-                            let r = wm * wtm + mi * 16 + lg * 4 + e;
-                            let val = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
-                            lds[((addr / 2) + e) as usize] = val;
+                for ni in 0..n_sub {
+                    for wave in 0..waves {
+                        let wm = wave & wave_m_mask;
+                        let wn = wave >> wave_m_shift;
+                        for lane in 0..64u32 {
+                            let l16 = lane & 15;
+                            let lg = lane >> 4;
+                            let v19 = wave * wave_lds_bytes + l16 * col_stride + lg * 8;
+                            for mi in 0..m_sub {
+                                let ds_off = mi * 16 * 2;
+                                let addr = v19 + ds_off;
+                                assert!(addr + 8 <= total_lds, "LDS write OOB: {addr}");
+                                let c = wn * wtn + ni * 16 + l16;
+                                for e in 0..4u32 {
+                                    let r = wm * wtm + mi * 16 + lg * 4 + e;
+                                    let val = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
+                                    lds[((addr / 2) + e) as usize] = val;
+                                }
+                            }
+                        }
+                    }
+                    for wave in 0..waves {
+                        let wm = wave & wave_m_mask;
+                        let wn = wave >> wave_m_shift;
+                        for lane in 0..64u32 {
+                            let v21 = lane >> lanes_shift;
+                            let v22 = lane & (lanes_per_col - 1);
+                            let v20 = wave * wave_lds_bytes + v21 * col_stride + v22 * 16;
+                            let m0 = wm * wtm + v22 * 8;
+                            let n_base = wn * wtn + v21 + ni * 16;
+                            for p in 0..passes {
+                                let rd_off = p * cols_per_pass * col_stride;
+                                let addr = v20 + rd_off;
+                                assert!(addr + 16 <= total_lds, "LDS read OOB: {addr}");
+                                let n = n_base + p * cols_per_pass;
+                                assert!(m0 + 8 <= bm, "global store m OOB: m0={m0}");
+                                assert!(n < bn, "global store n OOB: n={n}");
+                                if n < n_lim {
+                                    for e in 0..8u32 {
+                                        let r = m0 + e;
+                                        let val = lds[((addr / 2) + e) as usize];
+                                        let idx = (r * n_lim + n) as usize;
+                                        global[idx] = val;
+                                        written[idx] += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for wave in 0..8u32 {
-                let wm = wave & wave_m_mask;
-                let wn = wave >> wave_m_shift;
-                for lane in 0..64u32 {
-                    let v21 = lane >> lanes_shift;
-                    let v22 = lane & (lanes_per_col - 1);
-                    let v20 = wave * wave_lds_bytes + v21 * col_stride + v22 * 16;
-                    let m0 = wm * wtm + v22 * 8;
-                    let n_base = wn * wtn + v21 + ni * cols_per_pass;
-                    for p in 0..passes {
-                        let rd_off = p * cols_per_pass * col_stride;
-                        let addr = v20 + rd_off;
-                        assert!(addr + 16 <= total_lds, "LDS read OOB: {addr}");
-                        let n = n_base + p * cols_per_pass;
-                        assert!(m0 + 8 <= bm, "global store m OOB: m0={m0}");
-                        assert!(n < bn, "global store n OOB: n={n}");
-                        for e in 0..8u32 {
-                            let r = m0 + e;
-                            let val = lds[((addr / 2) + e) as usize];
-                            let idx = (r * bn + n) as usize;
-                            global[idx] = val;
-                            written[idx] += 1;
-                        }
+
+                for r in 0..bm {
+                    for c in 0..n_lim {
+                        let idx = (r * n_lim + c) as usize;
+                        assert_eq!(written[idx], 1, "shape {shape:?} cell ({r}, {c}) written {} times", written[idx]);
+                        let expected = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
+                        assert_eq!(global[idx], expected, "shape {shape:?} mismatch at ({r}, {c})");
                     }
                 }
             }
         }
-
-        for r in 0..bm {
-            for c in 0..bn {
-                let idx = (r * bn + c) as usize;
-                assert_eq!(written[idx], 1, "cell ({r}, {c}) written {} times", written[idx]);
-                let expected = (((r & 0xFF) << 8) | (c & 0xFF)) as u16;
-                assert_eq!(global[idx], expected, "mismatch at ({r}, {c})");
-            }
-        }
     }
 
     #[test]
-    fn cdna3_bf16_db_tn_and_nn_swizzle_exact_8wave_128x128() {
+    fn cdna3_bf16_db_tn_and_nn_swizzle_exact_both_shapes() {
         let v_perm_b32 = |hi: u32, lo: u32, sel: u32| -> u32 {
             let mut src = [0u8; 8];
             src[..4].copy_from_slice(&lo.to_le_bytes());
@@ -1551,113 +1573,156 @@ mod tests {
         let s87 = 0x0706_0302u32;
         let encode = |m: u32, k: u32| -> u16 { (((m & 0xFF) << 8) | (k & 0xFF)) as u16 };
 
-        let shape = Cdna3DbShape::Tile128x128;
-        let bm = shape.bm();
-        let bk_bytes = shape.bk_bytes();
-        let bk_elems = bk_bytes / 2;
-        let bk_shift = bk_bytes.trailing_zeros();
-        let threads = shape.threads();
-        let a_chunks = bm / (threads / (bk_bytes / 16));
-        assert_eq!(threads, 512);
-        assert_eq!(a_chunks, 2);
-        let k_pairs = shape.k_pairs();
-        let wtm = shape.wave_tile_m();
-        let m_sub = shape.m_subtiles();
+        for shape in [Cdna3DbShape::Tile128x128, Cdna3DbShape::Tile256x160] {
+            let bm = shape.bm();
+            let bn = shape.bn();
+            let bk_bytes = shape.bk_bytes();
+            let bk_elems = bk_bytes / 2;
+            let bk_shift = bk_bytes.trailing_zeros();
+            let threads = shape.threads();
+            let step_rows = threads / (bk_bytes / 16);
+            let a_chunks = bm / step_rows;
+            let b_chunks = bn.div_ceil(step_rows);
+            let b_tail_rows = bn % step_rows;
+            assert_eq!(a_chunks, 4);
+            let k_pairs = shape.k_pairs();
+            let wtm = shape.wave_tile_m();
+            let wtn = shape.wave_tile_n();
+            let m_sub = shape.m_subtiles();
+            let n_sub = shape.n_subtiles();
+            let sb_off = shape.sb_off();
+            let lds_bytes = shape.lds_bytes();
 
-        // 1. TN layout: ds_write_b128 with XOR swizzle `chunk16 ^ (row & 7)`.
-        let mut lds_tn = vec![0xDEADu16; (bm * bk_elems) as usize];
-        for tid in 0..threads {
-            let row0 = tid >> 3;
-            let chunk16 = tid & 7;
-            let swz_c16 = chunk16 ^ (row0 & 7);
-            let v1 = (row0 << bk_shift) | (swz_c16 << 4);
-            for c in 0..a_chunks {
-                let row = row0 + c * 64;
-                let base = (v1 + c * 64 * bk_bytes) as usize / 2;
-                for j in 0..8u32 {
-                    lds_tn[base + j as usize] = encode(row, chunk16 * 8 + j);
+            // 1. TN layout for A and B (including b_tail_rows clamping for Tile256x160).
+            let mut lds_tn = vec![0xDEADu16; (lds_bytes / 2) as usize];
+            for tid in 0..threads {
+                let row0 = tid >> 3;
+                let chunk16 = tid & 7;
+                let swz_c16 = chunk16 ^ (row0 & 7);
+                let v1 = (row0 << bk_shift) | (swz_c16 << 4);
+                for c in 0..a_chunks {
+                    let row = row0 + c * step_rows;
+                    let base = (v1 + c * step_rows * bk_bytes) as usize / 2;
+                    for j in 0..8u32 {
+                        lds_tn[base + j as usize] = encode(row, chunk16 * 8 + j);
+                    }
                 }
-            }
-        }
-        for wm in 0..shape.wave_m() {
-            for lane in 0..64u32 {
-                let l16 = lane & 15;
-                let lg = lane >> 4;
-                let m_row0 = wm * wtm + l16;
-                let swz0 = l16 & 7;
-                for pair in 0..k_pairs {
-                    let chunk16 = pair * 4 + lg;
-                    let rd_lds = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
-                    for mi in 0..m_sub {
-                        let addr = (rd_lds + mi * 16 * bk_bytes) as usize / 2;
-                        for j in 0..8u32 {
-                            assert_eq!(lds_tn[addr + j as usize], encode(m_row0 + mi * 16, chunk16 * 8 + j));
-                        }
+                for c in 0..b_chunks {
+                    let valid = b_tail_rows == 0 || c + 1 < b_chunks || row0 < b_tail_rows;
+                    let row = row0 + c * step_rows;
+                    let base = (v1 + sb_off + c * step_rows * bk_bytes) as usize / 2;
+                    assert!(base + 8 <= lds_tn.len());
+                    for j in 0..8u32 {
+                        lds_tn[base + j as usize] = if valid {
+                            encode(row, chunk16 * 8 + j)
+                        } else {
+                            0
+                        };
                     }
                 }
             }
-        }
-
-        // 2. NN layout: v_perm_b32 + ds_write_b32 with XOR swizzle `chunk16 ^ (m_row & 7) ^ ((m_row >> 3) & 7)`.
-        let mut lds_nn = vec![0xDEADu16; (bm * bk_elems) as usize];
-        for tid in 0..threads {
-            let t2 = tid & 7;
-            let t3 = (tid >> 3) & 3;
-            let t4 = (((tid >> 5) & 1) << 3) | t2;
-            let t5 = tid >> 6;
-            let t6 = ((t5 << 2) | t3) << 1;
-            let m_base = t4 << 3;
-            let ds_a_base = (t4 << 10) | (t3 << 2);
-            let ds_a_kxor = t5 ^ t2;
-            let mut gld = Vec::with_capacity((a_chunks * 4) as usize);
-            for c in 0..a_chunks {
-                let k_row = t6 + c;
-                assert!(k_row < bk_elems);
-                for j in (0..8u32).step_by(2) {
-                    let lo = encode(m_base + j, k_row) as u32;
-                    let hi = encode(m_base + j + 1, k_row) as u32;
-                    gld.push(lo | (hi << 16));
-                }
-            }
-            for p in 0..4u32 {
-                let g0 = gld[p as usize];
-                let g1 = gld[(4 + p) as usize];
-                let pt0 = v_perm_b32(g1, g0, s86);
-                let pt1 = v_perm_b32(g1, g0, s87);
-                let r0 = p * 2;
-                let r1 = r0 + 1;
-                let a0 = ((ds_a_base | ((r0 ^ ds_a_kxor) << 4)) + r0 * bk_bytes) as usize / 2;
-                let a1 = ((ds_a_base | ((r1 ^ ds_a_kxor) << 4)) + r1 * bk_bytes) as usize / 2;
-                lds_nn[a0] = (pt0 & 0xFFFF) as u16;
-                lds_nn[a0 + 1] = (pt0 >> 16) as u16;
-                lds_nn[a1] = (pt1 & 0xFFFF) as u16;
-                lds_nn[a1 + 1] = (pt1 >> 16) as u16;
-            }
-        }
-        let mut mismatches = 0usize;
-        for wm in 0..shape.wave_m() {
-            for lane in 0..64u32 {
-                let l16 = lane & 15;
-                let lg = lane >> 4;
-                let m_row0 = wm * wtm + l16;
-                let swz0 = (l16 & 7) ^ ((m_row0 >> 3) & 7);
-                for pair in 0..k_pairs {
-                    let chunk16 = pair * 4 + lg;
-                    let rd_lds_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
-                    for mi in 0..m_sub {
-                        let xor_mask = if mi == 0 { 0 } else { (mi * 2) << 4 };
-                        let addr = ((rd_lds_a ^ xor_mask) + mi * 16 * bk_bytes) as usize / 2;
-                        let m_row = m_row0 + mi * 16;
-                        for j in 0..8u32 {
-                            if lds_nn[addr + j as usize] != encode(m_row, chunk16 * 8 + j) {
-                                mismatches += 1;
+            for wave in 0..(shape.wave_m() * shape.wave_n()) {
+                let wm = wave & (shape.wave_m() - 1);
+                let wn = wave >> shape.wave_m().trailing_zeros();
+                for lane in 0..64u32 {
+                    let l16 = lane & 15;
+                    let lg = lane >> 4;
+                    let m_row0 = wm * wtm + l16;
+                    let n_row0 = wn * wtn + l16;
+                    let swz0 = l16 & 7;
+                    for pair in 0..k_pairs {
+                        let chunk16 = pair * 4 + lg;
+                        let rd_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
+                        let rd_b = (n_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
+                        for mi in 0..m_sub {
+                            let addr = (rd_a + mi * 16 * bk_bytes) as usize / 2;
+                            for j in 0..8u32 {
+                                assert_eq!(lds_tn[addr + j as usize], encode(m_row0 + mi * 16, chunk16 * 8 + j));
+                            }
+                        }
+                        for ni in 0..n_sub {
+                            let addr = (rd_b + sb_off + ni * 16 * bk_bytes) as usize / 2;
+                            for j in 0..8u32 {
+                                assert_eq!(lds_tn[addr + j as usize], encode(n_row0 + ni * 16, chunk16 * 8 + j));
                             }
                         }
                     }
                 }
             }
+
+            // 2. NN layout: a_chunks=4, v_perm_b32 + ds_write_b64 with XOR swizzle `chunk16 ^ (m_row & 7) ^ ((m_row >> 3) & 7)`.
+            let m_hi_count = bm / 64;
+            let m_hi_bits = m_hi_count.trailing_zeros();
+            let m_hi_mask = m_hi_count - 1;
+            let k_hi_shift = 4 + m_hi_bits;
+            let mut lds_nn = vec![0xDEADu16; (bm * bk_elems) as usize];
+            for tid in 0..threads {
+                let t2 = tid & 7;
+                let t3 = (tid >> 3) & 1;
+                let t4 = (((tid >> 4) & m_hi_mask) << 3) | t2;
+                let t5 = tid >> k_hi_shift;
+                let t6 = ((t5 << 1) | t3) << 2;
+                let m_base = t4 << 3;
+                let ds_a_base = (t4 << 10) | (t3 << 3);
+                let ds_a_kxor = t5 ^ t2;
+                let mut gld = Vec::with_capacity((a_chunks * 4) as usize);
+                for c in 0..a_chunks {
+                    let k_row = t6 + c;
+                    assert!(k_row < bk_elems);
+                    for j in (0..8u32).step_by(2) {
+                        let lo = encode(m_base + j, k_row) as u32;
+                        let hi = encode(m_base + j + 1, k_row) as u32;
+                        gld.push(lo | (hi << 16));
+                    }
+                }
+                for p in 0..4u32 {
+                    let g0 = gld[p as usize];
+                    let g1 = gld[(4 + p) as usize];
+                    let g2 = gld[(8 + p) as usize];
+                    let g3 = gld[(12 + p) as usize];
+                    let pt0 = v_perm_b32(g1, g0, s86);
+                    let pt1 = v_perm_b32(g3, g2, s86);
+                    let pt2 = v_perm_b32(g1, g0, s87);
+                    let pt3 = v_perm_b32(g3, g2, s87);
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    let a0 = ((ds_a_base | ((r0 ^ ds_a_kxor) << 4)) + r0 * bk_bytes) as usize / 2;
+                    let a1 = ((ds_a_base | ((r1 ^ ds_a_kxor) << 4)) + r1 * bk_bytes) as usize / 2;
+                    lds_nn[a0] = (pt0 & 0xFFFF) as u16;
+                    lds_nn[a0 + 1] = (pt0 >> 16) as u16;
+                    lds_nn[a0 + 2] = (pt1 & 0xFFFF) as u16;
+                    lds_nn[a0 + 3] = (pt1 >> 16) as u16;
+                    lds_nn[a1] = (pt2 & 0xFFFF) as u16;
+                    lds_nn[a1 + 1] = (pt2 >> 16) as u16;
+                    lds_nn[a1 + 2] = (pt3 & 0xFFFF) as u16;
+                    lds_nn[a1 + 3] = (pt3 >> 16) as u16;
+                }
+            }
+            let mut mismatches = 0usize;
+            for wm in 0..shape.wave_m() {
+                for lane in 0..64u32 {
+                    let l16 = lane & 15;
+                    let lg = lane >> 4;
+                    let m_row0 = wm * wtm + l16;
+                    let swz0 = (l16 & 7) ^ ((m_row0 >> 3) & 7);
+                    for pair in 0..k_pairs {
+                        let chunk16 = pair * 4 + lg;
+                        let rd_lds_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
+                        for mi in 0..m_sub {
+                            let xor_mask = if mi == 0 { 0 } else { (mi * 2) << 4 };
+                            let addr = ((rd_lds_a ^ xor_mask) + mi * 16 * bk_bytes) as usize / 2;
+                            let m_row = m_row0 + mi * 16;
+                            for j in 0..8u32 {
+                                if lds_nn[addr + j as usize] != encode(m_row, chunk16 * 8 + j) {
+                                    mismatches += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(mismatches, 0, "shape {shape:?} had {mismatches} NN LDS mismatches");
         }
-        assert_eq!(mismatches, 0, "8-wave DB 128x128 had {mismatches} NN LDS mismatches");
     }
 
     #[test]

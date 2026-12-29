@@ -782,10 +782,12 @@ struct FastKernels {
     f32_mfma_m16x32_tn_lsu4: usize,
     f32_mfma_m16x32_nn_lsu4: usize,
     f32_splitk_reduce_flat: usize,
-    /// Standalone lazily-JIT-compiled CDNA3 (`gfx942`) double-buffered BF16/FP16 `.s` module.
+    /// Standalone lazily-JIT-compiled CDNA3 (`gfx942`) BF16/FP16 `.s` module.
     cdna3_bf16_db_module: usize,
     asm_db_128x128: [usize; 2],
     asm_db_128x128_nn: [usize; 2],
+    asm_db_256x160: [usize; 2],
+    asm_db_256x160_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -793,6 +795,8 @@ struct LoadedCdna3DbKernels {
     module: usize,
     k128x128: [usize; 2],
     k128x128_nn: [usize; 2],
+    k256x160: [usize; 2],
+    k256x160_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -814,7 +818,7 @@ const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v8\0";
-const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v3\0";
+const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v4\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1170,6 +1174,7 @@ fn compute_asm_split_k(
         has_reduce_flat,
         None,
         None,
+        None,
     )
 }
 
@@ -1188,17 +1193,19 @@ fn compute_asm_split_k_with_overrides(
     has_reduce_flat: bool,
     bk_bytes_override: Option<u32>,
     wgs_per_cu_override: Option<u32>,
+    bn_override: Option<u32>,
 ) -> (u32, u32, bool) {
+    let eff_bn = bn_override.unwrap_or_else(|| shape.bn());
     let n_tiles = m
         .div_ceil(shape.bm())
-        .saturating_mul(n.div_ceil(shape.bn()))
+        .saturating_mul(n.div_ceil(eff_bn))
         .max(1);
     if batch > 1 || k == 0 || (!has_single_pass && !has_reduce_flat) {
         return (n_tiles, 1, false);
     }
     let single_pass_slice_bytes = (n_tiles as usize)
         .saturating_mul(shape.bm() as usize)
-        .saturating_mul(shape.bn() as usize)
+        .saturating_mul(eff_bn as usize)
         .saturating_mul(4);
     let can_single_pass = has_single_pass
         && n_tiles <= PERSIST_SK_MAX_TILES
@@ -1335,7 +1342,11 @@ fn resolve_asm_launch(
     dt: AsmDtypeIdx,
     arch: AsmArch,
     is_nn: bool,
-) -> (usize, Option<u32>, Option<u32>, Option<u32>) {
+    m: u32,
+    n: u32,
+    batch: u32,
+    cu_count: u32,
+) -> (usize, Option<u32>, Option<u32>, Option<u32>, Option<u32>) {
     if arch == AsmArch::Cdna3 && matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
         let di = dt as usize;
         if shape == AsmShapeIdx::S128x128 {
@@ -1345,8 +1356,23 @@ fn resolve_asm_launch(
                 fast.asm_db_128x128[di]
             };
             if h != 0 {
-                // 8-wave DB 128x128 (512 threads, 64 KiB LDS, 1 WG/CU).
-                return (h, Some(128), Some(1), Some(512));
+                // 4-wave SB 128x128 (256 threads, 32 KiB LDS, 2 WGs/CU -> split_k=2 on 2048x2048).
+                return (h, Some(128), Some(2), Some(256), None);
+            }
+        }
+        if shape == AsmShapeIdx::S256x224 && batch == 1 {
+            let t_256x160 = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(160)));
+            let t_256x224 = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(224)));
+            if t_256x160 <= u64::from(cu_count) && t_256x160 > t_256x224 {
+                let h = if is_nn {
+                    fast.asm_db_256x160_nn[di]
+                } else {
+                    fast.asm_db_256x160[di]
+                };
+                if h != 0 {
+                    // 8-wave SB 256x160 (512 threads, 56 KiB LDS, 1 WG/CU -> 286/288 WGs on 5632x2048 / 2048x5632).
+                    return (h, Some(128), Some(1), Some(512), Some(160));
+                }
             }
         }
     }
@@ -1355,7 +1381,7 @@ fn resolve_asm_launch(
     } else {
         fast.asm_handles[shape as usize][dt as usize]
     };
-    (h, None, None, None)
+    (h, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1391,6 +1417,7 @@ fn launch_asm_gemm_kernel(
     bk_bytes_override: Option<u32>,
     wgs_per_cu_override: Option<u32>,
     threads_override: Option<u32>,
+    bn_override: Option<u32>,
 ) -> Result<(), CublasStatusT> {
     if fn_handle == 0 {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
@@ -1422,6 +1449,7 @@ fn launch_asm_gemm_kernel(
         reduce_flat_fn != 0 && ws_p != 0,
         bk_bytes_override,
         wgs_per_cu_override,
+        bn_override,
     );
     if !use_sp {
         ws_f = 0;
@@ -2173,6 +2201,8 @@ impl FastKernels {
                     cdna3_bf16_db_module: dbk.module,
                     asm_db_128x128: dbk.k128x128,
                     asm_db_128x128_nn: dbk.k128x128_nn,
+                    asm_db_256x160: dbk.k256x160,
+                    asm_db_256x160_nn: dbk.k256x160_nn,
                 }
             }
             _ => {
@@ -2435,6 +2465,14 @@ impl FastKernels {
             k128x128_nn: [
                 get(c"amda_db_gemm_128x128_f16_nn"),
                 get(c"amda_db_gemm_128x128_bf16_nn"),
+            ],
+            k256x160: [
+                get(c"amda_db_gemm_256x160_f16"),
+                get(c"amda_db_gemm_256x160_bf16"),
+            ],
+            k256x160_nn: [
+                get(c"amda_db_gemm_256x160_f16_nn"),
+                get(c"amda_db_gemm_256x160_bf16_nn"),
             ],
         }
     }
@@ -4213,8 +4251,17 @@ fn dispatch_gemm(
         if let Some(shape) = strat.as_asm_shape() {
             let (dt, out_kind) = asm_prec.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
             let arch = AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8);
-            let (fn_handle, bk_ov, wgs_ov, thr_ov) =
-                resolve_asm_launch(&fast, shape, dt, arch, ta_flag == 0 && tb_flag == 0);
+            let (fn_handle, bk_ov, wgs_ov, thr_ov, bn_ov) = resolve_asm_launch(
+                &fast,
+                shape,
+                dt,
+                arch,
+                ta_flag == 0 && tb_flag == 0,
+                arg_m,
+                arg_n,
+                gz,
+                cu_count,
+            );
             return launch_asm_gemm_kernel(
                 api,
                 stream as CUstream,
@@ -4247,6 +4294,7 @@ fn dispatch_gemm(
                 bk_ov,
                 wgs_ov,
                 thr_ov,
+                bn_ov,
             );
         }
         let mut sk_p: u64 = 0;
@@ -4692,6 +4740,7 @@ fn dispatch_gemm(
                 && (n as u32) >= 1024
                 && (m as u32).is_multiple_of(128)
                 && (n as u32).is_multiple_of(128)
+                && (m as u32 / 128).saturating_mul(n as u32 / 128) >= cu_count
                 && (ta_flag == 0 || ta_flag == 1)
                 && tb_flag == 0
                 && (lda as u32).is_multiple_of(4)
@@ -8340,11 +8389,21 @@ fn dispatch_gemm_lt(
             let dt = asm_dt.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
             let arch = AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8);
             let is_nn = ta == 0 && tb == 0;
-            let (fn_handle, bk_ov, wgs_ov, thr_ov) =
+            let (fn_handle, bk_ov, wgs_ov, thr_ov, bn_ov) =
                 if is_nn && !matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
-                    (0, None, None, None)
+                    (0, None, None, None, None)
                 } else {
-                    resolve_asm_launch(&kernels.fast, shape, dt, arch, is_nn)
+                    resolve_asm_launch(
+                        &kernels.fast,
+                        shape,
+                        dt,
+                        arch,
+                        is_nn,
+                        m,
+                        n,
+                        args.batch_count as u32,
+                        cu_count,
+                    )
                 };
             return launch_asm_gemm_kernel(
                 api,
@@ -8378,6 +8437,7 @@ fn dispatch_gemm_lt(
                 bk_ov,
                 wgs_ov,
                 thr_ov,
+                bn_ov,
             );
         }
         let (f, gx, gy, gz, bx) = match strat {
@@ -12991,6 +13051,97 @@ pub(crate) mod tests {
             true,
         );
         assert!(sk_4096 >= 4, "expected sk >= 4 for 4096x256 on gfx950, got {sk_4096}");
+    }
+
+    #[test]
+    fn cdna3_bf16_db_v4_splitk_and_resolve_routing() {
+        // 4-wave SB 128x128 (`2 WGs/CU`) splits K=2 across 512 concurrent WGs on 2048x2048.
+        for k in [2048u32, 5632] {
+            let (n_tiles, sk, sp) = compute_asm_split_k_with_overrides(
+                AsmShapeIdx::S128x128,
+                AsmDtypeIdx::Bf16,
+                AsmArch::Cdna3,
+                2048,
+                2048,
+                k,
+                1,
+                304,
+                ASM_SPLITK_WS_BYTES,
+                true,
+                true,
+                Some(128),
+                Some(2),
+                None,
+            );
+            assert_eq!((n_tiles, sk, sp), (256, 2, true));
+        }
+
+        // 8-wave SB 256x160 (`1 WG/CU`) runs 286 WGs on 5632x2048 and 288 WGs on 2048x5632.
+        let (nt_5632, sk_5632, _) = compute_asm_split_k_with_overrides(
+            AsmShapeIdx::S256x224,
+            AsmDtypeIdx::Bf16,
+            AsmArch::Cdna3,
+            5632,
+            2048,
+            2048,
+            1,
+            304,
+            ASM_SPLITK_WS_BYTES,
+            true,
+            true,
+            Some(128),
+            Some(1),
+            Some(160),
+        );
+        assert_eq!((nt_5632, sk_5632), (286, 1));
+        let (nt_2048_5632, sk_2048_5632, _) = compute_asm_split_k_with_overrides(
+            AsmShapeIdx::S256x224,
+            AsmDtypeIdx::Bf16,
+            AsmArch::Cdna3,
+            2048,
+            5632,
+            2048,
+            1,
+            304,
+            ASM_SPLITK_WS_BYTES,
+            true,
+            true,
+            Some(128),
+            Some(1),
+            Some(160),
+        );
+        assert_eq!((nt_2048_5632, sk_2048_5632), (288, 1));
+
+        let mut fast = FastKernels::default();
+        fast.asm_handles[AsmShapeIdx::S256x224 as usize][AsmDtypeIdx::Bf16 as usize] = 0x1001;
+        fast.asm_db_128x128[AsmDtypeIdx::Bf16 as usize] = 0x2001;
+        fast.asm_db_128x128_nn[AsmDtypeIdx::Bf16 as usize] = 0x2002;
+        fast.asm_db_256x160[AsmDtypeIdx::Bf16 as usize] = 0x3001;
+        fast.asm_db_256x160_nn[AsmDtypeIdx::Bf16 as usize] = 0x3002;
+
+        // 5632x2048 and 2048x5632 route to 256x160 (`bn_override = Some(160)`).
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 5632, 2048, 1, 304),
+            (0x3001, Some(128), Some(1), Some(512), Some(160))
+        );
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 5632, 1, 304),
+            (0x3002, Some(128), Some(1), Some(512), Some(160))
+        );
+        // 4096x4096 stays on 256x224 (`304 WGs = 100% CU fill`).
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 4096, 4096, 1, 304),
+            (0x1001, None, None, None, None)
+        );
+        // 2048x2048 routes to 4-wave SB 128x128 (`256 threads, 2 WGs/CU`).
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 2048, 2048, 1, 304),
+            (0x2001, Some(128), Some(2), Some(256), None)
+        );
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 2048, 1, 304),
+            (0x2002, Some(128), Some(2), Some(256), None)
+        );
     }
 
     #[test]
