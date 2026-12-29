@@ -4609,11 +4609,22 @@ pub mod linux {
         }
 
         fn kfd_active_spin_duration() -> Duration {
-            let ms = std::env::var("AMDA_KFD_ACTIVE_SPIN_MS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(100);
-            Duration::from_millis(ms)
+            let parse = || {
+                let ms = std::env::var("AMDA_KFD_ACTIVE_SPIN_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(100);
+                Duration::from_millis(ms)
+            };
+            #[cfg(test)]
+            {
+                parse()
+            }
+            #[cfg(not(test))]
+            {
+                static SPIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+                *SPIN.get_or_init(parse)
+            }
         }
 
         fn wait_sdma_internal_fence(

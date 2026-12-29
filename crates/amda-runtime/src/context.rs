@@ -51,7 +51,7 @@ use amda_hal::{
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -302,6 +302,7 @@ impl Runtime {
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
             userptr_mappings: Mutex::new(HashMap::new()),
+            userptr_count: AtomicUsize::new(0),
             dtoh_staging: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
             needs_sys_acquire: AtomicBool::new(false),
@@ -447,6 +448,8 @@ pub struct Context {
     pending_fattn_combines: Mutex<HashMap<(QueueId, u64, u64), DecodedGgmlFattnLaunch>>,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
     userptr_mappings: Mutex<HashMap<u64, (usize, usize)>>,
+    /// Lock-free count of active `USERPTR` mappings for event fence scoping.
+    userptr_count: AtomicUsize,
     /// Persistent `1 MiB` coherent `USERPTR` staging buffer for compute-blit `DtoH`.
     dtoh_staging: Mutex<Option<DtohStagingBuf>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
@@ -989,21 +992,23 @@ impl Context {
         let gpu_ptr = self
             .backend
             .register_userptr(self.device_index, host_ptr, size)?;
-        self.userptr_mappings
-            .lock()
-            .expect("userptr mappings lock")
-            .insert(gpu_ptr, (host_ptr as usize, size));
+        {
+            let mut map = self.userptr_mappings.lock().expect("userptr mappings lock");
+            map.insert(gpu_ptr, (host_ptr as usize, size));
+            self.userptr_count.store(map.len(), Ordering::Release);
+        }
         Ok(gpu_ptr)
     }
 
     /// Unmaps a previously registered `USERPTR` GPU virtual address.
     pub fn unregister_userptr(&self, gpu_ptr: u64) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
-        let removed = self
-            .userptr_mappings
-            .lock()
-            .expect("userptr mappings lock")
-            .remove(&gpu_ptr);
+        let removed = {
+            let mut map = self.userptr_mappings.lock().expect("userptr mappings lock");
+            let removed = map.remove(&gpu_ptr);
+            self.userptr_count.store(map.len(), Ordering::Release);
+            removed
+        };
         if removed.is_none() {
             return Err(RuntimeError::InvalidArgument(
                 "unknown USERPTR mapping".to_owned(),
@@ -2158,11 +2163,19 @@ impl Context {
         if trace_enabled() {
             trace_log("runtime", &format!("record_event queue={:?}", target.queue_id));
         }
-        event.record_with_pool(
+        let release_scope = if async_system_fence_env()
+            || self.userptr_count.load(Ordering::Acquire) > 0
+        {
+            FenceScope::System
+        } else {
+            FenceScope::None
+        };
+        event.record_with_pool_scope(
             &*self.backend,
             target,
             Some(&self.signal_pool),
             Some(&self.retired_signals),
+            release_scope,
         )?;
         self.dirty_queues
             .lock()
@@ -4020,6 +4033,7 @@ impl Drop for Context {
             for (gpu_ptr, _) in umap.drain() {
                 let _ = self.backend.unregister_userptr(self.device_index, gpu_ptr);
             }
+            self.userptr_count.store(0, Ordering::Release);
         }
         let _ = self.memory.trim(&*self.backend, self.device_index);
         if let Ok(mut pool) = self.signal_pool.lock() {
@@ -4393,6 +4407,134 @@ mod tests {
         assert_eq!(
             resolve_tc_coarsen_launch([11264, 1, 1], [256, 1, 1], 0, 304, true, true, true),
             None
+        );
+    }
+
+    #[test]
+    fn rank1_event_record_scopes_release_fence_by_userptr() {
+        use amda_hal::decode_aql_header;
+
+        struct BarrierCaptureBackend {
+            inner: MockBackend,
+            barriers: Mutex<Vec<(bool, FenceScope, FenceScope)>>,
+        }
+
+        impl DeviceBackend for BarrierCaptureBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, p)
+            }
+            fn register_userptr(
+                &self,
+                d: usize,
+                host_ptr: *mut u8,
+                size: usize,
+            ) -> Result<u64, HalError> {
+                self.inner.register_userptr(d, host_ptr, size)
+            }
+            fn unregister_userptr(&self, d: usize, gpu_ptr: u64) -> Result<(), HalError> {
+                self.inner.unregister_userptr(d, gpu_ptr)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.inner.load_code_object(d, hsaco)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                name: &str,
+            ) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                self.inner.get_kernel(o, name)
+            }
+            fn create_queue(&self, d: usize, s: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, s)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, iv: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(iv)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, barrier, acq, rel) =
+                    decode_aql_header(u16::from_le_bytes([pkt[0], pkt[1]]));
+                if pt == AqlPacketType::BarrierAnd as u8 {
+                    self.barriers.lock().unwrap().push((barrier, acq, rel));
+                }
+                self.inner.submit_aql_packet(q, pkt)
+            }
+        }
+
+        let backend = Arc::new(BarrierCaptureBackend {
+            inner: MockBackend::with_isa(amda_elf::IsaTarget::Gfx942),
+            barriers: Mutex::new(Vec::new()),
+        });
+        let rt = crate::Runtime::with_backend(backend.clone());
+        let ctx = rt.create_context(0).unwrap();
+        let ev = ctx.create_event(0).unwrap();
+
+        // Explicit system scope helper still emits FenceScope::System.
+        ev.record_with_pool_scope(
+            &*backend,
+            ctx.default_stream(),
+            None,
+            None,
+            FenceScope::System,
+        )
+        .unwrap();
+        assert_eq!(
+            *backend.barriers.lock().unwrap().last().unwrap(),
+            (true, FenceScope::None, FenceScope::System)
+        );
+
+        // Default Context::record_event without userptr mappings skips system flush.
+        ctx.record_event(&ev, None).unwrap();
+        assert_eq!(
+            *backend.barriers.lock().unwrap().last().unwrap(),
+            (true, FenceScope::None, FenceScope::None)
+        );
+
+        // Registering a USERPTR restores FenceScope::System until unregistered.
+        let mut host = vec![0u8; 4096];
+        let gpu_va = ctx.register_userptr(host.as_mut_ptr(), host.len()).unwrap();
+        ctx.record_event(&ev, None).unwrap();
+        assert_eq!(
+            *backend.barriers.lock().unwrap().last().unwrap(),
+            (true, FenceScope::None, FenceScope::System)
+        );
+        ctx.unregister_userptr(gpu_va).unwrap();
+        ctx.record_event(&ev, None).unwrap();
+        assert_eq!(
+            *backend.barriers.lock().unwrap().last().unwrap(),
+            (true, FenceScope::None, FenceScope::None)
         );
     }
 }

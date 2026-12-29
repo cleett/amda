@@ -278,6 +278,18 @@ impl Event {
         pool: Option<&Mutex<Vec<SignalId>>>,
         retired: Option<&Mutex<Vec<RetiredSignal>>>,
     ) -> Result<(), RuntimeError> {
+        self.record_with_pool_scope(backend, stream, pool, retired, FenceScope::System)
+    }
+
+    /// Records the event on `stream` with an explicit AQL release fence scope.
+    pub(crate) fn record_with_pool_scope(
+        &self,
+        backend: &dyn DeviceBackend,
+        stream: Stream,
+        pool: Option<&Mutex<Vec<SignalId>>>,
+        retired: Option<&Mutex<Vec<RetiredSignal>>>,
+        release_scope: FenceScope,
+    ) -> Result<(), RuntimeError> {
         let active_sig = {
             let mut slot = self.signal_id.lock().expect("event signal lock");
             let mut waiter_done = self
@@ -344,7 +356,7 @@ impl Event {
                 AqlPacketType::BarrierAnd,
                 true,
                 FenceScope::None,
-                FenceScope::System,
+                release_scope,
             ),
             reserved0: 0,
             reserved1: 0,

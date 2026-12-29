@@ -5762,7 +5762,7 @@ mod tests {
             assert_ne!(barriers[1].completion_signal, 0);
             (SignalId(barriers[1].completion_signal), hdrs[0], hdrs[1])
         };
-        assert_eq!(rec_hdr, (FenceScope::None, FenceScope::System));
+        assert_eq!(rec_hdr, (FenceScope::None, FenceScope::None));
         assert_eq!(wait_hdr, (FenceScope::System, FenceScope::None));
 
         // 3. Complete `sig1` while `done_sig1` is STILL pending (`== 1`), then re-record `ev`.
