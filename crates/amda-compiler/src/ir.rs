@@ -20,6 +20,19 @@ pub const WARP_PACK64_SUFFIX: &str = "__amda_wp64";
 /// Symbol suffix appended to Wave64 `"amdgpu-flat-work-group-size"="1,256"` companion kernels.
 pub const WG256_SUFFIX: &str = "__amda_wg256";
 
+/// Symbol suffix appended to Wave64 `2×` thread-coarsened `block=128` companion kernels (`128,128`).
+pub const TC2_SUFFIX: &str = "__amda_tc2";
+
+/// Symbol suffix appended to Wave64 `2×` thread-coarsened `block=128` companion kernels (`256,256`).
+pub const TC4_SUFFIX: &str = "__amda_tc4";
+
+/// Optional specialization controls for Tier 1 LLVM IR emission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LlvmEmitOptions {
+    /// Observed CUDA launch `blockDim` (`[bx, by, bz]`) for exact workgroup specialization.
+    pub block_dim: Option<[u32; 3]>,
+}
+
 /// Maximum per-CTA static shared memory (bytes) eligible for `2×32 -> 64-lane` Wave64 CTA-pair packing.
 pub const MAX_WARP_PACK64_SHARED_BYTES: u32 = 16_384;
 
@@ -191,16 +204,307 @@ enum CompanionMode {
     Primary,
     WarpPack64,
     Wg256,
+    TcBody,
 }
 
 impl CompanionMode {
     const fn suffix(self) -> &'static str {
         match self {
-            Self::Primary => "",
+            Self::Primary | Self::TcBody => "",
             Self::WarpPack64 => WARP_PACK64_SUFFIX,
             Self::Wg256 => WG256_SUFFIX,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WgAttrSpec {
+    min_wg: u32,
+    max_wg: u32,
+    no_dispatch_ptr: bool,
+    no_workitem_y: bool,
+    no_workitem_z: bool,
+}
+
+fn find_or_push_wg_attr_spec(custom_wg_attrs: &mut Vec<WgAttrSpec>, spec: WgAttrSpec) -> usize {
+    if spec.min_wg == 1
+        && spec.max_wg == 1024
+        && !spec.no_dispatch_ptr
+        && !spec.no_workitem_y
+        && !spec.no_workitem_z
+    {
+        return 0;
+    }
+    if let Some(pos) = custom_wg_attrs.iter().position(|s| *s == spec) {
+        return 6 + pos;
+    }
+    let idx = 6 + custom_wg_attrs.len();
+    custom_wg_attrs.push(spec);
+    idx
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct KernelSpecialRegFlags {
+    uses_tidx: bool,
+    uses_tidy: bool,
+    uses_tidz: bool,
+    uses_ctaid_x: bool,
+    uses_ntid_any: bool,
+    uses_nctaid_x: bool,
+    uses_nctaid_any: bool,
+    uses_lane_id: bool,
+}
+
+fn kernel_special_reg_flags(kernel: &IrKernel) -> KernelSpecialRegFlags {
+    fn visit_opnd(flags: &mut KernelSpecialRegFlags, opnd: &IrOperand) {
+        if let IrOperand::Special(sp) = opnd {
+            match sp {
+                SpecialReg::TidX => flags.uses_tidx = true,
+                SpecialReg::TidY => flags.uses_tidy = true,
+                SpecialReg::TidZ => flags.uses_tidz = true,
+                SpecialReg::CtaIdX => flags.uses_ctaid_x = true,
+                SpecialReg::NtidX | SpecialReg::NtidY | SpecialReg::NtidZ => {
+                    flags.uses_ntid_any = true;
+                }
+                SpecialReg::NctaIdX => {
+                    flags.uses_nctaid_x = true;
+                    flags.uses_nctaid_any = true;
+                }
+                SpecialReg::NctaIdY | SpecialReg::NctaIdZ => flags.uses_nctaid_any = true,
+                SpecialReg::LaneId => flags.uses_lane_id = true,
+                _ => {}
+            }
+        }
+    }
+    fn visit_op(flags: &mut KernelSpecialRegFlags, op: &IrOp) {
+        match op {
+            IrOp::Load { base, .. }
+            | IrOp::CvtaToGlobal { src: base, .. }
+            | IrOp::CvtaToShared { src: base, .. }
+            | IrOp::Mov { src: base, .. }
+            | IrOp::Cvt { src: base, .. }
+            | IrOp::Neg { src: base, .. }
+            | IrOp::Abs { src: base, .. }
+            | IrOp::UnaryMath { src: base, .. } => visit_opnd(flags, base),
+            IrOp::Store { base, src, .. }
+            | IrOp::Bin {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::Setp {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::WarpShuffle {
+                src: base,
+                lane_delta: src,
+                ..
+            } => {
+                visit_opnd(flags, base);
+                visit_opnd(flags, src);
+            }
+            IrOp::Selp { a, b, .. } => {
+                visit_opnd(flags, a);
+                visit_opnd(flags, b);
+            }
+            IrOp::Mad { a, b, c, .. }
+            | IrOp::Prmt { a, b, sel: c, .. }
+            | IrOp::Dp4a { a, b, c, .. }
+            | IrOp::Bfe {
+                src: a,
+                pos: b,
+                len: c,
+                ..
+            } => {
+                visit_opnd(flags, a);
+                visit_opnd(flags, b);
+                visit_opnd(flags, c);
+            }
+            IrOp::Bfi {
+                insert,
+                base,
+                pos,
+                len,
+                ..
+            } => {
+                visit_opnd(flags, insert);
+                visit_opnd(flags, base);
+                visit_opnd(flags, pos);
+                visit_opnd(flags, len);
+            }
+            IrOp::Atomic {
+                base, val, cmp, ..
+            } => {
+                visit_opnd(flags, base);
+                visit_opnd(flags, val);
+                if let Some(c) = cmp {
+                    visit_opnd(flags, c);
+                }
+            }
+            IrOp::CvtFp8x2 { a, b, .. } => {
+                visit_opnd(flags, a);
+                if let Some(x) = b {
+                    visit_opnd(flags, x);
+                }
+            }
+            IrOp::Call { args, .. } => {
+                for a in args {
+                    visit_opnd(flags, a);
+                }
+            }
+            IrOp::LoadParam { .. }
+            | IrOp::Label(_)
+            | IrOp::Branch(_)
+            | IrOp::Barrier
+            | IrOp::MemBar
+            | IrOp::WarpVote { .. }
+            | IrOp::MmaSync { .. }
+            | IrOp::Return => {}
+        }
+    }
+    let mut flags = KernelSpecialRegFlags::default();
+    for inst in &kernel.insts {
+        visit_op(&mut flags, &inst.op);
+    }
+    for sp in &kernel.llvm_spans {
+        match &sp.op {
+            LlvmCustomOp::Floating { op, .. } => visit_op(&mut flags, op),
+            LlvmCustomOp::Clz { src, .. }
+            | LlvmCustomOp::Popc { src, .. }
+            | LlvmCustomOp::Brev { src, .. }
+            | LlvmCustomOp::CvtRound { src, .. }
+            | LlvmCustomOp::IsSpaceP { src, .. }
+            | LlvmCustomOp::Cttz { src, .. } => visit_opnd(&mut flags, src),
+            LlvmCustomOp::F16x2 { a, b, c, .. } => {
+                visit_opnd(&mut flags, a);
+                if let Some(x) = b {
+                    visit_opnd(&mut flags, x);
+                }
+                if let Some(x) = c {
+                    visit_opnd(&mut flags, x);
+                }
+            }
+            LlvmCustomOp::VolatileLoad { base, .. }
+            | LlvmCustomOp::VolatileVecLoad { base, .. }
+            | LlvmCustomOp::VecLoad { base, .. } => {
+                visit_opnd(&mut flags, base);
+            }
+            LlvmCustomOp::VolatileStore { base, src, .. } => {
+                visit_opnd(&mut flags, base);
+                visit_opnd(&mut flags, src);
+            }
+            LlvmCustomOp::VolatileVecStore { base, srcs, .. }
+            | LlvmCustomOp::VecStore { base, srcs, .. } => {
+                visit_opnd(&mut flags, base);
+                for s in srcs {
+                    visit_opnd(&mut flags, s);
+                }
+            }
+            LlvmCustomOp::CvtBf16x2FromF32 { hi, lo, .. } => {
+                visit_opnd(&mut flags, hi);
+                visit_opnd(&mut flags, lo);
+            }
+            LlvmCustomOp::ReadCycleCounter { .. } | LlvmCustomOp::BarRed { .. } => {}
+        }
+    }
+    flags
+}
+
+/// Returns `true` when a pure 1D `block=128` elementwise kernel on Wave64 can emit `__amda_tc2`
+/// (`128,128`) and `__amda_tc4` (`256,256`) `2×` thread-coarsened companion kernels.
+pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
+    if target.native_wave_size() != 64
+        || crate::lds_spill::is_lds_spill_kernel(kernel)
+        || kernel.shared_bytes != 0
+        || !kernel.funcs.is_empty()
+        || kernel.reg_types.len() > 240
+    {
+        return false;
+    }
+    for inst in &kernel.insts {
+        match &inst.op {
+            IrOp::Barrier
+            | IrOp::MemBar
+            | IrOp::WarpShuffle { .. }
+            | IrOp::WarpVote { .. }
+            | IrOp::MmaSync { .. }
+            | IrOp::Atomic { .. }
+            | IrOp::Call { .. }
+            | IrOp::CvtaToShared { .. } => return false,
+            IrOp::Load {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | IrOp::Store {
+                space: AddressSpace::Shared,
+                ..
+            } => return false,
+            _ => {}
+        }
+    }
+    for sp in &kernel.llvm_spans {
+        match &sp.op {
+            LlvmCustomOp::VecLoad {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::VecStore {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::VolatileLoad {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::VolatileStore {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::VolatileVecLoad {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::VolatileVecStore {
+                space: AddressSpace::Shared,
+                ..
+            }
+            | LlvmCustomOp::BarRed { .. } => return false,
+            _ => {}
+        }
+    }
+    let flags = kernel_special_reg_flags(kernel);
+    !flags.uses_lane_id && flags.uses_tidx && flags.uses_ctaid_x
+}
+
+/// Returns `true` when specializing `kernel` for an observed `block_dim` can tighten launch bounds,
+/// fold special-register intrinsics, or unlock `__amda_tc2`/`__amda_tc4` coarsening companions.
+pub fn kernel_benefits_from_blockdim_spec(
+    kernel: &IrKernel,
+    target: IsaTarget,
+    block_dim: [u32; 3],
+) -> bool {
+    if block_dim.contains(&0) {
+        return false;
+    }
+    let flat_wg = u64::from(block_dim[0])
+        .saturating_mul(u64::from(block_dim[1]))
+        .saturating_mul(u64::from(block_dim[2]));
+    if flat_wg == 0 || flat_wg > 1024 {
+        return false;
+    }
+    if block_dim == [128, 1, 1] && is_tc_coarsen_eligible(kernel, target) {
+        return true;
+    }
+    if u64::from(kernel.metadata.max_flat_workgroup_size) != flat_wg {
+        return true;
+    }
+    let flags = kernel_special_reg_flags(kernel);
+    flags.uses_ntid_any
+        || flags.uses_nctaid_any
+        || (block_dim[1] == 1 && flags.uses_tidy)
+        || (block_dim[2] == 1 && flags.uses_tidz)
 }
 
 fn inst_escapes_local_ptr(inst: &IrInst) -> bool {
@@ -245,21 +549,6 @@ fn local_ssa_vector_bytes(kernel: &IrKernel) -> Option<u32> {
     } else {
         None
     }
-}
-
-fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_wg: u32) -> usize {
-    if min_wg == 1 && max_wg == 1024 {
-        return 0;
-    }
-    if let Some(pos) = custom_wg_sizes
-        .iter()
-        .position(|&(lo, hi)| lo == min_wg && hi == max_wg)
-    {
-        return 6 + pos;
-    }
-    let idx = 6 + custom_wg_sizes.len();
-    custom_wg_sizes.push((min_wg, max_wg));
-    idx
 }
 
 const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR05";
@@ -11089,16 +11378,30 @@ const fn align_up_u32(val: u32, align: u32) -> u32 {
 }
 
 /// Emits complete, opaque-pointer SSA LLVM IR targeting `amdgcn-amd-amdhsa` from an [`IrModule`].
-/// Lowers an AMDA [`IrModule`] into valid LLVM IR text targeting `amdgcn-amd-amdhsa`.
 pub fn emit_llvm_ir(module: &IrModule, target: IsaTarget) -> String {
-    emit_llvm_ir_with_bf16(module, target, Bf16OperandAbi::I16)
+    emit_llvm_ir_with_bf16_and_options(
+        module,
+        target,
+        Bf16OperandAbi::I16,
+        LlvmEmitOptions::default(),
+    )
 }
 
-/// Lowers an AMDA [`IrModule`] into valid LLVM IR using explicit BF16 matrix-core operand ABI.
-pub(crate) fn emit_llvm_ir_with_bf16(
+/// Emits LLVM IR targeting `amdgcn-amd-amdhsa` with optional `blockDim` specialization and
+/// `2×` thread-coarsened `__amda_tc2`/`__amda_tc4` companions.
+pub fn emit_llvm_ir_with_options(
+    module: &IrModule,
+    target: IsaTarget,
+    opts: LlvmEmitOptions,
+) -> String {
+    emit_llvm_ir_with_bf16_and_options(module, target, Bf16OperandAbi::I16, opts)
+}
+
+pub(crate) fn emit_llvm_ir_with_bf16_and_options(
     module: &IrModule,
     target: IsaTarget,
     bf16_abi: Bf16OperandAbi,
+    opts: LlvmEmitOptions,
 ) -> String {
     let mut out = String::with_capacity(8192);
     let _ = writeln!(out, "; ModuleID = 'amda_module'");
@@ -11356,53 +11659,243 @@ pub(crate) fn emit_llvm_ir_with_bf16(
         func_sigs.insert(f.name.clone(), (f.params.clone(), f.ret_tys.clone()));
     }
 
-    let mut custom_wg_sizes: Vec<(u32, u32)> = Vec::new();
+    let mut custom_wg_attrs: Vec<WgAttrSpec> = Vec::new();
     let mut used_no_fine_grained_md = false;
+    let mut attr_seq = 0usize;
+    let enable_no_attrs = opts.block_dim.is_some();
+    let spec_flat_wg = opts.block_dim.map(|[bx, by, bz]| {
+        bx.saturating_mul(by).saturating_mul(bz).clamp(1, 1024)
+    });
+    let finalize_attr = |out: &mut String,
+                         fn_start: usize,
+                         placeholder: &str,
+                         min_wg: u32,
+                         max_wg: u32,
+                         allow_no_attrs: bool,
+                         extra_scan: &str,
+                         attrs: &mut Vec<WgAttrSpec>| {
+        let body = &out[fn_start..];
+        let spec = WgAttrSpec {
+            min_wg,
+            max_wg,
+            no_dispatch_ptr: allow_no_attrs
+                && !body.contains("@llvm.amdgcn.dispatch.ptr()")
+                && !extra_scan.contains("@llvm.amdgcn.dispatch.ptr()"),
+            no_workitem_y: allow_no_attrs
+                && !body.contains("@llvm.amdgcn.workitem.id.y()")
+                && !extra_scan.contains("@llvm.amdgcn.workitem.id.y()"),
+            no_workitem_z: allow_no_attrs
+                && !body.contains("@llvm.amdgcn.workitem.id.z()")
+                && !extra_scan.contains("@llvm.amdgcn.workitem.id.z()"),
+        };
+        let real_idx = find_or_push_wg_attr_spec(attrs, spec);
+        let needle = format!("#{placeholder}");
+        let repl = format!("#{real_idx}");
+        let patched = body.replace(&needle, &repl);
+        out.replace_range(fn_start.., &patched);
+    };
+
     for kernel in &module.kernels {
-        let max_wg = kernel.metadata.max_flat_workgroup_size.clamp(1, 1024);
-        let attr_idx = find_or_push_wg_attr(&mut custom_wg_sizes, 1, max_wg);
-        used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
+        let (min_wg, max_wg) = match spec_flat_wg {
+            Some(fw) => (fw, fw),
+            None => (1, kernel.metadata.max_flat_workgroup_size.clamp(1, 1024)),
+        };
+        let placeholder = format!("__AMDA_ATTR_{attr_seq}__");
+        attr_seq += 1;
+        let fn_start = out.len();
+        used_no_fine_grained_md |= emit_llvm_kernel_with_attr_token(
             &mut out,
             kernel,
             target,
-            attr_idx,
+            &placeholder,
             CompanionMode::Primary,
             bf16_abi,
             &func_sigs,
+            opts.block_dim,
+            false,
+        );
+        finalize_attr(
+            &mut out,
+            fn_start,
+            &placeholder,
+            min_wg,
+            max_wg,
+            enable_no_attrs && kernel.funcs.is_empty(),
+            "",
+            &mut custom_wg_attrs,
         );
     }
-    for kernel in &module.kernels {
-        if is_wave64_warp_pack_eligible(kernel, target) {
-            let wp_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 64, 64);
-            used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
+    if opts.block_dim.is_none() || opts.block_dim == Some([32, 1, 1]) {
+        for kernel in &module.kernels {
+            if is_wave64_warp_pack_eligible(kernel, target) {
+                let placeholder = format!("__AMDA_ATTR_{attr_seq}__");
+                attr_seq += 1;
+                let fn_start = out.len();
+                used_no_fine_grained_md |= emit_llvm_kernel_with_attr_token(
+                    &mut out,
+                    kernel,
+                    target,
+                    &placeholder,
+                    CompanionMode::WarpPack64,
+                    bf16_abi,
+                    &func_sigs,
+                    None,
+                    false,
+                );
+                finalize_attr(
+                    &mut out,
+                    fn_start,
+                    &placeholder,
+                    64,
+                    64,
+                    enable_no_attrs && kernel.funcs.is_empty(),
+                    "",
+                    &mut custom_wg_attrs,
+                );
+            }
+        }
+    }
+    if opts.block_dim.is_none() {
+        for kernel in &module.kernels {
+            if is_wg256_companion_eligible(kernel, target) {
+                let placeholder = format!("__AMDA_ATTR_{attr_seq}__");
+                attr_seq += 1;
+                let fn_start = out.len();
+                used_no_fine_grained_md |= emit_llvm_kernel_with_attr_token(
+                    &mut out,
+                    kernel,
+                    target,
+                    &placeholder,
+                    CompanionMode::Wg256,
+                    bf16_abi,
+                    &func_sigs,
+                    None,
+                    false,
+                );
+                finalize_attr(
+                    &mut out,
+                    fn_start,
+                    &placeholder,
+                    1,
+                    256,
+                    false,
+                    "",
+                    &mut custom_wg_attrs,
+                );
+            }
+        }
+    }
+    let mut emitted_tc_body = false;
+    if opts.block_dim == Some([128, 1, 1]) {
+        for kernel in &module.kernels {
+            if !is_tc_coarsen_eligible(kernel, target) {
+                continue;
+            }
+            emitted_tc_body = true;
+            let k_flags = kernel_special_reg_flags(kernel);
+            let body_sym = format!("@__amda_tc_body_{}", sanitize_llvm_ident(&kernel.name));
+            let body_start = out.len();
+            used_no_fine_grained_md |= emit_llvm_kernel_with_attr_token(
                 &mut out,
                 kernel,
                 target,
-                wp_attr,
-                CompanionMode::WarpPack64,
+                "__AMDA_TC_BODY_ATTR__",
+                CompanionMode::TcBody,
                 bf16_abi,
                 &func_sigs,
+                Some([128, 1, 1]),
+                k_flags.uses_nctaid_x,
             );
+            let tc_body_snapshot = out[body_start..].to_owned();
+            let ro_params = detect_readonly_global_ptr_params(kernel);
+            for (suffix, wg_size, cta_shift) in [(TC2_SUFFIX, 128u32, 1u32), (TC4_SUFFIX, 256u32, 2u32)] {
+                let placeholder = format!("__AMDA_ATTR_{attr_seq}__");
+                attr_seq += 1;
+                let fn_start = out.len();
+                let _ = write!(out, "define amdgpu_kernel void @{}{suffix}(", kernel.name);
+                for (idx, p) in kernel.params.iter().enumerate() {
+                    if idx > 0 {
+                        let _ = write!(out, ", ");
+                    }
+                    if p.is_global_ptr {
+                        if ro_params.get(idx).copied().unwrap_or(false) {
+                            let _ = write!(out, "ptr addrspace(1) readonly %arg_{}", p.name);
+                        } else {
+                            let _ = write!(out, "ptr addrspace(1) %arg_{}", p.name);
+                        }
+                    } else if p.size > p.ty.byte_size() {
+                        let align = p.align.max(1);
+                        let _ = write!(
+                            out,
+                            "ptr addrspace(4) byref([{} x i8]) align {align} %arg_{}",
+                            p.size, p.name
+                        );
+                    } else {
+                        let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
+                    }
+                }
+                let _ = writeln!(out, ") #{placeholder} {{");
+                let _ = writeln!(out, "entry:");
+                let _ = writeln!(out, "  %hw_wg = call i32 @llvm.amdgcn.workgroup.id.x()");
+                let _ = writeln!(out, "  %hw_tid = call i32 @llvm.amdgcn.workitem.id.x()");
+                let _ = writeln!(out, "  %wg_sh = shl i32 %hw_wg, {cta_shift}");
+                let _ = writeln!(out, "  %half = lshr i32 %hw_tid, 6");
+                let _ = writeln!(out, "  %cta = or i32 %wg_sh, %half");
+                let _ = writeln!(out, "  %lane = and i32 %hw_tid, 63");
+                let _ = writeln!(out, "  %tid0 = shl i32 %lane, 1");
+                let _ = writeln!(out, "  %tid1 = or i32 %tid0, 1");
+                if k_flags.uses_nctaid_x {
+                    used_no_fine_grained_md = true;
+                    let _ = writeln!(out, "  %dp = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()");
+                    let _ = writeln!(out, "  %g_gep = getelementptr inbounds i8, ptr addrspace(4) %dp, i32 12");
+                    let _ = writeln!(out, "  %grid_sz = load i32, ptr addrspace(4) %g_gep, align 4, !invariant.load !0");
+                    let _ = writeln!(out, "  %nctaid = lshr i32 %grid_sz, 6");
+                }
+                let mut base_args = String::new();
+                for (idx, p) in kernel.params.iter().enumerate() {
+                    if idx > 0 {
+                        base_args.push_str(", ");
+                    }
+                    if p.is_global_ptr {
+                        let _ = write!(base_args, "ptr addrspace(1) %arg_{}", p.name);
+                    } else if p.size > p.ty.byte_size() {
+                        let _ = write!(base_args, "ptr addrspace(4) %arg_{}", p.name);
+                    } else {
+                        let _ = write!(base_args, "{} %arg_{}", p.ty.llvm_ty(), p.name);
+                    }
+                }
+                let sep = if base_args.is_empty() { "" } else { ", " };
+                let ncta_arg = if k_flags.uses_nctaid_x { ", i32 %nctaid" } else { "" };
+                let _ = writeln!(out, "  call void {body_sym}({base_args}{sep}i32 %cta, i32 %tid0{ncta_arg})");
+                let _ = writeln!(out, "  call void {body_sym}({base_args}{sep}i32 %cta, i32 %tid1{ncta_arg})");
+                let _ = writeln!(out, "  ret void");
+                let _ = writeln!(out, "}}");
+                let _ = writeln!(out);
+                finalize_attr(
+                    &mut out,
+                    fn_start,
+                    &placeholder,
+                    wg_size,
+                    wg_size,
+                    true,
+                    &tc_body_snapshot,
+                    &mut custom_wg_attrs,
+                );
+            }
         }
     }
-    for kernel in &module.kernels {
-        if is_wg256_companion_eligible(kernel, target) {
-            let wg256_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 1, 256);
-            used_no_fine_grained_md |= emit_llvm_kernel_with_attr(
-                &mut out,
-                kernel,
-                target,
-                wg256_attr,
-                CompanionMode::Wg256,
-                bf16_abi,
-                &func_sigs,
-            );
-        }
-    }
+    let next_attr_base = 6 + custom_wg_attrs.len();
+    let tc_body_idx = if emitted_tc_body {
+        let idx = next_attr_base;
+        out = out.replace("#__AMDA_TC_BODY_ATTR__", &format!("#{idx}"));
+        Some(idx)
+    } else {
+        None
+    };
     let fn_attr_idx = if emitted_funcs.is_empty() {
         None
     } else {
-        let idx = 6 + custom_wg_sizes.len();
+        let idx = next_attr_base + usize::from(tc_body_idx.is_some());
         for f in &emitted_funcs {
             emit_llvm_recursive_func(&mut out, f, target, idx, bf16_abi, &func_sigs);
         }
@@ -11411,7 +11904,7 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let mma_fb_attr_idx = if used_mma_kinds.is_empty() {
         None
     } else {
-        let idx = 6 + custom_wg_sizes.len() + usize::from(fn_attr_idx.is_some());
+        let idx = next_attr_base + usize::from(tc_body_idx.is_some()) + usize::from(fn_attr_idx.is_some());
         for &kind in &used_mma_kinds {
             emit_mma_fb_helper(&mut out, kind, idx);
         }
@@ -11445,11 +11938,32 @@ pub(crate) fn emit_llvm_ir_with_bf16(
         target.as_str(),
         wave_feat
     );
-    for (pos, (min_wg, max_wg)) in custom_wg_sizes.iter().enumerate() {
+    for (pos, spec) in custom_wg_attrs.iter().enumerate() {
         let attr_idx = 6 + pos;
+        let mut extras = String::new();
+        if spec.no_dispatch_ptr {
+            extras.push_str(" \"amdgpu-no-dispatch-ptr\"");
+        }
+        if spec.no_workitem_y {
+            extras.push_str(" \"amdgpu-no-workitem-id-y\"");
+        }
+        if spec.no_workitem_z {
+            extras.push_str(" \"amdgpu-no-workitem-id-z\"");
+        }
         let _ = writeln!(
             out,
-            "attributes #{attr_idx} = {{ \"amdgpu-flat-work-group-size\"=\"{min_wg},{max_wg}\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+            "attributes #{attr_idx} = {{ \"amdgpu-flat-work-group-size\"=\"{},{}\"{extras} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+            spec.min_wg,
+            spec.max_wg,
+            target.as_str(),
+            wave_feat
+        );
+    }
+    if let Some(attr_idx) = tc_body_idx {
+        // Never mark coarsened kernel bodies `memory(none)` or `speculatable`: they perform global loads/stores.
+        let _ = writeln!(
+            out,
+            "attributes #{attr_idx} = {{ alwaysinline nounwind willreturn \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
             target.as_str(),
             wave_feat
         );
@@ -11528,6 +12042,8 @@ struct LlvmEmitter<'a> {
     entry_wp_dyn_lds_stride: Option<String>,
     const_true_preds: HashSet<u32>,
     shfl_down_as_bfly_pcs: HashSet<u32>,
+    spec_block_dim: Option<[u32; 3]>,
+    tc_override: bool,
     lazy_reg_reads: Option<Vec<u32>>,
     func_ret_tys: Option<&'a [IrType]>,
     func_in_count: usize,
@@ -11681,6 +12197,8 @@ impl<'a> LlvmEmitter<'a> {
             entry_wp_dyn_lds_stride: None,
             const_true_preds: HashSet::new(),
             shfl_down_as_bfly_pcs: HashSet::new(),
+            spec_block_dim: None,
+            tc_override: false,
             lazy_reg_reads: None,
             func_ret_tys,
             func_in_count,
@@ -12269,6 +12787,66 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn emit_special(&mut self, sp: SpecialReg) -> String {
+        if self.tc_override {
+            return match sp {
+                SpecialReg::TidX => "%__amda_tc_tid".to_owned(),
+                SpecialReg::TidY | SpecialReg::TidZ => "0".to_owned(),
+                SpecialReg::CtaIdX => "%__amda_tc_cta".to_owned(),
+                SpecialReg::CtaIdY | SpecialReg::CtaIdZ => "0".to_owned(),
+                SpecialReg::NtidX => "128".to_owned(),
+                SpecialReg::NtidY | SpecialReg::NtidZ => "1".to_owned(),
+                SpecialReg::NctaIdX => "%__amda_tc_nctaid".to_owned(),
+                SpecialReg::NctaIdY | SpecialReg::NctaIdZ => "1".to_owned(),
+                SpecialReg::LaneId => self.get_or_emit_hw_lane(),
+            };
+        }
+        if let Some([bx, by, bz]) = self.spec_block_dim {
+            match sp {
+                SpecialReg::NtidX => return bx.to_string(),
+                SpecialReg::NtidY => return by.to_string(),
+                SpecialReg::NtidZ => return bz.to_string(),
+                SpecialReg::TidY if by == 1 => return "0".to_owned(),
+                SpecialReg::TidZ if bz == 1 => return "0".to_owned(),
+                SpecialReg::NctaIdX | SpecialReg::NctaIdY | SpecialReg::NctaIdZ => {
+                    let (grid_off, dim) = match sp {
+                        SpecialReg::NctaIdX => (12, bx),
+                        SpecialReg::NctaIdY => (16, by),
+                        _ => (20, bz),
+                    };
+                    let dp = self.next_tmp();
+                    let g_gep = self.next_tmp();
+                    let grid_sz = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {dp} = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {g_gep} = getelementptr inbounds i8, ptr addrspace(4) {dp}, i32 {grid_off}"
+                    );
+                    self.used_no_fine_grained_md = true;
+                    let _ = writeln!(
+                        self.out,
+                        "  {grid_sz} = load i32, ptr addrspace(4) {g_gep}, align 4, !invariant.load !0"
+                    );
+                    if dim <= 1 {
+                        return grid_sz;
+                    }
+                    let tmp = self.next_tmp();
+                    if dim.is_power_of_two() {
+                        let _ = writeln!(
+                            self.out,
+                            "  {tmp} = lshr i32 {grid_sz}, {}",
+                            dim.trailing_zeros()
+                        );
+                    } else {
+                        let _ = writeln!(self.out, "  {tmp} = udiv i32 {grid_sz}, {dim}");
+                    }
+                    return tmp;
+                }
+                _ => {}
+            }
+        }
         if self.warp_pack64 {
             match sp {
                 SpecialReg::TidX => {
@@ -19010,20 +19588,23 @@ fn emit_llvm_recursive_func(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_llvm_kernel_with_attr(
+fn emit_llvm_kernel_with_attr_token(
     out: &mut String,
     kernel: &IrKernel,
     target: IsaTarget,
-    attr_idx: usize,
+    attr_token: &str,
     companion: CompanionMode,
     bf16_abi: Bf16OperandAbi,
     func_sigs: &HashMap<String, (Vec<IrType>, Vec<IrType>)>,
+    spec_block_dim: Option<[u32; 3]>,
+    tc_has_nctaid_x: bool,
 ) -> bool {
     let warp_pack64 = companion == CompanionMode::WarpPack64;
+    let is_tc_body = companion == CompanionMode::TcBody;
     let suffix = companion.suffix();
     let subwarp_stride = warp_pack64_subwarp_lds_stride(kernel);
     let lds_spill = crate::lds_spill::is_lds_spill_kernel(kernel);
-    if subwarp_stride > 0 {
+    if !is_tc_body && subwarp_stride > 0 {
         if warp_pack64 {
             if kernel.shared_bytes == 0 {
                 let _ = writeln!(
@@ -19095,7 +19676,15 @@ fn emit_llvm_kernel_with_attr(
     } else {
         format!("{}{suffix}", kernel.name)
     };
-    let _ = write!(out, "define amdgpu_kernel void @{emitted_name}(");
+    if is_tc_body {
+        let _ = write!(
+            out,
+            "define internal void @__amda_tc_body_{}(",
+            sanitize_llvm_ident(&kernel.name)
+        );
+    } else {
+        let _ = write!(out, "define amdgpu_kernel void @{emitted_name}(");
+    }
     for (idx, p) in kernel.params.iter().enumerate() {
         if idx > 0 {
             let _ = write!(out, ", ");
@@ -19107,14 +19696,25 @@ fn emit_llvm_kernel_with_attr(
                 let _ = write!(out, "ptr addrspace(1) %arg_{}", p.name);
             }
         } else if p.size > p.ty.byte_size() {
-            let align = p.align.max(1);
-            let _ = write!(
-                out,
-                "ptr addrspace(4) byref([{} x i8]) align {align} %arg_{}",
-                p.size, p.name
-            );
+            if is_tc_body {
+                let _ = write!(out, "ptr addrspace(4) %arg_{}", p.name);
+            } else {
+                let align = p.align.max(1);
+                let _ = write!(
+                    out,
+                    "ptr addrspace(4) byref([{} x i8]) align {align} %arg_{}",
+                    p.size, p.name
+                );
+            }
         } else {
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
+        }
+    }
+    if is_tc_body {
+        let sep = if kernel.params.is_empty() { "" } else { ", " };
+        let _ = write!(out, "{sep}i32 %__amda_tc_cta, i32 %__amda_tc_tid");
+        if tc_has_nctaid_x {
+            let _ = write!(out, ", i32 %__amda_tc_nctaid");
         }
     }
     // Without the attribute LLVM keeps IEEE denormals. That suits kernels that
@@ -19124,7 +19724,7 @@ fn emit_llvm_kernel_with_attr(
     } else {
         ""
     };
-    let _ = writeln!(out, ") #{attr_idx} {denormals}{{");
+    let _ = writeln!(out, ") #{attr_token} {denormals}{{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,
@@ -19359,6 +19959,8 @@ fn emit_llvm_kernel_with_attr(
     );
     emitter.const_true_preds = detect_const_true_preds(kernel);
     emitter.shfl_down_as_bfly_pcs = detect_shfl_down_reduction_pcs(kernel);
+    emitter.spec_block_dim = if is_tc_body { None } else { spec_block_dim };
+    emitter.tc_override = is_tc_body;
     let mut pc = 0usize;
     while pc < kernel.insts.len() {
         if let Some(span) = span_by_start.get(&(pc as u32)) {
@@ -19960,15 +20562,27 @@ fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
     #[derive(Clone, Copy)]
     enum Slot {
         Unused,
+        /// Stored in the entry block before any terminator/label, dominating all blocks.
+        EntryDefined,
         /// All accesses so far are in this block and the first one is a store.
         Local(usize),
         Init,
     }
     let mut slots = vec![Slot::Unused; reg_types.len()];
     let mut block = 0usize;
+    let mut in_entry = true;
     for line in body.lines() {
         if !line.starts_with(' ') && line.ends_with(':') {
             block += 1;
+            in_entry = false;
+            continue;
+        }
+        if in_entry
+            && (line.starts_with("  br ")
+                || line.starts_with("  ret ")
+                || line.starts_with("  unreachable"))
+        {
+            in_entry = false;
             continue;
         }
         let Some((head, tail)) = line.split_once("%reg_slot_") else {
@@ -19983,7 +20597,14 @@ fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
             continue;
         };
         *slot = match *slot {
-            Slot::Unused if head.starts_with("  store ") => Slot::Local(block),
+            Slot::Unused if head.starts_with("  store ") => {
+                if in_entry {
+                    Slot::EntryDefined
+                } else {
+                    Slot::Local(block)
+                }
+            }
+            Slot::EntryDefined => Slot::EntryDefined,
             Slot::Local(b) if b == block => Slot::Local(b),
             _ => Slot::Init,
         };
@@ -23157,8 +23778,9 @@ LOOP:
         let b32: Vec<u32> = (0..k.reg_types.len() as u32)
             .filter(|&r| r != local && slot(r).is_some())
             .collect();
-        // %carried crosses blocks and %early is read before any write. %unused has no slot.
-        assert_eq!(b32.iter().filter(|&&r| init(r).is_some()).count(), 2, "{llvm}");
+        // %carried is defined in entry before any branch/label, so only %early needs a zero init.
+        // %unused has no slot.
+        assert_eq!(b32.iter().filter(|&&r| init(r).is_some()).count(), 1, "{llvm}");
         assert_eq!(b32.len(), 2, "{llvm}");
     }
 
@@ -25101,5 +25723,212 @@ O_ZERO:
             "expected half-LDS dynamic stride shift:\n{llvm}"
         );
         validate_llvm_ir(&llvm).expect("validate wp64_dyn_mixed LLVM IR");
+    }
+
+    #[test]
+    fn m14p3_blockdim_specialization_folds_ntid_nctaid_and_attrs() {
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry bd_spec_k(.param .u64 out_p, .param .u32 n) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u32 %r0, [n];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %tid.y;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %nctaid.x;
+    add.u32 %r5, %r1, %r2;
+    add.u32 %r5, %r5, %r3;
+    add.u32 %r5, %r5, %r4;
+    setp.lt.u32 %p0, %r1, %r0;
+    @%p0 st.global.u32 [%rd0], %r5;
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse bd_spec_k");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower bd_spec_k");
+        assert!(kernel_benefits_from_blockdim_spec(
+            &ir.kernels[0],
+            IsaTarget::Gfx942,
+            [128, 1, 1]
+        ));
+        let llvm = emit_llvm_ir_with_options(
+            &ir,
+            IsaTarget::Gfx942,
+            LlvmEmitOptions {
+                block_dim: Some([128, 1, 1]),
+            },
+        );
+        assert!(
+            llvm.contains("\"amdgpu-flat-work-group-size\"=\"128,128\""),
+            "expected exact 128,128 wg attr:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("\"amdgpu-no-workitem-id-y\"")
+                && llvm.contains("\"amdgpu-no-workitem-id-z\""),
+            "expected no-workitem-id-y/z attrs:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("lshr i32 ") && llvm.contains(", 7"),
+            "expected power-of-2 lshr by 7 for nctaid.x with bx=128:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("udiv i32 "),
+            "expected zero runtime udiv for nctaid.x:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("call i32 @llvm.amdgcn.workitem.id.y()"),
+            "expected tid.y folded to 0 when by=1:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("__amda_wg256") && !llvm.contains("__amda_wp64"),
+            "unexpected wg256/wp64 companions under block_dim=[128,1,1]:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("validate bd_spec_k LLVM IR");
+
+        // No dispatch_ptr / no workitem_y / no workitem_z when kernel only uses tid.x.
+        let ptx_no_dp = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+.visible .entry pure_tidx(.param .u64 out_p) {
+    .reg .b32 %r<2>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd1, %r0, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r0;
+    ret;
+}
+"#;
+        let parsed_ndp = parse_ptx(ptx_no_dp).expect("parse pure_tidx");
+        let ir_ndp = lower_ptx_to_ir(&parsed_ndp, IsaTarget::Gfx942).expect("lower pure_tidx");
+        let llvm_ndp = emit_llvm_ir_with_options(
+            &ir_ndp,
+            IsaTarget::Gfx942,
+            LlvmEmitOptions {
+                block_dim: Some([64, 1, 1]),
+            },
+        );
+        assert!(
+            llvm_ndp.contains("\"amdgpu-no-dispatch-ptr\""),
+            "expected amdgpu-no-dispatch-ptr when dispatch.ptr unused:\n{llvm_ndp}"
+        );
+        validate_llvm_ir(&llvm_ndp).expect("validate pure_tidx LLVM IR");
+    }
+
+    #[test]
+    fn m14p3_tc2_and_tc4_coarsen_companions_and_eligibility() {
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry elem_bf16(.param .u64 out_p, .param .u64 in_p, .param .u32 n) {
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    ld.param.u32 %r0, [n];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra $L_END;
+    mul.wide.u32 %rd2, %r4, 2;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.u16 %h0, [%rd3];
+    cvt.f32.bf16 %f0, %h0;
+    add.f32 %f1, %f0, 0f3f800000;
+    cvt.rn.bf16.f32 %h1, %f1;
+    add.u64 %rd4, %rd0, %rd2;
+    st.global.u16 [%rd4], %h1;
+$L_END:
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse elem_bf16");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower elem_bf16");
+        assert!(is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx942));
+        assert!(!is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx1100));
+
+        let llvm = emit_llvm_ir_with_options(
+            &ir,
+            IsaTarget::Gfx942,
+            LlvmEmitOptions {
+                block_dim: Some([128, 1, 1]),
+            },
+        );
+        assert!(
+            llvm.contains("define internal void @__amda_tc_body_elem_bf16("),
+            "expected shared tc_body helper:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("define amdgpu_kernel void @elem_bf16__amda_tc2("),
+            "expected __amda_tc2 companion:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("define amdgpu_kernel void @elem_bf16__amda_tc4("),
+            "expected __amda_tc4 companion:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("\"amdgpu-flat-work-group-size\"=\"256,256\""),
+            "expected 256,256 wg attr for tc4:\n{llvm}"
+        );
+        let tc_body_attr_line = llvm
+            .lines()
+            .find(|l| l.contains("alwaysinline nounwind willreturn"))
+            .expect("expected tc_body attribute line");
+        assert!(
+            !tc_body_attr_line.contains("memory(none)")
+                && !tc_body_attr_line.contains("speculatable"),
+            "tc_body must not be memory(none)/speculatable: {tc_body_attr_line}"
+        );
+        validate_llvm_ir(&llvm).expect("validate elem_bf16 tc2/tc4 LLVM IR");
+    }
+
+    #[test]
+    fn m14p3_dominance_accurate_declare_reg_slots_skips_entry_zero_init() {
+        let reg_types = vec![IrType::U32, IrType::U32, IrType::U32];
+        let body = "  store i32 42, ptr addrspace(5) %reg_slot_0, align 4
+  br i1 %cond, label %then, label %else
+then:
+  %a = load i32, ptr addrspace(5) %reg_slot_0, align 4
+  store i32 7, ptr addrspace(5) %reg_slot_1, align 4
+  %b = load i32, ptr addrspace(5) %reg_slot_2, align 4
+  br label %done
+else:
+  %c = load i32, ptr addrspace(5) %reg_slot_0, align 4
+  %d = load i32, ptr addrspace(5) %reg_slot_1, align 4
+  br label %done
+done:
+  ret void
+";
+        let decls = declare_reg_slots(&reg_types, body);
+        // reg_slot_0 is stored in entry before `br`: NO zero-init store.
+        assert!(
+            !decls.contains("store i32 0, ptr addrspace(5) %reg_slot_0"),
+            "entry-defined slot must skip zero-init:\n{decls}"
+        );
+        // reg_slot_1 is stored in `then` and read in `else`: MUST zero-init.
+        assert!(
+            decls.contains("store i32 0, ptr addrspace(5) %reg_slot_1"),
+            "non-entry cross-block slot must zero-init:\n{decls}"
+        );
+        // reg_slot_2 is read before any store: MUST zero-init.
+        assert!(
+            decls.contains("store i32 0, ptr addrspace(5) %reg_slot_2"),
+            "read-before-write slot must zero-init:\n{decls}"
+        );
     }
 }

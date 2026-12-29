@@ -41,7 +41,7 @@ use amda_compiler::{
     mmq_matrix_supported, pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr,
     promote_threshold_from_env, tile_mfma_supported, tile_wmma_supported, CompileTier, Compiler,
     DecodedGgmlFattnLaunch, IrKernel, IrModule, MmqTileVariant, GGML_QUANTIZE_Q8_1_F32_THREADS,
-    WARP_PACK64_SUFFIX, WG256_SUFFIX,
+    TC2_SUFFIX, TC4_SUFFIX, WARP_PACK64_SUFFIX, WG256_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -57,6 +57,8 @@ use std::time::Instant;
 
 const CONTEXT_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
 
+type SpecializedKernelMap = HashMap<(KernelHandle, [u32; 3]), Arc<PromotedKernel>>;
+
 #[derive(Debug, Clone)]
 struct PromotedKernel {
     handle: KernelHandle,
@@ -64,6 +66,10 @@ struct PromotedKernel {
     warp_packed_lds_bytes: u32,
     wg256_handle: Option<KernelHandle>,
     wg256_meta: Option<KernelMetadata>,
+    tc2_handle: Option<KernelHandle>,
+    tc2_meta: Option<KernelMetadata>,
+    tc4_handle: Option<KernelHandle>,
+    tc4_meta: Option<KernelMetadata>,
     metadata: KernelMetadata,
     code_object: CodeObjectId,
 }
@@ -272,6 +278,9 @@ impl Runtime {
             kernel_tiers: Mutex::new(HashMap::new()),
             promoted_kernels: Mutex::new(HashMap::new()),
             has_promoted_kernels: AtomicBool::new(false),
+            specialized_kernels: Mutex::new(HashMap::new()),
+            has_specialized_kernels: AtomicBool::new(false),
+            blockdim_observations: Mutex::new(HashMap::new()),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
             total_launches: AtomicU64::new(0),
@@ -401,6 +410,9 @@ pub struct Context {
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
     promoted_kernels: Mutex<HashMap<KernelHandle, Arc<PromotedKernel>>>,
     has_promoted_kernels: AtomicBool,
+    specialized_kernels: Mutex<SpecializedKernelMap>,
+    has_specialized_kernels: AtomicBool,
+    blockdim_observations: Mutex<HashMap<(KernelHandle, [u32; 3]), u64>>,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
     total_launches: AtomicU64,
@@ -453,6 +465,39 @@ struct PendingProfileSample {
 fn disable_warp_pack_env() -> bool {
     static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() == Ok("1"))
+}
+
+fn disable_blockdim_spec_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_BLOCKDIM_SPEC").as_deref() == Ok("1"))
+}
+
+fn disable_tc_coarsen_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_TC_COARSEN").as_deref() == Ok("1"))
+}
+
+/// Computes `(factor, grid_dim, block_dim)` for a `1D block=[128,1,1]` `__amda_tc4`/`__amda_tc2`
+/// `2×` thread-coarsened launch on Wave64.
+pub(crate) fn resolve_tc_coarsen_launch(
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    shared_mem: u32,
+    compute_units: u32,
+    has_tc2: bool,
+    has_tc4: bool,
+) -> Option<(u8, [u32; 3], [u32; 3])> {
+    if shared_mem != 0 || block_dim != [128, 1, 1] || grid_dim[1] != 1 || grid_dim[2] != 1 {
+        return None;
+    }
+    let cus = compute_units.max(1);
+    if has_tc4 && grid_dim[0] >= cus.saturating_mul(4) && grid_dim[0].is_multiple_of(4) {
+        return Some((4, [grid_dim[0] / 4, 1, 1], [256, 1, 1]));
+    }
+    if has_tc2 && grid_dim[0] >= cus.saturating_mul(2) && grid_dim[0].is_multiple_of(2) {
+        return Some((2, [grid_dim[0] / 2, 1, 1], [128, 1, 1]));
+    }
+    None
 }
 
 /// Computes `(grid_dim, block_dim, effective_shared_mem)` for a Wave64 `2×32 -> 64-lane`
@@ -1798,30 +1843,48 @@ impl Context {
         );
         let promoted_objs: Vec<CodeObjectId> = {
             let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+            let mut sk = self
+                .specialized_kernels
+                .lock()
+                .expect("specialized kernels lock");
+            let mut obs = self
+                .blockdim_observations
+                .lock()
+                .expect("blockdim observations lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
             let mut removed_objs = Vec::new();
-            for kf in module.kernels.values() {
-                crate::module::set_wg256_companion(&*self.backend, kf.handle, None);
-                kt.remove(&kf.handle);
-                if let Some(p) = pk.remove(&kf.handle) {
+            let mut drained_handles: Vec<KernelHandle> =
+                module.kernels.values().map(|kf| kf.handle).collect();
+            drained_handles.extend(lazy_handles);
+            for h in &drained_handles {
+                crate::module::set_wg256_companion(&*self.backend, *h, None);
+                kt.remove(h);
+                if let Some(p) = pk.remove(h) {
                     removed_objs.push(p.code_object);
                 }
             }
-            for h in lazy_handles {
-                crate::module::set_wg256_companion(&*self.backend, h, None);
-                kt.remove(&h);
-                if let Some(p) = pk.remove(&h) {
+            sk.retain(|&(h, _), p| {
+                if drained_handles.contains(&h) {
                     removed_objs.push(p.code_object);
+                    false
+                } else {
+                    true
                 }
-            }
+            });
+            obs.retain(|&(h, _), _| !drained_handles.contains(&h));
             if pk.is_empty() {
                 self.has_promoted_kernels.store(false, Ordering::Release);
             }
-            // Multiple promoted kernels may share a single batched CodeObjectId:
-            // only unload code objects no remaining promoted kernel references, and deduplicate.
+            if sk.is_empty() {
+                self.has_specialized_kernels.store(false, Ordering::Release);
+            }
+            // Multiple promoted/specialized kernels may share a CodeObjectId:
+            // only unload code objects no remaining entry references, and deduplicate.
             let mut unique_objs = Vec::new();
             for obj in removed_objs {
-                if !unique_objs.contains(&obj) && !pk.values().any(|other| other.code_object == obj)
+                if !unique_objs.contains(&obj)
+                    && !pk.values().any(|other| other.code_object == obj)
+                    && !sk.values().any(|other| other.code_object == obj)
                 {
                     unique_objs.push(obj);
                 }
@@ -2135,8 +2198,20 @@ impl Context {
             ));
         }
 
+        let orig_block_dim = block_dim;
         let target_stream = stream.unwrap_or_else(|| self.default_stream());
-        let promoted = if func.tier == CompileTier::Tier0Fast
+        let specialized = if self.has_specialized_kernels.load(Ordering::Acquire) {
+            self.specialized_kernels
+                .lock()
+                .expect("specialized kernels lock")
+                .get(&(func.handle, orig_block_dim))
+                .cloned()
+        } else {
+            None
+        };
+        let promoted = if specialized.is_some() {
+            specialized
+        } else if func.tier == CompileTier::Tier0Fast
             && self.has_promoted_kernels.load(Ordering::Acquire)
         {
             self.promoted_kernels
@@ -2152,22 +2227,27 @@ impl Context {
         } else {
             None
         };
-        let (base_handle, wp_candidate, wp_lds, wg256_candidate, active_meta) = match &promoted {
-            Some(p) => (
-                p.handle,
-                p.warp_packed_handle,
-                p.warp_packed_lds_bytes,
-                p.wg256_handle.zip(p.wg256_meta.as_ref()),
-                &p.metadata,
-            ),
-            None => (
-                func.handle,
-                func.warp_packed_handle,
-                func.warp_packed_lds_bytes,
-                eager_wg256.as_deref().map(|(h, m)| (*h, m)),
-                &func.metadata,
-            ),
-        };
+        let (base_handle, wp_candidate, wp_lds, wg256_candidate, tc2_candidate, tc4_candidate, active_meta) =
+            match &promoted {
+                Some(p) => (
+                    p.handle,
+                    p.warp_packed_handle,
+                    p.warp_packed_lds_bytes,
+                    p.wg256_handle.zip(p.wg256_meta.as_ref()),
+                    p.tc2_handle.zip(p.tc2_meta.as_ref()),
+                    p.tc4_handle.zip(p.tc4_meta.as_ref()),
+                    &p.metadata,
+                ),
+                None => (
+                    func.handle,
+                    func.warp_packed_handle,
+                    func.warp_packed_lds_bytes,
+                    eager_wg256.as_deref().map(|(h, m)| (*h, m)),
+                    None,
+                    None,
+                    &func.metadata,
+                ),
+            };
         const STACK_KERNARG_BYTES: usize = 512;
         let mut stack_kernarg_buf = [0u8; STACK_KERNARG_BYTES];
         let heap_kernarg_buf: Vec<u8>;
@@ -2715,6 +2795,39 @@ impl Context {
                 true,
                 raw_kernarg_bytes,
             )
+        } else if let Some((tc_handle, tc_meta, tc_grid, tc_block)) = (self
+            .device_info
+            .isa
+            .native_wave_size()
+            == 64
+            && self.device_info.backend_name != "mock-virtual-gpu"
+            && !disable_tc_coarsen_env())
+            .then(|| {
+                resolve_tc_coarsen_launch(
+                    grid_dim,
+                    block_dim,
+                    shared_mem,
+                    self.device_info.features.compute_units,
+                    tc2_candidate.is_some(),
+                    tc4_candidate.is_some(),
+                )
+            })
+            .flatten()
+            .and_then(|(factor, g, b)| match factor {
+                4 => tc4_candidate.map(|(h, m)| (h, m, g, b)),
+                2 => tc2_candidate.map(|(h, m)| (h, m, g, b)),
+                _ => None,
+            })
+        {
+            (
+                tc_handle,
+                tc_meta,
+                tc_grid,
+                tc_block,
+                0,
+                false,
+                raw_kernarg_bytes,
+            )
         } else if let Some((wg_h, wg_m)) = wg256_candidate.filter(|_| {
             self.device_info.backend_name != "mock-virtual-gpu"
                 && u64::from(block_dim[0])
@@ -2781,7 +2894,7 @@ impl Context {
                 gpu_prof,
             )?
         {
-            self.record_launch_and_maybe_promote(func)?;
+            self.record_launch_and_maybe_promote(func, orig_block_dim)?;
             return Ok(());
         }
 
@@ -2941,7 +3054,7 @@ impl Context {
             );
         }
 
-        self.record_launch_and_maybe_promote(func)?;
+        self.record_launch_and_maybe_promote(func, orig_block_dim)?;
         Ok(())
     }
 
@@ -3165,12 +3278,160 @@ impl Context {
         Ok(true)
     }
 
-    fn record_launch_and_maybe_promote(&self, func: &KernelFunction) -> Result<(), RuntimeError> {
+    fn record_launch_and_maybe_promote(
+        &self,
+        func: &KernelFunction,
+        orig_block_dim: [u32; 3],
+    ) -> Result<(), RuntimeError> {
         self.total_launches.fetch_add(1, Ordering::Relaxed);
+        let threshold = self.promote_threshold.load(Ordering::Relaxed);
+        let spec_threshold = threshold.max(3);
+        let spec_eligible = self.device_info.backend_name != "mock-virtual-gpu"
+            && amda_compiler::tier1_has_external_llvm()
+            && amda_compiler::TierPolicy::from_env() != amda_compiler::TierPolicy::ForceTier0
+            && !disable_blockdim_spec_env()
+            && func.ir_kernel.as_ref().is_some_and(|ir_k| {
+                amda_compiler::kernel_benefits_from_blockdim_spec(
+                    ir_k,
+                    self.device_info.isa,
+                    orig_block_dim,
+                )
+            });
+
+        if spec_eligible {
+            let should_specialize = {
+                let already_spec = self
+                    .specialized_kernels
+                    .lock()
+                    .expect("specialized kernels lock");
+                let existing_for_handle = already_spec
+                    .keys()
+                    .filter(|&&(h, _)| h == func.handle)
+                    .count();
+                if existing_for_handle >= 2
+                    || already_spec.contains_key(&(func.handle, orig_block_dim))
+                {
+                    false
+                } else {
+                    drop(already_spec);
+                    let mut obs = self
+                        .blockdim_observations
+                        .lock()
+                        .expect("blockdim observations lock");
+                    let tracked = obs.keys().filter(|&&(h, _)| h == func.handle).count();
+                    if let Some(cnt) = obs.get_mut(&(func.handle, orig_block_dim)) {
+                        *cnt = cnt.saturating_add(1);
+                        *cnt >= spec_threshold
+                    } else if tracked < 4 {
+                        obs.insert((func.handle, orig_block_dim), 1);
+                        1 >= spec_threshold
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_specialize {
+                if let Some(ir_kernel) = &func.ir_kernel {
+                    if self.device_info.backend_name == "kfd" {
+                        self.flush_dirty_queues()?;
+                    }
+                    let single_mod = IrModule {
+                        target: self.device_info.isa,
+                        kernels: vec![(**ir_kernel).clone()],
+                    };
+                    if let Ok(spec_art) = self.compiler.compile_ir_specialized(
+                        &single_mod,
+                        self.device_info.isa,
+                        Some(orig_block_dim),
+                    ) {
+                        if let Ok(code_obj) = self
+                            .backend
+                            .load_code_object(self.device_index, &spec_art.hsaco)
+                        {
+                            if let Ok((new_handle, new_meta)) =
+                                self.backend.get_kernel(code_obj, &func.name)
+                            {
+                                let wp_name = format!("{}{WARP_PACK64_SUFFIX}", func.name);
+                                let (new_wp_handle, new_wp_lds) =
+                                    match self.backend.get_kernel(code_obj, &wp_name) {
+                                        Ok((h, wp_meta)) => {
+                                            (Some(h), wp_meta.group_segment_fixed_size)
+                                        }
+                                        Err(_) => (None, 0),
+                                    };
+                                let tc2_name = format!("{}{TC2_SUFFIX}", func.name);
+                                let (new_tc2_handle, new_tc2_meta) =
+                                    match self.backend.get_kernel(code_obj, &tc2_name) {
+                                        Ok((h, m)) => (Some(h), Some(m)),
+                                        Err(_) => (None, None),
+                                    };
+                                let tc4_name = format!("{}{TC4_SUFFIX}", func.name);
+                                let (new_tc4_handle, new_tc4_meta) =
+                                    match self.backend.get_kernel(code_obj, &tc4_name) {
+                                        Ok((h, m)) => (Some(h), Some(m)),
+                                        Err(_) => (None, None),
+                                    };
+                                let inserted = {
+                                    let mut sk = self
+                                        .specialized_kernels
+                                        .lock()
+                                        .expect("specialized kernels lock");
+                                    let existing_for_handle = sk
+                                        .keys()
+                                        .filter(|&&(h, _)| h == func.handle)
+                                        .count();
+                                    if existing_for_handle < 2 {
+                                        if let Entry::Vacant(slot) =
+                                            sk.entry((func.handle, orig_block_dim))
+                                        {
+                                            slot.insert(Arc::new(PromotedKernel {
+                                                handle: new_handle,
+                                                warp_packed_handle: new_wp_handle,
+                                                warp_packed_lds_bytes: new_wp_lds,
+                                                wg256_handle: None,
+                                                wg256_meta: None,
+                                                tc2_handle: new_tc2_handle,
+                                                tc2_meta: new_tc2_meta,
+                                                tc4_handle: new_tc4_handle,
+                                                tc4_meta: new_tc4_meta,
+                                                metadata: new_meta,
+                                                code_object: code_obj,
+                                            }));
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if inserted {
+                                    self.has_specialized_kernels.store(true, Ordering::Release);
+                                    self.needs_sys_acquire.store(true, Ordering::Release);
+                                    let mut kt =
+                                        self.kernel_tiers.lock().expect("kernel tiers lock");
+                                    kt.entry(func.handle)
+                                        .and_modify(|e| {
+                                            e.0 += 1;
+                                            e.1 = CompileTier::Tier1Optimizing;
+                                        })
+                                        .or_insert((spec_threshold, CompileTier::Tier1Optimizing));
+                                    let mut st = self.tier_stats.lock().expect("tier stats lock");
+                                    st.hot_promotions += 1;
+                                    st.tier1_compiles += 1;
+                                    return Ok(());
+                                }
+                            }
+                            let _ = self.backend.unload_code_object(code_obj);
+                        }
+                    }
+                }
+            }
+        }
+
         if func.tier != CompileTier::Tier0Fast {
             return Ok(());
         }
-        let threshold = self.promote_threshold.load(Ordering::Relaxed);
         let should_promote = {
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
             let entry = kt.entry(func.handle).or_insert((0, func.tier));
@@ -3234,6 +3495,10 @@ impl Context {
                                 warp_packed_lds_bytes: new_wp_lds,
                                 wg256_handle: new_wg256_handle,
                                 wg256_meta: new_wg256_meta,
+                                tc2_handle: None,
+                                tc2_meta: None,
+                                tc4_handle: None,
+                                tc4_meta: None,
                                 metadata: new_meta,
                                 code_object: code_obj,
                             }));
@@ -3338,6 +3603,10 @@ impl Context {
                         warp_packed_lds_bytes: new_wp_lds,
                         wg256_handle: new_wg256_handle,
                         wg256_meta: new_wg256_meta,
+                        tc2_handle: None,
+                        tc2_meta: None,
+                        tc4_handle: None,
+                        tc4_meta: None,
                         metadata: new_meta,
                         code_object: code_obj,
                     }));
@@ -4010,5 +4279,37 @@ mod tests {
         // Reject odd grid_dim.x or non-[32,1,1] block_dim.
         assert_eq!(resolve_warp_pack_launch([3, 1, 1], [32, 1, 1], 0, 0), None);
         assert_eq!(resolve_warp_pack_launch([4, 1, 1], [64, 1, 1], 0, 0), None);
+    }
+
+    #[test]
+    fn m14p3_resolve_tc_coarsen_launch_thresholds() {
+        // MI300X: 304 CUs. tc4 triggers at grid >= 1216 and %4==0.
+        assert_eq!(
+            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 0, 304, true, true),
+            Some((4, [1024, 1, 1], [256, 1, 1]))
+        );
+        // grid=610 (< 1216, >= 608 and %2==0) selects tc2.
+        assert_eq!(
+            resolve_tc_coarsen_launch([610, 1, 1], [128, 1, 1], 0, 304, true, true),
+            Some((2, [305, 1, 1], [128, 1, 1]))
+        );
+        // grid=608 with odd multiple falls back cleanly when tc4 unavailable or too small.
+        assert_eq!(
+            resolve_tc_coarsen_launch([606, 1, 1], [128, 1, 1], 0, 304, true, true),
+            None
+        );
+        // Non-zero shared_mem, 2D/3D grid, or non-[128,1,1] block_dim never coarsens.
+        assert_eq!(
+            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 16, 304, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([4096, 2, 1], [128, 1, 1], 0, 304, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([4096, 1, 1], [256, 1, 1], 0, 304, true, true),
+            None
+        );
     }
 }

@@ -3089,3 +3089,96 @@ fn m14p2_dpp_shfl_cttz_bar_red_and_dyn_wp64_compile_and_disassemble() {
         }
     }
 }
+
+#[test]
+fn m14p3_blockdim_spec_tc2_tc4_compile_and_disassemble() {
+    let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry m14p3_bf16_elem(.param .u64 out_p, .param .u64 in_p, .param .u32 n) {
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    ld.param.u32 %r0, [n];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra $L_END;
+    mul.wide.u32 %rd2, %r4, 2;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.u16 %h0, [%rd3];
+    cvt.f32.bf16 %f0, %h0;
+    add.f32 %f1, %f0, 0f3f800000;
+    cvt.rn.bf16.f32 %h1, %f1;
+    add.u64 %rd4, %rd0, %rd2;
+    st.global.u16 [%rd4], %h1;
+$L_END:
+    ret;
+}
+
+.visible .entry m14p3_bf16_byref(.param .align 8 .b8 data[16], .param .u32 n) {
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [data];
+    ld.param.u64 %rd1, [data+8];
+    ld.param.u32 %r0, [n];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra $L_END2;
+    mul.wide.u32 %rd2, %r4, 2;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.u16 %h0, [%rd3];
+    cvt.f32.bf16 %f0, %h0;
+    add.f32 %f1, %f0, 0f3f800000;
+    cvt.rn.bf16.f32 %h1, %f1;
+    add.u64 %rd4, %rd0, %rd2;
+    st.u16 [%rd4], %h1;
+$L_END2:
+    ret;
+}
+"#;
+    let parsed = parse_ptx(ptx).expect("parse m14p3_bf16_elem");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower m14p3_bf16_elem");
+    let llvm = amda_compiler::emit_llvm_ir_with_options(
+        &ir,
+        IsaTarget::Gfx942,
+        amda_compiler::LlvmEmitOptions {
+            block_dim: Some([128, 1, 1]),
+        },
+    );
+    validate_llvm_ir(&llvm).expect("validate m14p3_bf16_elem LLVM IR");
+    assert!(llvm.contains("define amdgpu_kernel void @m14p3_bf16_elem__amda_tc2("));
+    assert!(llvm.contains("define amdgpu_kernel void @m14p3_bf16_elem__amda_tc4("));
+    assert!(llvm.contains("define amdgpu_kernel void @m14p3_bf16_byref__amda_tc2("));
+    assert!(llvm.contains("define amdgpu_kernel void @m14p3_bf16_byref__amda_tc4("));
+    assert!(llvm.contains("\"amdgpu-no-dispatch-ptr\""));
+    assert!(llvm.contains("\"amdgpu-no-workitem-id-y\""));
+    assert!(llvm.contains("\"amdgpu-no-workitem-id-z\""));
+    if LlvmToolchain::discover().has_codegen_tools() {
+        let hsaco = compile_llvm_ir_to_hsaco(&llvm, IsaTarget::Gfx942)
+            .expect("compile m14p3_bf16_elem tc2/tc4");
+        if let Some(dis) =
+            disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942).expect("objdump")
+        {
+            assert!(dis.contains("<m14p3_bf16_elem>:"));
+            assert!(dis.contains("<m14p3_bf16_elem__amda_tc2>:"));
+            assert!(dis.contains("<m14p3_bf16_elem__amda_tc4>:"));
+            assert!(dis.contains("<m14p3_bf16_byref__amda_tc2>:"));
+            assert!(dis.contains("<m14p3_bf16_byref__amda_tc4>:"));
+        }
+    }
+}

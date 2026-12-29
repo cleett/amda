@@ -220,11 +220,13 @@ pub use hybrid_ops::{
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
-    is_wave64_warp_pack_eligible, is_wg256_companion_eligible, lower_ptx_to_ir,
+    emit_llvm_ir_with_options, is_tc_coarsen_eligible, is_wave64_warp_pack_eligible,
+    is_wg256_companion_eligible, kernel_benefits_from_blockdim_spec, lower_ptx_to_ir,
     lower_ptx_to_ir_partitioned, validate_llvm_ir,
     AddressSpace, AtomicOp, BinOp, CmpOp, Fp8x2CvtOp, FusionCandidate, IrInst, IrKernel, IrModule,
-    IrOp, IrOperand, IrParam, IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg,
-    UnaryMathOp, VoteMode, WaveMode, LOCAL_APERTURE_MIN, WARP_PACK64_SUFFIX, WG256_SUFFIX,
+    IrOp, IrOperand, IrParam, IrPredGuard, IrType, LlvmEmitOptions, MmaSyncKind, ShuffleMode,
+    SpecialReg, UnaryMathOp, VoteMode, WaveMode, LOCAL_APERTURE_MIN, TC2_SUFFIX, TC4_SUFFIX,
+    WARP_PACK64_SUFFIX, WG256_SUFFIX,
 };
 pub use q4_gemv::{
     decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_glu_q8_1_kernel_name,
@@ -714,6 +716,72 @@ impl Compiler {
         )
     }
 
+    /// Compiles an already-lowered [`IrModule`] at Tier 1 specialized to an observed `block_dim`
+    /// (tightened workgroup bounds, folded `Ntid`/`NctaId`, and optional `__amda_tc2`/`__amda_tc4`).
+    pub fn compile_ir_specialized(
+        &self,
+        ir: &IrModule,
+        target: IsaTarget,
+        block_dim: Option<[u32; 3]>,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let Some(bd) = block_dim else {
+            return self.compile_ir_at_tier(ir, target, CompileTier::Tier1Optimizing);
+        };
+        let opts = LlvmEmitOptions { block_dim: Some(bd) };
+        let ir_bytes = ir.to_bytes();
+        let mut key_payload = Vec::with_capacity(28 + ir_bytes.len());
+        key_payload.extend_from_slice(b"blockdim-spec\0");
+        for axis in bd {
+            key_payload.extend_from_slice(&axis.to_le_bytes());
+        }
+        key_payload.extend_from_slice(&ir_bytes);
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, &key_payload);
+        let hydrated_slot: std::cell::RefCell<Option<CompiledArtifact>> =
+            std::cell::RefCell::new(None);
+        let outcome = self.cache.get_or_try_compile(
+            &key,
+            |bytes| {
+                if let Ok(art) = self.hydrate_cached_artifact(
+                    bytes.to_vec(),
+                    None,
+                    Some(ir),
+                    target,
+                    CompileTier::Tier1Optimizing,
+                ) {
+                    *hydrated_slot.borrow_mut() = Some(art);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                let artifact = self.emit_ir_for_tier_with_options(
+                    ir.clone(),
+                    target,
+                    CompileTier::Tier1Optimizing,
+                    false,
+                    opts,
+                )?;
+                let hsaco = artifact.hsaco.clone();
+                let persist = self.should_persist_artifact(&artifact);
+                Ok((artifact, hsaco, persist))
+            },
+        )?;
+        match outcome {
+            CacheOutcome::Hit { bytes, .. } => match hydrated_slot.into_inner() {
+                Some(art) => Ok(art),
+                None => self.hydrate_cached_artifact(
+                    bytes,
+                    None,
+                    Some(ir),
+                    target,
+                    CompileTier::Tier1Optimizing,
+                ),
+            },
+            CacheOutcome::Compiled(artifact) => Ok(artifact),
+        }
+    }
+
     /// Compiles and caches a single named `.entry` kernel from an already-parsed [`PtxModule`].
     ///
     /// Used for on-demand per-kernel JIT compilation on large multi-template PTX fatbins (such as
@@ -936,10 +1004,21 @@ impl Compiler {
 
     fn emit_ir_for_tier(
         &self,
+        ir: IrModule,
+        target: IsaTarget,
+        tier: CompileTier,
+        cache_hit: bool,
+    ) -> Result<CompiledArtifact, CompileError> {
+        self.emit_ir_for_tier_with_options(ir, target, tier, cache_hit, LlvmEmitOptions::default())
+    }
+
+    fn emit_ir_for_tier_with_options(
+        &self,
         mut ir: IrModule,
         target: IsaTarget,
         tier: CompileTier,
         cache_hit: bool,
+        opts: LlvmEmitOptions,
     ) -> Result<CompiledArtifact, CompileError> {
         let mut metas: Vec<_> = ir.kernels.iter().map(|k| k.metadata.clone()).collect();
 
@@ -967,25 +1046,42 @@ impl Compiler {
 
         let base_metas = metas.clone();
         // Tier 1 Optimizing: emit LLVM IR first without running Tier 0 unconditionally up front.
-        for k in &ir.kernels {
-            if is_wave64_warp_pack_eligible(k, target) {
-                let mut wp_meta = k.metadata.clone();
-                wp_meta.name = format!("{}{WARP_PACK64_SUFFIX}", k.name);
-                wp_meta.symbol = format!("{}.kd", wp_meta.name);
-                wp_meta.max_flat_workgroup_size = 64;
-                metas.push(wp_meta);
+        if opts.block_dim.is_none() || opts.block_dim == Some([32, 1, 1]) {
+            for k in &ir.kernels {
+                if is_wave64_warp_pack_eligible(k, target) {
+                    let mut wp_meta = k.metadata.clone();
+                    wp_meta.name = format!("{}{WARP_PACK64_SUFFIX}", k.name);
+                    wp_meta.symbol = format!("{}.kd", wp_meta.name);
+                    wp_meta.max_flat_workgroup_size = 64;
+                    metas.push(wp_meta);
+                }
             }
         }
-        for k in &ir.kernels {
-            if is_wg256_companion_eligible(k, target) {
-                let mut wg_meta = k.metadata.clone();
-                wg_meta.name = format!("{}{WG256_SUFFIX}", k.name);
-                wg_meta.symbol = format!("{}.kd", wg_meta.name);
-                wg_meta.max_flat_workgroup_size = 256;
-                metas.push(wg_meta);
+        if opts.block_dim.is_none() {
+            for k in &ir.kernels {
+                if is_wg256_companion_eligible(k, target) {
+                    let mut wg_meta = k.metadata.clone();
+                    wg_meta.name = format!("{}{WG256_SUFFIX}", k.name);
+                    wg_meta.symbol = format!("{}.kd", wg_meta.name);
+                    wg_meta.max_flat_workgroup_size = 256;
+                    metas.push(wg_meta);
+                }
             }
         }
-        let mut llvm = emit_llvm_ir(&ir, target);
+        if opts.block_dim == Some([128, 1, 1]) {
+            for k in &ir.kernels {
+                if is_tc_coarsen_eligible(k, target) {
+                    for (suffix, max_wg) in [(TC2_SUFFIX, 128u32), (TC4_SUFFIX, 256u32)] {
+                        let mut tc_meta = k.metadata.clone();
+                        tc_meta.name = format!("{}{suffix}", k.name);
+                        tc_meta.symbol = format!("{}.kd", tc_meta.name);
+                        tc_meta.max_flat_workgroup_size = max_wg;
+                        metas.push(tc_meta);
+                    }
+                }
+            }
+        }
+        let mut llvm = emit_llvm_ir_with_options(&ir, target, opts);
         let mut tier1_hsaco_err: Option<CompileError> = None;
 
         if crate::cache::tier1_has_external_llvm() {
@@ -1004,8 +1100,12 @@ impl Compiler {
                         })
                     });
                     if uses_bf16_mma {
-                        let alt =
-                            crate::ir::emit_llvm_ir_with_bf16(&ir, target, Bf16OperandAbi::Bfloat);
+                        let alt = crate::ir::emit_llvm_ir_with_bf16_and_options(
+                            &ir,
+                            target,
+                            Bf16OperandAbi::Bfloat,
+                            opts,
+                        );
                         match compile_llvm_ir_to_hsaco(&alt, target) {
                             Ok(h) => {
                                 llvm = alt;
