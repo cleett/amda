@@ -476,9 +476,24 @@ fn disable_blockdim_spec_env() -> bool {
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_BLOCKDIM_SPEC").as_deref() == Ok("1"))
 }
 
-fn enable_tc_coarsen_env() -> bool {
-    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VAL.get_or_init(|| std::env::var("AMDA_ENABLE_TC_COARSEN").as_deref() == Ok("1"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcCoarsenMode {
+    LargeTc4,
+    All,
+    Disabled,
+}
+
+fn tc_coarsen_mode_env() -> TcCoarsenMode {
+    static VAL: std::sync::OnceLock<TcCoarsenMode> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        if std::env::var("AMDA_DISABLE_TC_COARSEN").as_deref() == Ok("1") {
+            TcCoarsenMode::Disabled
+        } else if std::env::var("AMDA_ENABLE_TC_COARSEN").as_deref() == Ok("1") {
+            TcCoarsenMode::All
+        } else {
+            TcCoarsenMode::LargeTc4
+        }
+    })
 }
 
 /// Computes `(factor, grid_dim, block_dim)` for a `1D block=[128,1,1]` `__amda_tc4`/`__amda_tc2`
@@ -490,15 +505,22 @@ pub(crate) fn resolve_tc_coarsen_launch(
     compute_units: u32,
     has_tc2: bool,
     has_tc4: bool,
+    allow_small: bool,
 ) -> Option<(u8, [u32; 3], [u32; 3])> {
     if shared_mem != 0 || block_dim != [128, 1, 1] || grid_dim[1] != 1 || grid_dim[2] != 1 {
         return None;
     }
     let cus = compute_units.max(1);
-    if has_tc4 && grid_dim[0] >= cus.saturating_mul(4) && grid_dim[0].is_multiple_of(4) {
+    let tc4_min = if allow_small {
+        cus.saturating_mul(4)
+    } else {
+        cus.saturating_mul(4).max(8192)
+    };
+    if has_tc4 && grid_dim[0] >= tc4_min && grid_dim[0].is_multiple_of(4) {
         return Some((4, [grid_dim[0] / 4, 1, 1], [256, 1, 1]));
     }
-    if has_tc2 && grid_dim[0] >= cus.saturating_mul(2) && grid_dim[0].is_multiple_of(2) {
+    if allow_small && has_tc2 && grid_dim[0] >= cus.saturating_mul(2) && grid_dim[0].is_multiple_of(2)
+    {
         return Some((2, [grid_dim[0] / 2, 1, 1], [128, 1, 1]));
     }
     None
@@ -2800,30 +2822,29 @@ impl Context {
                 true,
                 raw_kernarg_bytes,
             )
-        } else if let Some((tc_handle, tc_meta, tc_grid, tc_block)) = (self
-            .device_info
-            .isa
-            .native_wave_size()
-            == 64
-            && self.device_info.backend_name != "mock-virtual-gpu"
-            && enable_tc_coarsen_env())
-            .then(|| {
-                resolve_tc_coarsen_launch(
-                    grid_dim,
-                    block_dim,
-                    shared_mem,
-                    self.device_info.features.compute_units,
-                    tc2_candidate.is_some(),
-                    tc4_candidate.is_some(),
-                )
-            })
-            .flatten()
-            .and_then(|(factor, g, b)| match factor {
-                4 => tc4_candidate.map(|(h, m)| (h, m, g, b)),
-                2 => tc2_candidate.map(|(h, m)| (h, m, g, b)),
-                _ => None,
-            })
-        {
+        } else if let Some((tc_handle, tc_meta, tc_grid, tc_block)) = {
+            let tc_mode = tc_coarsen_mode_env();
+            (self.device_info.isa.native_wave_size() == 64
+                && self.device_info.backend_name != "mock-virtual-gpu"
+                && tc_mode != TcCoarsenMode::Disabled)
+                .then(|| {
+                    resolve_tc_coarsen_launch(
+                        grid_dim,
+                        block_dim,
+                        shared_mem,
+                        self.device_info.features.compute_units,
+                        tc2_candidate.is_some(),
+                        tc4_candidate.is_some(),
+                        tc_mode == TcCoarsenMode::All,
+                    )
+                })
+                .flatten()
+                .and_then(|(factor, g, b)| match factor {
+                    4 => tc4_candidate.map(|(h, m)| (h, m, g, b)),
+                    2 => tc2_candidate.map(|(h, m)| (h, m, g, b)),
+                    _ => None,
+                })
+        } {
             (
                 tc_handle,
                 tc_meta,
@@ -4330,32 +4351,47 @@ mod tests {
 
     #[test]
     fn m14p3_resolve_tc_coarsen_launch_thresholds() {
-        // MI300X: 304 CUs. tc4 triggers at grid >= 1216 and %4==0.
+        // Default mode (`allow_small = false`): only tc4 at grid >= max(cus*4, 8192).
         assert_eq!(
-            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 0, 304, true, true),
+            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([8192, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            Some((4, [2048, 1, 1], [256, 1, 1]))
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([11264, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            Some((4, [2816, 1, 1], [256, 1, 1]))
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([1024, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            None
+        );
+        // Opt-in all (`allow_small = true`): MI300X (304 CUs) triggers tc4 >= 1216 and tc2 >= 608.
+        assert_eq!(
+            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 0, 304, true, true, true),
             Some((4, [1024, 1, 1], [256, 1, 1]))
         );
-        // grid=610 (< 1216, >= 608 and %2==0) selects tc2.
         assert_eq!(
-            resolve_tc_coarsen_launch([610, 1, 1], [128, 1, 1], 0, 304, true, true),
+            resolve_tc_coarsen_launch([610, 1, 1], [128, 1, 1], 0, 304, true, true, true),
             Some((2, [305, 1, 1], [128, 1, 1]))
         );
-        // grid=608 with odd multiple falls back cleanly when tc4 unavailable or too small.
         assert_eq!(
-            resolve_tc_coarsen_launch([606, 1, 1], [128, 1, 1], 0, 304, true, true),
+            resolve_tc_coarsen_launch([606, 1, 1], [128, 1, 1], 0, 304, true, true, true),
             None
         );
         // Non-zero shared_mem, 2D/3D grid, or non-[128,1,1] block_dim never coarsens.
         assert_eq!(
-            resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 16, 304, true, true),
+            resolve_tc_coarsen_launch([11264, 1, 1], [128, 1, 1], 16, 304, true, true, true),
             None
         );
         assert_eq!(
-            resolve_tc_coarsen_launch([4096, 2, 1], [128, 1, 1], 0, 304, true, true),
+            resolve_tc_coarsen_launch([11264, 2, 1], [128, 1, 1], 0, 304, true, true, true),
             None
         );
         assert_eq!(
-            resolve_tc_coarsen_launch([4096, 1, 1], [256, 1, 1], 0, 304, true, true),
+            resolve_tc_coarsen_launch([11264, 1, 1], [256, 1, 1], 0, 304, true, true, true),
             None
         );
     }
