@@ -3,6 +3,7 @@
 //! HSACO packaging, and SHA-256 caching.
 
 pub mod aot;
+pub mod amda_sched;
 pub mod attention;
 pub mod attention_bwd;
 pub mod backend;

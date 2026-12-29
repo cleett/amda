@@ -397,6 +397,13 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     compile_llvm_ir_to_hsaco_with_opt(llvm_ir, target, opt_flag, llc_flag)
 }
 
+fn should_run_cdna_mfma_asm_sched(llvm_ir: &str, target: IsaTarget, has_llvm_mc: bool) -> bool {
+    has_llvm_mc
+        && target.is_cdna()
+        && llvm_ir.contains("@llvm.amdgcn.mfma.")
+        && std::env::var("AMDA_DISABLE_ASM_SCHED").as_deref() != Ok("1")
+}
+
 /// Compiles `llvm_ir` to an AMDGPU HSACO ELF64 shared object with explicit `opt` / `llc` levels.
 pub fn compile_llvm_ir_to_hsaco_with_opt(
     llvm_ir: &str,
@@ -415,6 +422,7 @@ pub fn compile_llvm_ir_to_hsaco_with_opt(
     let tmp = TempDirGuard::create("llc")?;
     let ll_path = tmp.path().join("kernel.ll");
     let opt_bc_path = tmp.path().join("kernel.opt.bc");
+    let asm_path = tmp.path().join("kernel.s");
     let obj_path = tmp.path().join("kernel.o");
     let hsaco_path = tmp.path().join("kernel.hsaco");
 
@@ -442,19 +450,45 @@ pub fn compile_llvm_ir_to_hsaco_with_opt(
         ll_path
     };
 
-    let llc_out = Command::new(&llc)
-        .args(["-march=amdgcn", &mcpu, "-filetype=obj", llc_flag])
-        .arg(&llc_input)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| CompileError::LoweringError(format!("failed to execute llc: {e}")))?;
-    if !llc_out.status.success() {
-        return Err(CompileError::LoweringError(format!(
-            "llc failed ({}): {}",
-            llc_out.status,
-            String::from_utf8_lossy(&llc_out.stderr)
-        )));
+    let mut assembled_with_sched = false;
+    if let Some(llvm_mc) = tools.llvm_mc.as_deref() {
+        if should_run_cdna_mfma_asm_sched(llvm_ir, target, true) {
+            if let Ok(asm_out) = Command::new(&llc)
+                .args(["-march=amdgcn", &mcpu, "-filetype=asm", llc_flag])
+                .arg(&llc_input)
+                .arg("-o")
+                .arg(&asm_path)
+                .output()
+            {
+                if asm_out.status.success() {
+                    if let Ok(asm_text) = fs::read_to_string(&asm_path) {
+                        let (opt_asm, _) = crate::amda_sched::optimize_cdna_mfma_asm(&asm_text);
+                        if assemble_amdgpu_asm_with_tool(llvm_mc, &opt_asm, target, &obj_path)
+                            .is_ok()
+                        {
+                            assembled_with_sched = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !assembled_with_sched {
+        let llc_out = Command::new(&llc)
+            .args(["-march=amdgcn", &mcpu, "-filetype=obj", llc_flag])
+            .arg(&llc_input)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| CompileError::LoweringError(format!("failed to execute llc: {e}")))?;
+        if !llc_out.status.success() {
+            return Err(CompileError::LoweringError(format!(
+                "llc failed ({}): {}",
+                llc_out.status,
+                String::from_utf8_lossy(&llc_out.stderr)
+            )));
+        }
     }
 
     let lld_out = Command::new(&lld)

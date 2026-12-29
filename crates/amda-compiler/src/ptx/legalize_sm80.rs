@@ -400,6 +400,16 @@ fn err(msg: impl Into<String>) -> CompileError {
     CompileError::LoweringError(msg.into())
 }
 
+const MAX_DEFERRED_CP_ASYNC_REGS: usize = 32;
+
+struct DeferredCpAsyncStore {
+    pred: Option<PtxPredicate>,
+    dst_base: String,
+    dst_off: i64,
+    cp_size: i64,
+    val_regs: Vec<String>,
+}
+
 struct Builder<'a> {
     reg_tys: &'a HashMap<String, PtxType>,
     keep_hw_mma_sync: bool,
@@ -408,6 +418,9 @@ struct Builder<'a> {
     out: Vec<PtxStatement>,
     pred: Option<PtxPredicate>,
     binary_cp_sizes: HashMap<String, i64>,
+    deferred_cp_async_groups: Vec<Vec<DeferredCpAsyncStore>>,
+    current_cp_async_group: Vec<DeferredCpAsyncStore>,
+    deferred_cp_async_regs: usize,
     outlined_funcs: Option<&'a mut Vec<PtxFunc>>,
 }
 
@@ -429,6 +442,9 @@ impl<'a> Builder<'a> {
             out: Vec::new(),
             pred: None,
             binary_cp_sizes: HashMap::new(),
+            deferred_cp_async_groups: Vec::new(),
+            current_cp_async_group: Vec::new(),
+            deferred_cp_async_regs: 0,
             outlined_funcs,
         }
     }
@@ -502,6 +518,22 @@ impl<'a> Builder<'a> {
         }));
     }
 
+    fn stmt_flushes_cp_async(st: &PtxStatement) -> bool {
+        match st {
+            PtxStatement::Label(_) => true,
+            PtxStatement::Instruction(inst) => match inst.opcode.as_str() {
+                "bar" | "barrier" | "membar" | "fence" | "bra" | "brx" | "ret" | "exit"
+                | "trap" | "call" | "mbarrier" | "ldmatrix" | "stmatrix" | "atom" | "red"
+                | "vote" | "shfl" => true,
+                "ld" | "st" => !inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "global" | "const" | "param" | "local")),
+                _ => false,
+            },
+        }
+    }
+
     fn expand_all(&mut self, stmts: Vec<PtxStatement>) -> Result<Vec<PtxStatement>, CompileError> {
         self.binary_cp_sizes = detect_binary_cp_async_sizes(&stmts);
         for st in stmts {
@@ -509,6 +541,9 @@ impl<'a> Builder<'a> {
                 PtxStatement::Instruction(inst)
                     if needs_legalization_with_options(&inst, self.keep_hw_mma_sync) =>
                 {
+                    if inst.opcode != "cp" {
+                        self.flush_all_deferred_cp_async();
+                    }
                     self.pred = inst.pred.clone();
                     match inst.opcode.as_str() {
                         "cp" => self.expand_cp_async(&inst)?,
@@ -525,9 +560,15 @@ impl<'a> Builder<'a> {
                     }
                     self.pred = None;
                 }
-                other => self.out.push(other),
+                other => {
+                    if Self::stmt_flushes_cp_async(&other) {
+                        self.flush_all_deferred_cp_async();
+                    }
+                    self.out.push(other);
+                }
             }
         }
+        self.flush_all_deferred_cp_async();
         Ok(std::mem::take(&mut self.out))
     }
 
@@ -611,6 +652,131 @@ impl<'a> Builder<'a> {
         Ok(r)
     }
 
+    fn snapshot_pred(&mut self, pred: Option<PtxPredicate>) -> Option<PtxPredicate> {
+        pred.map(|p| {
+            let snap = self.tmp(PtxType::Pred);
+            self.emit_guarded(
+                None,
+                "or",
+                &["pred"],
+                vec![reg(&snap), reg(&p.reg), reg(&p.reg)],
+            );
+            PtxPredicate {
+                reg: snap,
+                negated: p.negated,
+            }
+        })
+    }
+
+    fn snapshot_dst_base(&mut self, dst_base: &str) -> String {
+        if self.reg_tys.contains_key(dst_base) || dst_base.starts_with('%') {
+            let is64 = matches!(
+                self.reg_tys.get(dst_base),
+                Some(PtxType::U64 | PtxType::B64 | PtxType::S64)
+            );
+            let (ty, md) = if is64 {
+                (PtxType::U64, "u64")
+            } else {
+                (PtxType::U32, "u32")
+            };
+            let snap = self.tmp(ty);
+            self.emit_guarded(None, "mov", &[md], vec![reg(&snap), reg(dst_base)]);
+            snap
+        } else {
+            dst_base.to_owned()
+        }
+    }
+
+    fn emit_deferred_cp_async_store(&mut self, store: DeferredCpAsyncStore) {
+        let dst_mem = PtxOperand::Mem {
+            base: store.dst_base,
+            offset: store.dst_off,
+        };
+        let ops: Vec<PtxOperand> = store.val_regs.iter().map(|r| reg(r)).collect();
+        match store.cp_size {
+            16 => self.emit_guarded(
+                store.pred,
+                "st",
+                &["shared", "v4", "b32"],
+                vec![dst_mem, PtxOperand::Tuple(ops)],
+            ),
+            8 => self.emit_guarded(
+                store.pred,
+                "st",
+                &["shared", "v2", "b32"],
+                vec![dst_mem, PtxOperand::Tuple(ops)],
+            ),
+            _ => self.emit_guarded(
+                store.pred,
+                "st",
+                &["shared", "b32"],
+                vec![dst_mem, ops.into_iter().next().expect("b32 reg")],
+            ),
+        }
+    }
+
+    fn evict_for_deferred_cp_async(&mut self, needed: usize) {
+        while self.deferred_cp_async_regs + needed > MAX_DEFERRED_CP_ASYNC_REGS {
+            let oldest = if let Some(front) = self.deferred_cp_async_groups.first_mut() {
+                let s = front.remove(0);
+                if front.is_empty() {
+                    self.deferred_cp_async_groups.remove(0);
+                }
+                s
+            } else if !self.current_cp_async_group.is_empty() {
+                self.current_cp_async_group.remove(0)
+            } else {
+                break;
+            };
+            self.deferred_cp_async_regs = self
+                .deferred_cp_async_regs
+                .saturating_sub(oldest.val_regs.len());
+            self.emit_deferred_cp_async_store(oldest);
+        }
+    }
+
+    fn enqueue_deferred_cp_async_store(&mut self, store: DeferredCpAsyncStore) {
+        let needed = store.val_regs.len();
+        self.evict_for_deferred_cp_async(needed);
+        self.deferred_cp_async_regs += needed;
+        self.current_cp_async_group.push(store);
+    }
+
+    fn flush_all_deferred_cp_async(&mut self) {
+        let groups = std::mem::take(&mut self.deferred_cp_async_groups);
+        for grp in groups {
+            for store in grp {
+                self.emit_deferred_cp_async_store(store);
+            }
+        }
+        let cur = std::mem::take(&mut self.current_cp_async_group);
+        for store in cur {
+            self.emit_deferred_cp_async_store(store);
+        }
+        self.deferred_cp_async_regs = 0;
+    }
+
+    fn flush_cp_async_wait_group(&mut self, keep_groups: usize) {
+        while self.deferred_cp_async_groups.len() > keep_groups {
+            let grp = self.deferred_cp_async_groups.remove(0);
+            for store in grp {
+                self.deferred_cp_async_regs = self
+                    .deferred_cp_async_regs
+                    .saturating_sub(store.val_regs.len());
+                self.emit_deferred_cp_async_store(store);
+            }
+        }
+        if keep_groups == 0 && self.deferred_cp_async_groups.is_empty() {
+            let cur = std::mem::take(&mut self.current_cp_async_group);
+            for store in cur {
+                self.deferred_cp_async_regs = self
+                    .deferred_cp_async_regs
+                    .saturating_sub(store.val_regs.len());
+                self.emit_deferred_cp_async_store(store);
+            }
+        }
+    }
+
     fn emit_cp_async_vec_copy(
         &mut self,
         pred: Option<PtxPredicate>,
@@ -620,62 +786,53 @@ impl<'a> Builder<'a> {
         src_off: i64,
         cp_size: i64,
     ) {
+        let nregs = match cp_size {
+            16 => 4,
+            8 => 2,
+            _ => 1,
+        };
+        self.evict_for_deferred_cp_async(nregs);
+        let pred_snap = self.snapshot_pred(pred);
+        let dst_snap = self.snapshot_dst_base(dst_base);
         let src_mem = PtxOperand::Mem {
             base: src_base.to_owned(),
             offset: src_off,
         };
-        let dst_mem = PtxOperand::Mem {
-            base: dst_base.to_owned(),
-            offset: dst_off,
-        };
+        let val_regs: Vec<String> = (0..nregs).map(|_| self.tmp(PtxType::B32)).collect();
+        let vec_ops: Vec<PtxOperand> = val_regs.iter().map(|r| reg(r)).collect();
         match cp_size {
             16 => {
-                let t0 = self.tmp(PtxType::B32);
-                let t1 = self.tmp(PtxType::B32);
-                let t2 = self.tmp(PtxType::B32);
-                let t3 = self.tmp(PtxType::B32);
-                let vec_ops = vec![reg(&t0), reg(&t1), reg(&t2), reg(&t3)];
                 self.emit_guarded(
-                    pred.clone(),
+                    pred_snap.clone(),
                     "ld",
                     &["global", "v4", "b32"],
-                    vec![PtxOperand::Tuple(vec_ops.clone()), src_mem],
-                );
-                self.emit_guarded(
-                    pred,
-                    "st",
-                    &["shared", "v4", "b32"],
-                    vec![dst_mem, PtxOperand::Tuple(vec_ops)],
+                    vec![PtxOperand::Tuple(vec_ops), src_mem],
                 );
             }
             8 => {
-                let t0 = self.tmp(PtxType::B32);
-                let t1 = self.tmp(PtxType::B32);
-                let vec_ops = vec![reg(&t0), reg(&t1)];
                 self.emit_guarded(
-                    pred.clone(),
+                    pred_snap.clone(),
                     "ld",
                     &["global", "v2", "b32"],
-                    vec![PtxOperand::Tuple(vec_ops.clone()), src_mem],
-                );
-                self.emit_guarded(
-                    pred,
-                    "st",
-                    &["shared", "v2", "b32"],
-                    vec![dst_mem, PtxOperand::Tuple(vec_ops)],
+                    vec![PtxOperand::Tuple(vec_ops), src_mem],
                 );
             }
             _ => {
-                let t0 = self.tmp(PtxType::B32);
                 self.emit_guarded(
-                    pred.clone(),
+                    pred_snap.clone(),
                     "ld",
                     &["global", "b32"],
-                    vec![reg(&t0), src_mem],
+                    vec![vec_ops.into_iter().next().expect("b32 reg"), src_mem],
                 );
-                self.emit_guarded(pred, "st", &["shared", "b32"], vec![dst_mem, reg(&t0)]);
             }
         }
+        self.enqueue_deferred_cp_async_store(DeferredCpAsyncStore {
+            pred: pred_snap,
+            dst_base: dst_snap,
+            dst_off,
+            cp_size,
+            val_regs,
+        });
     }
 
     fn emit_cp_async_vec_zero(
@@ -844,13 +1001,33 @@ impl<'a> Builder<'a> {
 
     fn expand_cp_async(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
         if inst.modifiers.iter().any(|m| m == "bulk") {
+            self.flush_all_deferred_cp_async();
             return self.expand_cp_async_bulk(inst);
         }
         let sub = inst.modifiers.get(1).map(String::as_str).unwrap_or("");
-        if matches!(sub, "commit_group" | "wait_group" | "wait_all")
-            || inst.modifiers.iter().any(|m| m.starts_with("mbarrier"))
-        {
-            // Synchronous copies have already completed in program order.
+        if sub == "commit_group" {
+            if inst.pred.is_some() {
+                self.flush_all_deferred_cp_async();
+            } else if !self.current_cp_async_group.is_empty() {
+                let grp = std::mem::take(&mut self.current_cp_async_group);
+                self.deferred_cp_async_groups.push(grp);
+            }
+            return Ok(());
+        }
+        if sub == "wait_group" {
+            if inst.pred.is_some() {
+                self.flush_all_deferred_cp_async();
+            } else {
+                let keep = match inst.operands.first() {
+                    Some(PtxOperand::ImmInt(v)) if *v >= 0 => *v as usize,
+                    _ => 0,
+                };
+                self.flush_cp_async_wait_group(keep);
+            }
+            return Ok(());
+        }
+        if sub == "wait_all" || inst.modifiers.iter().any(|m| m.starts_with("mbarrier")) {
+            self.flush_all_deferred_cp_async();
             return Ok(());
         }
         let (dst_base, dst_off) = match inst.operands.first() {
@@ -869,7 +1046,7 @@ impl<'a> Builder<'a> {
         let outer = self.pred.clone();
         match src_size {
             None => {
-                // Full copy: vectorized 16B/8B/4B global load + shared store.
+                // Full copy: vectorized 16B/8B/4B global load + deferred shared store.
                 self.emit_cp_async_vec_copy(
                     outer, &dst_base, dst_off, &src_base, src_off, cp_size,
                 );
@@ -880,16 +1057,119 @@ impl<'a> Builder<'a> {
                 );
             }
             Some(PtxOperand::ImmInt(v)) if v <= 0 => {
+                self.flush_all_deferred_cp_async();
                 self.emit_cp_async_vec_zero(outer, &dst_base, dst_off, cp_size);
             }
             Some(sz) => {
-                // Keep the hot `src_size >= cp_size` vector copy on fall-through; when `sz` is
-                // provably `{0, cp_size}` (e.g. Triton's `selp.b32 %sz, 16, 0, %mask`), omit the
-                // unreachable partial-byte loop completely.
+                // Branchless fast-path when `sz` is provably `{0, cp_size}` (e.g. Triton's
+                // `selp.b32 %sz, 16, 0, %mask`): zero staging regs, predicate ld.global on
+                // `outer && (sz >= cp_size)`, and defer st.shared guarded by `outer`.
                 let is_binary_full_or_zero = matches!(
                     &sz,
                     PtxOperand::Reg(r) if self.binary_cp_sizes.get(r.as_str()) == Some(&cp_size)
                 );
+                if is_binary_full_or_zero {
+                    let nregs = match cp_size {
+                        16 => 4,
+                        8 => 2,
+                        _ => 1,
+                    };
+                    self.evict_for_deferred_cp_async(nregs);
+                    let outer_snap = self.snapshot_pred(outer);
+                    let dst_snap = self.snapshot_dst_base(&dst_base);
+                    let szr = self.tmp(PtxType::U32);
+                    let p_full = self.tmp(PtxType::Pred);
+                    match &sz {
+                        PtxOperand::Reg(r)
+                            if matches!(
+                                self.reg_tys.get(r.as_str()),
+                                Some(PtxType::U64 | PtxType::B64 | PtxType::S64)
+                            ) =>
+                        {
+                            self.emit_guarded(
+                                None,
+                                "cvt",
+                                &["u32", "u64"],
+                                vec![reg(&szr), sz.clone()],
+                            );
+                        }
+                        _ => self.emit_guarded(None, "mov", &["u32"], vec![reg(&szr), sz.clone()]),
+                    }
+                    self.emit_guarded(
+                        None,
+                        "setp",
+                        &["ge", "u32"],
+                        vec![reg(&p_full), reg(&szr), imm(i128::from(cp_size))],
+                    );
+                    let p_load = if let Some(ref op) = outer_snap {
+                        let outer_true = if op.negated {
+                            let nt = self.tmp(PtxType::Pred);
+                            self.emit_guarded(
+                                None,
+                                "not",
+                                &["pred"],
+                                vec![reg(&nt), reg(&op.reg)],
+                            );
+                            nt
+                        } else {
+                            op.reg.clone()
+                        };
+                        let pl = self.tmp(PtxType::Pred);
+                        self.emit_guarded(
+                            None,
+                            "and",
+                            &["pred"],
+                            vec![reg(&pl), reg(&outer_true), reg(&p_full)],
+                        );
+                        pl
+                    } else {
+                        p_full
+                    };
+                    let val_regs: Vec<String> = (0..nregs).map(|_| self.tmp(PtxType::B32)).collect();
+                    for vr in &val_regs {
+                        self.emit_guarded(None, "mov", &["b32"], vec![reg(vr), imm(0)]);
+                    }
+                    let src_mem = PtxOperand::Mem {
+                        base: src_base,
+                        offset: src_off,
+                    };
+                    let vec_ops: Vec<PtxOperand> = val_regs.iter().map(|r| reg(r)).collect();
+                    let ld_pred = Some(PtxPredicate {
+                        reg: p_load,
+                        negated: false,
+                    });
+                    match cp_size {
+                        16 => self.emit_guarded(
+                            ld_pred,
+                            "ld",
+                            &["global", "v4", "b32"],
+                            vec![PtxOperand::Tuple(vec_ops), src_mem],
+                        ),
+                        8 => self.emit_guarded(
+                            ld_pred,
+                            "ld",
+                            &["global", "v2", "b32"],
+                            vec![PtxOperand::Tuple(vec_ops), src_mem],
+                        ),
+                        _ => self.emit_guarded(
+                            ld_pred,
+                            "ld",
+                            &["global", "b32"],
+                            vec![vec_ops.into_iter().next().expect("b32 reg"), src_mem],
+                        ),
+                    }
+                    self.enqueue_deferred_cp_async_store(DeferredCpAsyncStore {
+                        pred: outer_snap,
+                        dst_base: dst_snap,
+                        dst_off,
+                        cp_size,
+                        val_regs,
+                    });
+                    return Ok(());
+                }
+
+                // Cold non-binary partial-copy path: flush pending stores before branching.
+                self.flush_all_deferred_cp_async();
                 let szr = self.tmp(PtxType::U32);
                 let p_full = self.tmp(PtxType::Pred);
                 let lbl_id = self.counter;
@@ -946,37 +1226,33 @@ impl<'a> Builder<'a> {
                 );
 
                 // Cold masked / partial path (`src_size < cp_size`)
-                if is_binary_full_or_zero {
-                    self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
-                } else {
-                    let p_zero = self.tmp(PtxType::Pred);
-                    let part_lbl = format!("$L__sm80_cp_part_{lbl_id}");
-                    self.emit_guarded(
-                        None,
-                        "setp",
-                        &["ne", "u32"],
-                        vec![reg(&p_zero), reg(&szr), imm(0)],
-                    );
-                    self.emit_guarded(
-                        Some(PtxPredicate {
-                            reg: p_zero,
-                            negated: false,
-                        }),
-                        "bra",
-                        &[],
-                        vec![PtxOperand::Ident(part_lbl.clone())],
-                    );
-                    self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
-                    self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
+                let p_zero = self.tmp(PtxType::Pred);
+                let part_lbl = format!("$L__sm80_cp_part_{lbl_id}");
+                self.emit_guarded(
+                    None,
+                    "setp",
+                    &["ne", "u32"],
+                    vec![reg(&p_zero), reg(&szr), imm(0)],
+                );
+                self.emit_guarded(
+                    Some(PtxPredicate {
+                        reg: p_zero,
+                        negated: false,
+                    }),
+                    "bra",
+                    &[],
+                    vec![PtxOperand::Ident(part_lbl.clone())],
+                );
+                self.emit_cp_async_vec_zero(None, &dst_base, dst_off, cp_size);
+                self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
 
-                    self.out.push(PtxStatement::Label(part_lbl));
-                    self.emit_cp_async_byte_loop(
-                        (&dst_base, dst_off),
-                        (&src_base, src_off),
-                        cp_size,
-                        &szr,
-                    );
-                }
+                self.out.push(PtxStatement::Label(part_lbl));
+                self.emit_cp_async_byte_loop(
+                    (&dst_base, dst_off),
+                    (&src_base, src_off),
+                    cp_size,
+                    &szr,
+                );
                 self.emit_guarded(None, "bra", &[], vec![PtxOperand::Ident(done_lbl.clone())]);
 
                 // Full vector copy (`src_size >= cp_size`)
@@ -984,6 +1260,7 @@ impl<'a> Builder<'a> {
                 self.emit_cp_async_vec_copy(
                     None, &dst_base, dst_off, &src_base, src_off, cp_size,
                 );
+                self.flush_all_deferred_cp_async();
 
                 self.out.push(PtxStatement::Label(done_lbl));
             }
@@ -3727,5 +4004,121 @@ mod tests {
         assert!(!ops.contains(&"cp"));
         assert!(!ops.contains(&"movmatrix"));
         assert!(k.regs.iter().any(|r| r.prefix.starts_with("%__sm80_t")));
+    }
+
+    #[test]
+    fn rank2_deferred_cp_async_batches_loads_branchless_binary_and_respects_cap() {
+        let src = r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+        .visible .entry k(.param .u64 p)
+        {
+            .shared .align 16 .b8 smem[512];
+            .reg .pred %p;
+            .reg .b32 %r<8>;
+            .reg .b64 %rd<4>;
+            ld.param.u64 %rd1, [p];
+            mov.u32 %r1, smem;
+            selp.b32 %r2, 16, 0, %p;
+            cp.async.cg.shared.global [%r1], [%rd1], 16, %r2;
+            add.u32 %r1, %r1, 16;
+            cp.async.cg.shared.global [%r1], [%rd1+16], 16;
+            cp.async.commit_group;
+            cp.async.cg.shared.global [%r1+16], [%rd1+32], 16;
+            cp.async.commit_group;
+            cp.async.wait_group 1;
+            ld.shared.b32 %r3, [smem];
+            ret;
+        }
+        "#;
+        let legal = legalize_sm80(&parse_ptx(src).unwrap()).unwrap();
+        let stmts = &legal.kernels[0].statements;
+        assert!(
+            !stmts.iter().any(|s| matches!(s, PtxStatement::Label(l) if l.contains("sm80_cp_full"))),
+            "binary {{0, 16}} cp.async must lower branchlessly"
+        );
+        let ld_positions: Vec<usize> = stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                PtxStatement::Instruction(inst)
+                    if inst.opcode == "ld" && inst.modifiers.iter().any(|m| m == "global") =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        let st_positions: Vec<usize> = stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                PtxStatement::Instruction(inst)
+                    if inst.opcode == "st" && inst.modifiers.iter().any(|m| m == "shared") =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ld_positions.len(), 3);
+        assert_eq!(st_positions.len(), 3);
+        assert!(ld_positions[0] < st_positions[0] && ld_positions[1] < st_positions[0]);
+        assert!(ld_positions[2] < st_positions[2]);
+
+        // Snapshotted destination bases must differ for the two stores issued before `add.u32`.
+        let st0_base = match &stmts[st_positions[0]] {
+            PtxStatement::Instruction(i) => match &i.operands[0] {
+                PtxOperand::Mem { base, .. } => base.clone(),
+                _ => panic!("expected mem"),
+            },
+            _ => panic!("expected inst"),
+        };
+        let st1_base = match &stmts[st_positions[1]] {
+            PtxStatement::Instruction(i) => match &i.operands[0] {
+                PtxOperand::Mem { base, .. } => base.clone(),
+                _ => panic!("expected mem"),
+            },
+            _ => panic!("expected inst"),
+        };
+        assert_ne!(st0_base, "%r1", "register dst_base must be snapshotted");
+        assert_ne!(st0_base, st1_base);
+
+        // Verify lowering to LLVM IR succeeds cleanly with the new pred ops.
+        let ir = crate::lower_ptx_to_ir(&parse_ptx(src).unwrap(), amda_elf::IsaTarget::Gfx942)
+            .unwrap();
+        let llvm = crate::emit_llvm_ir(&ir, amda_elf::IsaTarget::Gfx942);
+        crate::ir::validate_llvm_ir(&llvm).unwrap();
+
+        // > 8 x 16B cp.async copies (36 regs > MAX_DEFERRED_CP_ASYNC_REGS=32) must evict oldest.
+        let mut many = String::from(
+            ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry m(.param .u64 p) {\n\
+             .shared .align 16 .b8 smem[512];\n.reg .b32 %r1;\n.reg .b64 %rd1;\n\
+             ld.param.u64 %rd1, [p];\nmov.u32 %r1, smem;\n",
+        );
+        for k in 0..9 {
+            many.push_str(&format!(
+                "cp.async.cg.shared.global [%r1+{}], [%rd1+{}], 16;\n",
+                k * 16,
+                k * 16
+            ));
+        }
+        many.push_str("cp.async.wait_all;\nret;\n}\n");
+        let legal_many = legalize_sm80(&parse_ptx(&many).unwrap()).unwrap();
+        let first_st = legal_many.kernels[0]
+            .statements
+            .iter()
+            .position(|s| matches!(s, PtxStatement::Instruction(i) if i.opcode == "st" && i.modifiers.iter().any(|m| m == "shared")))
+            .unwrap();
+        let last_ld = legal_many.kernels[0]
+            .statements
+            .iter()
+            .rposition(|s| matches!(s, PtxStatement::Instruction(i) if i.opcode == "ld" && i.modifiers.iter().any(|m| m == "global")))
+            .unwrap();
+        assert!(
+            first_st < last_ld,
+            "9th 16B cp.async must evict oldest store to stay within 32-reg cap"
+        );
     }
 }
