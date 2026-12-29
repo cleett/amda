@@ -715,6 +715,26 @@ mod tests {
                 22
             };
             assert_eq!(parsed_tile.kernels.len(), expected_tile_kernels);
+            if target == IsaTarget::Gfx950 {
+                let mut asm_count = 0usize;
+                for k in &parsed_tile.kernels {
+                    if k.name.starts_with("amda_asm_gemm_") {
+                        asm_count += 1;
+                        assert_eq!(
+                            k.max_flat_workgroup_size,
+                            crate::cdna4_asm_gemm::CDNA4_THREADS,
+                            "embedded AOT gfx950 kernel '{}' must declare 512 threads",
+                            k.name
+                        );
+                        assert_eq!(
+                            k.private_segment_fixed_size, 0,
+                            "embedded AOT gfx950 kernel '{}' spilled to scratch ({} bytes)",
+                            k.name, k.private_segment_fixed_size
+                        );
+                    }
+                }
+                assert_eq!(asm_count, 24, "expected 24 gfx950 amda_asm_gemm_* kernels");
+            }
             if crate::tile::tile_wmma_supported(target) {
                 for sym in [
                     crate::tile::TILE128_DB_GEMM_F16,

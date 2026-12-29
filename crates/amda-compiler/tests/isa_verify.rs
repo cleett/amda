@@ -1138,6 +1138,11 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
                             .find(|k| k.name == kname)
                             .unwrap_or_else(|| panic!("missing gfx950 asm kernel {kname}"));
                         assert_eq!(kmeta.group_segment_fixed_size, lds, "unexpected LDS size for {kname}");
+                        assert_eq!(
+                            kmeta.max_flat_workgroup_size,
+                            amda_compiler::cdna4_asm_gemm::CDNA4_THREADS,
+                            "unexpected workgroup size for {kname}"
+                        );
                         assert_eq!(kmeta.private_segment_fixed_size, 0, "unexpected spill for {kname}");
                     }
                     assert!(

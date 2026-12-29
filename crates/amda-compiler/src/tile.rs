@@ -44,7 +44,7 @@ pub(crate) const LDS_FENCED_BARRIER: &str =
 pub fn tile_gemm_aot_tag(target: IsaTarget) -> &'static [u8] {
     match target {
         IsaTarget::Gfx942 => b"; AMDA_TILE_GEMM_MODULE v27",
-        IsaTarget::Gfx950 => b"; AMDA_TILE_GEMM_MODULE v27",
+        IsaTarget::Gfx950 => b"; AMDA_TILE_GEMM_MODULE v28",
         IsaTarget::Gfx1201 => b"; AMDA_TILE_GEMM_MODULE v28",
         _ => TILE_GEMM_AOT_TAG,
     }

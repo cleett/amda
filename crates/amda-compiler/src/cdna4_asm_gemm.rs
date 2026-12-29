@@ -24,6 +24,9 @@ use std::fmt::Write as _;
 /// Canonical `(shape, dtype)` variants emitted for `gfx950` (24 kernels).
 pub const CDNA4_ASM_GEMM_VARIANTS: [(AsmGemmShape, AsmGemmDtype); 24] = CDNA3_ASM_GEMM_VARIANTS;
 
+/// Every CDNA4 kernel is 8-wave (`4x2` wave grid), including `Tile128x64` (4-wave on CDNA3 since #209).
+pub const CDNA4_THREADS: u32 = 512;
+
 /// BK tile width in bytes for `shape` on CDNA4 (`gfx950`).
 ///
 /// `Tile128x64` uses `BK=128B` so double-buffered LDS stays at `48 KiB` (`3 WGs/CU = 144 KiB <= 160 KiB`).
@@ -44,7 +47,7 @@ pub const fn cdna4_is_double_buffered(_shape: AsmGemmShape) -> bool {
 /// Single-stage LDS bytes reserved per workgroup for `shape` on CDNA4 (`gfx950`).
 pub const fn cdna4_lds_stage_bytes(shape: AsmGemmShape) -> u32 {
     let bk = cdna4_bk_bytes(shape);
-    let step_rows = shape.threads() / (bk / 16);
+    let step_rows = CDNA4_THREADS / (bk / 16);
     (shape.bm() + shape.bn().next_multiple_of(step_rows)) * bk
 }
 
@@ -73,7 +76,7 @@ pub fn cdna4_asm_gemm_kernel_metadata_list() -> Vec<KernelMetadata> {
                 group_segment_fixed_size: cdna4_lds_bytes(shape),
                 private_segment_fixed_size: 0,
                 wavefront_size: 64,
-                max_flat_workgroup_size: shape.threads(),
+                max_flat_workgroup_size: CDNA4_THREADS,
                 args: args.clone(),
             }
         })
@@ -241,7 +244,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let bk_elems = bk_bytes / dtype.elem_bytes();
     let bk_elems_shift = bk_elems.trailing_zeros();
     let bm_shift = bm.trailing_zeros();
-    let threads = shape.threads();
+    let threads = CDNA4_THREADS;
     let chunks_per_row = bk_bytes / 16;
     let chunks_shift = chunks_per_row.trailing_zeros();
     let step_rows = threads / chunks_per_row;
@@ -1609,7 +1612,15 @@ mod tests {
         assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile128x128), 65_536);
         assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile128x64), 49_152);
         assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile64x64), 65_536);
-        assert_eq!(cdna4_asm_gemm_kernel_metadata_list().len(), 24);
+        let metas = cdna4_asm_gemm_kernel_metadata_list();
+        assert_eq!(metas.len(), 24);
+        for meta in &metas {
+            assert_eq!(
+                meta.max_flat_workgroup_size, CDNA4_THREADS,
+                "CDNA4 kernel {} must use 512 threads",
+                meta.name
+            );
+        }
     }
 
     #[test]
@@ -1673,6 +1684,13 @@ mod tests {
                 assert!(
                     !kloop.contains("s_nop 0"),
                     "{name}: split m0_setup/gld_inst must eliminate all s_nop 0 in K-loop"
+                );
+            }
+            if shape == AsmGemmShape::Tile128x64 && dtype == AsmGemmDtype::F16 {
+                assert_eq!(
+                    kloop.matches("offen lds").count(),
+                    6,
+                    "{name}: 512-thread Tile128x64 K-loop must issue 3 DMAs/stage x 2 stages"
                 );
             }
             // Every `s_barrier` inside the K-loop must be preceded by `lgkmcnt(0)` and immediately
@@ -1750,13 +1768,23 @@ mod tests {
             .expect("append amda metadata");
         let img = amda_elf::parse_hsaco(&linked).expect("parse linked HSACO");
         assert_eq!(img.kernels.len(), 92);
+        let mut asm_count = 0usize;
         for k in &img.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,
                 "kernel {} spilled to scratch on gfx950",
                 k.name
             );
+            if k.name.starts_with("amda_asm_gemm_") {
+                asm_count += 1;
+                assert_eq!(
+                    k.max_flat_workgroup_size, CDNA4_THREADS,
+                    "CDNA4 asm kernel {} must declare 512 threads",
+                    k.name
+                );
+            }
         }
+        assert_eq!(asm_count, 24);
         let dis = disassemble_hsaco_with_objdump(&linked, IsaTarget::Gfx950)
             .expect("llvm-objdump")
             .expect("disassembly text");
