@@ -333,6 +333,64 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
         .map_err(|e| CompileError::CacheIo(format!("read linked HSACO: {e}")))
 }
 
+/// Assembles one or more `(tag, asm_src)` AMDGPU `.s` microkernels and links them into a single
+/// HSACO ELF64 shared object via `llvm-mc` + `ld.lld` (no `opt`/`llc` required).
+pub fn compile_asm_to_hsaco(
+    asm_sources: &[(&str, &str)],
+    target: IsaTarget,
+) -> Result<Vec<u8>, CompileError> {
+    if asm_sources.is_empty() {
+        return Err(CompileError::LoweringError(
+            "compile_asm_to_hsaco requires at least one assembly source".to_owned(),
+        ));
+    }
+    let tools = LlvmToolchain::discover();
+    let llvm_mc = tools.llvm_mc.ok_or_else(|| {
+        CompileError::LoweringError("llvm-mc not found in AMDA_LLVM_MC or PATH".to_owned())
+    })?;
+    let lld = tools.lld.ok_or_else(|| {
+        CompileError::LoweringError("ld.lld not found in AMDA_LLD or PATH".to_owned())
+    })?;
+
+    let tmp = TempDirGuard::create("asmlink")?;
+    let hsaco_path = tmp.path().join("kernel.hsaco");
+    let mut link_objs = Vec::with_capacity(asm_sources.len());
+    for (idx, (tag, asm_src)) in asm_sources.iter().enumerate() {
+        let sanitized: String = tag
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let obj_path = tmp.path().join(format!("{idx}_{sanitized}.o"));
+        assemble_amdgpu_asm_with_tool(&llvm_mc, asm_src, target, &obj_path)?;
+        link_objs.push(obj_path);
+    }
+
+    let mut lld_cmd = Command::new(&lld);
+    lld_cmd.arg("-shared");
+    for obj in &link_objs {
+        lld_cmd.arg(obj);
+    }
+    lld_cmd.arg("-o").arg(&hsaco_path);
+    let lld_out = lld_cmd
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute ld.lld: {e}")))?;
+    if !lld_out.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "ld.lld failed ({}): {}",
+            lld_out.status,
+            String::from_utf8_lossy(&lld_out.stderr)
+        )));
+    }
+
+    fs::read(&hsaco_path).map_err(|e| CompileError::CacheIo(format!("read linked HSACO: {e}")))
+}
+
 /// Compiles `llvm_ir` to an AMDGPU HSACO ELF64 shared object via `llc` + `ld.lld`.
 pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<u8>, CompileError> {
     let (opt_flag, llc_flag) = llvm_opt_flags(llvm_ir.len());

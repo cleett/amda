@@ -393,7 +393,7 @@ pub fn emit_cdna3_asm_gemm_module() -> String {
 }
 
 /// Emits `v_q = num / den` and `v_rem = num % den` (exact 32-bit unsigned div via FP64 rcp + ±1 fixup).
-fn emit_vgpr_udiv_rem(
+pub(crate) fn emit_vgpr_udiv_rem(
     out: &mut String,
     v_num: u32,
     v_den: u32,
@@ -435,7 +435,7 @@ fn emit_vgpr_udiv_rem(
     );
 }
 
-fn interleave_ops(out: &mut String, mfmas: &[String], mems: &[String]) {
+pub(crate) fn interleave_ops(out: &mut String, mfmas: &[String], mems: &[String]) {
     if mems.is_empty() {
         for m in mfmas {
             out.push_str(m);

@@ -28,13 +28,31 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v5";
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v6";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v5";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v6";
+
+fn lds_only_barrier(target: IsaTarget) -> &'static str {
+    // FA2 training kernels synchronize exclusively through LDS (never cross-wave global memory),
+    // so emit singlethread compiler fences + LDS waitcnt instead of workgroup fences that flush L1.
+    if target.is_gfx12_family() {
+        "  fence syncscope(\"singlethread\") seq_cst\n\
+         \x20 call void asm sideeffect \"s_wait_dscnt 0\", \"~{memory}\"()\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 call void asm sideeffect \"\", \"~{memory}\"()\n\
+         \x20 fence syncscope(\"singlethread\") seq_cst\n"
+    } else {
+        "  fence syncscope(\"singlethread\") seq_cst\n\
+         \x20 call void asm sideeffect \"s_waitcnt lgkmcnt(0)\", \"~{memory}\"()\n\
+         \x20 call void @llvm.amdgcn.s.barrier()\n\
+         \x20 call void asm sideeffect \"\", \"~{memory}\"()\n\
+         \x20 fence syncscope(\"singlethread\") seq_cst\n"
+    }
+}
 
 /// Kernel 1: `D = rowsum(dO * O)` (`256` threads, `0 B` LDS).
 pub const FA2_BWD_PREP_KERNEL_NAME: &str = "amda_fa2_bwd_prep";
@@ -509,6 +527,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
         emit_cdna_mfma_helpers(&mut out);
     }
     emit_bwd_prep_kernel(&mut out);
+    let barrier = lds_only_barrier(target);
     if use_cdna_mfma {
         emit_bwd_dkv_cdna_mfma_kernel(
             &mut out,
@@ -516,6 +535,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             &log2_e,
             8,
             bf16_abi,
+            barrier,
         );
         emit_bwd_dkv_cdna_mfma_kernel(
             &mut out,
@@ -523,6 +543,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             &log2_e,
             16,
             bf16_abi,
+            barrier,
         );
         emit_bwd_dq_cdna_mfma_kernel(
             &mut out,
@@ -530,23 +551,26 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             &log2_e,
             8,
             bf16_abi,
+            barrier,
         );
-        emit_bwd_dq_cdna_mfma_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, 16, bf16_abi);
+        emit_bwd_dq_cdna_mfma_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, 16, bf16_abi, barrier);
     } else {
         emit_bwd_dkv_kernel(
             &mut out,
             FA2_BWD_DKV_D128_KERNEL_NAME,
             &log2_e,
             FA2_BWD_TILE_D128,
+            barrier,
         );
-        emit_bwd_dkv_kernel(&mut out, FA2_BWD_MAIN_KERNEL_NAME, &log2_e, FA2_BWD_BC);
+        emit_bwd_dkv_kernel(&mut out, FA2_BWD_MAIN_KERNEL_NAME, &log2_e, FA2_BWD_BC, barrier);
         emit_bwd_dq_kernel(
             &mut out,
             FA2_BWD_DQ_D128_KERNEL_NAME,
             &log2_e,
             FA2_BWD_TILE_D128,
+            barrier,
         );
-        emit_bwd_dq_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, FA2_BWD_BR);
+        emit_bwd_dq_kernel(&mut out, FA2_BWD_DQ_KERNEL_NAME, &log2_e, FA2_BWD_BR, barrier);
     }
     emit_bwd_post_kernel(&mut out);
     if use_cdna_mfma {
@@ -556,6 +580,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             &log2_e,
             8,
             bf16_abi,
+            barrier,
         );
         emit_fa2_fwd_train_cdna_mfma_kernel(
             &mut out,
@@ -563,6 +588,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             &log2_e,
             16,
             bf16_abi,
+            barrier,
         );
     } else {
         emit_fa2_fwd_train_kernel(
@@ -570,8 +596,9 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
             FA2_FWD_TRAIN_D128_KERNEL_NAME,
             &log2_e,
             FA2_BWD_TILE_D128,
+            barrier,
         );
-        emit_fa2_fwd_train_kernel(&mut out, FA2_FWD_TRAIN_D256_KERNEL_NAME, &log2_e, FA2_BWD_BR);
+        emit_fa2_fwd_train_kernel(&mut out, FA2_FWD_TRAIN_D256_KERNEL_NAME, &log2_e, FA2_BWD_BR, barrier);
     }
     emit_bwd_gqa_reduce_kernel(&mut out);
 
@@ -948,7 +975,7 @@ fn emit_bwd_prep_kernel(out: &mut String) {
 /// `d`-lanes, padded `33 x <4 x float>` LDS stride) or `tile_n = 8` (`head_dim <= 256`, `8`
 /// subgroups × `32` `d`-lanes, padded `65 x <4 x float>` LDS stride), with optional GQA-parallel
 /// `(kv_tile, h_q, batch)` split into `dq_accum_ptr` when non-null.
-fn emit_bwd_dkv_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
+fn emit_bwd_dkv_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32, barrier: &str) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
@@ -961,9 +988,6 @@ fn emit_bwd_dkv_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) 
         "@__amda_bperm_sum32"
     };
     let neg_128 = llvm_f32_hex(0xC300_0000);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
 
     let _ = write!(
         out,
@@ -1449,7 +1473,7 @@ fn emit_bwd_dkv_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) 
 
 /// Emits a zero-atomic `dQ` kernel partitioned over `(q_tile, h_q, batch)` for `tile_n = 16`
 /// (`head_dim <= 128`) or `tile_n = 8` (`head_dim <= 256`).
-fn emit_bwd_dq_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
+fn emit_bwd_dq_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32, barrier: &str) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
@@ -1463,9 +1487,6 @@ fn emit_bwd_dq_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
         "@__amda_bperm_sum32"
     };
     let neg_128 = llvm_f32_hex(0xC300_0000);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
 
     let _ = write!(
         out,
@@ -1995,7 +2016,13 @@ fn emit_bwd_post_kernel(out: &mut String) {
     );
 }
 
-fn emit_fa2_fwd_train_kernel(out: &mut String, name: &str, log2_e: &str, tile_n: u32) {
+fn emit_fa2_fwd_train_kernel(
+    out: &mut String,
+    name: &str,
+    log2_e: &str,
+    tile_n: u32,
+    barrier: &str,
+) {
     let dlanes = FA2_BWD_BLOCK_THREADS / tile_n;
     let dlane_shift = if tile_n == 16 { 4u32 } else { 5u32 };
     let dlane_mask = dlanes - 1;
@@ -2012,9 +2039,6 @@ fn emit_fa2_fwd_train_kernel(out: &mut String, name: &str, log2_e: &str, tile_n:
     let neg_128 = llvm_f32_hex(0xC300_0000);
     let pos_inf = llvm_f32_hex(0x7F80_0000);
     let ln_2 = llvm_f32_hex(0x3F31_7218);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
 
     let _ = write!(
         out,
@@ -2670,6 +2694,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
     log2_e: &str,
     n_dt: u32,
     bf16_abi: crate::tile::Bf16OperandAbi,
+    barrier: &str,
 ) {
     let d_max = n_dt * 16;
     let lds_stride = d_max + 8;
@@ -2679,9 +2704,6 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(
     let neg_128 = llvm_f32_hex(0xC300_0000);
     let pos_inf = llvm_f32_hex(0x7F80_0000);
     let ln_2 = llvm_f32_hex(0x3F31_7218);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
     let lds_k_sym = format!("{name}.lds_k");
     let lds_v_sym = format!("{name}.lds_v");
 
@@ -3123,15 +3145,13 @@ fn emit_bwd_dq_cdna_mfma_kernel(
     log2_e: &str,
     n_dt: u32,
     bf16_abi: crate::tile::Bf16OperandAbi,
+    barrier: &str,
 ) {
     let d_max = n_dt * 16;
     let lds_stride = d_max + 8;
     let lds_elems = 16 * lds_stride;
     let ld_passes = n_dt / 8;
     let neg_128 = llvm_f32_hex(0xC300_0000);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
     let lds_k_sym = format!("{name}.lds_k");
     let lds_v_sym = format!("{name}.lds_v");
 
@@ -3566,15 +3586,13 @@ fn emit_bwd_dkv_cdna_mfma_kernel(
     log2_e: &str,
     n_dt: u32,
     bf16_abi: crate::tile::Bf16OperandAbi,
+    barrier: &str,
 ) {
     let d_max = n_dt * 16;
     let lds_stride = d_max + 8;
     let lds_elems = 16 * lds_stride;
     let ld_passes = n_dt / 8;
     let neg_128 = llvm_f32_hex(0xC300_0000);
-    let barrier = "  fence syncscope(\"workgroup\") release\n\
-                   \x20 call void @llvm.amdgcn.s.barrier()\n\
-                   \x20 fence syncscope(\"workgroup\") acquire\n";
     let lds_q_sym = format!("{name}.lds_q");
     let lds_do_sym = format!("{name}.lds_do");
     let lds_lse_sym = format!("{name}.lds_lse");
@@ -4283,7 +4301,7 @@ mod tests {
             FLASH_ATTN_BWD_MODULE_SENTINEL.as_bytes()
         ));
         assert!(is_flash_attn_bwd_module_request(
-            b"  ; AMDA_FA2_BWD_MODULE v5\0"
+            b"  ; AMDA_FA2_BWD_MODULE v6\0"
         ));
         assert!(is_flash_attn_bwd_module_request(
             b"; AMDA_FLASH_ATTN_BWD_MODULE v4\0"
@@ -4447,7 +4465,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_cache);
         let compiler = Compiler::with_cache_dir(Some(tmp_cache.clone()));
 
-        let req = b"; AMDA_FA2_BWD_MODULE v5\0";
+        let req = b"; AMDA_FA2_BWD_MODULE v6\0";
         let art1 = compiler
             .compile_module_artifact(req, IsaTarget::Gfx942)
             .expect("cold Tier-1 compile of FA2 backward module");
@@ -4462,5 +4480,23 @@ mod tests {
         assert_eq!(aot_bundle_summary().embedded_bytes, summary.embedded_bytes);
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn fa2_training_uses_lds_only_barrier_without_workgroup_fence() {
+        let ir = emit_flash_attn_bwd_llvm_ir(IsaTarget::Gfx942);
+        assert!(
+            ir.contains("s_waitcnt lgkmcnt(0)") && ir.contains("@llvm.amdgcn.s.barrier()"),
+            "expected LDS waitcnt + s.barrier on gfx942"
+        );
+        assert!(
+            !ir.contains("fence syncscope(\"workgroup\")"),
+            "FA2 training kernels must not emit global-L1-flushing workgroup fences"
+        );
+        let ir12 = emit_flash_attn_bwd_llvm_ir(IsaTarget::Gfx1201);
+        assert!(
+            ir12.contains("s_wait_dscnt 0") && !ir12.contains("fence syncscope(\"workgroup\")"),
+            "expected s_wait_dscnt 0 without workgroup fences on gfx1201"
+        );
     }
 }

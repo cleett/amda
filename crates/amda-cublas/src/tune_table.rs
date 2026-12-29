@@ -853,30 +853,15 @@ pub(crate) fn lookup_curated_sku_strategy(
                 );
             }
             if batch == 1 && matches!(key.prec_tag, 1 | 2) && (key.ta == 0 || key.ta == 1) && key.tb == 0 {
-                // Deep-K 2048x2048 (e.g. down_fwd / gate_up_bwd K=5632, lm_head dX K=4096):
-                // Asm256x256 (64 * sk=4 = 256 WGs, 32x32 MFMA, k_pairs=4) avoids 128x128 MALL stalls.
-                if m == 2048 && n == 2048 && k >= 4096 {
+                // 2048x2048 (q/o 2048^3, lm_head dX K=4096, down/gate_up K=5632):
+                // Route to 4-wave DB Asm128x128 (256 WGs, split_k=1, 1 s_barrier/iter).
+                // Reverts the Run #14 Asm256x128 2048^3 regression (63.5/61.1 vs 55.4/57.4 us).
+                if m == 2048 && n == 2048 && k >= 1536 {
                     return pick_first_supported(
                         &[
-                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Asm128x128,
                             GemmStrategy::Asm256x224,
-                            GemmStrategy::Asm128x128,
-                            GemmStrategy::Tile128,
-                        ],
-                        m,
-                        n,
-                        batch,
-                        caps,
-                        include_tile64,
-                    );
-                }
-                // Medium-K 2048x2048 (e.g. q/o 2048^3): Asm256x128 (128 * sk=2 = 256 WGs, 1 wave).
-                if m == 2048 && n == 2048 && (1536..4096).contains(&k) {
-                    return pick_first_supported(
-                        &[
-                            GemmStrategy::Asm256x128,
                             GemmStrategy::Asm256x256,
-                            GemmStrategy::Asm128x128,
                             GemmStrategy::Tile128,
                         ],
                         m,

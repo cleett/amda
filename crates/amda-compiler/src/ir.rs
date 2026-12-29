@@ -1381,6 +1381,20 @@ pub(crate) enum LlvmCustomOp {
         offset: i64,
         srcs: Vec<IrOperand>,
     },
+    VecLoad {
+        dsts: Vec<u32>,
+        ty: IrType,
+        space: AddressSpace,
+        base: IrOperand,
+        offset: i64,
+    },
+    VecStore {
+        ty: IrType,
+        space: AddressSpace,
+        base: IrOperand,
+        offset: i64,
+        srcs: Vec<IrOperand>,
+    },
     IsSpaceP {
         dst: u32,
         src: IrOperand,
@@ -2804,30 +2818,100 @@ fn lower_instruction_body(
                     }
                 } else {
                     let start_pc = out.len() as u32;
-                    for (i, dname) in dst_names.iter().enumerate() {
-                        if *dname == "_" {
-                            continue;
-                        }
-                        let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
-                        emit_load_maybe_widen(
-                            dst,
-                            inst_ty,
+                    let use_vec_span = (vec_len == 2 || vec_len == 4)
+                        && matches!(
                             space,
-                            base_op.clone(),
-                            offset + (i as i64) * stride,
-                            false,
-                            pred,
-                            ctx,
-                            out,
-                        );
-                    }
-                    if vec_len == 4
-                        && space == AddressSpace::Global
-                        && inst_ty.byte_size() == 4
-                        && pred.is_none()
-                        && out.len() == start_pc as usize + 4
-                    {
-                        ctx.vec4_global_pcs.push(start_pc);
+                            AddressSpace::Global | AddressSpace::Generic | AddressSpace::Shared
+                        )
+                        && inst_ty.byte_size() * (vec_len as u32) <= 16;
+                    if use_vec_span {
+                        let mut load_dsts = Vec::with_capacity(dst_names.len());
+                        let mut widen_cvts = Vec::new();
+                        for (i, dname) in dst_names.iter().enumerate() {
+                            let dst = if *dname == "_" {
+                                alloc_anon_reg(ctx, inst_ty)
+                            } else {
+                                resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty)
+                            };
+                            let dst_reg_ty = ctx.reg_types[dst as usize];
+                            let load_dst =
+                                if let Some(target_ty) = widened_int_target(inst_ty, dst_reg_ty) {
+                                    let tmp = alloc_anon_reg(ctx, inst_ty);
+                                    widen_cvts.push((dst, target_ty, tmp));
+                                    tmp
+                                } else {
+                                    dst
+                                };
+                            load_dsts.push(load_dst);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Load {
+                                    dst: load_dst,
+                                    ty: inst_ty,
+                                    space,
+                                    base: base_op.clone(),
+                                    offset: offset + (i as i64) * stride,
+                                },
+                            });
+                        }
+                        let end_pc = (out.len() as u32).saturating_sub(1);
+                        if vec_len == 4
+                            && space == AddressSpace::Global
+                            && inst_ty.byte_size() == 4
+                            && pred.is_none()
+                            && !dst_names.contains(&"_")
+                            && out.len() == start_pc as usize + 4
+                        {
+                            ctx.vec4_global_pcs.push(start_pc);
+                        }
+                        ctx.llvm_spans.push(LlvmSpan {
+                            start_pc,
+                            end_pc,
+                            op: LlvmCustomOp::VecLoad {
+                                dsts: load_dsts,
+                                ty: inst_ty,
+                                space,
+                                base: base_op,
+                                offset,
+                            },
+                        });
+                        for (dst, target_ty, tmp) in widen_cvts {
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Cvt {
+                                    dst,
+                                    dst_ty: target_ty,
+                                    src_ty: inst_ty,
+                                    src: IrOperand::Reg(tmp),
+                                },
+                            });
+                        }
+                    } else {
+                        for (i, dname) in dst_names.iter().enumerate() {
+                            if *dname == "_" {
+                                continue;
+                            }
+                            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
+                            emit_load_maybe_widen(
+                                dst,
+                                inst_ty,
+                                space,
+                                base_op.clone(),
+                                offset + (i as i64) * stride,
+                                false,
+                                pred,
+                                ctx,
+                                out,
+                            );
+                        }
+                        if vec_len == 4
+                            && space == AddressSpace::Global
+                            && inst_ty.byte_size() == 4
+                            && pred.is_none()
+                            && out.len() == start_pc as usize + 4
+                        {
+                            ctx.vec4_global_pcs.push(start_pc);
+                        }
                     }
                 }
             } else {
@@ -3104,13 +3188,35 @@ fn lower_instruction_body(
                             srcs,
                         },
                     });
-                } else if vec_len == 4
-                    && space == AddressSpace::Global
-                    && inst_ty.byte_size() == 4
-                    && pred.is_none()
-                    && out.len() == start_pc as usize + 4
-                {
-                    ctx.vec4_global_pcs.push(start_pc);
+                } else {
+                    if vec_len == 4
+                        && space == AddressSpace::Global
+                        && inst_ty.byte_size() == 4
+                        && pred.is_none()
+                        && out.len() == start_pc as usize + 4
+                    {
+                        ctx.vec4_global_pcs.push(start_pc);
+                    }
+                    if (vec_len == 2 || vec_len == 4)
+                        && matches!(
+                            space,
+                            AddressSpace::Global | AddressSpace::Generic | AddressSpace::Shared
+                        )
+                        && inst_ty.byte_size() * (vec_len as u32) <= 16
+                    {
+                        let end_pc = (out.len() as u32).saturating_sub(1);
+                        ctx.llvm_spans.push(LlvmSpan {
+                            start_pc,
+                            end_pc,
+                            op: LlvmCustomOp::VecStore {
+                                ty: inst_ty,
+                                space,
+                                base: base_op,
+                                offset,
+                                srcs,
+                            },
+                        });
+                    }
                 }
             } else {
                 let src_op = inst.operands.get(1).ok_or_else(|| {
@@ -10939,6 +11045,7 @@ struct LlvmEmitter<'a> {
     companion: CompanionMode,
     local_vec_n: Option<u32>,
     local_escaped: bool,
+    pure_global_generic: bool,
     bf16_abi: Bf16OperandAbi,
     tmp_id: usize,
     bb_id: usize,
@@ -11065,6 +11172,7 @@ impl<'a> LlvmEmitter<'a> {
         companion: CompanionMode,
         local_vec_n: Option<u32>,
         local_escaped: bool,
+        pure_global_generic: bool,
         bf16_abi: Bf16OperandAbi,
         needs_workgroup_fence_on_barrier: bool,
         ptr_origins: Vec<Option<u32>>,
@@ -11082,6 +11190,7 @@ impl<'a> LlvmEmitter<'a> {
             companion,
             local_vec_n,
             local_escaped,
+            pure_global_generic,
             bf16_abi,
             tmp_id: 0,
             bb_id: 0,
@@ -15869,14 +15978,12 @@ impl<'a> LlvmEmitter<'a> {
             );
             (ptr, "ptr addrspace(5)")
         } else {
-            let base64 = self.eval_operand(base, IrType::U64);
-            let addr64 = if offset != 0 {
-                let t = self.next_tmp();
-                let _ = writeln!(self.out, "  {t} = add i64 {base64}, {offset}");
-                t
+            let space = if space == AddressSpace::Generic && self.pure_global_generic {
+                AddressSpace::Global
             } else {
-                base64
+                space
             };
+            let base64 = self.eval_operand(base, IrType::U64);
             let ptr = self.next_tmp();
             let ptr_ty = match space {
                 AddressSpace::Global => "ptr addrspace(1)",
@@ -15902,6 +16009,13 @@ impl<'a> LlvmEmitter<'a> {
                         .zip(self.kernel.params.get(pidx as usize))
                         .map(|(b, p)| (b.clone(), p.name.clone()));
                     if let Some((base_i64, param_name)) = resolved {
+                        let addr64 = if offset != 0 {
+                            let t = self.next_tmp();
+                            let _ = writeln!(self.out, "  {t} = add i64 {base64}, {offset}");
+                            t
+                        } else {
+                            base64
+                        };
                         let off = self.next_tmp();
                         let _ = writeln!(self.out, "  {off} = sub i64 {addr64}, {base_i64}");
                         let _ = writeln!(
@@ -15912,7 +16026,18 @@ impl<'a> LlvmEmitter<'a> {
                     }
                 }
             }
-            let _ = writeln!(self.out, "  {ptr} = inttoptr i64 {addr64} to {ptr_ty}");
+            if offset != 0 {
+                // Emit GEP over a single base `inttoptr` so LLVM CSEs the base cast,
+                // vectorizes adjacent accesses, and folds offsets into `global_* offset:N`.
+                let base_ptr = self.next_tmp();
+                let _ = writeln!(self.out, "  {base_ptr} = inttoptr i64 {base64} to {ptr_ty}");
+                let _ = writeln!(
+                    self.out,
+                    "  {ptr} = getelementptr i8, {ptr_ty} {base_ptr}, i64 {offset}"
+                );
+            } else {
+                let _ = writeln!(self.out, "  {ptr} = inttoptr i64 {base64} to {ptr_ty}");
+            }
             (ptr, ptr_ty)
         }
     }
@@ -16504,6 +16629,59 @@ impl<'a> LlvmEmitter<'a> {
                     self.out,
                     "  store volatile <{n} x {lt}> {vec_val}, {ptr_ty_str} {ptr_val}, align {align}"
                 );
+            }
+            LlvmCustomOp::VecLoad {
+                dsts,
+                ty,
+                space,
+                base,
+                offset,
+            } => {
+                let n = dsts.len();
+                let lt = ty.llvm_ty();
+                let align = (ty.byte_size() * (n as u32)).clamp(1, 16);
+                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                    let vec_tmp = this.next_tmp();
+                    let _ = writeln!(
+                        this.out,
+                        "  {vec_tmp} = load <{n} x {lt}>, {ptr_ty_str} {ptr_val}, align {align}"
+                    );
+                    for (i, &dst) in dsts.iter().enumerate() {
+                        let elem = this.next_tmp();
+                        let _ = writeln!(
+                            this.out,
+                            "  {elem} = extractelement <{n} x {lt}> {vec_tmp}, i32 {i}"
+                        );
+                        this.store_reg(dst, &elem, *ty);
+                    }
+                });
+            }
+            LlvmCustomOp::VecStore {
+                ty,
+                space,
+                base,
+                offset,
+                srcs,
+            } => {
+                let n = srcs.len();
+                let lt = ty.llvm_ty();
+                let align = (ty.byte_size() * (n as u32)).clamp(1, 16);
+                let mut vec_val = "undef".to_owned();
+                for (i, src) in srcs.iter().enumerate() {
+                    let sval = self.eval_operand(src, *ty);
+                    let next_vec = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {next_vec} = insertelement <{n} x {lt}> {vec_val}, {lt} {sval}, i32 {i}"
+                    );
+                    vec_val = next_vec;
+                }
+                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                    let _ = writeln!(
+                        this.out,
+                        "  store <{n} x {lt}> {vec_val}, {ptr_ty_str} {ptr_val}, align {align}"
+                    );
+                });
             }
             LlvmCustomOp::IsSpaceP { dst, src, space } => {
                 let s64 = self.eval_operand(src, IrType::U64);
@@ -17680,6 +17858,7 @@ fn emit_llvm_recursive_func(
         CompanionMode::Primary,
         None,
         true,
+        false,
         bf16_abi,
         false,
         vec![None; func.reg_types.len()],
@@ -17950,6 +18129,7 @@ fn emit_llvm_kernel_with_attr(
     let span_by_start: HashMap<u32, &LlvmSpan> =
         kernel.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
     let local_escaped = has_escaped_local_ptr(kernel);
+    let pure_global_generic = kernel_has_pure_global_generic(kernel, local_escaped);
     let mut emitter = LlvmEmitter::new(
         out,
         kernel,
@@ -17957,6 +18137,7 @@ fn emit_llvm_kernel_with_attr(
         companion,
         local_vec_n,
         local_escaped,
+        pure_global_generic,
         bf16_abi,
         needs_workgroup_fence_on_barrier,
         ptr_origins,
@@ -18134,6 +18315,53 @@ fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
         }
     }
     decls
+}
+
+fn kernel_has_pure_global_generic(kernel: &IrKernel, local_escaped: bool) -> bool {
+    if local_escaped
+        || kernel.shared_bytes != 0
+        || kernel.private_bytes != 0
+        || !kernel.const_data.is_empty()
+        || !kernel.funcs.is_empty()
+    {
+        return false;
+    }
+    let non_global = |sp: AddressSpace| {
+        matches!(
+            sp,
+            AddressSpace::Shared | AddressSpace::Private | AddressSpace::Constant
+        )
+    };
+    for inst in &kernel.insts {
+        match &inst.op {
+            IrOp::Load { space, .. }
+            | IrOp::Store { space, .. }
+            | IrOp::Atomic { space, .. }
+                if non_global(*space) =>
+            {
+                return false;
+            }
+            IrOp::CvtaToShared { .. } => return false,
+            _ => {}
+        }
+    }
+    for span in &kernel.llvm_spans {
+        match &span.op {
+            LlvmCustomOp::VolatileLoad { space, .. }
+            | LlvmCustomOp::VolatileStore { space, .. }
+            | LlvmCustomOp::VolatileVecLoad { space, .. }
+            | LlvmCustomOp::VolatileVecStore { space, .. }
+            | LlvmCustomOp::VecLoad { space, .. }
+            | LlvmCustomOp::VecStore { space, .. }
+                if non_global(*space) =>
+            {
+                return false;
+            }
+            LlvmCustomOp::IsSpaceP { .. } => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn kernel_needs_workgroup_fence_on_barrier(kernel: &IrKernel) -> bool {
@@ -18693,7 +18921,8 @@ fn count_reg_reads_in_kernel(
                         }
                     }
                 }
-                LlvmCustomOp::VolatileVecLoad { dsts, base, .. } => {
+                LlvmCustomOp::VolatileVecLoad { dsts, base, .. }
+                | LlvmCustomOp::VecLoad { dsts, base, .. } => {
                     for &d in dsts {
                         add_reg_read(&mut reads, d, 2);
                     }
@@ -18701,7 +18930,8 @@ fn count_reg_reads_in_kernel(
                         add_reg_read(&mut reads, *r, 2);
                     }
                 }
-                LlvmCustomOp::VolatileVecStore { base, srcs, .. } => {
+                LlvmCustomOp::VolatileVecStore { base, srcs, .. }
+                | LlvmCustomOp::VecStore { base, srcs, .. } => {
                     if let IrOperand::Reg(r) = base {
                         add_reg_read(&mut reads, *r, 2);
                     }
@@ -18840,10 +19070,12 @@ fn custom_op_touches_any_reg(op: &LlvmCustomOp, regs: &[u32; 4]) -> bool {
         LlvmCustomOp::VolatileStore { base, src, .. } => {
             operand_reads_any_reg(base, regs) || operand_reads_any_reg(src, regs)
         }
-        LlvmCustomOp::VolatileVecLoad { dsts, base, .. } => {
+        LlvmCustomOp::VolatileVecLoad { dsts, base, .. }
+        | LlvmCustomOp::VecLoad { dsts, base, .. } => {
             dsts.iter().any(|r| regs.contains(r)) || operand_reads_any_reg(base, regs)
         }
-        LlvmCustomOp::VolatileVecStore { base, srcs, .. } => {
+        LlvmCustomOp::VolatileVecStore { base, srcs, .. }
+        | LlvmCustomOp::VecStore { base, srcs, .. } => {
             operand_reads_any_reg(base, regs) || srcs.iter().any(|x| operand_reads_any_reg(x, regs))
         }
         LlvmCustomOp::IsSpaceP { dst, src, .. } => {
@@ -18861,8 +19093,12 @@ fn custom_op_writes_reg(op: &LlvmCustomOp, reg: u32) -> bool {
         | LlvmCustomOp::Popc { dst, .. }
         | LlvmCustomOp::Brev { dst, .. }
         | LlvmCustomOp::IsSpaceP { dst, .. } => *dst == reg,
-        LlvmCustomOp::VolatileVecLoad { dsts, .. } => dsts.contains(&reg),
-        LlvmCustomOp::VolatileStore { .. } | LlvmCustomOp::VolatileVecStore { .. } => false,
+        LlvmCustomOp::VolatileVecLoad { dsts, .. } | LlvmCustomOp::VecLoad { dsts, .. } => {
+            dsts.contains(&reg)
+        }
+        LlvmCustomOp::VolatileStore { .. }
+        | LlvmCustomOp::VolatileVecStore { .. }
+        | LlvmCustomOp::VecStore { .. } => false,
         _ => true,
     }
 }
@@ -19551,6 +19787,40 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
                 write_operand(w, src);
             }
         }
+        LlvmCustomOp::VecLoad {
+            dsts,
+            ty,
+            space,
+            base,
+            offset,
+        } => {
+            w.u8(13);
+            w.u32(dsts.len() as u32);
+            for &dst in dsts {
+                w.u32(dst);
+            }
+            w.u8(*ty as u8);
+            w.u8(*space as u8);
+            write_operand(w, base);
+            w.i64(*offset);
+        }
+        LlvmCustomOp::VecStore {
+            ty,
+            space,
+            base,
+            offset,
+            srcs,
+        } => {
+            w.u8(14);
+            w.u8(*ty as u8);
+            w.u8(*space as u8);
+            write_operand(w, base);
+            w.i64(*offset);
+            w.u32(srcs.len() as u32);
+            for src in srcs {
+                write_operand(w, src);
+            }
+        }
         LlvmCustomOp::IsSpaceP { dst, src, space } => {
             w.u8(12);
             w.u32(*dst);
@@ -19684,6 +19954,38 @@ fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
                 srcs.push(read_operand(r)?);
             }
             Ok(LlvmCustomOp::VolatileVecStore {
+                ty,
+                space,
+                base,
+                offset,
+                srcs,
+            })
+        }
+        13 => {
+            let count = r.u32()? as usize;
+            let mut dsts = Vec::with_capacity(count.min(16));
+            for _ in 0..count {
+                dsts.push(r.u32()?);
+            }
+            Ok(LlvmCustomOp::VecLoad {
+                dsts,
+                ty: IrType::from_tag(r.u8()?)?,
+                space: AddressSpace::from_tag(r.u8()?)?,
+                base: read_operand(r)?,
+                offset: r.i64()?,
+            })
+        }
+        14 => {
+            let ty = IrType::from_tag(r.u8()?)?;
+            let space = AddressSpace::from_tag(r.u8()?)?;
+            let base = read_operand(r)?;
+            let offset = r.i64()?;
+            let count = r.u32()? as usize;
+            let mut srcs = Vec::with_capacity(count.min(16));
+            for _ in 0..count {
+                srcs.push(read_operand(r)?);
+            }
+            Ok(LlvmCustomOp::VecStore {
                 ty,
                 space,
                 base,
@@ -20463,6 +20765,100 @@ ret;
         // Runtime generic pointer must emit tagged private/global branch on gfx942
         assert!(llvm.contains("icmp uge i64"), "expected runtime LOCAL_TAG branch:\n{llvm}");
         assert!(llvm.contains("ptr addrspace(5)"), "expected addrspace(5) access:\n{llvm}");
+    }
+
+    #[test]
+    fn vec_load_store_and_pure_global_generic_promotion() {
+        let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry vec_elem_like(
+    .param .align 8 .b8 arr[24]
+) {
+    .reg .u64 %rd<4>;
+    .reg .u32 %r<8>;
+    .reg .u16 %h<8>;
+    ld.param.u64 %rd0, [arr];
+    ld.param.u64 %rd1, [arr+8];
+    ld.param.u64 %rd2, [arr+16];
+    ld.v4.u32 {%r0, %r1, %r2, %r3}, [%rd0];
+    st.v4.u32 [%rd1], {%r0, %r1, %r2, %r3};
+    ld.v4.u16 {%h0, %h1, %h2, %h3}, [%rd0+16];
+    st.v4.u16 [%rd2+8], {%h0, %h1, %h2, %h3};
+    ld.u32 %r4, [%rd0+32];
+    ld.u32 %r5, [%rd0+36];
+    st.u32 [%rd1+32], %r4;
+    st.u32 [%rd1+36], %r5;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        assert!(
+            llvm.contains("load <4 x i32>, ptr addrspace(1)"),
+            "expected non-volatile global <4 x i32> vector load:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("align 16"),
+            "expected 16-byte alignment on <4 x i32>:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("store <4 x i32>") && llvm.contains("ptr addrspace(1)"),
+            "expected non-volatile global <4 x i32> vector store:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("load <4 x i16>, ptr addrspace(1)") && llvm.contains("align 8"),
+            "expected non-volatile global <4 x i16> align 8 vector load:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("store <4 x i16>") && llvm.contains("align 8"),
+            "expected non-volatile global <4 x i16> align 8 vector store:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("load volatile <4 x"),
+            "VecLoad must not emit volatile:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("store volatile <4 x"),
+            "VecStore must not emit volatile:\n{llvm}"
+        );
+        assert!(
+            !llvm.contains("fence syncscope(\"agent\")"),
+            "VecLoad/VecStore must not emit agent fences:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("getelementptr i8, ptr addrspace(1)"),
+            "expected GEP over inttoptr for constant byte offset:\n{llvm}"
+        );
+        let bytes = ir.to_bytes();
+        let rt = IrModule::from_bytes(&bytes).expect("VecLoad/VecStore IR round-trip");
+        assert_eq!(rt.kernels[0].llvm_spans, ir.kernels[0].llvm_spans);
+        assert!(
+            kernel_has_pure_global_generic(&ir.kernels[0], false),
+            "expected pure global generic eligibility"
+        );
+        let ptx_sh = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry with_shared(.param .u64 out_p) {
+    .shared .align 4 .b8 smem[64];
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.u32 %r0, [%rd0];
+    st.shared.u32 [smem], %r0;
+    ld.shared.u32 %r1, [smem];
+    st.u32 [%rd0], %r1;
+    ret;
+}
+"#;
+        let (ir_sh, _) = lower_and_emit(ptx_sh, IsaTarget::Gfx942);
+        assert!(
+            !kernel_has_pure_global_generic(&ir_sh.kernels[0], false),
+            "kernel with .shared must not promote generic -> global"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod attention_bwd;
 pub mod backend;
 pub mod cache;
 pub mod cdna3_asm_gemm;
+pub mod cdna3_bf16_db;
 pub mod cdna4_asm_gemm;
 pub mod rdna4_asm_gemm;
 pub mod clang;
@@ -85,6 +86,12 @@ pub use cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
     cdna3_asm_gemm_nn_kernel_name, emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape,
     AMDA_ASM_GEMM_KERNARG_BYTES, CDNA3_ASM_GEMM_NN_VARIANTS, CDNA3_ASM_GEMM_VARIANTS,
+};
+pub use cdna3_bf16_db::{
+    cdna3_bf16_db_kernel_metadata_list, cdna3_bf16_db_kernel_name, emit_cdna3_bf16_db_module,
+    is_cdna3_bf16_db_module_request, Cdna3DbShape, CDNA3_BF16_DB_CACHE_TAG,
+    CDNA3_BF16_DB_KERNEL_COUNT, CDNA3_BF16_DB_LDS_BYTES, CDNA3_BF16_DB_MODULE_SENTINEL,
+    CDNA3_BF16_DB_VARIANTS,
 };
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
@@ -242,7 +249,8 @@ pub use q4_gemv::{
     Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
-    assemble_amdgpu_asm_to_obj, compile_llvm_ir_and_asm_to_hsaco, compile_llvm_ir_to_hsaco,
+    assemble_amdgpu_asm_to_obj, compile_asm_to_hsaco, compile_llvm_ir_and_asm_to_hsaco,
+    compile_llvm_ir_to_hsaco,
     compile_llvm_ir_to_hsaco_with_opt, disassemble_hsaco_with_objdump, LlvmToolchain,
 };
 pub use mmq::{
@@ -1230,6 +1238,9 @@ impl Compiler {
         if is_f32_mfma_module_request(data) {
             return self.compile_f32_mfma_module(target);
         }
+        if is_cdna3_bf16_db_module_request(data) {
+            return self.compile_cdna3_bf16_db_module(target);
+        }
         if is_conv_igemm_module_request(data) {
             return self.compile_conv_igemm_module(target);
         }
@@ -1711,6 +1722,72 @@ impl Compiler {
                     hsaco,
                     llvm_ir: Some(llvm),
                     native_asm: None,
+                    regalloc,
+                    ir: empty_ir(),
+                    cache_hit: false,
+                })
+            },
+        )
+    }
+
+    /// Compiles the standalone CDNA3 (`gfx942`) double-buffered BF16/FP16 `.s` GEMM module
+    /// (`; AMDA_CDNA3_BF16_DB_MODULE v1`) purely via `llvm-mc` + `ld.lld` + disk cache without
+    /// modifying `core_builtin.amda-aot` or bumping `TILE_GEMM_AOT_TAG`.
+    pub fn compile_cdna3_bf16_db_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if target != IsaTarget::Gfx942 {
+            return Err(CompileError::LoweringError(format!(
+                "CDNA3 DB BF16/FP16 module requires gfx942 (target {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            CDNA3_BF16_DB_CACHE_TAG,
+        );
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == CDNA3_BF16_DB_KERNEL_COUNT,
+            || {
+                if !LlvmToolchain::discover().has_asm_tools() {
+                    return Err(CompileError::LoweringError(
+                        "CDNA3 DB BF16/FP16 module requires llvm-mc + ld.lld".to_owned(),
+                    ));
+                }
+                let asm = emit_cdna3_bf16_db_module();
+                let raw_hsaco = compile_asm_to_hsaco(&[("cdna3_bf16_db", &asm)], target)?;
+                let mut metas = cdna3_bf16_db_kernel_metadata_list();
+                let descriptors = patch_metadata_from_linked_descriptors(&raw_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&raw_hsaco, &metas, None)
+                    .unwrap_or(raw_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: Some(asm),
                     regalloc,
                     ir: empty_ir(),
                     cache_hit: false,
@@ -3396,12 +3473,13 @@ mod tests {
         let (_, body) = llvm
             .split_once("define amdgpu_kernel void @mixed_tail")
             .unwrap();
-        // 2 runtime generic-pointer splits + 1 conditional LOCAL_TAG strip in `cvta.to.local`.
-        assert_eq!(body.matches("icmp uge i64").count(), 3);
+        // 1 vectorized runtime generic-pointer split + 1 conditional LOCAL_TAG strip in `cvta.to.local`.
+        assert_eq!(body.matches("icmp uge i64").count(), 2);
         for space in [1, 5] {
-            let load = format!("load i32, ptr addrspace({space}) %t");
-            assert_eq!(body.matches(&load).count(), 2);
+            let load = format!("load <2 x i32>, ptr addrspace({space}) %t");
+            assert_eq!(body.matches(&load).count(), 1);
         }
+        assert!(!body.contains("load <2 x i32>, ptr %"));
         assert!(!body.contains("load i32, ptr %"));
     }
 
