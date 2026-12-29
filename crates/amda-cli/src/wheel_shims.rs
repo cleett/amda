@@ -700,6 +700,7 @@ pub fn install_python_wheel_op_shims(
 }
 
 const WHEEL_SHIMS_PY_BODY: &str = r#"
+from collections import defaultdict
 import ctypes
 import importlib.abc
 import importlib.machinery
@@ -707,6 +708,7 @@ import importlib.util
 import math
 import os
 import sys
+import threading
 import types
 
 _INSTALLED = False
@@ -2785,6 +2787,1325 @@ def bnb_optimizer_update_8bit_blockwise(
 
 
 # ============================================================================
+# 4. Native AMDA Triton Backend (in-wheel AMD LLVM -> COv5 HSACO -> libcuda.so.1)
+# ============================================================================
+
+_AMDA_TRITON_TEST_UTILS_FACTORY = None
+_AMDA_TRITON_DRIVER_INSTANCE = None
+_AMDA_CUDA_FALLBACK_DRIVER = None
+_AMDA_TRITON_FALLBACK_LOCK = threading.Lock()
+_AMDA_IN_AUTOTUNE = threading.local()
+_AMDA_NVIDIA_ONLY_KWARGS = (
+    "maxnreg",
+    "warp_specialize",
+    "num_consumer_groups",
+    "num_buffers_warp_spec",
+    "enable_warp_specialization",
+    "cluster_dims",
+    "tma_barriers",
+)
+
+_AMDA_TRITON_UTILS_C_SRC = r"""
+#define PY_SSIZE_T_CLEAN
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <Python.h>
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef void *CUcontext;
+typedef void *CUmodule;
+typedef void *CUfunction;
+typedef void *CUstream;
+typedef uint64_t CUdeviceptr;
+
+enum {
+  AMDA_CUDA_SUCCESS = 0,
+  AMDA_CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0,
+  AMDA_CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3,
+  AMDA_CU_FUNC_ATTRIBUTE_NUM_REGS = 4,
+  AMDA_CU_POINTER_ATTRIBUTE_DEVICE_POINTER = 3,
+};
+
+typedef struct {
+  int max_shared_mem;
+  int max_num_regs;
+  int multiprocessor_count;
+  int sm_clock_rate;
+  int mem_clock_rate;
+  int mem_bus_width;
+  int warp_size;
+  int max_threads_per_sm;
+  int cooperative_launch;
+  char arch[64];
+} AmdaAmdDeviceProps;
+
+typedef struct {
+  uint32_t words[20];
+} AmdaTDMDescriptor;
+
+typedef struct {
+  PyObject_HEAD
+  AmdaTDMDescriptor desc;
+} PyTDMDescriptorObject;
+
+static PyObject *PyTDMDescriptor_new(PyTypeObject *type, PyObject *args,
+                                     PyObject *kw) {
+  (void)args;
+  (void)kw;
+  PyTDMDescriptorObject *self =
+      (PyTDMDescriptorObject *)type->tp_alloc(type, 0);
+  if (!self) {
+    return NULL;
+  }
+  memset(&self->desc, 0, sizeof(self->desc));
+  return (PyObject *)self;
+}
+
+static void PyTDMDescriptor_dealloc(PyTDMDescriptorObject *self) {
+  Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static PyTypeObject PyTDMDescriptorType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "amda_triton_utils.PyTDMDescriptor",
+    .tp_basicsize = sizeof(PyTDMDescriptorObject),
+    .tp_itemsize = 0,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_doc = "Host-side TDM descriptor stub for AMDA Triton backend",
+    .tp_new = PyTDMDescriptor_new,
+    .tp_dealloc = (destructor)PyTDMDescriptor_dealloc,
+};
+
+typedef enum {
+  ARG_CONSTEXPR = 0,
+  ARG_KERNEL = 1,
+  ARG_TUPLE = 2,
+} AmdaArgType;
+
+typedef struct {
+  PyObject_HEAD
+  PyObject *nested_tuple;
+  AmdaArgType type;
+} PyKernelArgObject;
+
+static void PyKernelArg_dealloc(PyKernelArgObject *self) {
+  Py_XDECREF(self->nested_tuple);
+  Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static int PyKernelArg_init(PyKernelArgObject *self, PyObject *args,
+                            PyObject *kwds) {
+  static char *kwlist[] = {"nested_tuple", "type", NULL};
+  PyObject *tup = NULL;
+  int type_val = 0;
+  if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|i", kwlist, &tup,
+                                   &type_val)) {
+    return -1;
+  }
+  Py_XINCREF(tup);
+  Py_XSETREF(self->nested_tuple, tup);
+  self->type = (AmdaArgType)type_val;
+  return 0;
+}
+
+static PyTypeObject PyKernelArgType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "amda_triton_utils.PyKernelArg",
+    .tp_basicsize = sizeof(PyKernelArgObject),
+    .tp_itemsize = 0,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_doc = "Kernel argument annotation for AMDA Triton backend",
+    .tp_new = PyType_GenericNew,
+    .tp_init = (initproc)PyKernelArg_init,
+    .tp_dealloc = (destructor)PyKernelArg_dealloc,
+};
+
+struct AmdaSymbolTable {
+  CUresult (*amda_get_device_amd_props)(int device, AmdaAmdDeviceProps *out);
+  CUresult (*amda_module_load_data_sized)(CUmodule *module, const void *image,
+                                          size_t image_size);
+  CUresult (*cuInit)(unsigned int flags);
+  CUresult (*cuCtxGetCurrent)(CUcontext *pctx);
+  CUresult (*cuCtxGetDevice)(CUdevice *device);
+  CUresult (*cuDeviceGet)(CUdevice *device, int ordinal);
+  CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *pctx, CUdevice dev);
+  CUresult (*cuCtxSetCurrent)(CUcontext ctx);
+  CUresult (*cuGetErrorString)(CUresult error, const char **pStr);
+  CUresult (*cuModuleGetFunction)(CUfunction *hfunc, CUmodule hmod,
+                                  const char *name);
+  CUresult (*cuModuleUnload)(CUmodule hmod);
+  CUresult (*cuFuncGetAttribute)(int *pi, int attrib, CUfunction hfunc);
+  CUresult (*cuPointerGetAttribute)(void *data, int attribute, CUdeviceptr ptr);
+  CUresult (*cuLaunchKernel)(CUfunction f, unsigned int gridDimX,
+                             unsigned int gridDimY, unsigned int gridDimZ,
+                             unsigned int blockDimX, unsigned int blockDimY,
+                             unsigned int blockDimZ,
+                             unsigned int sharedMemBytes, CUstream hStream,
+                             void **kernelParams, void **extra);
+  CUresult (*cuLaunchCooperativeKernel)(
+      CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+      unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+      unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+      void **kernelParams);
+};
+
+static struct AmdaSymbolTable g_amda;
+static PyObject *g_data_ptr_str = NULL;
+static const char *g_amda_configured_path = "/*py_amda_libcuda_path*/";
+
+static void *resolve_sym(void *lib, const char *name) {
+  dlerror();
+  return dlsym(lib, name);
+}
+
+static bool has_amda_props_sym(void *handle) {
+  return handle != NULL && resolve_sym(handle, "amda_get_device_amd_props") != NULL;
+}
+
+static bool init_amda_symbols(void) {
+  void *lib = NULL;
+  void *cand = NULL;
+
+  cand = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+  if (has_amda_props_sym(cand)) {
+    lib = cand;
+  }
+  if (lib == NULL && g_amda_configured_path[0] != '\0') {
+    cand = dlopen(g_amda_configured_path, RTLD_LAZY | RTLD_NOLOAD);
+    if (has_amda_props_sym(cand)) {
+      lib = cand;
+    }
+  }
+  if (lib == NULL && g_amda_configured_path[0] != '\0') {
+    cand = dlopen(g_amda_configured_path, RTLD_LAZY | RTLD_LOCAL);
+    if (has_amda_props_sym(cand)) {
+      lib = cand;
+    }
+  }
+  if (lib == NULL) {
+    cand = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (has_amda_props_sym(cand)) {
+      lib = cand;
+    }
+  }
+  if (lib == NULL && dlsym(RTLD_DEFAULT, "amda_get_device_amd_props") != NULL) {
+    lib = RTLD_DEFAULT;
+  }
+  if (lib == NULL) {
+    PyErr_SetString(
+        PyExc_RuntimeError,
+        "AMDA Triton backend could not locate libcuda.so.1 exporting amda_get_device_amd_props");
+    return false;
+  }
+
+#define AMDA_LOAD_REQ(sym)                                                     \
+  do {                                                                         \
+    void *fn_ptr = resolve_sym(lib, #sym);                                     \
+    if (fn_ptr == NULL) {                                                      \
+      PyErr_Format(PyExc_RuntimeError,                                         \
+                   "AMDA Triton backend missing required symbol '%s'", #sym);  \
+      return false;                                                            \
+    }                                                                          \
+    memcpy(&g_amda.sym, &fn_ptr, sizeof(fn_ptr));                              \
+  } while (0)
+
+#define AMDA_LOAD_OPT(sym)                                                     \
+  do {                                                                         \
+    void *fn_ptr = resolve_sym(lib, #sym);                                     \
+    memcpy(&g_amda.sym, &fn_ptr, sizeof(fn_ptr));                              \
+  } while (0)
+
+  AMDA_LOAD_REQ(amda_get_device_amd_props);
+  AMDA_LOAD_REQ(amda_module_load_data_sized);
+  AMDA_LOAD_REQ(cuInit);
+  AMDA_LOAD_REQ(cuCtxGetCurrent);
+  AMDA_LOAD_OPT(cuCtxGetDevice);
+  AMDA_LOAD_REQ(cuDeviceGet);
+  AMDA_LOAD_REQ(cuDevicePrimaryCtxRetain);
+  AMDA_LOAD_REQ(cuCtxSetCurrent);
+  AMDA_LOAD_REQ(cuGetErrorString);
+  AMDA_LOAD_REQ(cuModuleGetFunction);
+  AMDA_LOAD_REQ(cuModuleUnload);
+  AMDA_LOAD_REQ(cuFuncGetAttribute);
+  AMDA_LOAD_REQ(cuPointerGetAttribute);
+  AMDA_LOAD_REQ(cuLaunchKernel);
+  AMDA_LOAD_REQ(cuLaunchCooperativeKernel);
+
+#undef AMDA_LOAD_REQ
+#undef AMDA_LOAD_OPT
+  return true;
+}
+
+static bool amda_check(CUresult rc, const char *op) {
+  if (rc == AMDA_CUDA_SUCCESS) {
+    return true;
+  }
+  const char *msg = "unknown error";
+  const char *err_str = NULL;
+  if (g_amda.cuGetErrorString != NULL &&
+      g_amda.cuGetErrorString(rc, &err_str) == AMDA_CUDA_SUCCESS &&
+      err_str != NULL) {
+    msg = err_str;
+  }
+  PyErr_Format(PyExc_RuntimeError, "Triton Error [AMDA]: %s failed (code=%d): %s",
+               op, rc, msg);
+  return false;
+}
+
+static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
+  (void)self;
+  int device_id = 0;
+  if (!PyArg_ParseTuple(args, "i", &device_id)) {
+    return NULL;
+  }
+  AmdaAmdDeviceProps props;
+  memset(&props, 0, sizeof(props));
+  if (!amda_check(g_amda.amda_get_device_amd_props(device_id, &props),
+                  "amda_get_device_amd_props")) {
+    return NULL;
+  }
+  props.arch[sizeof(props.arch) - 1] = '\0';
+  return Py_BuildValue(
+      "{s:i, s:i, s:i, s:i, s:i, s:i, s:s, s:i, s:i, s:i}",
+      "max_shared_mem", props.max_shared_mem,
+      "max_num_regs", props.max_num_regs,
+      "multiprocessor_count", props.multiprocessor_count,
+      "sm_clock_rate", props.sm_clock_rate,
+      "mem_clock_rate", props.mem_clock_rate,
+      "mem_bus_width", props.mem_bus_width,
+      "arch", props.arch,
+      "warpSize", props.warp_size,
+      "max_threads_per_sm", props.max_threads_per_sm,
+      "cooperativeLaunch", props.cooperative_launch);
+}
+
+static PyObject *loadBinary(PyObject *self, PyObject *args) {
+  (void)self;
+  const char *name = NULL;
+  const char *data = NULL;
+  Py_ssize_t data_size = 0;
+  int shared = 0;
+  int device = 0;
+  if (!PyArg_ParseTuple(args, "ss#ii", &name, &data, &data_size, &shared,
+                        &device)) {
+    return NULL;
+  }
+  (void)shared;
+  if (data_size <= 0) {
+    PyErr_SetString(PyExc_ValueError, "HSACO binary image must be non-empty");
+    return NULL;
+  }
+
+  CUcontext prev_ctx = NULL;
+  bool restore_ctx = false;
+  CUresult ctx_rc = g_amda.cuCtxGetCurrent(&prev_ctx);
+  if (ctx_rc != AMDA_CUDA_SUCCESS || prev_ctx == NULL) {
+    if (!amda_check(g_amda.cuInit(0), "cuInit")) {
+      return NULL;
+    }
+    CUdevice dev = 0;
+    CUcontext target_ctx = NULL;
+    if (!amda_check(g_amda.cuDeviceGet(&dev, device), "cuDeviceGet") ||
+        !amda_check(g_amda.cuDevicePrimaryCtxRetain(&target_ctx, dev),
+                    "cuDevicePrimaryCtxRetain") ||
+        !amda_check(g_amda.cuCtxSetCurrent(target_ctx), "cuCtxSetCurrent")) {
+      return NULL;
+    }
+  } else if (g_amda.cuCtxGetDevice != NULL) {
+    CUdevice cur_dev = -1;
+    if (g_amda.cuCtxGetDevice(&cur_dev) == AMDA_CUDA_SUCCESS &&
+        cur_dev != device) {
+      CUdevice dev = 0;
+      CUcontext target_ctx = NULL;
+      if (!amda_check(g_amda.cuDeviceGet(&dev, device), "cuDeviceGet") ||
+          !amda_check(g_amda.cuDevicePrimaryCtxRetain(&target_ctx, dev),
+                      "cuDevicePrimaryCtxRetain") ||
+          !amda_check(g_amda.cuCtxSetCurrent(target_ctx), "cuCtxSetCurrent")) {
+        return NULL;
+      }
+      restore_ctx = true;
+    }
+  }
+
+  CUmodule mod = NULL;
+  CUfunction fun = NULL;
+  if (!amda_check(g_amda.amda_module_load_data_sized(&mod, data,
+                                                     (size_t)data_size),
+                  "amda_module_load_data_sized")) {
+    if (restore_ctx) {
+      (void)g_amda.cuCtxSetCurrent(prev_ctx);
+    }
+    return NULL;
+  }
+  if (!amda_check(g_amda.cuModuleGetFunction(&fun, mod, name),
+                  "cuModuleGetFunction")) {
+    (void)g_amda.cuModuleUnload(mod);
+    if (restore_ctx) {
+      (void)g_amda.cuCtxSetCurrent(prev_ctx);
+    }
+    return NULL;
+  }
+
+  int n_regs = 0;
+  int n_spills = 0;
+  int n_max_threads = 0;
+  (void)g_amda.cuFuncGetAttribute(&n_regs, AMDA_CU_FUNC_ATTRIBUTE_NUM_REGS,
+                                  fun);
+  (void)g_amda.cuFuncGetAttribute(&n_spills,
+                                  AMDA_CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fun);
+  (void)g_amda.cuFuncGetAttribute(
+      &n_max_threads, AMDA_CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fun);
+  n_spills /= 4;
+
+  if (restore_ctx) {
+    (void)g_amda.cuCtxSetCurrent(prev_ctx);
+  }
+  return Py_BuildValue("(KKiii)", (unsigned long long)(uintptr_t)mod,
+                       (unsigned long long)(uintptr_t)fun, n_regs, n_spills,
+                       n_max_threads);
+}
+
+static PyObject *unloadModule(PyObject *self, PyObject *args) {
+  (void)self;
+  unsigned long long mod_val = 0;
+  if (!PyArg_ParseTuple(args, "K", &mod_val)) {
+    return NULL;
+  }
+  if (!amda_check(g_amda.cuModuleUnload((CUmodule)(uintptr_t)mod_val),
+                  "cuModuleUnload")) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+static PyObject *createTDMDescriptor(PyObject *self, PyObject *args) {
+  (void)self;
+  (void)args;
+  PyErr_SetString(
+      PyExc_NotImplementedError,
+      "TDM descriptors are only used on gfx1250+ and are not yet implemented on AMDA Triton backend");
+  return NULL;
+}
+
+static uint16_t float32_to_float16_bits(float value) {
+  uint32_t bits = 0;
+  memcpy(&bits, &value, sizeof(bits));
+  uint32_t sign = (bits >> 16) & 0x8000u;
+  uint32_t exp = (bits >> 23) & 0xFFu;
+  uint32_t mant = bits & 0x007FFFFFu;
+
+  if (exp == 0xFFu) {
+    if (mant != 0) {
+      uint16_t qnan = (uint16_t)((mant >> 13) | 0x0200u);
+      return (uint16_t)(sign | 0x7C00u | qnan);
+    }
+    return (uint16_t)(sign | 0x7C00u);
+  }
+
+  int32_t new_exp = (int32_t)exp - 127 + 15;
+  if (new_exp >= 31) {
+    return (uint16_t)(sign | 0x7C00u);
+  }
+  if (new_exp <= 0) {
+    if (new_exp < -10) {
+      return (uint16_t)sign;
+    }
+    mant |= 0x00800000u;
+    uint32_t shift = (uint32_t)(14 - new_exp);
+    uint32_t half_mant = mant >> shift;
+    uint32_t rem = mant & ((1u << shift) - 1u);
+    uint32_t midpoint = 1u << (shift - 1u);
+    if (rem > midpoint || (rem == midpoint && (half_mant & 1u) != 0)) {
+      half_mant += 1u;
+    }
+    return (uint16_t)(sign | half_mant);
+  }
+
+  uint32_t half_mant = mant >> 13;
+  uint32_t rem = mant & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u) != 0)) {
+    half_mant += 1u;
+    if (half_mant == 0x0400u) {
+      half_mant = 0;
+      new_exp += 1;
+      if (new_exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+      }
+    }
+  }
+  return (uint16_t)(sign | ((uint32_t)new_exp << 10) | half_mant);
+}
+
+typedef union {
+  CUdeviceptr ptr;
+  int8_t i8;
+  int16_t i16;
+  int32_t i32;
+  int64_t i64;
+  uint8_t u8;
+  uint16_t u16;
+  uint32_t u32;
+  uint64_t u64;
+  AmdaTDMDescriptor tdm;
+} AmdaArgSlot;
+
+typedef bool (*ExtractorFunc)(void *ptr, PyObject *obj);
+
+static bool extractPointer(void *ptr, PyObject *obj) {
+  CUdeviceptr dev_ptr = 0;
+  if (obj == Py_None) {
+    memcpy(ptr, &dev_ptr, sizeof(dev_ptr));
+    return true;
+  }
+  if (PyLong_Check(obj)) {
+    unsigned long long raw = PyLong_AsUnsignedLongLong(obj);
+    if (PyErr_Occurred()) {
+      return false;
+    }
+    dev_ptr = (CUdeviceptr)raw;
+    memcpy(ptr, &dev_ptr, sizeof(dev_ptr));
+    return true;
+  }
+  PyObject *ret = PyObject_CallMethodNoArgs(obj, g_data_ptr_str);
+  if (!ret) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "Pointer argument must be either uint64 or have data_ptr method");
+    return false;
+  }
+  if (!PyLong_Check(ret)) {
+    Py_DECREF(ret);
+    PyErr_SetString(PyExc_TypeError,
+                    "data_ptr method of Pointer object must return 64-bit int");
+    return false;
+  }
+  unsigned long long raw = PyLong_AsUnsignedLongLong(ret);
+  Py_DECREF(ret);
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  dev_ptr = (CUdeviceptr)raw;
+  if (dev_ptr != 0) {
+    CUdeviceptr checked = 0;
+    CUresult rc = g_amda.cuPointerGetAttribute(
+        &checked, AMDA_CU_POINTER_ATTRIBUTE_DEVICE_POINTER, dev_ptr);
+    if (rc != AMDA_CUDA_SUCCESS) {
+      PyErr_Format(PyExc_ValueError,
+                   "Pointer argument (0x%llx) cannot be accessed from Triton (cpu tensor?)",
+                   (unsigned long long)dev_ptr);
+      return false;
+    }
+    dev_ptr = checked;
+  }
+  memcpy(ptr, &dev_ptr, sizeof(dev_ptr));
+  return true;
+}
+
+static bool extractI8(void *ptr, PyObject *obj) {
+  int8_t v = (int8_t)PyLong_AsLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractI16(void *ptr, PyObject *obj) {
+  int16_t v = (int16_t)PyLong_AsLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractI32(void *ptr, PyObject *obj) {
+  int32_t v = (int32_t)PyLong_AsLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractI64(void *ptr, PyObject *obj) {
+  int64_t v = (int64_t)PyLong_AsLongLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractU8(void *ptr, PyObject *obj) {
+  uint8_t v = (uint8_t)PyLong_AsUnsignedLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractU16(void *ptr, PyObject *obj) {
+  uint16_t v = (uint16_t)PyLong_AsUnsignedLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractU32(void *ptr, PyObject *obj) {
+  uint32_t v = (uint32_t)PyLong_AsUnsignedLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractU64(void *ptr, PyObject *obj) {
+  uint64_t v = (uint64_t)PyLong_AsUnsignedLongLong(obj);
+  memcpy(ptr, &v, sizeof(v));
+  return PyErr_Occurred() == NULL;
+}
+
+static bool extractFP16(void *ptr, PyObject *obj) {
+  double d = PyFloat_AsDouble(obj);
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  uint16_t h = float32_to_float16_bits((float)d);
+  memcpy(ptr, &h, sizeof(h));
+  return true;
+}
+
+static bool extractBF16(void *ptr, PyObject *obj) {
+  double d = PyFloat_AsDouble(obj);
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  float f = (float)d;
+  uint32_t bits = 0;
+  memcpy(&bits, &f, sizeof(bits));
+  uint16_t bf = (uint16_t)(bits >> 16);
+  memcpy(ptr, &bf, sizeof(bf));
+  return true;
+}
+
+static bool extractFP32(void *ptr, PyObject *obj) {
+  double d = PyFloat_AsDouble(obj);
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  float f = (float)d;
+  memcpy(ptr, &f, sizeof(f));
+  return true;
+}
+
+static bool extractFP64(void *ptr, PyObject *obj) {
+  double d = PyFloat_AsDouble(obj);
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  memcpy(ptr, &d, sizeof(d));
+  return true;
+}
+
+static bool extractTDMDescriptor(void *ptr, PyObject *obj) {
+  if (!PyObject_TypeCheck(obj, &PyTDMDescriptorType)) {
+    PyErr_Format(PyExc_TypeError,
+                 "object must be of type PyTDMDescriptor, got %s",
+                 Py_TYPE(obj)->tp_name);
+    return false;
+  }
+  PyTDMDescriptorObject *tdm_obj = (PyTDMDescriptorObject *)obj;
+  memcpy(ptr, &tdm_obj->desc, sizeof(tdm_obj->desc));
+  return true;
+}
+
+typedef struct {
+  ExtractorFunc extract;
+  const char *name[2];
+} AmdaExtractor;
+
+typedef enum {
+  EXTRACTOR_UNKNOWN_INDEX = 0,
+  EXTRACTOR_POINTER_INDEX = 1,
+  EXTRACTOR_INT8_INDEX = 2,
+  EXTRACTOR_INT16_INDEX = 3,
+  EXTRACTOR_INT32_INDEX = 4,
+  EXTRACTOR_INT64_INDEX = 5,
+  EXTRACTOR_UINT8_INDEX = 6,
+  EXTRACTOR_UINT16_INDEX = 7,
+  EXTRACTOR_UINT32_INDEX = 8,
+  EXTRACTOR_UINT64_INDEX = 9,
+  EXTRACTOR_FP16_INDEX = 10,
+  EXTRACTOR_BF16_INDEX = 11,
+  EXTRACTOR_FP32_INDEX = 12,
+  EXTRACTOR_FP64_INDEX = 13,
+  EXTRACTOR_TDMDESC_INDEX = 14,
+  EXTRACTOR_TYPE_COUNT
+} ExtractorTypeIndex;
+
+static const AmdaExtractor g_extractors[EXTRACTOR_TYPE_COUNT] = {
+    [EXTRACTOR_UNKNOWN_INDEX] = {NULL, {NULL, NULL}},
+    [EXTRACTOR_POINTER_INDEX] = {extractPointer, {NULL, NULL}},
+    [EXTRACTOR_INT8_INDEX] = {extractI8, {"i8", NULL}},
+    [EXTRACTOR_INT16_INDEX] = {extractI16, {"i16", NULL}},
+    [EXTRACTOR_INT32_INDEX] = {extractI32, {"i1", "i32"}},
+    [EXTRACTOR_INT64_INDEX] = {extractI64, {"i64", NULL}},
+    [EXTRACTOR_UINT8_INDEX] = {extractU8, {"u8", NULL}},
+    [EXTRACTOR_UINT16_INDEX] = {extractU16, {"u16", NULL}},
+    [EXTRACTOR_UINT32_INDEX] = {extractU32, {"u1", "u32"}},
+    [EXTRACTOR_UINT64_INDEX] = {extractU64, {"u64", NULL}},
+    [EXTRACTOR_FP16_INDEX] = {extractFP16, {"fp16", NULL}},
+    [EXTRACTOR_BF16_INDEX] = {extractBF16, {"bf16", NULL}},
+    [EXTRACTOR_FP32_INDEX] = {extractFP32, {"fp32", "f32"}},
+    [EXTRACTOR_FP64_INDEX] = {extractFP64, {"fp64", NULL}},
+    [EXTRACTOR_TDMDESC_INDEX] = {extractTDMDescriptor, {"tensordesc", NULL}},
+};
+
+static ExtractorTypeIndex getExtractorIndex(PyObject *type_obj) {
+  Py_ssize_t type_len = 0;
+  const char *type_bytes = PyUnicode_AsUTF8AndSize(type_obj, &type_len);
+  if (!type_bytes) {
+    return EXTRACTOR_UNKNOWN_INDEX;
+  }
+  if (type_len < 2) {
+    PyErr_Format(PyExc_RuntimeError, "Unexpected data type: %R", type_obj);
+    return EXTRACTOR_UNKNOWN_INDEX;
+  }
+  if (type_bytes[0] == '*') {
+    return EXTRACTOR_POINTER_INDEX;
+  }
+  for (int i = EXTRACTOR_INT8_INDEX; i < EXTRACTOR_TYPE_COUNT; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      if (g_extractors[i].name[j] != NULL &&
+          strcmp(type_bytes, g_extractors[i].name[j]) == 0) {
+        return (ExtractorTypeIndex)i;
+      }
+    }
+  }
+  PyErr_Format(PyExc_RuntimeError, "Unknown data type: %R", type_obj);
+  return EXTRACTOR_UNKNOWN_INDEX;
+}
+
+static PyObject *buildSignatureMetadata(PyObject *self, PyObject *args) {
+  (void)self;
+  PyObject *signature = NULL;
+  if (!PyArg_ParseTuple(args, "O", &signature)) {
+    return NULL;
+  }
+  PyObject *fast_sig = PySequence_Fast(
+      signature, "Expected kernel_arg_types to be a sequence or iterable");
+  if (!fast_sig) {
+    return NULL;
+  }
+  Py_ssize_t sig_len = PySequence_Fast_GET_SIZE(fast_sig);
+  PyObject **items = PySequence_Fast_ITEMS(fast_sig);
+  PyObject *ret_bytes = PyBytes_FromStringAndSize(NULL, sig_len);
+  if (!ret_bytes) {
+    Py_DECREF(fast_sig);
+    return NULL;
+  }
+  char *buf = PyBytes_AS_STRING(ret_bytes);
+  for (Py_ssize_t i = 0; i < sig_len; ++i) {
+    ExtractorTypeIndex idx = getExtractorIndex(items[i]);
+    if (idx == EXTRACTOR_UNKNOWN_INDEX) {
+      Py_DECREF(fast_sig);
+      Py_DECREF(ret_bytes);
+      return NULL;
+    }
+    buf[i] = (char)(uint8_t)idx;
+  }
+  Py_DECREF(fast_sig);
+  return ret_bytes;
+}
+
+static bool extractArgs(PyObject **final_list, Py_ssize_t *list_idx,
+                        Py_ssize_t max_args, PyObject *kernel_args,
+                        PyObject *arg_annotations) {
+  PyObject *fast_annotations = PySequence_Fast(
+      arg_annotations, "Expected arg_annotations to be a sequence or iterable");
+  if (!fast_annotations) {
+    return false;
+  }
+  PyObject *fast_args = PySequence_Fast(
+      kernel_args, "Expected kernel_args to be a sequence or iterable");
+  if (!fast_args) {
+    Py_DECREF(fast_annotations);
+    return false;
+  }
+
+  Py_ssize_t num_annotations = PySequence_Fast_GET_SIZE(fast_annotations);
+  Py_ssize_t num_raw_args = PySequence_Fast_GET_SIZE(fast_args);
+  PyObject **annotations = PySequence_Fast_ITEMS(fast_annotations);
+  PyObject **raw_args = PySequence_Fast_ITEMS(fast_args);
+  bool ok = true;
+  Py_ssize_t arg_idx = 0;
+
+  for (Py_ssize_t i = 0; i < num_annotations; ++i) {
+    if (!PyObject_TypeCheck(annotations[i], &PyKernelArgType)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "arg_annotations entries must be PyKernelArg instances");
+      ok = false;
+      break;
+    }
+    if (arg_idx >= num_raw_args) {
+      PyErr_SetString(PyExc_ValueError,
+                      "Not enough kernel arguments for arg_annotations");
+      ok = false;
+      break;
+    }
+    PyKernelArgObject *ann = (PyKernelArgObject *)annotations[i];
+    switch (ann->type) {
+    case ARG_KERNEL:
+      if (*list_idx >= max_args) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Too many flattened kernel arguments for signature");
+        ok = false;
+      } else {
+        final_list[(*list_idx)++] = raw_args[arg_idx++];
+      }
+      break;
+    case ARG_TUPLE:
+      if (!extractArgs(final_list, list_idx, max_args, raw_args[arg_idx++],
+                       ann->nested_tuple)) {
+        ok = false;
+      }
+      break;
+    case ARG_CONSTEXPR:
+      arg_idx++;
+      break;
+    default:
+      PyErr_SetString(PyExc_ValueError, "Unknown PyKernelArg type");
+      ok = false;
+      break;
+    }
+    if (!ok) {
+      break;
+    }
+  }
+
+  Py_DECREF(fast_annotations);
+  Py_DECREF(fast_args);
+  return ok;
+}
+
+static bool launchHook(PyObject *hook, PyObject *metadata) {
+  if (hook != Py_None) {
+    PyObject *ret = PyObject_CallOneArg(hook, metadata);
+    if (!ret) {
+      return false;
+    }
+    Py_DECREF(ret);
+  }
+  return true;
+}
+
+static PyObject *launchKernel(PyObject *self, PyObject *args) {
+  (void)self;
+  int launch_cooperative_grid = 0;
+  int gridX = 0, gridY = 0, gridZ = 0;
+  unsigned long long stream_val = 0;
+  unsigned long long fn_val = 0;
+  PyObject *global_scratch_obj = NULL;
+  PyObject *profile_scratch_obj = NULL;
+  int num_warps = 0, num_ctas = 0, shared_memory = 0;
+  PyObject *launch_metadata = NULL;
+  PyObject *launch_enter_hook = NULL;
+  PyObject *launch_exit_hook = NULL;
+  int warp_size = 0;
+  PyObject *arg_annotations = NULL;
+  Py_buffer signature;
+  PyObject *kernel_args = NULL;
+
+  if (!PyArg_ParseTuple(args, "piiiKKOO(iii)OOOiOy*O",
+                        &launch_cooperative_grid, &gridX, &gridY, &gridZ,
+                        &stream_val, &fn_val, &global_scratch_obj,
+                        &profile_scratch_obj, &num_warps, &num_ctas,
+                        &shared_memory, &launch_metadata, &launch_enter_hook,
+                        &launch_exit_hook, &warp_size, &arg_annotations,
+                        &signature, &kernel_args)) {
+    return NULL;
+  }
+
+  PyObject *stack_args[64];
+  void *stack_params[64];
+  AmdaArgSlot stack_slots[64];
+  PyObject **args_heap = NULL;
+  void **params_heap = NULL;
+  AmdaArgSlot *slots_heap = NULL;
+  PyObject *result = NULL;
+
+  if (!launchHook(launch_enter_hook, launch_metadata)) {
+    goto cleanup;
+  }
+
+  Py_ssize_t num_args = signature.len;
+  if (num_args < 0 || num_args > (Py_ssize_t)((SIZE_MAX / sizeof(void *)) - 2)) {
+    PyErr_SetString(PyExc_ValueError, "Invalid Triton signature length");
+    goto cleanup;
+  }
+  Py_ssize_t num_params = num_args + 2;
+
+  PyObject **args_data = stack_args;
+  void **params = stack_params;
+  AmdaArgSlot *slots = stack_slots;
+  if (num_params > 64) {
+    if (num_args > 0) {
+      args_heap = (PyObject **)calloc((size_t)num_args, sizeof(PyObject *));
+    }
+    params_heap = (void **)calloc((size_t)num_params, sizeof(void *));
+    slots_heap = (AmdaArgSlot *)calloc((size_t)num_params, sizeof(AmdaArgSlot));
+    if ((num_args > 0 && args_heap == NULL) || params_heap == NULL ||
+        slots_heap == NULL) {
+      PyErr_NoMemory();
+      goto cleanup;
+    }
+    args_data = args_heap;
+    params = params_heap;
+    slots = slots_heap;
+  }
+
+  Py_ssize_t list_idx = 0;
+  if (!extractArgs(args_data, &list_idx, num_args, kernel_args,
+                   arg_annotations)) {
+    goto cleanup;
+  }
+  if (list_idx != num_args) {
+    PyErr_Format(PyExc_RuntimeError,
+                 "Flattened argument count mismatch: got %zd, expected %zd",
+                 list_idx, num_args);
+    goto cleanup;
+  }
+
+  const uint8_t *extractor_data = (const uint8_t *)signature.buf;
+  for (Py_ssize_t i = 0; i < num_args; ++i) {
+    uint8_t idx = extractor_data[i];
+    if (idx >= EXTRACTOR_TYPE_COUNT || g_extractors[idx].extract == NULL) {
+      PyErr_Format(PyExc_RuntimeError, "Invalid argument extractor index: %u",
+                   (unsigned)idx);
+      goto cleanup;
+    }
+    params[i] = &slots[i];
+    if (!g_extractors[idx].extract(params[i], args_data[i])) {
+      goto cleanup;
+    }
+  }
+
+  params[num_args] = &slots[num_args];
+  if (!extractPointer(params[num_args], global_scratch_obj)) {
+    goto cleanup;
+  }
+  params[num_args + 1] = &slots[num_args + 1];
+  if (!extractPointer(params[num_args + 1], profile_scratch_obj)) {
+    goto cleanup;
+  }
+
+  if (gridX > 0 && gridY > 0 && gridZ > 0) {
+    if (num_ctas > 1) {
+      PyErr_SetString(
+          PyExc_RuntimeError,
+          "num_ctas > 1 cluster launch is not supported on AMDA Triton backend");
+      goto cleanup;
+    }
+    unsigned int block_x = (unsigned int)(warp_size * num_warps);
+    CUstream stream = (CUstream)(uintptr_t)stream_val;
+    CUfunction fn = (CUfunction)(uintptr_t)fn_val;
+    CUresult rc;
+    if (launch_cooperative_grid) {
+      rc = g_amda.cuLaunchCooperativeKernel(
+          fn, (unsigned int)gridX, (unsigned int)gridY, (unsigned int)gridZ,
+          block_x, 1, 1, (unsigned int)shared_memory, stream, params);
+      if (!amda_check(rc, "cuLaunchCooperativeKernel")) {
+        goto cleanup;
+      }
+    } else {
+      rc = g_amda.cuLaunchKernel(
+          fn, (unsigned int)gridX, (unsigned int)gridY, (unsigned int)gridZ,
+          block_x, 1, 1, (unsigned int)shared_memory, stream, params, NULL);
+      if (!amda_check(rc, "cuLaunchKernel")) {
+        goto cleanup;
+      }
+    }
+  }
+
+  if (!launchHook(launch_exit_hook, launch_metadata)) {
+    goto cleanup;
+  }
+  Py_INCREF(Py_None);
+  result = Py_None;
+
+cleanup:
+  free(args_heap);
+  free(params_heap);
+  free(slots_heap);
+  PyBuffer_Release(&signature);
+  return result;
+}
+
+static PyMethodDef ModuleMethods[] = {
+    {"load_binary", loadBinary, METH_VARARGS,
+     "Load COv5 HSACO binary into AMDA CUDA driver"},
+    {"unload_module", unloadModule, METH_VARARGS,
+     "Unload loaded HSACO module"},
+    {"get_device_properties", getDeviceProperties, METH_VARARGS,
+     "Query AMD device properties from AMDA libcuda.so.1"},
+    {"create_tdm_descriptor", createTDMDescriptor, METH_VARARGS,
+     "TDM descriptor stub (not implemented on AMDA)"},
+    {"build_signature_metadata", buildSignatureMetadata, METH_VARARGS,
+     "Build compact extractor table for Triton launch"},
+    {"launch", launchKernel, METH_VARARGS,
+     "Launch compiled COv5 HSACO kernel via AMDA CUDA driver"},
+    {NULL, NULL, 0, NULL},
+};
+
+static struct PyModuleDef ModuleDef = {
+    PyModuleDef_HEAD_INIT,
+    "amda_triton_utils",
+    "AMDA clean-room Triton launch driver over libcuda.so.1",
+    -1,
+    ModuleMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+PyMODINIT_FUNC PyInit_amda_triton_utils(void) {
+  if (!init_amda_symbols()) {
+    return NULL;
+  }
+  if (PyType_Ready(&PyTDMDescriptorType) < 0 ||
+      PyType_Ready(&PyKernelArgType) < 0) {
+    return NULL;
+  }
+  g_data_ptr_str = PyUnicode_InternFromString("data_ptr");
+  if (g_data_ptr_str == NULL) {
+    return NULL;
+  }
+  PyObject *m = PyModule_Create(&ModuleDef);
+  if (m == NULL) {
+    return NULL;
+  }
+  Py_INCREF(&PyTDMDescriptorType);
+  if (PyModule_AddObject(m, "PyTDMDescriptor",
+                         (PyObject *)&PyTDMDescriptorType) < 0) {
+    Py_DECREF(&PyTDMDescriptorType);
+    Py_DECREF(m);
+    return NULL;
+  }
+  Py_INCREF(&PyKernelArgType);
+  if (PyModule_AddObject(m, "PyKernelArg", (PyObject *)&PyKernelArgType) < 0) {
+    Py_DECREF(&PyKernelArgType);
+    Py_DECREF(m);
+    return NULL;
+  }
+  if (PyModule_AddIntConstant(m, "ARG_CONSTEXPR", ARG_CONSTEXPR) < 0 ||
+      PyModule_AddIntConstant(m, "ARG_KERNEL", ARG_KERNEL) < 0 ||
+      PyModule_AddIntConstant(m, "ARG_TUPLE", ARG_TUPLE) < 0) {
+    Py_DECREF(m);
+    return NULL;
+  }
+  return m;
+}
+"""
+
+
+def _trace_triton(msg):
+    if os.environ.get("AMDA_TRACE_TRITON_BACKEND") == "1":
+        sys.stderr.write(f"[amda_triton] {msg}\n")
+
+
+def _escape_c_str(s):
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def _find_amda_libcuda_path():
+    candidates = []
+    seen = set()
+
+    def _add(path):
+        if path and path not in seen and os.path.isfile(path):
+            seen.add(path)
+            candidates.append(path)
+
+    if os.path.isfile("/proc/self/maps"):
+        try:
+            with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 6:
+                        p = parts[-1]
+                        base = os.path.basename(p)
+                        if base in ("libcuda.so.1", "libamda_cuda.so", "libamda_cuda.dylib"):
+                            _add(p)
+        except OSError:
+            pass
+
+    for d in (os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR):
+        if not d:
+            continue
+        for name in ("libcuda.so.1", "libamda_cuda.so", "libamda_cuda.dylib"):
+            _add(os.path.join(d, name))
+
+    for cand in candidates:
+        try:
+            mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
+            lib = ctypes.CDLL(cand, mode=mode)
+            if hasattr(lib, "amda_get_device_amd_props"):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _find_triton_amd_codegen():
+    lib_name = "libtriton_amd_codegen.dylib" if sys.platform == "darwin" else "libtriton_amd_codegen.so"
+    here = os.path.dirname(os.path.abspath(__file__))
+    local_cand = os.path.join(here, "triton", "backends", "amd", "lib", lib_name)
+    if os.path.isfile(local_cand):
+        return local_cand
+    try:
+        spec = importlib.util.find_spec("triton.backends.amd")
+    except Exception:
+        spec = None
+    if spec is not None and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            cand = os.path.join(loc, "lib", lib_name)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def _amda_native_triton_available():
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return False
+    if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
+        return True
+    return bool(_find_triton_amd_codegen() and _find_amda_libcuda_path())
+
+
+class AmdaTritonUtils:
+    def __new__(cls):
+        if not hasattr(cls, "_instance"):
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __init__(self):
+        if getattr(self, "_initialized", False):
+            return
+        if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
+            mod = _AMDA_TRITON_TEST_UTILS_FACTORY()
+        else:
+            from triton.runtime.build import compile_module_from_src
+            libcuda_path = _find_amda_libcuda_path() or ""
+            src = _AMDA_TRITON_UTILS_C_SRC.replace(
+                "/*py_amda_libcuda_path*/",
+                _escape_c_str(libcuda_path),
+                1,
+            )
+            libs = ["dl"] if sys.platform.startswith("linux") else []
+            mod = compile_module_from_src(
+                src=src,
+                name="amda_triton_utils",
+                include_dirs=[],
+                libraries=libs,
+            )
+        self.load_binary = mod.load_binary
+        self.unload_module = mod.unload_module
+        self.get_device_properties = mod.get_device_properties
+        self.create_tdm_descriptor = mod.create_tdm_descriptor
+        self.launch = mod.launch
+        self.build_signature_metadata = mod.build_signature_metadata
+
+        import triton.backends.amd.driver as amd_driver
+        amd_driver.PyTDMDescriptor = mod.PyTDMDescriptor
+        amd_driver.PyKernelArg = mod.PyKernelArg
+        amd_driver.ARG_CONSTEXPR = mod.ARG_CONSTEXPR
+        amd_driver.ARG_KERNEL = mod.ARG_KERNEL
+        amd_driver.ARG_TUPLE = mod.ARG_TUPLE
+        self._initialized = True
+
+
+def _get_or_create_amda_triton_driver():
+    global _AMDA_TRITON_DRIVER_INSTANCE
+    if _AMDA_TRITON_DRIVER_INSTANCE is not None:
+        return _AMDA_TRITON_DRIVER_INSTANCE
+
+    import triton.backends.amd.driver as amd_driver
+    from triton.backends.driver import GPUDriver
+    hip_driver_cls = amd_driver.HIPDriver
+
+    class AmdaTritonDriver(hip_driver_cls):
+        __amda_native_triton__ = True
+
+        def __init__(self):
+            GPUDriver.__init__(self)
+            self.utils = AmdaTritonUtils()
+            self.launcher_cls = amd_driver.HIPLauncher
+
+        @staticmethod
+        def is_active():
+            return _amda_native_triton_available()
+
+    inst = AmdaTritonDriver()
+    _AMDA_TRITON_DRIVER_INSTANCE = inst
+    _trace_triton("activated native AMDA Triton driver (in-wheel AMD LLVM -> COv5 HSACO -> libcuda.so.1)")
+    return inst
+
+
+def _patch_triton_runtime_driver(mod):
+    if getattr(mod, "__amda_triton_driver_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    orig_create = getattr(mod, "_create_driver", None)
+    if orig_create is None:
+        return mod
+
+    def _amda_create_driver():
+        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
+        if selected and selected not in ("amd", "hip"):
+            return orig_create()
+        if _amda_native_triton_available():
+            return _get_or_create_amda_triton_driver()
+        return orig_create()
+
+    mod._create_driver = _amda_create_driver
+    drv_cfg = getattr(mod, "driver", None)
+    if drv_cfg is not None:
+        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
+        if (not selected or selected in ("amd", "hip")) and _amda_native_triton_available():
+            cur_default = getattr(drv_cfg, "_default", None)
+            if cur_default is not None and not getattr(cur_default, "__amda_native_triton__", False):
+                inst = _get_or_create_amda_triton_driver()
+                drv_cfg._default = inst
+                drv_cfg.set_active(inst)
+    mod.__amda_triton_driver_shimmed__ = True
+    _trace_triton("patched triton.runtime.driver")
+    return mod
+
+
+def _patch_triton_amd_compiler(mod):
+    if getattr(mod, "__amda_triton_compiler_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    hip_backend = getattr(mod, "HIPBackend", None)
+    if hip_backend is None:
+        return mod
+    orig_get_module_map = getattr(hip_backend, "get_module_map", None)
+    if orig_get_module_map is None:
+        return mod
+
+    def _amda_get_module_map(self):
+        mapping = dict(orig_get_module_map(self))
+        hip_libdev = mapping.get("triton.language.extra.libdevice")
+        if hip_libdev is None:
+            from triton.language.extra.hip import libdevice as hip_libdev
+            mapping["triton.language.extra.libdevice"] = hip_libdev
+        mapping["triton.language.extra.cuda.libdevice"] = hip_libdev
+        return mapping
+
+    hip_backend.get_module_map = _amda_get_module_map
+    mod.__amda_triton_compiler_shimmed__ = True
+    _trace_triton("patched HIPBackend.get_module_map with cuda.libdevice alias")
+    return mod
+
+
+def _patch_triton_runtime_autotuner(mod):
+    if getattr(mod, "__amda_triton_autotuner_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    autotuner_cls = getattr(mod, "Autotuner", None)
+    if autotuner_cls is None:
+        return mod
+    orig_bench = getattr(autotuner_cls, "_bench", None)
+    if orig_bench is None:
+        return mod
+
+    def _amda_autotuner_bench(self, *args, config, **meta):
+        depth = getattr(_AMDA_IN_AUTOTUNE, "depth", 0)
+        _AMDA_IN_AUTOTUNE.depth = depth + 1
+        try:
+            return orig_bench(self, *args, config=config, **meta)
+        finally:
+            _AMDA_IN_AUTOTUNE.depth = depth
+
+    autotuner_cls._bench = _amda_autotuner_bench
+    mod.__amda_triton_autotuner_shimmed__ = True
+    _trace_triton("patched Autotuner._bench LDS-spill guard")
+    return mod
+
+
+def _get_cuda_fallback_driver():
+    global _AMDA_CUDA_FALLBACK_DRIVER
+    if _AMDA_CUDA_FALLBACK_DRIVER is None:
+        from triton.backends.nvidia.driver import CudaDriver
+        _AMDA_CUDA_FALLBACK_DRIVER = CudaDriver()
+    return _AMDA_CUDA_FALLBACK_DRIVER
+
+
+def _patch_triton_runtime_jit(mod):
+    if getattr(mod, "__amda_triton_jit_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return mod
+    jit_cls = getattr(mod, "JITFunction", None)
+    if jit_cls is None:
+        return mod
+    orig_run = getattr(jit_cls, "run", None)
+    if orig_run is None:
+        return mod
+
+    def _amda_jit_run(self, *args, grid, warmup, **kwargs):
+        driver_mod = sys.modules.get("triton.runtime.driver")
+        drv_cfg = getattr(driver_mod, "driver", None) if driver_mod is not None else None
+        active_drv = getattr(drv_cfg, "active", None) if drv_cfg is not None else None
+        is_native_amda = bool(getattr(active_drv, "__amda_native_triton__", False))
+
+        orig_kwargs = kwargs
+        if is_native_amda and kwargs:
+            arg_names = set(getattr(self, "arg_names", ()))
+            stripped = [k for k in _AMDA_NVIDIA_ONLY_KWARGS if k in kwargs and k not in arg_names]
+            if stripped:
+                kwargs = {k: v for k, v in kwargs.items() if k not in stripped}
+                _trace_triton(f"stripped NVIDIA-only kwargs {stripped} for {getattr(self, '__name__', self)}")
+
+        from triton.runtime.errors import OutOfResources
+        try:
+            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+        except OutOfResources as exc:
+            if (
+                not is_native_amda
+                or "shared memory" not in str(exc).lower()
+                or getattr(_AMDA_IN_AUTOTUNE, "depth", 0) > 0
+                or os.environ.get("AMDA_TRITON_LDS_SPILL_FALLBACK", "1") == "0"
+            ):
+                raise
+            _trace_triton(f"LDS >64 KiB fallback to PTX->ptxas for {getattr(self, '__name__', self)}: {exc}")
+            with _AMDA_TRITON_FALLBACK_LOCK:
+                cuda_drv = _get_cuda_fallback_driver()
+                orig_caches = self.device_caches
+                prev_active = drv_cfg.active
+                prev_default = getattr(drv_cfg, "_default", None)
+                ptx_caches = getattr(self, "_amda_ptx_device_caches", None)
+                if ptx_caches is None:
+                    ptx_caches = defaultdict(self.create_binder)
+                    self._amda_ptx_device_caches = ptx_caches
+                try:
+                    drv_cfg.set_active(cuda_drv)
+                    drv_cfg._default = cuda_drv
+                    self.device_caches = ptx_caches
+                    return orig_run(self, *args, grid=grid, warmup=warmup, **orig_kwargs)
+                finally:
+                    self.device_caches = orig_caches
+                    drv_cfg._default = prev_default
+                    drv_cfg.set_active(prev_active)
+
+    jit_cls.run = _amda_jit_run
+    mod.__amda_triton_jit_shimmed__ = True
+    _trace_triton("patched JITFunction.run (NVIDIA kwarg strip + LDS-spill PTX fallback)")
+    return mod
+
+
+# ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
 
@@ -3079,6 +4400,14 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_bitsandbytes_cuda_ops
         elif fullname == "torch.nn.functional" and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
             hook = _patch_torch_nn_functional
+        elif fullname == "triton.runtime.driver" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_triton_runtime_driver
+        elif fullname == "triton.backends.amd.compiler" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_triton_amd_compiler
+        elif fullname == "triton.runtime.autotuner" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_triton_runtime_autotuner
+        elif fullname == "triton.runtime.jit" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            hook = _patch_triton_runtime_jit
 
         if hook is None:
             return None
@@ -3142,6 +4471,15 @@ def install():
         _patch_bitsandbytes_cuda_ops(sys.modules["bitsandbytes.backends.cuda.ops"])
     if "torch.nn.functional" in sys.modules and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
         _patch_torch_nn_functional(sys.modules["torch.nn.functional"])
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+        if "triton.runtime.driver" in sys.modules:
+            _patch_triton_runtime_driver(sys.modules["triton.runtime.driver"])
+        if "triton.backends.amd.compiler" in sys.modules:
+            _patch_triton_amd_compiler(sys.modules["triton.backends.amd.compiler"])
+        if "triton.runtime.autotuner" in sys.modules:
+            _patch_triton_runtime_autotuner(sys.modules["triton.runtime.autotuner"])
+        if "triton.runtime.jit" in sys.modules:
+            _patch_triton_runtime_jit(sys.modules["triton.runtime.jit"])
     return True
 "#;
 
@@ -3530,6 +4868,374 @@ assert "fa_bwd" in recorded and "fa_varlen_bwd" in recorded and "bnb_q" in recor
                 dispatch_chk.status.success(),
                 "python3 wrapper dispatch check failed:\n{}",
                 String::from_utf8_lossy(&dispatch_chk.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m15_native_triton_driver_hooks_and_c_ext_validate_offline() {
+        let tmp = std::env::temp_dir().join(format!("amda_m15_triton_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sp = tmp.join("site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+
+        let py_file = sp.join(WHEEL_SHIM_MODULE_FILENAME);
+        let py_src = render_wheel_shims_py_with_cuda_home(&amda_lib, None);
+        fs::write(&py_file, py_src).unwrap();
+
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let pyc = Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&py_file)
+            .output()
+            .expect("python3 -m py_compile");
+        assert!(
+            pyc.status.success(),
+            "py_compile failed:\n{}",
+            String::from_utf8_lossy(&pyc.stderr)
+        );
+
+        // 1. Verify AMDA_DISABLE_TRITON_BACKEND=1 leaves triton modules untouched.
+        let mock_root = tmp.join("mock_triton_sp");
+        for rel in [
+            "triton/backends/amd",
+            "triton/backends/nvidia",
+            "triton/language/extra/hip",
+            "triton/runtime",
+        ] {
+            fs::create_dir_all(mock_root.join(rel)).unwrap();
+        }
+        fs::write(mock_root.join("triton/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("triton/backends/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/backends/driver.py"),
+            "class GPUDriver:\n    def __init__(self):\n        self.gpu_init_called = True\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("triton/backends/compiler.py"),
+            "class GPUTarget:\n    def __init__(self, backend, arch, warp_size):\n        self.backend = backend\n        self.arch = arch\n        self.warp_size = warp_size\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("triton/backends/amd/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/backends/amd/driver.py"),
+            r#"
+from triton.backends.compiler import GPUTarget
+from triton.backends.driver import GPUDriver
+PyTDMDescriptor = None
+PyKernelArg = None
+ARG_CONSTEXPR = None
+ARG_KERNEL = None
+ARG_TUPLE = None
+class HIPLauncher:
+    pass
+class HIPDriver(GPUDriver):
+    def __init__(self):
+        raise AssertionError("HIPDriver.__init__ must NEVER be called (libamdhip64.so path)")
+    def get_current_device(self):
+        return 0
+    def get_current_target(self):
+        props = self.utils.get_device_properties(0)
+        return GPUTarget("hip", props["arch"].split(":")[0], props["warpSize"])
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("triton/backends/amd/compiler.py"),
+            r#"
+class HIPBackend:
+    def get_module_map(self):
+        from triton.language.extra.hip import libdevice
+        return {"triton.language.extra.libdevice": libdevice}
+"#,
+        )
+        .unwrap();
+        fs::write(mock_root.join("triton/backends/nvidia/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/backends/nvidia/driver.py"),
+            "class CudaDriver:\n    def __init__(self):\n        self.kind = 'cuda'\n    @staticmethod\n    def is_active():\n        return True\n    def get_current_target(self):\n        return ('cuda', 89, 32)\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("triton/language/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("triton/language/extra/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("triton/language/extra/hip/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/language/extra/hip/libdevice.py"),
+            "TAG = 'hip_libdevice'\n",
+        )
+        .unwrap();
+        fs::write(mock_root.join("triton/runtime/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("triton/runtime/errors.py"),
+            "class OutOfResources(Exception):\n    def __init__(self, required, limit, name):\n        super().__init__(f'out of resource: {name}, Required: {required}, Hardware limit: {limit}')\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("triton/runtime/driver.py"),
+            r#"
+def _create_driver():
+    from triton.backends.nvidia.driver import CudaDriver
+    return CudaDriver()
+class DriverConfig:
+    def __init__(self):
+        self._default = None
+        self._active = None
+    @property
+    def default(self):
+        if self._default is None:
+            self._default = _create_driver()
+        return self._default
+    @property
+    def active(self):
+        if self._active is None:
+            self._active = self.default
+        return self._active
+    def set_active(self, drv):
+        self._active = drv
+    def reset_active(self):
+        self._active = self.default
+driver = DriverConfig()
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("triton/runtime/autotuner.py"),
+            r#"
+from triton.runtime.errors import OutOfResources
+class Autotuner:
+    def __init__(self, fn):
+        self.fn = fn
+    def _bench(self, *args, config, **meta):
+        try:
+            return self.fn.run(*args, grid=(1,), warmup=False, **meta)
+        except OutOfResources:
+            return [float("inf"), float("inf"), float("inf")]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("triton/runtime/jit.py"),
+            r#"
+from collections import defaultdict
+from triton.runtime.driver import driver
+from triton.runtime.errors import OutOfResources
+class JITFunction:
+    def __init__(self, arg_names, fail_lds=False):
+        self.arg_names = list(arg_names)
+        self.fail_lds = fail_lds
+        self.calls = []
+        self.device_caches = defaultdict(self.create_binder)
+    def create_binder(self):
+        return ("target", driver.active.get_current_target())
+    def run(self, *args, grid, warmup, **kwargs):
+        self.calls.append((type(driver.active).__name__, dict(kwargs), self.device_caches[0]))
+        if self.fail_lds and getattr(driver.active, "__amda_native_triton__", False):
+            raise OutOfResources(98304, 65536, "shared memory")
+        return ("ok", type(driver.active).__name__, dict(kwargs))
+"#,
+        )
+        .unwrap();
+
+        let py_path = format!("{}:{}", sp.display(), mock_root.display());
+        let opt_out = Command::new("python3")
+            .env("PYTHONPATH", &py_path)
+            .env("AMDA_DISABLE_TRITON_BACKEND", "1")
+            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+            .env_remove("TRITON_DEFAULT_BACKEND")
+            .args([
+                "-c",
+                r#"
+import amda_wheel_shims as ws
+assert ws.install() is True
+import triton.runtime.driver as td
+import triton.backends.amd.compiler as ac
+import triton.runtime.jit as tj
+import triton.runtime.autotuner as ta
+assert not getattr(td, "__amda_triton_driver_shimmed__", False)
+assert not getattr(ac, "__amda_triton_compiler_shimmed__", False)
+assert not getattr(tj, "__amda_triton_jit_shimmed__", False)
+assert not getattr(ta, "__amda_triton_autotuner_shimmed__", False)
+assert type(td.driver.active).__name__ == "CudaDriver"
+"#,
+            ])
+            .output()
+            .expect("opt-out check");
+        assert!(
+            opt_out.status.success(),
+            "AMDA_DISABLE_TRITON_BACKEND=1 failed:\n{}",
+            String::from_utf8_lossy(&opt_out.stderr)
+        );
+
+        // 2. Verify native AMDA Triton driver, libdevice alias, kwarg stripping, autotuner guard, and LDS-spill fallback.
+        let main_chk = Command::new("python3")
+            .env("PYTHONPATH", &py_path)
+            .env_remove("AMDA_DISABLE_TRITON_BACKEND")
+            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+            .env_remove("AMDA_TRITON_LDS_SPILL_FALLBACK")
+            .env_remove("TRITON_DEFAULT_BACKEND")
+            .args([
+                "-c",
+                r#"
+import os, types, amda_wheel_shims as ws
+
+def _fake_utils():
+    class FakeTDM: pass
+    class FakeArg:
+        def __init__(self, nested_tuple, type=0):
+            self.nested_tuple = nested_tuple
+            self.type = type
+    return types.SimpleNamespace(
+        load_binary=lambda *a: (1, 2, 32, 0, 1024),
+        unload_module=lambda m: None,
+        get_device_properties=lambda d: {
+            "max_shared_mem": 65536,
+            "max_num_regs": 65536,
+            "multiprocessor_count": 304,
+            "sm_clock_rate": 2100000,
+            "mem_clock_rate": 1300000,
+            "mem_bus_width": 8192,
+            "arch": "gfx942",
+            "warpSize": 64,
+            "max_threads_per_sm": 2048,
+            "cooperativeLaunch": 1,
+        },
+        create_tdm_descriptor=lambda *a: None,
+        launch=lambda *a: None,
+        build_signature_metadata=lambda s: b"\x01" * len(s),
+        PyTDMDescriptor=FakeTDM,
+        PyKernelArg=FakeArg,
+        ARG_CONSTEXPR=0,
+        ARG_KERNEL=1,
+        ARG_TUPLE=2,
+    )
+
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = _fake_utils
+assert ws.install() is True
+
+import triton.backends.amd.driver as amd_drv
+import triton.backends.amd.compiler as amd_cmp
+import triton.runtime.driver as rt_drv
+import triton.runtime.jit as rt_jit
+import triton.runtime.autotuner as rt_at
+from triton.runtime.errors import OutOfResources
+from triton.language.extra.hip import libdevice as hip_libdev
+
+act = rt_drv.driver.active
+assert isinstance(act, amd_drv.HIPDriver), type(act)
+assert getattr(act, "__amda_native_triton__", False) is True
+assert getattr(act, "gpu_init_called", False) is True
+assert amd_drv.ARG_CONSTEXPR == 0 and amd_drv.ARG_KERNEL == 1 and amd_drv.ARG_TUPLE == 2
+assert amd_drv.PyKernelArg is not None and amd_drv.PyTDMDescriptor is not None
+tgt = act.get_current_target()
+assert (tgt.backend, tgt.arch, tgt.warp_size) == ("hip", "gfx942", 64)
+
+mm = amd_cmp.HIPBackend().get_module_map()
+assert mm["triton.language.extra.libdevice"] is hip_libdev
+assert mm["triton.language.extra.cuda.libdevice"] is hip_libdev
+
+# NVIDIA-only kwarg stripped on native path
+fn_ok = rt_jit.JITFunction(["x"], fail_lds=False)
+res = fn_ok.run(1, grid=(1,), warmup=False, maxnreg=64, warp_specialize=True, num_warps=4)
+assert res == ("ok", "AmdaTritonDriver", {"num_warps": 4}), res
+
+# Direct OutOfResources ("shared memory") falls back to CudaDriver, keeps orig_kwargs, and restores driver + caches
+fn_spill = rt_jit.JITFunction(["x"], fail_lds=True)
+orig_caches = fn_spill.device_caches
+res_fb = fn_spill.run(1, grid=(1,), warmup=False, maxnreg=64, num_warps=8)
+assert res_fb == ("ok", "CudaDriver", {"maxnreg": 64, "num_warps": 8}), res_fb
+assert rt_drv.driver.active is act
+assert fn_spill.device_caches is orig_caches
+assert orig_caches[0][1].backend == "hip"
+assert fn_spill._amda_ptx_device_caches[0][1] == ("cuda", 89, 32)
+assert fn_spill.calls[0][1] == {"num_warps": 8}
+
+# Autotuner._bench suppresses PTX fallback and restores depth counter
+at = rt_at.Autotuner(fn_spill)
+assert at._bench(1, config=None, num_warps=8) == [float("inf"), float("inf"), float("inf")]
+assert getattr(ws._AMDA_IN_AUTOTUNE, "depth", 0) == 0
+
+# AMDA_TRITON_LDS_SPILL_FALLBACK=0 re-raises OutOfResources
+os.environ["AMDA_TRITON_LDS_SPILL_FALLBACK"] = "0"
+try:
+    fn_spill.run(1, grid=(1,), warmup=False, num_warps=8)
+    raise AssertionError("expected OutOfResources")
+except OutOfResources:
+    pass
+"#,
+            ])
+            .output()
+            .expect("native triton hook check");
+        assert!(
+            main_chk.status.success(),
+            "native triton hook check failed:\n{}",
+            String::from_utf8_lossy(&main_chk.stderr)
+        );
+
+        // 3. Extract _AMDA_TRITON_UTILS_C_SRC and run `cc -fsyntax-only -Wall -Wextra -Werror` when Python.h is present.
+        let c_info = Command::new("python3")
+            .env("PYTHONPATH", &sp)
+            .args([
+                "-c",
+                r#"
+import os, sysconfig, amda_wheel_shims as ws
+c_path = os.path.join(os.path.dirname(ws.__file__), "amda_triton_utils.c")
+with open(c_path, "w", encoding="utf-8") as f:
+    f.write(ws._AMDA_TRITON_UTILS_C_SRC)
+scheme = sysconfig.get_default_scheme()
+if scheme == "posix_local":
+    scheme = "posix_prefix"
+inc = sysconfig.get_paths(scheme=scheme)["include"]
+print(c_path)
+print(inc)
+"#,
+            ])
+            .output()
+            .expect("extract C extension source");
+        assert!(
+            c_info.status.success(),
+            "extract C source failed:\n{}",
+            String::from_utf8_lossy(&c_info.stderr)
+        );
+        let c_stdout = String::from_utf8_lossy(&c_info.stdout);
+        let mut lines = c_stdout.lines();
+        let c_path = lines.next().unwrap();
+        let py_inc = lines.next().unwrap();
+        let has_py_h = Path::new(py_inc).join("Python.h").is_file();
+        let has_cc = Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_py_h && has_cc {
+            let cc_out = Command::new("cc")
+                .args([
+                    "-x",
+                    "c",
+                    "-fsyntax-only",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    &format!("-I{py_inc}"),
+                    c_path,
+                ])
+                .output()
+                .expect("cc -fsyntax-only");
+            assert!(
+                cc_out.status.success(),
+                "amda_triton_utils.c failed -Wall -Wextra -Werror:\n{}",
+                String::from_utf8_lossy(&cc_out.stderr)
             );
         }
 

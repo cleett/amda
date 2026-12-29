@@ -2700,6 +2700,17 @@ fn discover_amda_bin_path(resolved_lib: &std::path::Path) -> Option<std::path::P
     None
 }
 
+fn detect_triton_amd_codegen(site_packages_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let lib_dir = site_packages_dir.join("triton/backends/amd/lib");
+    for name in ["libtriton_amd_codegen.so", "libtriton_amd_codegen.dylib"] {
+        let p = lib_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn overlay_triton_ptxas_in_dir(
     site_packages_dir: &std::path::Path,
     amda_bin: &std::path::Path,
@@ -2900,6 +2911,21 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
                     }
                 );
             }
+        }
+        if let Some(codegen_path) = detect_triton_amd_codegen(sp) {
+            let rel = codegen_path
+                .strip_prefix(sp)
+                .unwrap_or(&codegen_path)
+                .display();
+            let triton_env_disabled = std::env::var("AMDA_DISABLE_TRITON_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim() == "1");
+            let state = if shim_summary.disabled_by_flag_or_env || triton_env_disabled {
+                "disabled"
+            } else {
+                "native AMDA Triton backend enabled via amda_wheel_shims.pth (opt-out: AMDA_DISABLE_TRITON_BACKEND=1)"
+            };
+            println!("  Detected Triton in-wheel AMD LLVM codegen ({rel}) -> {state}");
         }
         if shim_summary.hook_installed {
             println!(
