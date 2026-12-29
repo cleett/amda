@@ -116,3 +116,23 @@ Full-clock `1× MI300X` Run B ([`gfx942-20261229-653f700.md`](hardware_reports/g
 - **Fine-tuning (50-step BF16 vs ROCm 10.2)**: `liger_sft` **`1.1021×`** (`239.3k`), `compile_sft` **`0.9882×`** (`255.7k`), `lora128` **`0.9654×`** (`146.3k`, `220.223 ms`), `lora256` **`0.9044×`** (`266.6k`, `117.592 ms`), `qlora` **`0.2789×` VRAM** (`522.4 / 1,872.7 MB`), `|Δloss|` **`0.000022–0.000086`** (`10×–333×` tighter than Run #21, `grad_cos_sim=0.999987–0.999998`).
 - **Batched PTX micro-bench (`batch=20`)**: `5/8` ops match/beat ROCm 10.2 (`bf16_add_2.10M` **`1.69×`**, `bf16_to_f32` **`1.11×`**, `bf16_rms_norm` **`1.04×`**, `f32_sum` **`1.01×`**, `f32_mean` **`0.99×`**, `bf16_add_5.77M` **`5.46 TB/s`** `0.90×`, `f32_to_bf16` `0.87×`, `bf16_softmax` `0.60×`).
 - **Unmodified Triton 3.9 (`cos_sim=1.0`, `0` NaN/Inf)**: FA2 `128x64` `s=1/2/3` (`96 KiB` `__amda_ldsspill` verified live in `AMDA_PROFILE=1`: `41` launches, `max_abs=0.000244`) `13.14 / 7.21 / 5.99 TF/s` FP16; GEMM `4096³` `s=2/3/4` **`86.38 / 79.76 / 48.93 TF/s`** FP16 (`96 KiB` `__amda_ldsspill` succeeds where Stock ROCm throws `OutOfResources`).
+
+---
+
+## 7. Battle-Hardened Ranking Follow-Ups (PRs `#277`–`#281`, Run C `7490e11` + Mini Run D `6b0675d`)
+
+All four Battle-Hardened Ranking items plus one live-symbol follow-up merged cleanly on `main` (`6b0675d`, **`+0 B` `core_builtin.amda-aot` at `11,704,589 B`**, **zero Python/framework hooks**, `16.28 MiB` tarball), backing CalVer release **`261229.278`**:
+
+| Rank | PR | Merge | Scope |
+| --- | --- | --- | --- |
+| Rank 1 | [`#277`](https://github.com/cleett/amda/pull/277) | `8f9424a` | Scoped `Context::record_event` release fence (`FenceScope::None` unless `userptr_count > 0` or env override) + `OnceLock<Duration>` KFD spin cache |
+| Rank 2 | [`#278`](https://github.com/cleett/amda/pull/278) | `c229903` | Deferred `cp.async` FIFO store batching (`MAX_DEFERRED_CP_ASYNC_REGS = 32`) + intra-BB CDNA MFMA `.s` scheduler (`amda_sched.rs`, cache salt `v19`) |
+| Rank 3 | [`#279`](https://github.com/cleett/amda/pull/279) | `6c9222d` | `__amda_tc4` SSA cap `240 → 512`, `cdna3_bf16_db v6` NN addr fold/interleave, `fa2_fwd_train_d256_bf16 v11` unified `16 KiB` `@lds_kv` (`0` spills, cache salt `v20`) |
+| Rank 4 | [`#280`](https://github.com/cleett/amda/pull/280) | `7490e11` | Standalone lazily-compiled Wave64 softmax module (`0 B` LDS, 128-bit single-pass fast path) + zero-Python-hook dynamic intercept |
+| Rank 4 fix | [`#281`](https://github.com/cleett/amda/pull/281) | `6b0675d` | Live PyTorch 2.17 Itanium template-param back-ref parsing (`PT0_PKT_`, `PT2_PKT0_`/`PT1_PKT_`) + companion suffix stripping |
+
+Full-clock `1× MI300X` verification ([`gfx942-20261229-6b0675d.md`](hardware_reports/gfx942-20261229-6b0675d.md), Run C droplet `635067928` `573s` `$0.3167` `553.16 TF/s` + Mini Run D droplet `635073137` `350s` `$0.1935` `572.49 TF/s`; both `M14_BAD_LDD=0`, `BAD_MAPS=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`, `M14_DMESG_DELTA=0`, `AMDA_TRITON_RC=0`):
+
+- **`bf16_softmax_2048x2048` (Mini Run D)**: **`7.49 µs` (`2,239.4 GB/s`)** vs Stock ROCm 10.2 **`16.07 µs` (`1,044.2 GB/s`)** = **`2.15×` WIN** (`2.91×` faster than Run C `21.81 µs`; `12/12` `F.softmax` calls hit live with `0 B` LDS, `bf16 <= 1.94e-3`, `f16 <= 2.42e-4`, `f32 <= 4.17e-7`; `F.log_softmax` excluded).
+- **Triton `4096³` `tl.dot` GEMM (Run C)**: FP16 `s=2/3/4` **`90.17 / 90.19 / 56.38 TF/s`** (**`+4.4% / +13.1% / +15.2%`** vs Run B), BF16 `s=2/3/4` **`90.42 / 89.84 / 56.61 TF/s`** (**`+4.8% / +12.7% / +15.7%`** vs Run B; ROCm hits `OutOfResources` at `98,304 B`, `cos_sim=1.0`).
+- **Kernel & Fine-Tuning Deltas (Run C)**: `amda_fa2_fwd_train_d256_bf16` **`134.21 → 117.23 µs`** (**`-12.6%`**, `32 KiB → 16 KiB` LDS), `silu_backward`/`silu_forward` unlocked `__amda_tc4` (`-10.7%`/`-10.3%` bwd, `-7.4%`/`-8.2%` fwd vs same-run base), `amda_db_gemm_128x112_bf16_nn` `113.71 → 112.99 µs` (`lora128`) & `115.63 → 115.02 µs` (`lora256`), `liger_sft` **`1.0864×`**, `compile_sft` **`0.9906×`**, `lora128` **`0.9645×`**, `lora256` **`0.9053×`** (`116.58 ms`, `-1.01 ms` vs Run B), `qlora` **`0.2789×` VRAM**.

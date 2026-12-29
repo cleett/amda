@@ -713,3 +713,16 @@ Full-clock live `/dev/kfd` verification of M14 Phases 1–5 (PRs [`#269`](https:
 | Batched PTX `f32_to_bf16` / `bf16_softmax` | `6.87` / `21.80 µs` | `5.96` / `13.17 µs` | `0.87×` / `0.60×` | — | — |
 | Triton FA2 FP16 `128x64` `s=1/2/3` (`s=3` = `96 KiB` `__amda_ldsspill`) | `10.46 / 19.07 / 22.93 ms` | `0.463 / 0.425 / 0.454 ms` | `13.14 / 7.21 / 5.99 TF/s` | `0.000244` | **`1.0`** |
 | Triton GEMM FP16 `4096³` `s=2/3/4` (`s=4` = `96 KiB` `__amda_ldsspill`) | `1.59 / 1.72 / 2.81 ms` | `0.390 / 0.415 / OOR` | **`86.38 / 79.76 / 48.93 TF/s`** | `0.003906` | **`1.0`** |
+
+### 25. M14 Battle-Hardened Ranking on live `1× MI300X` (`7490e11` Run C + `6b0675d` Mini Run D)
+
+Full-clock live `/dev/kfd` verification of **M14 Battle-Hardened Ranking** (PRs [`#277`](https://github.com/cleett/amda/pull/277)–[`#281`](https://github.com/cleett/amda/pull/281), **`+0 B` `core_builtin.amda-aot` at `11,704,589 B`**, zero Python hooks): Run C (`7490e11`, droplet `635067928`, `573s`, `$0.3167`, `ROCM_SANITY_GEMM_TFLOPS=553.16`, `16.27 MiB` tarball) and Mini Run D (`6b0675d`, droplet `635073137`, `350s`, `$0.1935`, `ROCM_SANITY_GEMM_TFLOPS=572.49`, `16.28 MiB` tarball), both with `M14_BAD_LDD=0`, `BAD_MAPS=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`, `M14_DMESG_DELTA=0`, and `AMDA_TRITON_RC=0`. Full tables: [`gfx942-20261229-6b0675d.md`](hardware_reports/gfx942-20261229-6b0675d.md).
+
+| Highlight | Rank / PR | Before | After | vs Stock ROCm 10.2 / Notes |
+| --- | --- | ---: | ---: | --- |
+| `bf16_softmax_2048x2048` (`batch=20`) | Rank 4 ([`#280`](https://github.com/cleett/amda/pull/280), [`#281`](https://github.com/cleett/amda/pull/281)) | `21.81 µs` (`0.60×`) | **`7.49 µs` (`2,239.4 GB/s`)** | **`2.15×` WIN** vs ROCm `16.07 µs` (`12/12` hits, `0 B` LDS, `log_softmax` excluded) |
+| Triton GEMM FP16 `4096³` (`s=2/3/4`) | Rank 2 ([`#278`](https://github.com/cleett/amda/pull/278)) | `86.38 / 79.76 / 48.93 TF/s` | **`90.17 / 90.19 / 56.38 TF/s`** | **`+4.4% / +13.1% / +15.2%`** (`ROCm` `OOR` @ `s=4`, `cos=1.0`) |
+| Triton GEMM BF16 `4096³` (`s=2/3/4`) | Rank 2 ([`#278`](https://github.com/cleett/amda/pull/278)) | `86.30 / 79.73 / 48.94 TF/s` | **`90.42 / 89.84 / 56.61 TF/s`** | **`+4.8% / +12.7% / +15.7%`** (`ROCm` `OOR` @ `s=4`, `cos=1.0`) |
+| `amda_fa2_fwd_train_d256_bf16` | Rank 3 ([`#279`](https://github.com/cleett/amda/pull/279)) | `134.21 µs` (`32 KiB` LDS) | **`117.23 µs` (`16 KiB` LDS)** | **`-12.6%`** (`-17.0 µs`/call, `0` spills) |
+| `silu_backward` / `silu_forward` (`__amda_tc4`) | Rank 3 ([`#279`](https://github.com/cleett/amda/pull/279)) | `29.44` / `22.80 µs` (base) | **`26.29` / `21.12 µs`** (`lora128`) | **`-10.7%` / `-7.4%`** (`lora256`: `-10.3%` / `-8.2%`) |
+| `liger_sft` / `compile_sft` / `lora128` / `lora256` | Ranks 1–3 ([`#277`](https://github.com/cleett/amda/pull/277)–[`#279`](https://github.com/cleett/amda/pull/279)) | `220.2` / `117.6 ms` | **`220.1` / `116.6 ms`** | **`1.0864×`** / **`0.9906×`** / **`0.9645×`** / **`0.9053×`** (`cos>=0.999987`) |
