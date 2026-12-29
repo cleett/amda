@@ -4,7 +4,7 @@ This page is the single up-to-date snapshot of AMDA's verified silicon performan
 
 For historical milestones and reproducible microbenchmarks (`amda bench`), see [BENCHMARKS.md](BENCHMARKS.md). For raw run logs and methodology, see [docs/hardware_reports/](hardware_reports/README.md).
 
-> **Last updated:** December 28, 2026 (`main` @ `b8de856`, release `261228.243`, incorporating PRs `#205`, `#207`, `#208`, `#209`, `#210`, `#229`, `#231`, `#232`, `#234`, `#236`, `#245`).
+> **Last updated:** December 29, 2026 (`main` @ `5e09d82`, release `261228.243`, incorporating PRs `#205`, `#207`, `#208`, `#209`, `#210`, `#229`, `#231`, `#232`, `#234`, `#236`, `#245`, `#263`–`#266`).
 
 ---
 
@@ -19,6 +19,8 @@ For historical milestones and reproducible microbenchmarks (`amda bench`), see [
 | **Triton** | `rmsnorm` `4096×4096` `bf16` | `1× MI300X` VF | `16.5 µs` | `21.7 µs` (`rocm7.1`) | **`1.31×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
 | **Triton FA2** | `num_stages=1`/`2` (native LDS) | `1× MI300X` VF | `5.94` / `6.58 ms` | `12.31` / `12.82 ms` (pre-`#231`) | **`2.07×` / `1.95×` faster** (`0` spills) | [`#231`](https://github.com/cleett/amda/pull/231) |
 | **PyTorch FP8** | `_scaled_mm` `8192³` | `1× MI300X` VF | `1,153–1,211 TF/s` | `1,085–1,120 TF/s` (`rocm7.1`) | **`1.06×–1.08×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
+| **M13 Fine-Tuning** | `liger_sft` / `compile_sft` (`50`-step BF16, `torch 2.17+cu134`) | `1× MI300X` VF | `235.7k` / `255.3k tok/s` | `216.0k` / `257.0k tok/s` (`rocm10.2`) | **`1.09×` WIN** / **`0.99×`** (`0` breaks) | [`M13_PLAN.md`](M13_PLAN.md), [`#266`](https://github.com/cleett/amda/pull/266) |
+| **M13 LoRA / QLoRA** | `lora128` / `lora256` / `qlora_nf4_paged_adamw8bit` | `1× MI300X` VF | `143.2k` / `255.9k` / `87.0k tok/s` | `153.4k` / `291.9k` tok/s (`rocm10.2`) | `0.93×` / `0.88×` / `0.28×` VRAM (`cos>0.99988`) | [`M13_PLAN.md`](M13_PLAN.md), [`#266`](https://github.com/cleett/amda/pull/266) |
 | **cuDNN** | `11/22` shapes (`conv1x1` / `UNet NHWC` / `LSTM`) | `1× MI300X` VF | up to `3.22×` (`grp4` `0.97×`) | MIOpen (`rocm7.1`) | **`11/22` WIN (up to `3.22×`)** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md), [`#231`](https://github.com/cleett/amda/pull/231) |
 | **LLM (`llama.cpp`)** | `Qwen4-35B-A3B Q8_0` (`pp512` / `tg128`, `b13603`) | `1× MI300X` VF | `7,641.4` / `138.7 tok/s` | `6,860.8` / `136.2 tok/s` (`ggml-hip`) | **`+11.4%` / `+1.9%` WIN** | [`#138`](https://github.com/cleett/amda/pull/138) |
 | **LLM 8× DP** | `Qwen4-35B-A3B Q8_0` (`444.2B` params) | `8× MI300X` OAM | `770.9 tok/s` (`31,339` pp) | n/a | `0` failures (`25/25` soak) | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
@@ -156,4 +158,5 @@ Bare-metal Hot Aisle `ENC1-CLS01-SVR14` (`1.536 TiB` HBM3, `56` directed xGMI li
 | **Medium / skinny `MI300X` GEMMs** | Improved in `#209`/`#231` (`TN` `4096×256` `0.81×`, `3584×512` `0.64×`/`0.88×` autotuned, `NN` `2048³` `0.88×`, `4096³` `0.94×`). | Ongoing tuning |
 | **CDNA4 `MI355X` (`gfx950`) multi-shape sweep** | PR [`#207`](https://github.com/cleett/amda/pull/207) (`v27` AOT + `#192` `LGKM_CNT` fix) hardware-verified and merged; baseline was `0.82×` FP16/BF16, `0.96×` FP8. | [`#25`](https://github.com/cleett/amda/issues/25) |
 | **RDNA4 `R9700` (`gfx1201`) multi-shape sweep** | PR [`#210`](https://github.com/cleett/amda/pull/210) (Wave32 `.s` WMMA GEMMs + 4 `@hibagus` R9700 fixes + `v28` AOT) merged; awaiting full multi-shape community re-sweep. | [`#44`](https://github.com/cleett/amda/issues/44) |
-| **`8× MI300X` `vLLM 0.36` V1 `TP=8`** | Cross-process `amda-nccl` DMA-BUF rendezvous (`M10c`) is code-complete; awaiting `8× MI300X` cloud availability. | [`#26`](https://github.com/cleett/amda/issues/26), [`M10_PLAN.md`](M10_PLAN.md) |
+| **`8× MI300X` `vLLM 0.36` V1 `TP=8` & M13 `DDP`/`FSDP2`/`QLoRA`** | Cross-process `amda-nccl` DMA-BUF rendezvous (`M10c`) and `8×` training suite are code-complete; awaiting `8× MI300X` cloud availability. | [`#26`](https://github.com/cleett/amda/issues/26), [`M10_PLAN.md`](M10_PLAN.md) |
+| **M13 eager LoRA residual gap (`lora256` `0.88×`, `lora128` `0.93×`)** | `liger_sft` (`1.09×`) and `compile_sft` (`0.99×`) meet/beat ROCm 10.2; remaining eager-LoRA gap and PyTorch/Triton PTX efficiency are targeted in **M14 (Option A)** compiler passes. | [`ROADMAP.md`](ROADMAP.md) |

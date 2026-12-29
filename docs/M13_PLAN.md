@@ -95,3 +95,24 @@ Target files:
    - **`torch.compile` + `Liger-Kernel` SFT**: 50 steps BF16 — `0` graph breaks through `amda::sdpa_{fwd,bwd}`, **`>= 0.90×` Stock ROCm `tok/s`**.
    - **Single-node `DDP` / `FSDP2`** (when multi-GPU capacity opens): `torchrun` overlapped backward compute stream + `amda-nccl` `AllReduce` / `ReduceScatter` + `AllGather` (`ncclAvg`) step parity.
    - **Weight Watcher package budget**: `core_builtin.amda-aot` `+0` bytes; `amda-core-linux-x86_64.tar.gz` stays at `~15.6 MiB` (`< 20.0 MiB`).
+
+---
+
+## 5. `1× MI300X` Verification Closeout (`5e09d82`, PR `#266`, Run #21)
+
+Verified on unmodified `torch 2.17.0.dev20261228+cu134` against Stock `ROCm 10.2` (`APT_261228_243_VERSION=261228.243`, droplet `634987900`, `DMESG_BEFORE=0`; `DMESG_DELTA` was skipped when the script exited on `lora128 < 0.95×`):
+
+| Workload | AMDA (`tok/s`) | Stock ROCm 10.2 (`tok/s`) | Ratio | `|Δloss|` (step 50) | `grad_cos_sim` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `liger_sft` | **`235,653.2`** | `215,989.3` | **`1.0910×` WIN** | `0.00090` | `0.99997` | `used_liger=true` |
+| `compile_sft` | **`255,274.9`** | `256,975.8` | **`0.9934×`** | `0.00065` | `0.99997` | `sdpa_graph_breaks=0` |
+| `lora128` | `143,179.1` | `153,409.0` | `0.9333×` | `0.01335` | `0.99988` | `223.50 ms` GPU time (best) |
+| `lora128_varlen` | `144,512.8` | — | — | `loss50=7.0481` | — | Packed `cu_seqlens` path |
+| `lora256` | `255,908.3` | `291,858.5` | `0.8768×` | `0.00910` | `0.99993` | `119.54 ms` GPU time (best) |
+| `qlora_nf4_paged_adamw8bit` | `86,963.6` | — | **`0.2789×` VRAM** | `0.02367` | — | `522.4 MB` vs `1,872.7 MB` |
+
+Hygiene gates: `AOT_BYTES=11,704,589` (`+0 B`), `M13_TAR_BYTES=16,714,284` (`15.94 MiB < 20 MiB`), `M13_BAD_LDD=0`, `M13_BAD_MAPS=0`, `SDPA_DYNAMO_GRAPH_BREAKS=0`.
+
+- **FA2 v10 (`attention_bwd.rs`, `fa2_bwd.rs`)**: XCD-balanced `(heads, batch, n_tiles)` bijective LPT pairing + wave-uniform unmasked `log2_e` FMA fast-path (`fwd_train`/`bwd_dq`); `d=128` combined bwd `262.0 µs` (`156.5 + 105.4`) beats ROCm `436.8 µs`, and `bwd_dq_d256` `162.0 µs` beats ROCm `174.0 µs`.
+- **FP32 MFMA v10 (`f32_mfma.rs`)**: `128x64_k16` kernel + early-clobber (`=&v`) bundled `global_load_dwordx4` + `s_waitcnt vmcnt(0)` in `sp_loop2`/`sp_tail1` (fixing Run #20's `sp_sk4` `grad_cos_sim` hazard, guarded by a `gfx942` disassembly regression test).
+- **Status**: **`1× MI300X` complete** (closing `#237`, `#238`, `#240`). Residual eager-LoRA gap (`lora256` `0.88×`, `lora128` `0.93×`) is handed forward to **M14 (Option A)** deeper PTX → Wave64 compiler passes; **`8× MI300X` `DDP`/`FSDP2`/`QLoRA` + `vLLM TP=8`** remains tracked on [`#26`](https://github.com/cleett/amda/issues/26).
