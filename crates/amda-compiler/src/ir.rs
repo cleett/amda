@@ -422,7 +422,7 @@ pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
         || crate::lds_spill::is_lds_spill_kernel(kernel)
         || kernel.shared_bytes != 0
         || !kernel.funcs.is_empty()
-        || kernel.reg_types.len() > 240
+        || kernel.reg_types.len() > 512
     {
         return false;
     }

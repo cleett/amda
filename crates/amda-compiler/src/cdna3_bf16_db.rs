@@ -1,5 +1,5 @@
 //! Standalone lazily-JIT-compiled CDNA3 (`gfx942`) BF16/FP16 `.s` GEMM module
-//! (`; AMDA_CDNA3_BF16_DB_MODULE v5`, **`+0 B` `core_builtin.amda-aot` growth**).
+//! (`; AMDA_CDNA3_BF16_DB_MODULE v6`, **`+0 B` `core_builtin.amda-aot` growth**).
 //!
 //! Assembles purely via `llvm-mc` + `ld.lld` (no `opt`/`llc`) and caches on disk in
 //! [`crate::ArtifactCache`], sharing the exact 120-byte kernarg ABI
@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 BF16/FP16 module.
 pub const CDNA3_BF16_DB_MODULE_SENTINEL: &str = "; AMDA_CDNA3_BF16_DB_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v5";
+pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v6";
 /// Number of kernels exported by [`emit_cdna3_bf16_db_module`].
 pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 8;
 /// Maximum static LDS reserved across kernels in this module (`2 × 32 KiB = 64 KiB`).
@@ -536,6 +536,8 @@ fn emit_single_db_kernel(
              \x20 v_lshlrev_b32_e32 v{t5}, 10, v{t4}\n\
              \x20 v_lshlrev_b32_e32 v{t3}, 3, v{t3}\n\
              \x20 v_or_b32_e32 v{ds_a_base}, v{t5}, v{t3}\n\
+             \x20 v_lshlrev_b32_e32 v{t5}, 4, v{ds_a_kxor}\n\
+             \x20 v_or_b32_e32 v{ds_a_base}, v{ds_a_base}, v{t5}\n\
              \x20 v_lshlrev_b32_e32 v{t4}, 3, v{t4}\n\
              \x20 v_add_u32_e32 v{t4}, s45, v{t4}\n\
              \x20 v_cmp_lt_u32_e64 s[50:51], v{t4}, s28\n\
@@ -716,8 +718,8 @@ fn emit_single_db_kernel(
             let pt2 = scr + 2;
             let pt3 = scr + 3;
             let paddr = scr + 4;
-            let ptmp = scr + 5;
-            // BK=128B, a_chunks=4: transpose 4x8 u16 -> 8x4 u16 per thread via ds_write_b64.
+            // BK=128B, a_chunks=4: transpose 4x8 u16 -> 8x4 u16 per thread via 8 fine-grained
+            // ds_write_b64 ops; ds_a_kxor << 4 is pre-folded into ds_a_base in the prologue.
             for p in 0..4u32 {
                 let g0 = gbase + p;
                 let g1 = gbase + 4 + p;
@@ -727,23 +729,33 @@ fn emit_single_db_kernel(
                 let r1 = r0 + 1;
                 let off0 = lds_base + r0 * bk_bytes;
                 let off1 = lds_base + r1 * bk_bytes;
-                let mut blk = String::new();
+                let mut blk0 = String::new();
                 let _ = write!(
-                    blk,
+                    blk0,
                     "  v_perm_b32 v{pt0}, v{g1}, v{g0}, s86\n\
-                     \x20 v_perm_b32 v{pt1}, v{g3}, v{g2}, s86\n\
-                     \x20 v_perm_b32 v{pt2}, v{g1}, v{g0}, s87\n\
-                     \x20 v_perm_b32 v{pt3}, v{g3}, v{g2}, s87\n\
-                     \x20 v_xor_b32_e32 v{ptmp}, {r0}, v{ds_a_kxor}\n\
-                     \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
-                     \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
-                     \x20 ds_write_b64 v{paddr}, v[{pt0}:{pt1}] offset:{off0}\n\
-                     \x20 v_xor_b32_e32 v{ptmp}, {r1}, v{ds_a_kxor}\n\
-                     \x20 v_lshlrev_b32_e32 v{ptmp}, 4, v{ptmp}\n\
-                     \x20 v_or_b32_e32 v{paddr}, v{ds_a_base}, v{ptmp}\n\
-                     \x20 ds_write_b64 v{paddr}, v[{pt2}:{pt3}] offset:{off1}\n"
+                     \x20 v_perm_b32 v{pt1}, v{g3}, v{g2}, s86\n"
                 );
-                ops.push(blk);
+                if r0 == 0 {
+                    let _ = writeln!(blk0, "  ds_write_b64 v{ds_a_base}, v[{pt0}:{pt1}] offset:{off0}");
+                } else {
+                    let _ = write!(
+                        blk0,
+                        "  v_xor_b32_e32 v{paddr}, {}, v{ds_a_base}\n\
+                         \x20 ds_write_b64 v{paddr}, v[{pt0}:{pt1}] offset:{off0}\n",
+                        r0 * 16
+                    );
+                }
+                ops.push(blk0);
+                let mut blk1 = String::new();
+                let _ = write!(
+                    blk1,
+                    "  v_perm_b32 v{pt2}, v{g1}, v{g0}, s87\n\
+                     \x20 v_perm_b32 v{pt3}, v{g3}, v{g2}, s87\n\
+                     \x20 v_xor_b32_e32 v{paddr}, {}, v{ds_a_base}\n\
+                     \x20 ds_write_b64 v{paddr}, v[{pt2}:{pt3}] offset:{off1}\n",
+                    r1 * 16
+                );
+                ops.push(blk1);
             }
             return ops;
         }
@@ -1553,7 +1565,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_descriptors_offsets_and_sentinel() {
-        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v5\0"));
+        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v6\0"));
         assert!(is_cdna3_bf16_db_module_request(b"  \n; AMDA_CDNA3_BF16_DB_MODULE"));
         assert!(!is_cdna3_bf16_db_module_request(b"; AMDA_F32_MFMA_MODULE v8\0"));
 

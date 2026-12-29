@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v10\0";
+const FA2_BWD_TIER1_MODULE_REQ: &str = "; AMDA_FA2_BWD_MODULE v11\0";
 
 #[inline]
 fn fa2_launch_grid(is_cdna_mfma64: bool, n_tiles: u32, heads: u32, batch_chunk: u32) -> (u32, u32, u32) {

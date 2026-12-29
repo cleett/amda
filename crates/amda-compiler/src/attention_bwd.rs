@@ -28,13 +28,13 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the on-demand Tier-1 FA2 training module.
-pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v10";
+pub const FLASH_ATTN_BWD_MODULE_SENTINEL: &str = "; AMDA_FA2_BWD_MODULE v11";
 /// Prefix matched by [`is_flash_attn_bwd_module_request`].
 pub const FA2_BWD_MODULE_PREFIX: &str = "; AMDA_FA2_BWD_MODULE";
 /// Alternate long-form prefix accepted by [`is_flash_attn_bwd_module_request`].
 pub const FLASH_ATTN_BWD_ALT_PREFIX: &str = "; AMDA_FLASH_ATTN_BWD_MODULE";
 /// Versioned `~/.cache/amda` key tag for [`emit_flash_attn_bwd_llvm_ir`].
-pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v10";
+pub const FA2_BWD_CACHE_TAG: &[u8] = b"; AMDA_FA2_BWD_MODULE v11";
 
 fn lds_only_barrier(target: IsaTarget) -> &'static str {
     // FA2 training kernels synchronize exclusively through LDS (never cross-wave global memory),
@@ -113,8 +113,8 @@ pub const FA2_CDNA_DQ_D128_LDS_BYTES: u32 = 12_288;
 pub const FA2_CDNA_DQ_D256_LDS_BYTES: u32 = 24_576;
 /// Static LDS bytes used by [`FA2_FWD_TRAIN_D128_KERNEL_NAME`] on CDNA MFMA targets (`Bc=32`: `2 × 8,192 B = 16,384 B`).
 pub const FA2_CDNA_FWD_D128_LDS_BYTES: u32 = 16_384;
-/// Static LDS bytes used by [`FA2_FWD_TRAIN_D256_KERNEL_NAME`] on CDNA MFMA targets (`Bc=32`: `2 × 16,384 B = 32,768 B`).
-pub const FA2_CDNA_FWD_D256_LDS_BYTES: u32 = 32_768;
+/// Static LDS bytes used by [`FA2_FWD_TRAIN_D256_KERNEL_NAME`] on CDNA MFMA targets (`Bc=32`: shared `K`/`V^T` buffer = `16,384 B`).
+pub const FA2_CDNA_FWD_D256_LDS_BYTES: u32 = 16_384;
 
 /// Returns `true` when `target` supports `64`-row/col CDNA `v_mfma_f32_16x16x16{f16,bf16}` FA2 training kernels.
 pub const fn fa2_cdna_mfma64_supported(target: IsaTarget) -> bool {
@@ -688,7 +688,7 @@ pub fn emit_flash_attn_bwd_llvm_ir_with_bf16(
         );
         emit_fa2_fwd_train_cdna_mfma_kernel(
             &mut out,
-            mfma_cfg(FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME, 16, Some(false), "#1"),
+            mfma_cfg(FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME, 16, Some(false), "#8"),
         );
     } else {
         emit_fa2_fwd_train_kernel(
@@ -3015,20 +3015,39 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
     let d_max = n_dt * 16;
     let lds_k_elems = 32 * d_max;
     let lds_vt_elems = d_max * 32;
+    let share_kv_lds = n_dt == 16;
     let ld_passes = n_dt / 8;
     let neg_init = llvm_f32_hex(0xF19D_F47C);
     let neg_128 = llvm_f32_hex(0xC300_0000);
     let pos_inf = llvm_f32_hex(0x7F80_0000);
     let ln_2 = llvm_f32_hex(0x3F31_7218);
-    let lds_k_sym = format!("{name}.lds_k");
-    let lds_vt_sym = format!("{name}.lds_vt");
+    let lds_k_sym = if share_kv_lds {
+        format!("{name}.lds_kv")
+    } else {
+        format!("{name}.lds_k")
+    };
+    let lds_vt_sym = if share_kv_lds {
+        format!("{name}.lds_kv")
+    } else {
+        format!("{name}.lds_vt")
+    };
     let is_f16_expr = is_f16_llvm_expr(fixed_dtype);
 
+    if share_kv_lds {
+        let _ = writeln!(
+            out,
+            "@{lds_k_sym} = internal addrspace(3) global [{lds_k_elems} x i16] undef, align 16\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "@{lds_k_sym} = internal addrspace(3) global [{lds_k_elems} x i16] undef, align 16\n\
+             @{lds_vt_sym} = internal addrspace(3) global [{lds_vt_elems} x i16] undef, align 16\n"
+        );
+    }
     let _ = write!(
         out,
-        "@{lds_k_sym} = internal addrspace(3) global [{lds_k_elems} x i16] undef, align 16\n\
-         @{lds_vt_sym} = internal addrspace(3) global [{lds_vt_elems} x i16] undef, align 16\n\n\
-         define amdgpu_kernel void @{name}(\n\
+        "define amdgpu_kernel void @{name}(\n\
          \x20 ptr addrspace(1) %q_ptr,\n\
          \x20 ptr addrspace(1) %k_ptr,\n\
          \x20 ptr addrspace(1) %v_ptr,\n\
@@ -3281,53 +3300,102 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
              \x20 %v_rb_{h} = select i1 %is_vk, i64 %v_rvk_{h}, i64 %v_r4d_{h}\n"
         );
     }
-    let mut load_names: Vec<(String, &'static str, String, String, String)> = Vec::new();
-    for h in 0..2u32 {
-        for p in 0..ld_passes {
-            load_names.push((
-                format!("%kr8_{h}_{p}"),
-                "%k_ptr",
-                format!("%k_rb_{h}"),
-                format!("%ldc_{p}"),
-                format!("%k_ok_{h}"),
-            ));
-            load_names.push((
-                format!("%vr8_{h}_{p}"),
-                "%v_ptr",
-                format!("%v_rb_{h}"),
-                format!("%ldc_{p}"),
-                format!("%k_ok_{h}"),
-            ));
+    if share_kv_lds {
+        // d=256: reuse a single 16 KiB @lds_kv buffer for K and V^T; load V before Q@K so HBM
+        // latency overlaps behind all 32 Q@K MFMAs at 2 WGs/CU (cutting LDS from 32 KiB to 16 KiB).
+        let mut k_load_names: Vec<(String, &'static str, String, String, String)> = Vec::new();
+        let mut v_load_names: Vec<(String, &'static str, String, String, String)> = Vec::new();
+        for h in 0..2u32 {
+            for p in 0..ld_passes {
+                k_load_names.push((
+                    format!("%kr8_{h}_{p}"),
+                    "%k_ptr",
+                    format!("%k_rb_{h}"),
+                    format!("%ldc_{p}"),
+                    format!("%k_ok_{h}"),
+                ));
+                v_load_names.push((
+                    format!("%vr8_{h}_{p}"),
+                    "%v_ptr",
+                    format!("%v_rb_{h}"),
+                    format!("%ldc_{p}"),
+                    format!("%k_ok_{h}"),
+                ));
+            }
         }
-    }
-    let load_refs: Vec<(&str, &str, &str, &str, &str)> = load_names
-        .iter()
-        .map(|(a, b, c, d, e)| (a.as_str(), *b, c.as_str(), d.as_str(), e.as_str()))
-        .collect();
-    emit_fast_or_slow_raw8_loads(out, "%fast_kv", "%head_dim", &load_refs, "fkvl");
-    for h in 0..2u32 {
-        for p in 0..ld_passes {
-            emit_lds_row_write_u16x8(
-                out,
-                (&lds_k_sym, lds_k_elems, d_max),
-                &format!("%kr8_{h}_{p}"),
-                &format!("%ld_lds_k{h}"),
-                "%ld_flip",
-                p,
-                &format!("kw_{h}_{p}"),
-            );
-            emit_lds_t32_write_u16x8(
-                out,
-                (&lds_vt_sym, lds_vt_elems),
-                &format!("%vr8_{h}_{p}"),
-                &format!("%ldc_{p}"),
-                &format!("%ld_c8x_{h}"),
-                "%ld_rlo",
-                &format!("vw_{h}_{p}"),
-            );
+        let k_refs: Vec<(&str, &str, &str, &str, &str)> = k_load_names
+            .iter()
+            .map(|(a, b, c, d, e)| (a.as_str(), *b, c.as_str(), d.as_str(), e.as_str()))
+            .collect();
+        let v_refs: Vec<(&str, &str, &str, &str, &str)> = v_load_names
+            .iter()
+            .map(|(a, b, c, d, e)| (a.as_str(), *b, c.as_str(), d.as_str(), e.as_str()))
+            .collect();
+        emit_fast_or_slow_raw8_loads(out, "%fast_kv", "%head_dim", &k_refs, "fkl");
+        for h in 0..2u32 {
+            for p in 0..ld_passes {
+                emit_lds_row_write_u16x8(
+                    out,
+                    (&lds_k_sym, lds_k_elems, d_max),
+                    &format!("%kr8_{h}_{p}"),
+                    &format!("%ld_lds_k{h}"),
+                    "%ld_flip",
+                    p,
+                    &format!("kw_{h}_{p}"),
+                );
+            }
         }
+        out.push_str(barrier);
+        emit_fast_or_slow_raw8_loads(out, "%fast_kv", "%head_dim", &v_refs, "fvl");
+    } else {
+        let mut load_names: Vec<(String, &'static str, String, String, String)> = Vec::new();
+        for h in 0..2u32 {
+            for p in 0..ld_passes {
+                load_names.push((
+                    format!("%kr8_{h}_{p}"),
+                    "%k_ptr",
+                    format!("%k_rb_{h}"),
+                    format!("%ldc_{p}"),
+                    format!("%k_ok_{h}"),
+                ));
+                load_names.push((
+                    format!("%vr8_{h}_{p}"),
+                    "%v_ptr",
+                    format!("%v_rb_{h}"),
+                    format!("%ldc_{p}"),
+                    format!("%k_ok_{h}"),
+                ));
+            }
+        }
+        let load_refs: Vec<(&str, &str, &str, &str, &str)> = load_names
+            .iter()
+            .map(|(a, b, c, d, e)| (a.as_str(), *b, c.as_str(), d.as_str(), e.as_str()))
+            .collect();
+        emit_fast_or_slow_raw8_loads(out, "%fast_kv", "%head_dim", &load_refs, "fkvl");
+        for h in 0..2u32 {
+            for p in 0..ld_passes {
+                emit_lds_row_write_u16x8(
+                    out,
+                    (&lds_k_sym, lds_k_elems, d_max),
+                    &format!("%kr8_{h}_{p}"),
+                    &format!("%ld_lds_k{h}"),
+                    "%ld_flip",
+                    p,
+                    &format!("kw_{h}_{p}"),
+                );
+                emit_lds_t32_write_u16x8(
+                    out,
+                    (&lds_vt_sym, lds_vt_elems),
+                    &format!("%vr8_{h}_{p}"),
+                    &format!("%ldc_{p}"),
+                    &format!("%ld_c8x_{h}"),
+                    "%ld_rlo",
+                    &format!("vw_{h}_{p}"),
+                );
+            }
+        }
+        out.push_str(barrier);
     }
-    out.push_str(barrier);
 
     // Step 1: S0[q_off, 0..15] and S1[q_off, 16..31] using 0-conflict ds_read_b64.
     out.push_str("  br i1 %is_f16, label %qk_f16, label %qk_bf16\n\n");
@@ -3388,6 +3456,23 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %s0_raw_vec = phi <4 x float> [ %s0_h_{last_dt}, %qk_f16 ], [ %s0_b_{last_dt}, %qk_bf16 ]\n\
          \x20 %s1_raw_vec = phi <4 x float> [ %s1_h_{last_dt}, %qk_f16 ], [ %s1_b_{last_dt}, %qk_bf16 ]\n"
     );
+    if share_kv_lds {
+        // Barrier #2: all waves have finished reading K from @lds_kv before overwriting with V^T.
+        out.push_str(barrier);
+        for h in 0..2u32 {
+            for p in 0..ld_passes {
+                emit_lds_t32_write_u16x8(
+                    out,
+                    (&lds_vt_sym, lds_vt_elems),
+                    &format!("%vr8_{h}_{p}"),
+                    &format!("%ldc_{p}"),
+                    &format!("%ld_c8x_{h}"),
+                    "%ld_rlo",
+                    &format!("vw_{h}_{p}"),
+                );
+            }
+        }
+    }
 
     // Step 2: Online softmax with wave-uniform unmasked interior fast-path (log2_e FMA).
     for e in 0..8u32 {
@@ -3522,12 +3607,13 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
          \x20 %l_scaled = fmul float %l_prev, %alpha\n\
          \x20 %l_new = fadd float %l_scaled, %p_row_sum\n",
     );
-    for dt in 0..n_dt {
-        let _ = writeln!(out, "  %oa_sc_{dt} = fmul <4 x float> %oa_{dt}, %alpha_v4");
-    }
-
     // Step 3: O += P0 @ V0 + P1 @ V1 using format-specific packing and sequential 0-conflict
     // ds_read_b64 from lds_vt so only one V^T fragment is live at a time (0 spills on d=256).
+    // Scale oa_dt inside the dt loop so 64 extra scaled accumulators are not live across %is_f16.
+    if share_kv_lds {
+        // Barrier #3: all waves see V^T written into shared @lds_kv before P@V.
+        out.push_str(barrier);
+    }
     out.push_str("  br i1 %is_f16, label %pv_f16, label %pv_bf16\n\n");
     for (is_f16_path, lbl, sfx, pack_fn) in [
         (true, "pv_f16", "h", "@__amda_pack4_f32_to_f16"),
@@ -3542,6 +3628,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
         for dt in 0..n_dt {
             let vf0 = format!("%vt0_{sfx}_{dt}");
             let vf1 = format!("%vt1_{sfx}_{dt}");
+            let _ = writeln!(out, "  %oa_sc_{sfx}_{dt} = fmul <4 x float> %oa_{dt}, %alpha_v4");
             emit_lds_t_read_u16x4(
                 out,
                 &vf0,
@@ -3554,7 +3641,7 @@ fn emit_fa2_fwd_train_cdna_mfma_kernel(out: &mut String, cfg: CdnaMfmaEmitCfg<'_
             emit_mfma_16x16x16_call(
                 out,
                 &format!("%oa_mid_{sfx}_{dt}"),
-                (&vf0, &format!("%p0_f_{sfx}"), &format!("%oa_sc_{dt}")),
+                (&vf0, &format!("%p0_f_{sfx}"), &format!("%oa_sc_{sfx}_{dt}")),
                 is_f16_path,
                 bf16_abi,
                 &format!("pv0_{sfx}_{dt}"),
@@ -5141,6 +5228,28 @@ mod tests {
                     kd.name,
                     kd.group_segment_fixed_size
                 );
+            }
+            if target == IsaTarget::Gfx942 {
+                let mut d256_seen = 0usize;
+                for (kd, desc) in parsed.kernels.iter().zip(parsed.kernel_descriptors.iter()) {
+                    if matches!(
+                        kd.name.as_str(),
+                        FA2_FWD_TRAIN_D256_KERNEL_NAME | FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME
+                    ) {
+                        let total_regs = ((desc.compute_pgm_rsrc1 & 0x3f) + 1) * 8;
+                        assert_eq!(desc.group_segment_fixed_size, 16_384);
+                        assert_eq!(desc.private_segment_fixed_size, 0);
+                        if kd.name == FA2_FWD_TRAIN_D256_BF16_KERNEL_NAME {
+                            assert!(
+                                total_regs <= 256,
+                                "expected <= 256 total VGPR+AGPR for 2 WGs/CU on {target} {}, got {total_regs}",
+                                kd.name
+                            );
+                        }
+                        d256_seen += 1;
+                    }
+                }
+                assert_eq!(d256_seen, 2);
             }
             for desc in &parsed.kernel_descriptors {
                 assert_eq!(
