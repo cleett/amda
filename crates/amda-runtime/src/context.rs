@@ -455,6 +455,32 @@ fn disable_warp_pack_env() -> bool {
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() == Ok("1"))
 }
 
+/// Computes `(grid_dim, block_dim, effective_shared_mem)` for a Wave64 `2×32 -> 64-lane`
+/// `WARP_PACK64` launch, supporting both static LDS (`shared_mem == 0`, using `wp_lds`) and
+/// dynamic `.extern .shared` (`wp_lds == 0 && 0 < shared_mem <= MAX_WARP_PACK64_SHARED_BYTES`).
+pub(crate) fn resolve_warp_pack_launch(
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    shared_mem: u32,
+    wp_lds: u32,
+) -> Option<([u32; 3], [u32; 3], u32)> {
+    if block_dim != [32, 1, 1] || grid_dim[0] < 2 || !grid_dim[0].is_multiple_of(2) {
+        return None;
+    }
+    let eff_smem = if shared_mem == 0 {
+        wp_lds
+    } else if wp_lds == 0 && shared_mem <= amda_compiler::ir::MAX_WARP_PACK64_SHARED_BYTES {
+        ((shared_mem + 15) & !15) * 2
+    } else {
+        return None;
+    };
+    Some((
+        [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
+        [64, 1, 1],
+        eff_smem,
+    ))
+}
+
 fn async_system_fence_env() -> bool {
     static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| std::env::var_os("AMDA_ASYNC_SYSTEM_FENCE").is_some_and(|v| v == "1"))
@@ -2670,21 +2696,22 @@ impl Context {
                 false,
                 sk.as_slice(),
             )
-        } else if let Some(wp_handle) = wp_candidate.filter(|_| {
-            self.device_info.isa.native_wave_size() == 64
-                && self.device_info.backend_name != "mock-virtual-gpu"
-                && shared_mem == 0
-                && block_dim == [32, 1, 1]
-                && grid_dim[0] >= 2
-                && grid_dim[0].is_multiple_of(2)
-                && !disable_warp_pack_env()
-        }) {
+        } else if let Some((wp_handle, wp_grid, wp_block, wp_eff_smem)) =
+            wp_candidate.and_then(|wp_handle| {
+                (self.device_info.isa.native_wave_size() == 64
+                    && self.device_info.backend_name != "mock-virtual-gpu"
+                    && !disable_warp_pack_env())
+                    .then(|| resolve_warp_pack_launch(grid_dim, block_dim, shared_mem, wp_lds))
+                    .flatten()
+                    .map(|(g, b, s)| (wp_handle, g, b, s))
+            })
+        {
             (
                 wp_handle,
                 active_meta,
-                [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
-                [64, 1, 1],
-                wp_lds,
+                wp_grid,
+                wp_block,
+                wp_eff_smem,
                 true,
                 raw_kernarg_bytes,
             )
@@ -3952,5 +3979,36 @@ mod tests {
         drop(kt);
 
         assert_eq!(ctx.tier_stats().tier1_compiles, 2);
+    }
+
+    #[test]
+    fn m14p2_resolve_warp_pack_launch_static_and_dynamic_lds() {
+        // Static LDS (shared_mem == 0) passes pre-doubled wp_lds.
+        assert_eq!(
+            resolve_warp_pack_launch([8, 2, 1], [32, 1, 1], 0, 512),
+            Some(([4, 2, 1], [64, 1, 1], 512))
+        );
+        // Dynamic .extern .shared (wp_lds == 0) aligns up to 16 B and doubles.
+        assert_eq!(
+            resolve_warp_pack_launch([10, 1, 1], [32, 1, 1], 20, 0),
+            Some(([5, 1, 1], [64, 1, 1], 64))
+        );
+        assert_eq!(
+            resolve_warp_pack_launch([4, 1, 1], [32, 1, 1], 16_384, 0),
+            Some(([2, 1, 1], [64, 1, 1], 32_768))
+        );
+        // Reject > 16 KiB dynamic LDS.
+        assert_eq!(
+            resolve_warp_pack_launch([4, 1, 1], [32, 1, 1], 16_385, 0),
+            None
+        );
+        // Reject mixed static + dynamic LDS.
+        assert_eq!(
+            resolve_warp_pack_launch([4, 1, 1], [32, 1, 1], 64, 128),
+            None
+        );
+        // Reject odd grid_dim.x or non-[32,1,1] block_dim.
+        assert_eq!(resolve_warp_pack_launch([3, 1, 1], [32, 1, 1], 0, 0), None);
+        assert_eq!(resolve_warp_pack_launch([4, 1, 1], [64, 1, 1], 0, 0), None);
     }
 }

@@ -49,38 +49,47 @@ pub fn warp_pack64_subwarp_lds_stride(kernel: &IrKernel) -> u32 {
     }
 }
 
-fn kernel_uses_extern_shared_or_mma(kernel: &IrKernel) -> bool {
-    let mut touches_shared = false;
-    for inst in &kernel.insts {
-        match &inst.op {
-            IrOp::MmaSync { .. } => return true,
+fn kernel_uses_mma(kernel: &IrKernel) -> bool {
+    kernel
+        .insts
+        .iter()
+        .any(|inst| matches!(inst.op, IrOp::MmaSync { .. }))
+}
+
+fn kernel_uses_dyn_shared(kernel: &IrKernel) -> bool {
+    if kernel.shared_bytes != 0 {
+        return false;
+    }
+    kernel.insts.iter().any(|inst| {
+        matches!(
+            inst.op,
             IrOp::Load {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | IrOp::Store {
+            } | IrOp::Store {
+                space: AddressSpace::Shared,
+                ..
+            } | IrOp::Atomic {
                 space: AddressSpace::Shared,
                 ..
             }
-            | IrOp::Atomic {
-                space: AddressSpace::Shared,
-                ..
-            } => touches_shared = true,
-            _ => {}
-        }
-    }
-    touches_shared && kernel.shared_bytes == 0
+        )
+    })
+}
+
+fn kernel_uses_extern_shared_or_mma(kernel: &IrKernel) -> bool {
+    kernel_uses_mma(kernel) || kernel_uses_dyn_shared(kernel)
 }
 
 /// Returns `true` when `kernel` can safely pack two `block = [32, 1, 1]` CUDA warps into a
-/// single `64`-lane hardware Wave64 workgroup on `target` (`shared_bytes <= 16 KiB`, no generic
-/// `cvta.to.shared` pointer escaping, no `mma.sync` / `.extern .shared`, and
-/// `max_flat_workgroup_size` either `32` or `>= 64`).
+/// single `64`-lane hardware Wave64 workgroup on `target` (static or dynamic `shared_bytes <= 16 KiB`,
+/// no generic `cvta.to.shared` pointer escaping, no unresolved generic accesses alongside LDS,
+/// no `mma.sync`, and `max_flat_workgroup_size` either `32` or `>= 64`).
 pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
     let max_wg = kernel.metadata.max_flat_workgroup_size;
     if target.native_wave_size() != 64
         || crate::lds_spill::is_lds_spill_kernel(kernel)
-        || kernel_uses_extern_shared_or_mma(kernel)
+        || kernel_uses_mma(kernel)
         || !kernel.funcs.is_empty()
         || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
         || (max_wg != 32 && max_wg < 64)
@@ -88,23 +97,76 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
         return false;
     }
     let uses_lds = warp_pack64_subwarp_lds_stride(kernel) > 0;
-    for inst in &kernel.insts {
-        match &inst.op {
-            IrOp::CvtaToShared { .. } => return false,
-            IrOp::Load {
-                space: AddressSpace::Generic,
-                ..
+    if uses_lds {
+        let local_escaped = has_escaped_local_ptr(kernel);
+        let reg_spaces = detect_reg_addr_spaces(kernel, local_escaped, false);
+        let is_proven_global = |base: &IrOperand| match base {
+            IrOperand::Param(p) => kernel.params.get(*p as usize).is_some_and(|pm| pm.is_global_ptr),
+            IrOperand::Reg(r) => reg_spaces.get(*r as usize).copied() == Some(RegAddrSpace::Global),
+            _ => false,
+        };
+        for inst in &kernel.insts {
+            match &inst.op {
+                IrOp::CvtaToShared { .. } => return false,
+                IrOp::Load {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | IrOp::Store {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | IrOp::Atomic {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                } if !is_proven_global(base) => return false,
+                _ => {}
             }
-            | IrOp::Store {
-                space: AddressSpace::Generic,
-                ..
-            }
-            | IrOp::Atomic {
-                space: AddressSpace::Generic,
-                ..
-            } if uses_lds => return false,
-            _ => {}
         }
+        for span in &kernel.llvm_spans {
+            match &span.op {
+                LlvmCustomOp::VecLoad {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | LlvmCustomOp::VecStore {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | LlvmCustomOp::VolatileLoad {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | LlvmCustomOp::VolatileStore {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | LlvmCustomOp::VolatileVecLoad {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | LlvmCustomOp::VolatileVecStore {
+                    space: AddressSpace::Generic,
+                    base,
+                    ..
+                } if !is_proven_global(base) => return false,
+                _ => {}
+            }
+        }
+    } else if kernel
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::CvtaToShared { .. }))
+    {
+        return false;
     }
     true
 }
@@ -1306,6 +1368,26 @@ impl FloatRoundIntMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarRedOp {
+    Or = 0,
+    And = 1,
+    Popc = 2,
+}
+
+impl BarRedOp {
+    fn from_tag(tag: u8) -> Result<Self, CompileError> {
+        match tag {
+            0 => Ok(Self::Or),
+            1 => Ok(Self::And),
+            2 => Ok(Self::Popc),
+            other => Err(CompileError::InvalidIrPayload(format!(
+                "unknown BarRedOp tag {other}"
+            ))),
+        }
+    }
+}
+
 /// Direct LLVM intrinsic / vector-IR specialization attached to an instruction range `[start_pc..=end_pc]`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LlvmCustomOp {
@@ -1405,6 +1487,17 @@ pub(crate) enum LlvmCustomOp {
         dst: u32,
         hi: IrOperand,
         lo: IrOperand,
+    },
+    Cttz {
+        dst: u32,
+        src: IrOperand,
+        is_64: bool,
+    },
+    BarRed {
+        dst: u32,
+        pred_reg: u32,
+        op: BarRedOp,
+        slot_off: u32,
     },
 }
 
@@ -2381,6 +2474,8 @@ fn lower_bar_red(
     };
 
     // Convert predicate to 0/1 u32 for shared-memory reduction.
+    let bar_red_start_pc = (pred.is_none()).then_some(out.len() as u32);
+    let bar_red_saved_spans = ctx.llvm_spans.len();
     let contrib = alloc_anon_reg(ctx, IrType::U32);
     out.push(IrInst {
         pred,
@@ -2531,6 +2626,25 @@ fn lower_bar_red(
                 ty: IrType::U32,
                 lhs: IrOperand::Reg(raw_res),
                 rhs: IrOperand::ImmU64(0),
+            },
+        });
+    }
+    if let Some(start_pc) = bar_red_start_pc {
+        let end_pc = (out.len() - 1) as u32;
+        ctx.llvm_spans.truncate(bar_red_saved_spans);
+        let br_op = match red_op {
+            "or" => BarRedOp::Or,
+            "and" => BarRedOp::And,
+            _ => BarRedOp::Popc,
+        };
+        ctx.llvm_spans.push(LlvmSpan {
+            start_pc,
+            end_pc,
+            op: LlvmCustomOp::BarRed {
+                dst,
+                pred_reg,
+                op: br_op,
+                slot_off: slot_off as u32,
             },
         });
     }
@@ -4550,18 +4664,7 @@ fn lower_instruction_body(
                     });
                     lane_delta = IrOperand::Reg(delta);
                 }
-                let c_op = match inst.operands.get(3) {
-                    Some(op3) => lower_op_ctx(op3, pred, ctx, out, IrType::U32)?,
-                    None => IrOperand::ImmU64(0x1f),
-                };
                 let lane32 = alloc_anon_reg(ctx, IrType::U32);
-                let fval = alloc_anon_reg(ctx, IrType::U32);
-                let seg_shift = alloc_anon_reg(ctx, IrType::U32);
-                let segmask = alloc_anon_reg(ctx, IrType::U32);
-                let not_segmask = alloc_anon_reg(ctx, IrType::U32);
-                let min_lane = alloc_anon_reg(ctx, IrType::U32);
-                let fval_masked = alloc_anon_reg(ctx, IrType::U32);
-                let max_lane = alloc_anon_reg(ctx, IrType::U32);
                 out.push(IrInst {
                     pred,
                     op: IrOp::Bin {
@@ -4572,190 +4675,463 @@ fn lower_instruction_body(
                         rhs: IrOperand::ImmU64(31),
                     },
                 });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::And,
-                        dst: fval,
-                        ty: IrType::U32,
-                        lhs: c_op.clone(),
-                        rhs: IrOperand::ImmU64(31),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::Shr,
-                        dst: seg_shift,
-                        ty: IrType::U32,
-                        lhs: c_op,
-                        rhs: IrOperand::ImmU64(8),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::And,
-                        dst: segmask,
-                        ty: IrType::U32,
-                        lhs: IrOperand::Reg(seg_shift),
-                        rhs: IrOperand::ImmU64(31),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::Xor,
-                        dst: not_segmask,
-                        ty: IrType::U32,
-                        lhs: IrOperand::Reg(segmask),
-                        rhs: IrOperand::ImmU64(31),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::And,
-                        dst: min_lane,
-                        ty: IrType::U32,
-                        lhs: IrOperand::Reg(lane32),
-                        rhs: IrOperand::Reg(segmask),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::And,
-                        dst: fval_masked,
-                        ty: IrType::U32,
-                        lhs: IrOperand::Reg(fval),
-                        rhs: IrOperand::Reg(not_segmask),
-                    },
-                });
-                out.push(IrInst {
-                    pred,
-                    op: IrOp::Bin {
-                        op: BinOp::Or,
-                        dst: max_lane,
-                        ty: IrType::U32,
-                        lhs: IrOperand::Reg(min_lane),
-                        rhs: IrOperand::Reg(fval_masked),
-                    },
-                });
-                match mode {
-                    ShuffleMode::Up => {
-                        let src_lane = alloc_anon_reg(ctx, IrType::I32);
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::Sub,
-                                dst: src_lane,
-                                ty: IrType::I32,
-                                lhs: IrOperand::Reg(lane32),
-                                rhs: lane_delta.clone(),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Setp {
-                                dst: p_dst,
-                                cmp: CmpOp::Ge,
-                                ty: IrType::I32,
-                                lhs: IrOperand::Reg(src_lane),
-                                rhs: IrOperand::Reg(max_lane),
-                            },
-                        });
+                let imm_c = match inst.operands.get(3) {
+                    Some(PtxOperand::ImmInt(c)) => Some(*c as u32),
+                    None => Some(0x1f),
+                    _ => None,
+                };
+                let imm_delta = match &lane_delta {
+                    IrOperand::ImmU64(v) => Some(*v as u32),
+                    _ => None,
+                };
+                let mut folded_pred = false;
+                if let Some(cu) = imm_c {
+                    let fval = cu & 31;
+                    let segmask = (cu >> 8) & 31;
+                    let not_segmask = segmask ^ 31;
+                    let fval_masked = fval & not_segmask;
+                    if segmask == 0 {
+                        match (mode, fval, imm_delta) {
+                            (ShuffleMode::Bfly, 31, Some(d)) if d < 32 => {
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Mov {
+                                        dst: p_dst,
+                                        ty: IrType::Pred,
+                                        src: IrOperand::ImmU64(1),
+                                    },
+                                });
+                                folded_pred = true;
+                            }
+                            (ShuffleMode::Idx, 31, _) => {
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Mov {
+                                        dst: p_dst,
+                                        ty: IrType::Pred,
+                                        src: IrOperand::ImmU64(1),
+                                    },
+                                });
+                                folded_pred = true;
+                            }
+                            (ShuffleMode::Down, 31, Some(d)) => {
+                                if d == 0 {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Mov {
+                                            dst: p_dst,
+                                            ty: IrType::Pred,
+                                            src: IrOperand::ImmU64(1),
+                                        },
+                                    });
+                                } else if d >= 32 {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Mov {
+                                            dst: p_dst,
+                                            ty: IrType::Pred,
+                                            src: IrOperand::ImmU64(0),
+                                        },
+                                    });
+                                } else {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Setp {
+                                            dst: p_dst,
+                                            cmp: CmpOp::Lt,
+                                            ty: IrType::U32,
+                                            lhs: IrOperand::Reg(lane32),
+                                            rhs: IrOperand::ImmU64(u64::from(32 - d)),
+                                        },
+                                    });
+                                }
+                                folded_pred = true;
+                            }
+                            (ShuffleMode::Up, 0, Some(d)) => {
+                                if d == 0 {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Mov {
+                                            dst: p_dst,
+                                            ty: IrType::Pred,
+                                            src: IrOperand::ImmU64(1),
+                                        },
+                                    });
+                                } else if d >= 32 {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Mov {
+                                            dst: p_dst,
+                                            ty: IrType::Pred,
+                                            src: IrOperand::ImmU64(0),
+                                        },
+                                    });
+                                } else {
+                                    out.push(IrInst {
+                                        pred,
+                                        op: IrOp::Setp {
+                                            dst: p_dst,
+                                            cmp: CmpOp::Ge,
+                                            ty: IrType::U32,
+                                            lhs: IrOperand::Reg(lane32),
+                                            rhs: IrOperand::ImmU64(u64::from(d)),
+                                        },
+                                    });
+                                }
+                                folded_pred = true;
+                            }
+                            _ => {}
+                        }
                     }
-                    ShuffleMode::Down => {
-                        let src_lane = alloc_anon_reg(ctx, IrType::U32);
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::Add,
-                                dst: src_lane,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(lane32),
-                                rhs: lane_delta.clone(),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Setp {
-                                dst: p_dst,
-                                cmp: CmpOp::Le,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(src_lane),
-                                rhs: IrOperand::Reg(max_lane),
-                            },
-                        });
+                    if !folded_pred {
+                        let min_lane_op = if segmask == 0 {
+                            IrOperand::ImmU64(0)
+                        } else {
+                            let ml = alloc_anon_reg(ctx, IrType::U32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::And,
+                                    dst: ml,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(lane32),
+                                    rhs: IrOperand::ImmU64(u64::from(segmask)),
+                                },
+                            });
+                            IrOperand::Reg(ml)
+                        };
+                        let max_lane_op = if segmask == 0 {
+                            IrOperand::ImmU64(u64::from(fval_masked))
+                        } else {
+                            let mxl = alloc_anon_reg(ctx, IrType::U32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Or,
+                                    dst: mxl,
+                                    ty: IrType::U32,
+                                    lhs: min_lane_op.clone(),
+                                    rhs: IrOperand::ImmU64(u64::from(fval_masked)),
+                                },
+                            });
+                            IrOperand::Reg(mxl)
+                        };
+                        match mode {
+                            ShuffleMode::Up => {
+                                let src_lane = alloc_anon_reg(ctx, IrType::I32);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Sub,
+                                        dst: src_lane,
+                                        ty: IrType::I32,
+                                        lhs: IrOperand::Reg(lane32),
+                                        rhs: lane_delta.clone(),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Setp {
+                                        dst: p_dst,
+                                        cmp: CmpOp::Ge,
+                                        ty: IrType::I32,
+                                        lhs: IrOperand::Reg(src_lane),
+                                        rhs: max_lane_op,
+                                    },
+                                });
+                            }
+                            ShuffleMode::Down => {
+                                let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Add,
+                                        dst: src_lane,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(lane32),
+                                        rhs: lane_delta.clone(),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Setp {
+                                        dst: p_dst,
+                                        cmp: CmpOp::Le,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(src_lane),
+                                        rhs: max_lane_op,
+                                    },
+                                });
+                            }
+                            ShuffleMode::Bfly => {
+                                let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Xor,
+                                        dst: src_lane,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(lane32),
+                                        rhs: lane_delta.clone(),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Setp {
+                                        dst: p_dst,
+                                        cmp: CmpOp::Le,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(src_lane),
+                                        rhs: max_lane_op,
+                                    },
+                                });
+                            }
+                            ShuffleMode::Idx => {
+                                let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                                let b_masked = alloc_anon_reg(ctx, IrType::U32);
+                                let off_seg = alloc_anon_reg(ctx, IrType::U32);
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::And,
+                                        dst: b_masked,
+                                        ty: IrType::U32,
+                                        lhs: lane_delta.clone(),
+                                        rhs: IrOperand::ImmU64(31),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::And,
+                                        dst: off_seg,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(b_masked),
+                                        rhs: IrOperand::ImmU64(u64::from(not_segmask)),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Bin {
+                                        op: BinOp::Or,
+                                        dst: src_lane,
+                                        ty: IrType::U32,
+                                        lhs: min_lane_op,
+                                        rhs: IrOperand::Reg(off_seg),
+                                    },
+                                });
+                                out.push(IrInst {
+                                    pred,
+                                    op: IrOp::Setp {
+                                        dst: p_dst,
+                                        cmp: CmpOp::Le,
+                                        ty: IrType::U32,
+                                        lhs: IrOperand::Reg(src_lane),
+                                        rhs: max_lane_op,
+                                    },
+                                });
+                            }
+                        }
+                        folded_pred = true;
                     }
-                    ShuffleMode::Bfly => {
-                        let src_lane = alloc_anon_reg(ctx, IrType::U32);
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::Xor,
-                                dst: src_lane,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(lane32),
-                                rhs: lane_delta.clone(),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Setp {
-                                dst: p_dst,
-                                cmp: CmpOp::Le,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(src_lane),
-                                rhs: IrOperand::Reg(max_lane),
-                            },
-                        });
-                    }
-                    ShuffleMode::Idx => {
-                        let src_lane = alloc_anon_reg(ctx, IrType::U32);
-                        let b_masked = alloc_anon_reg(ctx, IrType::U32);
-                        let off_seg = alloc_anon_reg(ctx, IrType::U32);
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::And,
-                                dst: b_masked,
-                                ty: IrType::U32,
-                                lhs: lane_delta.clone(),
-                                rhs: IrOperand::ImmU64(31),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::And,
-                                dst: off_seg,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(b_masked),
-                                rhs: IrOperand::Reg(not_segmask),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Bin {
-                                op: BinOp::Or,
-                                dst: src_lane,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(min_lane),
-                                rhs: IrOperand::Reg(off_seg),
-                            },
-                        });
-                        out.push(IrInst {
-                            pred,
-                            op: IrOp::Setp {
-                                dst: p_dst,
-                                cmp: CmpOp::Le,
-                                ty: IrType::U32,
-                                lhs: IrOperand::Reg(src_lane),
-                                rhs: IrOperand::Reg(max_lane),
-                            },
-                        });
+                }
+                if !folded_pred {
+                    let c_op = match inst.operands.get(3) {
+                        Some(op3) => lower_op_ctx(op3, pred, ctx, out, IrType::U32)?,
+                        None => IrOperand::ImmU64(0x1f),
+                    };
+                    let fval = alloc_anon_reg(ctx, IrType::U32);
+                    let seg_shift = alloc_anon_reg(ctx, IrType::U32);
+                    let segmask = alloc_anon_reg(ctx, IrType::U32);
+                    let not_segmask = alloc_anon_reg(ctx, IrType::U32);
+                    let min_lane = alloc_anon_reg(ctx, IrType::U32);
+                    let fval_masked = alloc_anon_reg(ctx, IrType::U32);
+                    let max_lane = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::And,
+                            dst: fval,
+                            ty: IrType::U32,
+                            lhs: c_op.clone(),
+                            rhs: IrOperand::ImmU64(31),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Shr,
+                            dst: seg_shift,
+                            ty: IrType::U32,
+                            lhs: c_op,
+                            rhs: IrOperand::ImmU64(8),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::And,
+                            dst: segmask,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(seg_shift),
+                            rhs: IrOperand::ImmU64(31),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Xor,
+                            dst: not_segmask,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(segmask),
+                            rhs: IrOperand::ImmU64(31),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::And,
+                            dst: min_lane,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(lane32),
+                            rhs: IrOperand::Reg(segmask),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::And,
+                            dst: fval_masked,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(fval),
+                            rhs: IrOperand::Reg(not_segmask),
+                        },
+                    });
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::Or,
+                            dst: max_lane,
+                            ty: IrType::U32,
+                            lhs: IrOperand::Reg(min_lane),
+                            rhs: IrOperand::Reg(fval_masked),
+                        },
+                    });
+                    match mode {
+                        ShuffleMode::Up => {
+                            let src_lane = alloc_anon_reg(ctx, IrType::I32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Sub,
+                                    dst: src_lane,
+                                    ty: IrType::I32,
+                                    lhs: IrOperand::Reg(lane32),
+                                    rhs: lane_delta.clone(),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Setp {
+                                    dst: p_dst,
+                                    cmp: CmpOp::Ge,
+                                    ty: IrType::I32,
+                                    lhs: IrOperand::Reg(src_lane),
+                                    rhs: IrOperand::Reg(max_lane),
+                                },
+                            });
+                        }
+                        ShuffleMode::Down => {
+                            let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Add,
+                                    dst: src_lane,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(lane32),
+                                    rhs: lane_delta.clone(),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Setp {
+                                    dst: p_dst,
+                                    cmp: CmpOp::Le,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(src_lane),
+                                    rhs: IrOperand::Reg(max_lane),
+                                },
+                            });
+                        }
+                        ShuffleMode::Bfly => {
+                            let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Xor,
+                                    dst: src_lane,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(lane32),
+                                    rhs: lane_delta.clone(),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Setp {
+                                    dst: p_dst,
+                                    cmp: CmpOp::Le,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(src_lane),
+                                    rhs: IrOperand::Reg(max_lane),
+                                },
+                            });
+                        }
+                        ShuffleMode::Idx => {
+                            let src_lane = alloc_anon_reg(ctx, IrType::U32);
+                            let b_masked = alloc_anon_reg(ctx, IrType::U32);
+                            let off_seg = alloc_anon_reg(ctx, IrType::U32);
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::And,
+                                    dst: b_masked,
+                                    ty: IrType::U32,
+                                    lhs: lane_delta.clone(),
+                                    rhs: IrOperand::ImmU64(31),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::And,
+                                    dst: off_seg,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(b_masked),
+                                    rhs: IrOperand::Reg(not_segmask),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Bin {
+                                    op: BinOp::Or,
+                                    dst: src_lane,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(min_lane),
+                                    rhs: IrOperand::Reg(off_seg),
+                                },
+                            });
+                            out.push(IrInst {
+                                pred,
+                                op: IrOp::Setp {
+                                    dst: p_dst,
+                                    cmp: CmpOp::Le,
+                                    ty: IrType::U32,
+                                    lhs: IrOperand::Reg(src_lane),
+                                    rhs: IrOperand::Reg(max_lane),
+                                },
+                            });
+                        }
                     }
                 }
                 if dynamic_down {
@@ -7790,10 +8166,23 @@ fn lower_elect_sync(
             rhs: mask_op,
         },
     });
+    let elect_start_pc = out.len() as u32;
+    let elect_saved_spans = ctx.llvm_spans.len();
     let rev = alloc_anon_reg(ctx, IrType::U32);
     lower_bit_intrinsic_core("brev", false, rev, IrOperand::Reg(masked), pred, ctx, out);
     let leader = d_reg.unwrap_or_else(|| alloc_anon_reg(ctx, IrType::U32));
     lower_bit_intrinsic_core("clz", false, leader, IrOperand::Reg(rev), pred, ctx, out);
+    let elect_end_pc = (out.len() - 1) as u32;
+    ctx.llvm_spans.truncate(elect_saved_spans);
+    ctx.llvm_spans.push(LlvmSpan {
+        start_pc: elect_start_pc,
+        end_pc: elect_end_pc,
+        op: LlvmCustomOp::Cttz {
+            dst: leader,
+            src: IrOperand::Reg(masked),
+            is_64: false,
+        },
+    });
     if let Some(p_dst) = p_reg {
         let ptx_lane = alloc_anon_reg(ctx, IrType::U32);
         out.push(IrInst {
@@ -10762,6 +11151,8 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare i32 @llvm.umax.i32(i32, i32) #1");
     let _ = writeln!(out, "declare i32 @llvm.ctlz.i32(i32, i1 immarg) #1");
     let _ = writeln!(out, "declare i64 @llvm.ctlz.i64(i64, i1 immarg) #1");
+    let _ = writeln!(out, "declare i32 @llvm.cttz.i32(i32, i1 immarg) #1");
+    let _ = writeln!(out, "declare i64 @llvm.cttz.i64(i64, i1 immarg) #1");
     let _ = writeln!(out, "declare i32 @llvm.ctpop.i32(i32) #1");
     let _ = writeln!(out, "declare i64 @llvm.ctpop.i64(i64) #1");
     let _ = writeln!(out, "declare i32 @llvm.bitreverse.i32(i32) #1");
@@ -11130,6 +11521,13 @@ struct LlvmEmitter<'a> {
     mma_chain_id: usize,
     active_mma_chains: Vec<MmaChainState>,
     block_full_wave: Option<String>,
+    block_active_mask: Option<String>,
+    entry_hw_lane: Option<String>,
+    entry_ptx_lane: Option<String>,
+    entry_subwarp_shift64: Option<String>,
+    entry_wp_dyn_lds_stride: Option<String>,
+    const_true_preds: HashSet<u32>,
+    shfl_down_as_bfly_pcs: HashSet<u32>,
     lazy_reg_reads: Option<Vec<u32>>,
     func_ret_tys: Option<&'a [IrType]>,
     func_in_count: usize,
@@ -11276,6 +11674,13 @@ impl<'a> LlvmEmitter<'a> {
             mma_chain_id: 0,
             active_mma_chains: Vec::new(),
             block_full_wave: None,
+            block_active_mask: None,
+            entry_hw_lane: None,
+            entry_ptx_lane: None,
+            entry_subwarp_shift64: None,
+            entry_wp_dyn_lds_stride: None,
+            const_true_preds: HashSet::new(),
+            shfl_down_as_bfly_pcs: HashSet::new(),
             lazy_reg_reads: None,
             func_ret_tys,
             func_in_count,
@@ -11685,6 +12090,184 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn reset_bb_caches(&mut self) {
+        self.block_full_wave = None;
+        self.block_active_mask = None;
+    }
+
+    fn get_or_emit_hw_lane(&mut self) -> String {
+        if self.func_ret_tys.is_none() {
+            if let Some(v) = &self.entry_hw_lane {
+                return v.clone();
+            }
+            let name = "%__amda_hw_lane".to_owned();
+            if self.target.native_wave_size() == 32 {
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  {name} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
+                );
+            } else {
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  %__amda_hw_lane_lo = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
+                );
+                let _ = writeln!(
+                    self.extra_entry_allocas,
+                    "  {name} = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 %__amda_hw_lane_lo)"
+                );
+            }
+            self.entry_hw_lane = Some(name.clone());
+            return name;
+        }
+        let tmp = self.next_tmp();
+        if self.target.native_wave_size() == 32 {
+            let _ = writeln!(
+                self.out,
+                "  {tmp} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
+            );
+        } else {
+            let lo = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {lo} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
+            );
+            let _ = writeln!(
+                self.out,
+                "  {tmp} = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 {lo})"
+            );
+        }
+        tmp
+    }
+
+    fn get_or_emit_ptx_lane(&mut self) -> String {
+        if self.func_ret_tys.is_none() {
+            if let Some(v) = &self.entry_ptx_lane {
+                return v.clone();
+            }
+            let hw = self.get_or_emit_hw_lane();
+            let name = "%__amda_ptx_lane".to_owned();
+            let _ = writeln!(self.extra_entry_allocas, "  {name} = and i32 {hw}, 31");
+            self.entry_ptx_lane = Some(name.clone());
+            return name;
+        }
+        let hw = self.get_or_emit_hw_lane();
+        let tmp = self.next_tmp();
+        let _ = writeln!(self.out, "  {tmp} = and i32 {hw}, 31");
+        tmp
+    }
+
+    fn get_or_emit_subwarp_shift64(&mut self) -> String {
+        if self.func_ret_tys.is_none() {
+            if let Some(v) = &self.entry_subwarp_shift64 {
+                return v.clone();
+            }
+            let hw = self.get_or_emit_hw_lane();
+            let name = "%__amda_sw_sh64".to_owned();
+            let _ = writeln!(self.extra_entry_allocas, "  %__amda_sw_sh32 = and i32 {hw}, 32");
+            let _ = writeln!(
+                self.extra_entry_allocas,
+                "  {name} = zext i32 %__amda_sw_sh32 to i64"
+            );
+            self.entry_subwarp_shift64 = Some(name.clone());
+            return name;
+        }
+        let hw = self.get_or_emit_hw_lane();
+        let sh = self.next_tmp();
+        let sh64 = self.next_tmp();
+        let _ = writeln!(self.out, "  {sh} = and i32 {hw}, 32");
+        let _ = writeln!(self.out, "  {sh64} = zext i32 {sh} to i64");
+        sh64
+    }
+
+    fn get_or_emit_wp_dyn_lds_stride(&mut self) -> String {
+        if let Some(v) = &self.entry_wp_dyn_lds_stride {
+            return v.clone();
+        }
+        self.used_no_fine_grained_md = true;
+        let name = "%__amda_wp_lds_stride".to_owned();
+        let _ = writeln!(
+            self.extra_entry_allocas,
+            "  %__amda_wp_dp = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()"
+        );
+        let _ = writeln!(
+            self.extra_entry_allocas,
+            "  %__amda_wp_lds_gep = getelementptr inbounds i8, ptr addrspace(4) %__amda_wp_dp, i32 28"
+        );
+        let _ = writeln!(
+            self.extra_entry_allocas,
+            "  %__amda_wp_lds_tot = load i32, ptr addrspace(4) %__amda_wp_lds_gep, align 4, !invariant.load !0"
+        );
+        let _ = writeln!(
+            self.extra_entry_allocas,
+            "  {name} = lshr i32 %__amda_wp_lds_tot, 1"
+        );
+        self.entry_wp_dyn_lds_stride = Some(name.clone());
+        name
+    }
+
+    fn get_or_emit_block_active_mask(&mut self) -> String {
+        if let Some(v) = &self.block_active_mask {
+            return v.clone();
+        }
+        let wave32 = self.kernel.metadata.wavefront_size == 32;
+        let a32 = if wave32 {
+            let tmp = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {tmp} = call i32 @llvm.amdgcn.ballot.i32(i1 true)"
+            );
+            tmp
+        } else {
+            let active64 = self.next_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {active64} = call i64 @llvm.amdgcn.ballot.i64(i1 true)"
+            );
+            let shifted = if self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64 {
+                let sh64 = self.get_or_emit_subwarp_shift64();
+                let s = self.next_tmp();
+                let _ = writeln!(self.out, "  {s} = lshr i64 {active64}, {sh64}");
+                s
+            } else {
+                active64
+            };
+            let t = self.next_tmp();
+            let _ = writeln!(self.out, "  {t} = trunc i64 {shifted} to i32");
+            t
+        };
+        self.block_active_mask = Some(a32.clone());
+        a32
+    }
+
+    fn emit_barrier_llvm(&mut self) {
+        if self.needs_workgroup_fence_on_barrier {
+            let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") release");
+            let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
+            let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") acquire");
+        } else {
+            // Drain all in-flight LDS writes (`ds_write_*`) before `s_barrier` so peer
+            // wavefronts never read stale shared memory in multi-warp reductions, while
+            // keeping `singlethread` IR fences so `SIMemoryLegalizer` never emits global
+            // `buffer_inv` on epilogue-only global-store kernels.
+            let wait_ds = if self.target.is_gfx12_family() {
+                "s_wait_dscnt 0"
+            } else {
+                "s_waitcnt lgkmcnt(0)"
+            };
+            let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
+            let _ = writeln!(
+                self.out,
+                "  call void asm sideeffect \"{wait_ds}\", \"~{{memory}}\"()"
+            );
+            let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
+            let _ = writeln!(
+                self.out,
+                "  call void asm sideeffect \"\", \"~{{memory}}\"()"
+            );
+            let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
+        }
+    }
+
     fn emit_special(&mut self, sp: SpecialReg) -> String {
         if self.warp_pack64 {
             match sp {
@@ -11820,22 +12403,7 @@ impl<'a> LlvmEmitter<'a> {
                 let _ = writeln!(self.out, "  {tmp} = udiv i32 {grid_sz}, {wg_sz}");
             }
             SpecialReg::LaneId => {
-                if self.target.native_wave_size() == 32 {
-                    let _ = writeln!(
-                        self.out,
-                        "  {tmp} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
-                    );
-                } else {
-                    let lo = self.next_tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {lo} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)"
-                    );
-                    let _ = writeln!(
-                        self.out,
-                        "  {tmp} = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 {lo})"
-                    );
-                }
+                return self.get_or_emit_hw_lane();
             }
         }
         tmp
@@ -11845,7 +12413,7 @@ impl<'a> LlvmEmitter<'a> {
         // Labels open a new block unconditionally
         if let IrOp::Label(lbl) = &inst.op {
             self.flush_all_mma_chains();
-            self.block_full_wave = None;
+            self.reset_bb_caches();
             let clean = sanitize_llvm_ident(lbl);
             if !self.block_terminated {
                 let _ = writeln!(self.out, "  br label %{clean}");
@@ -11860,7 +12428,7 @@ impl<'a> LlvmEmitter<'a> {
         // Branch handles its own predicate directly via `br i1`
         if let IrOp::Branch(lbl) = &inst.op {
             self.flush_all_mma_chains();
-            self.block_full_wave = None;
+            self.reset_bb_caches();
             let clean = sanitize_llvm_ident(lbl);
             if let Some(pg) = inst.pred {
                 let (p_val, p_ty) = self.load_reg(pg.reg);
@@ -11888,14 +12456,14 @@ impl<'a> LlvmEmitter<'a> {
 
         if inst.pred.is_some() {
             self.flush_all_mma_chains();
-            self.block_full_wave = None;
+            self.reset_bb_caches();
         } else if !matches!(inst.op, IrOp::MmaSync { .. }) {
             if matches!(
                 inst.op,
                 IrOp::Barrier | IrOp::MemBar | IrOp::Return | IrOp::Call { .. }
             ) {
                 self.flush_all_mma_chains();
-                self.block_full_wave = None;
+                self.reset_bb_caches();
             } else {
                 self.flush_mma_chains_touching_op(&inst.op);
             }
@@ -12898,32 +13466,7 @@ impl<'a> LlvmEmitter<'a> {
                 });
             }
             IrOp::Barrier => {
-                if self.needs_workgroup_fence_on_barrier {
-                    let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") release");
-                    let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
-                    let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") acquire");
-                } else {
-                    // Drain all in-flight LDS writes (`ds_write_*`) before `s_barrier` so peer
-                    // wavefronts never read stale shared memory in multi-warp reductions, while
-                    // keeping `singlethread` IR fences so `SIMemoryLegalizer` never emits global
-                    // `buffer_inv` on epilogue-only global-store kernels.
-                    let wait_ds = if self.target.is_gfx12_family() {
-                        "s_wait_dscnt 0"
-                    } else {
-                        "s_waitcnt lgkmcnt(0)"
-                    };
-                    let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
-                    let _ = writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"{wait_ds}\", \"~{{memory}}\"()"
-                    );
-                    let _ = writeln!(self.out, "  call void @llvm.amdgcn.s.barrier()");
-                    let _ = writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"\", \"~{{memory}}\"()"
-                    );
-                    let _ = writeln!(self.out, "  fence syncscope(\"singlethread\") seq_cst");
-                }
+                self.emit_barrier_llvm();
             }
             IrOp::MemBar => {
                 let mode = self
@@ -13072,7 +13615,15 @@ impl<'a> LlvmEmitter<'a> {
                     && eff_w.is_power_of_two()
                 {
                     if let Some(d) = const_u32_operand(lane_delta) {
-                        match mode {
+                        let eff_mode = if *mode == ShuffleMode::Down
+                            && eff_w == 32
+                            && self.shfl_down_as_bfly_pcs.contains(&self.current_pc)
+                        {
+                            ShuffleMode::Bfly
+                        } else {
+                            *mode
+                        };
+                        match eff_mode {
                             ShuffleMode::Bfly if d < eff_w => {
                                 if d == 0 {
                                     self.store_reg(*dst, &val, IrType::U32);
@@ -13115,14 +13666,89 @@ impl<'a> LlvmEmitter<'a> {
                                 self.store_reg(*dst, &val, IrType::U32);
                                 return;
                             }
+                            ShuffleMode::Down if eff_w == 2 && d == 1 => {
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 245, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Down if eff_w == 4 && (1..=3).contains(&d) => {
+                                let ctrl = [249i32, 238, 231][(d - 1) as usize];
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl}, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Down if eff_w == 16 && (1..=15).contains(&d) => {
+                                let ctrl = 0x100 + d as i32;
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl}, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Down
+                                if eff_w == 32
+                                    && d == 1
+                                    && matches!(
+                                        self.target,
+                                        IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+                                    ) =>
+                            {
+                                let dpp = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {dpp} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 304, i32 15, i32 15, i1 false)"
+                                );
+                                let ptx_lane = self.get_or_emit_ptx_lane();
+                                let clamped = self.next_tmp();
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {clamped} = icmp eq i32 {ptx_lane}, 31"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = select i1 {clamped}, i32 {val}, i32 {dpp}"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Down if eff_w == 32 && (1..=15).contains(&d) => {
+                                let r1 = self.next_tmp();
+                                let s16 = self.next_tmp();
+                                let res = self.next_tmp();
+                                let ctrl1 = 256 + d as i32;
+                                let ctrl2 = 272 + (16 - d as i32);
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {r1} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl1}, i32 15, i32 15, i1 false)"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {s16} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 16415)"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {r1}, i32 {s16}, i32 {ctrl2}, i32 5, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
                             ShuffleMode::Down if d == 16 && eff_w == 32 => {
-                                let hw_lane = self.emit_special(SpecialReg::LaneId);
-                                let v_lane = self.next_tmp();
+                                let v_lane = self.get_or_emit_ptx_lane();
                                 let ok = self.next_tmp();
                                 let swz = self.next_tmp();
                                 let res = self.next_tmp();
                                 let swiz_imm: i32 = (16 << 10) | 31;
-                                let _ = writeln!(self.out, "  {v_lane} = and i32 {hw_lane}, 31");
                                 let _ = writeln!(self.out, "  {ok} = icmp ult i32 {v_lane}, 16");
                                 let _ = writeln!(
                                     self.out,
@@ -13139,14 +13765,89 @@ impl<'a> LlvmEmitter<'a> {
                                 self.store_reg(*dst, &val, IrType::U32);
                                 return;
                             }
+                            ShuffleMode::Up if eff_w == 2 && d == 1 => {
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 160, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up if eff_w == 4 && (1..=3).contains(&d) => {
+                                let ctrl = [144i32, 68, 36][(d - 1) as usize];
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl}, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up if eff_w == 16 && (1..=15).contains(&d) => {
+                                let ctrl = 0x110 + d as i32;
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl}, i32 15, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up
+                                if eff_w == 32
+                                    && d == 1
+                                    && matches!(
+                                        self.target,
+                                        IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+                                    ) =>
+                            {
+                                let dpp = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {dpp} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 312, i32 15, i32 15, i1 false)"
+                                );
+                                let ptx_lane = self.get_or_emit_ptx_lane();
+                                let clamped = self.next_tmp();
+                                let res = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {clamped} = icmp eq i32 {ptx_lane}, 0"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = select i1 {clamped}, i32 {val}, i32 {dpp}"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
+                            ShuffleMode::Up if eff_w == 32 && (1..=15).contains(&d) => {
+                                let r1 = self.next_tmp();
+                                let s16 = self.next_tmp();
+                                let res = self.next_tmp();
+                                let ctrl1 = 272 + d as i32;
+                                let ctrl2 = 256 + (16 - d as i32);
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {r1} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {val}, i32 {val}, i32 {ctrl1}, i32 15, i32 15, i1 false)"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {s16} = call i32 @llvm.amdgcn.ds.swizzle(i32 {val}, i32 16415)"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {res} = call i32 @llvm.amdgcn.update.dpp.i32(i32 {r1}, i32 {s16}, i32 {ctrl2}, i32 10, i32 15, i1 false)"
+                                );
+                                self.store_reg(*dst, &res, IrType::U32);
+                                return;
+                            }
                             ShuffleMode::Up if d == 16 && eff_w == 32 => {
-                                let hw_lane = self.emit_special(SpecialReg::LaneId);
-                                let v_lane = self.next_tmp();
+                                let v_lane = self.get_or_emit_ptx_lane();
                                 let ok = self.next_tmp();
                                 let swz = self.next_tmp();
                                 let res = self.next_tmp();
                                 let swiz_imm: i32 = (16 << 10) | 31;
-                                let _ = writeln!(self.out, "  {v_lane} = and i32 {hw_lane}, 31");
                                 let _ = writeln!(self.out, "  {ok} = icmp uge i32 {v_lane}, 16");
                                 let _ = writeln!(
                                     self.out,
@@ -13164,7 +13865,6 @@ impl<'a> LlvmEmitter<'a> {
                     }
                 }
                 let delta = self.eval_operand(lane_delta, IrType::U32);
-                let hw_lane = self.emit_special(SpecialReg::LaneId);
                 let emit_target_lane = |em: &mut Self, base_lane: &str| -> String {
                     let (seg_base, seg_lane) = if eff_w < 32 && eff_w.is_power_of_two() {
                         let sb = em.next_tmp();
@@ -13228,10 +13928,10 @@ impl<'a> LlvmEmitter<'a> {
                     }
                 };
                 let lane_addr = if self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64 {
+                    let hw_lane = self.get_or_emit_hw_lane();
                     let sub_base = self.next_tmp();
-                    let v_lane = self.next_tmp();
+                    let v_lane = self.get_or_emit_ptx_lane();
                     let _ = writeln!(self.out, "  {sub_base} = and i32 {hw_lane}, -32");
-                    let _ = writeln!(self.out, "  {v_lane} = and i32 {hw_lane}, 31");
                     let chosen = emit_target_lane(self, &v_lane);
                     let phys = self.next_tmp();
                     let addr = self.next_tmp();
@@ -13239,6 +13939,7 @@ impl<'a> LlvmEmitter<'a> {
                     let _ = writeln!(self.out, "  {addr} = shl i32 {phys}, 2");
                     addr
                 } else {
+                    let hw_lane = self.get_or_emit_hw_lane();
                     let chosen = emit_target_lane(self, &hw_lane);
                     let addr = self.next_tmp();
                     let _ = writeln!(self.out, "  {addr} = shl i32 {chosen}, 2");
@@ -13257,6 +13958,14 @@ impl<'a> LlvmEmitter<'a> {
                 pred,
                 negated,
             } => {
+                if matches!(mode, VoteMode::Ballot)
+                    && !*negated
+                    && self.const_true_preds.contains(pred)
+                {
+                    let active32 = self.get_or_emit_block_active_mask();
+                    self.store_reg(*dst, &active32, IrType::U32);
+                    return;
+                }
                 let (pv, pty) = self.load_reg(*pred);
                 let b_raw = self.coerce_val(&pv, pty, IrType::Pred);
                 let b_val = if *negated {
@@ -13267,13 +13976,13 @@ impl<'a> LlvmEmitter<'a> {
                     b_raw
                 };
                 let wave32 = self.kernel.metadata.wavefront_size == 32;
-                let (ballot32, active_shift64) = if wave32 {
+                let ballot32 = if wave32 {
                     let b32 = self.next_tmp();
                     let _ = writeln!(
                         self.out,
                         "  {b32} = call i32 @llvm.amdgcn.ballot.i32(i1 {b_val})"
                     );
-                    (b32, None)
+                    b32
                 } else {
                     let mask64 = self.next_tmp();
                     let _ = writeln!(
@@ -13281,20 +13990,16 @@ impl<'a> LlvmEmitter<'a> {
                         "  {mask64} = call i64 @llvm.amdgcn.ballot.i64(i1 {b_val})"
                     );
                     if self.effective_wave_mode() == WaveMode::EmulatedWave32OnWave64 {
-                        let hw_lane = self.emit_special(SpecialReg::LaneId);
-                        let sh = self.next_tmp();
-                        let sh64 = self.next_tmp();
+                        let sh64 = self.get_or_emit_subwarp_shift64();
                         let sft = self.next_tmp();
                         let t32 = self.next_tmp();
-                        let _ = writeln!(self.out, "  {sh} = and i32 {hw_lane}, 32");
-                        let _ = writeln!(self.out, "  {sh64} = zext i32 {sh} to i64");
                         let _ = writeln!(self.out, "  {sft} = lshr i64 {mask64}, {sh64}");
                         let _ = writeln!(self.out, "  {t32} = trunc i64 {sft} to i32");
-                        (t32, Some(sh64))
+                        t32
                     } else {
                         let t32 = self.next_tmp();
                         let _ = writeln!(self.out, "  {t32} = trunc i64 {mask64} to i32");
-                        (t32, None)
+                        t32
                     }
                 };
                 match mode {
@@ -13305,30 +14010,7 @@ impl<'a> LlvmEmitter<'a> {
                         self.store_reg(*dst, &any, IrType::Pred);
                     }
                     VoteMode::All => {
-                        let active32 = if wave32 {
-                            let a32 = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {a32} = call i32 @llvm.amdgcn.ballot.i32(i1 true)"
-                            );
-                            a32
-                        } else {
-                            let active64 = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {active64} = call i64 @llvm.amdgcn.ballot.i64(i1 true)"
-                            );
-                            let shifted = if let Some(sh64) = active_shift64 {
-                                let s = self.next_tmp();
-                                let _ = writeln!(self.out, "  {s} = lshr i64 {active64}, {sh64}");
-                                s
-                            } else {
-                                active64
-                            };
-                            let a32 = self.next_tmp();
-                            let _ = writeln!(self.out, "  {a32} = trunc i64 {shifted} to i32");
-                            a32
-                        };
+                        let active32 = self.get_or_emit_block_active_mask();
                         let all = self.next_tmp();
                         let _ = writeln!(self.out, "  {all} = icmp eq i32 {ballot32}, {active32}");
                         self.store_reg(*dst, &all, IrType::Pred);
@@ -16014,7 +16696,18 @@ impl<'a> LlvmEmitter<'a> {
                         "  {hw_tid} = call i32 @llvm.amdgcn.workitem.id.x()"
                     );
                     let _ = writeln!(self.out, "  {half} = lshr i32 {hw_tid}, 5");
-                    let _ = writeln!(self.out, "  {sub_off} = mul nuw nsw i32 {half}, {stride}");
+                    if self.kernel.shared_bytes == 0 {
+                        let dyn_stride = self.get_or_emit_wp_dyn_lds_stride();
+                        let _ = writeln!(
+                            self.out,
+                            "  {sub_off} = mul i32 {half}, {dyn_stride}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "  {sub_off} = mul nuw nsw i32 {half}, {stride}"
+                        );
+                    }
                     let _ = writeln!(self.out, "  {shifted} = add i32 {off32}, {sub_off}");
                     off32 = shifted;
                 }
@@ -16851,6 +17544,228 @@ impl<'a> LlvmEmitter<'a> {
                     "  {res} = call i32 @__amda_f32x2_to_bf16x2_rn(float {hi_val}, float {lo_val})"
                 );
                 self.store_reg(*dst, &res, IrType::U32);
+            }
+            LlvmCustomOp::Cttz { dst, src, is_64 } => {
+                let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
+                let lt = ty.llvm_ty();
+                let s = self.eval_operand(src, ty);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call {lt} @llvm.cttz.{lt}({lt} {s}, i1 false)"
+                );
+                self.store_reg(*dst, &res, ty);
+            }
+            LlvmCustomOp::BarRed {
+                dst,
+                pred_reg,
+                op,
+                slot_off,
+            } => {
+                let (pv, pty) = self.load_reg(*pred_reg);
+                let b_val = self.coerce_val(&pv, pty, IrType::Pred);
+                if self.warp_pack64 {
+                    self.reset_bb_caches();
+                    self.emit_barrier_llvm();
+                    self.reset_bb_caches();
+                    let mask64 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {mask64} = call i64 @llvm.amdgcn.ballot.i64(i1 {b_val})"
+                    );
+                    let sh64 = self.get_or_emit_subwarp_shift64();
+                    let sft = self.next_tmp();
+                    let b32 = self.next_tmp();
+                    let _ = writeln!(self.out, "  {sft} = lshr i64 {mask64}, {sh64}");
+                    let _ = writeln!(self.out, "  {b32} = trunc i64 {sft} to i32");
+                    match op {
+                        BarRedOp::Or => {
+                            let res = self.next_tmp();
+                            let _ = writeln!(self.out, "  {res} = icmp ne i32 {b32}, 0");
+                            self.store_reg(*dst, &res, IrType::Pred);
+                        }
+                        BarRedOp::And => {
+                            let active32 = self.get_or_emit_block_active_mask();
+                            let res = self.next_tmp();
+                            let _ = writeln!(self.out, "  {res} = icmp eq i32 {b32}, {active32}");
+                            self.store_reg(*dst, &res, IrType::Pred);
+                        }
+                        BarRedOp::Popc => {
+                            let res = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {res} = call i32 @llvm.ctpop.i32(i32 {b32})"
+                            );
+                            self.store_reg(*dst, &res, IrType::U32);
+                        }
+                    }
+                    return;
+                }
+                let wave32 = self.kernel.metadata.wavefront_size == 32;
+                let (w_contrib, is_leader) = if wave32 {
+                    let mask32 = self.next_tmp();
+                    let active32 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {mask32} = call i32 @llvm.amdgcn.ballot.i32(i1 {b_val})"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {active32} = call i32 @llvm.amdgcn.ballot.i32(i1 true)"
+                    );
+                    let contrib = match op {
+                        BarRedOp::Or => {
+                            let c1 = self.next_tmp();
+                            let c = self.next_tmp();
+                            let _ = writeln!(self.out, "  {c1} = icmp ne i32 {mask32}, 0");
+                            let _ = writeln!(self.out, "  {c} = zext i1 {c1} to i32");
+                            c
+                        }
+                        BarRedOp::And => {
+                            let c1 = self.next_tmp();
+                            let c = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {c1} = icmp eq i32 {mask32}, {active32}"
+                            );
+                            let _ = writeln!(self.out, "  {c} = zext i1 {c1} to i32");
+                            c
+                        }
+                        BarRedOp::Popc => {
+                            let c = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {c} = call i32 @llvm.ctpop.i32(i32 {mask32})"
+                            );
+                            c
+                        }
+                    };
+                    let hw_lane = self.get_or_emit_hw_lane();
+                    let leader = self.next_tmp();
+                    let is_ldr = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {leader} = call i32 @llvm.cttz.i32(i32 {active32}, i1 false)"
+                    );
+                    let _ = writeln!(self.out, "  {is_ldr} = icmp eq i32 {hw_lane}, {leader}");
+                    (contrib, is_ldr)
+                } else {
+                    let mask64 = self.next_tmp();
+                    let active64 = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {mask64} = call i64 @llvm.amdgcn.ballot.i64(i1 {b_val})"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {active64} = call i64 @llvm.amdgcn.ballot.i64(i1 true)"
+                    );
+                    let contrib = match op {
+                        BarRedOp::Or => {
+                            let c1 = self.next_tmp();
+                            let c = self.next_tmp();
+                            let _ = writeln!(self.out, "  {c1} = icmp ne i64 {mask64}, 0");
+                            let _ = writeln!(self.out, "  {c} = zext i1 {c1} to i32");
+                            c
+                        }
+                        BarRedOp::And => {
+                            let c1 = self.next_tmp();
+                            let c = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {c1} = icmp eq i64 {mask64}, {active64}"
+                            );
+                            let _ = writeln!(self.out, "  {c} = zext i1 {c1} to i32");
+                            c
+                        }
+                        BarRedOp::Popc => {
+                            let c64 = self.next_tmp();
+                            let c = self.next_tmp();
+                            let _ = writeln!(
+                                self.out,
+                                "  {c64} = call i64 @llvm.ctpop.i64(i64 {mask64})"
+                            );
+                            let _ = writeln!(self.out, "  {c} = trunc i64 {c64} to i32");
+                            c
+                        }
+                    };
+                    let hw_lane = self.get_or_emit_hw_lane();
+                    let leader64 = self.next_tmp();
+                    let leader32 = self.next_tmp();
+                    let is_ldr = self.next_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {leader64} = call i64 @llvm.cttz.i64(i64 {active64}, i1 false)"
+                    );
+                    let _ = writeln!(self.out, "  {leader32} = trunc i64 {leader64} to i32");
+                    let _ = writeln!(self.out, "  {is_ldr} = icmp eq i32 {hw_lane}, {leader32}");
+                    (contrib, is_ldr)
+                };
+                self.reset_bb_caches();
+                // 1. Ensure prior bar.red reads finish before thread 0 resets the slot.
+                self.emit_barrier_llvm();
+                let (slot_ptr, slot_ptr_ty) =
+                    self.emit_addr_ptr(AddressSpace::Shared, &IrOperand::ImmU64(*slot_off as u64), 0);
+                let tx = self.emit_special(SpecialReg::TidX);
+                let ty = self.emit_special(SpecialReg::TidY);
+                let tz = self.emit_special(SpecialReg::TidZ);
+                let txy = self.next_tmp();
+                let txyz = self.next_tmp();
+                let is_t0 = self.next_tmp();
+                let init_bb = self.next_bb("bar_red_init");
+                let after_init_bb = self.next_bb("bar_red_after_init");
+                let _ = writeln!(self.out, "  {txy} = or i32 {tx}, {ty}");
+                let _ = writeln!(self.out, "  {txyz} = or i32 {txy}, {tz}");
+                let _ = writeln!(self.out, "  {is_t0} = icmp eq i32 {txyz}, 0");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {is_t0}, label %{init_bb}, label %{after_init_bb}"
+                );
+                let _ = writeln!(self.out, "{init_bb}:");
+                let init_val = if *op == BarRedOp::And { 1 } else { 0 };
+                let _ = writeln!(
+                    self.out,
+                    "  store i32 {init_val}, {slot_ptr_ty} {slot_ptr}, align 4"
+                );
+                let _ = writeln!(self.out, "  br label %{after_init_bb}");
+                let _ = writeln!(self.out, "{after_init_bb}:");
+                // 2. Ensure slot initialization completes before wave leaders accumulate.
+                self.emit_barrier_llvm();
+                let atom_bb = self.next_bb("bar_red_atom");
+                let after_atom_bb = self.next_bb("bar_red_after_atom");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {is_leader}, label %{atom_bb}, label %{after_atom_bb}"
+                );
+                let _ = writeln!(self.out, "{atom_bb}:");
+                let rmw = match op {
+                    BarRedOp::Or => "or",
+                    BarRedOp::And => "and",
+                    BarRedOp::Popc => "add",
+                };
+                let old = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {old} = atomicrmw {rmw} {slot_ptr_ty} {slot_ptr}, i32 {w_contrib} syncscope(\"workgroup\") monotonic"
+                );
+                let _ = writeln!(self.out, "  br label %{after_atom_bb}");
+                let _ = writeln!(self.out, "{after_atom_bb}:");
+                // 3. Ensure all wave leaders finish before every thread reads the reduced slot.
+                self.emit_barrier_llvm();
+                let reduced = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {reduced} = load i32, {slot_ptr_ty} {slot_ptr}, align 4"
+                );
+                self.reset_bb_caches();
+                match op {
+                    BarRedOp::Popc => self.store_reg(*dst, &reduced, IrType::U32),
+                    BarRedOp::Or | BarRedOp::And => {
+                        let as_pred = self.next_tmp();
+                        let _ = writeln!(self.out, "  {as_pred} = icmp ne i32 {reduced}, 0");
+                        self.store_reg(*dst, &as_pred, IrType::Pred);
+                    }
+                }
             }
             LlvmCustomOp::IsSpaceP { dst, src, space } => {
                 let s64 = self.eval_operand(src, IrType::U64);
@@ -18110,12 +19025,20 @@ fn emit_llvm_kernel_with_attr(
     let lds_spill = crate::lds_spill::is_lds_spill_kernel(kernel);
     if subwarp_stride > 0 {
         if warp_pack64 {
-            let _ = writeln!(
-                out,
-                "@__amda_lds_{}{WARP_PACK64_SUFFIX} = internal addrspace(3) global [{} x i8] undef, align 16",
-                kernel.name,
-                subwarp_stride * 2
-            );
+            if kernel.shared_bytes == 0 {
+                let _ = writeln!(
+                    out,
+                    "@__amda_lds_{}{WARP_PACK64_SUFFIX} = external hidden addrspace(3) global [0 x i8], align 16",
+                    kernel.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "@__amda_lds_{}{WARP_PACK64_SUFFIX} = internal addrspace(3) global [{} x i8] undef, align 16",
+                    kernel.name,
+                    subwarp_stride * 2
+                );
+            }
         } else if lds_spill {
             let _ = writeln!(
                 out,
@@ -18434,6 +19357,8 @@ fn emit_llvm_kernel_with_attr(
         None,
         0,
     );
+    emitter.const_true_preds = detect_const_true_preds(kernel);
+    emitter.shfl_down_as_bfly_pcs = detect_shfl_down_reduction_pcs(kernel);
     let mut pc = 0usize;
     while pc < kernel.insts.len() {
         if let Some(span) = span_by_start.get(&(pc as u32)) {
@@ -18444,7 +19369,7 @@ fn emit_llvm_kernel_with_attr(
             });
             if pred.is_some() {
                 emitter.flush_all_mma_chains();
-                emitter.block_full_wave = None;
+                emitter.reset_bb_caches();
             } else {
                 emitter.flush_mma_chains_touching_custom(&span.op);
             }
@@ -18498,7 +19423,7 @@ fn emit_llvm_kernel_with_attr(
                 }
                 emitter.ensure_open_block();
                 emitter.flush_all_mma_chains();
-                emitter.block_full_wave = None;
+                emitter.reset_bb_caches();
                 emitter.emit_predicated(Some(pg), |e| {
                     let mut idx = pc;
                     while idx < end {
@@ -18550,6 +19475,479 @@ fn emit_llvm_kernel_with_attr(
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     used_md
+}
+
+fn detect_const_true_preds(kernel: &IrKernel) -> HashSet<u32> {
+    let mut write_counts = vec![0u32; kernel.reg_types.len()];
+    let mut candidate = vec![false; kernel.reg_types.len()];
+    for inst in &kernel.insts {
+        if let Some(d) = op_dst(&inst.op) {
+            if let Some(c) = write_counts.get_mut(d as usize) {
+                *c = c.saturating_add(1);
+            }
+            if inst.pred.is_none() {
+                if let IrOp::Mov {
+                    dst,
+                    ty: IrType::Pred,
+                    src: IrOperand::ImmU64(v),
+                } = inst.op
+                {
+                    if v != 0 && (dst as usize) < candidate.len() {
+                        candidate[dst as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    candidate
+        .into_iter()
+        .enumerate()
+        .filter_map(|(r, is_cand)| (is_cand && write_counts[r] == 1).then_some(r as u32))
+        .collect()
+}
+
+fn is_associative_warp_reduce_op(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::And | BinOp::Or | BinOp::Xor
+    )
+}
+
+fn detect_shfl_down_reduction_pcs(kernel: &IrKernel) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let n = kernel.insts.len();
+    if n < 10 || kernel.reg_types.is_empty() {
+        return out;
+    }
+    let span_by_start: HashMap<u32, &LlvmSpan> =
+        kernel.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
+    let mut read_pcs: Vec<Vec<usize>> = vec![Vec::new(); kernel.reg_types.len()];
+    let mut write_counts: Vec<u32> = vec![0; kernel.reg_types.len()];
+    let mut lane_regs: HashSet<u32> = HashSet::new();
+    let mut lane_zero_preds: HashMap<u32, bool> = HashMap::new(); // reg -> true if `lane == 0`, false if `lane != 0`
+    let mut label_pcs: HashMap<&str, usize> = HashMap::new();
+
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Label(lbl) = &inst.op {
+            label_pcs.insert(lbl.as_str(), pc);
+        }
+        if let Some(pg) = inst.pred {
+            if let Some(v) = read_pcs.get_mut(pg.reg as usize) {
+                v.push(pc);
+            }
+        }
+        let mut record_r = |op: &IrOperand| {
+            if let IrOperand::Reg(r) = op {
+                if let Some(v) = read_pcs.get_mut(*r as usize) {
+                    v.push(pc);
+                }
+            }
+        };
+        match &inst.op {
+            IrOp::Load { base, .. }
+            | IrOp::CvtaToGlobal { src: base, .. }
+            | IrOp::CvtaToShared { src: base, .. }
+            | IrOp::Mov { src: base, .. }
+            | IrOp::Cvt { src: base, .. }
+            | IrOp::Neg { src: base, .. }
+            | IrOp::Abs { src: base, .. }
+            | IrOp::UnaryMath { src: base, .. } => record_r(base),
+            IrOp::Store { base, src, .. }
+            | IrOp::Bin {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::Setp {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::WarpShuffle {
+                src: base,
+                lane_delta: src,
+                ..
+            } => {
+                record_r(base);
+                record_r(src);
+            }
+            IrOp::Selp { a, b, pred, .. } => {
+                record_r(a);
+                record_r(b);
+                if let Some(v) = read_pcs.get_mut(*pred as usize) {
+                    v.push(pc);
+                }
+            }
+            IrOp::Mad { a, b, c, .. }
+            | IrOp::Prmt { a, b, sel: c, .. }
+            | IrOp::Dp4a { a, b, c, .. }
+            | IrOp::Bfe {
+                src: a,
+                pos: b,
+                len: c,
+                ..
+            } => {
+                record_r(a);
+                record_r(b);
+                record_r(c);
+            }
+            IrOp::Bfi {
+                insert,
+                base,
+                pos,
+                len,
+                ..
+            } => {
+                record_r(insert);
+                record_r(base);
+                record_r(pos);
+                record_r(len);
+            }
+            IrOp::Atomic {
+                base, val, cmp, ..
+            } => {
+                record_r(base);
+                record_r(val);
+                if let Some(c) = cmp {
+                    record_r(c);
+                }
+            }
+            IrOp::WarpVote { pred, .. } => {
+                if let Some(v) = read_pcs.get_mut(*pred as usize) {
+                    v.push(pc);
+                }
+            }
+            IrOp::MmaSync { a, b, c, .. } => {
+                for r in a.iter().chain(b.iter()).chain(c.iter()) {
+                    if let Some(v) = read_pcs.get_mut(*r as usize) {
+                        v.push(pc);
+                    }
+                }
+            }
+            IrOp::CvtFp8x2 { a, b, .. } => {
+                record_r(a);
+                if let Some(x) = b {
+                    record_r(x);
+                }
+            }
+            IrOp::Call { args, .. } => {
+                for a in args {
+                    record_r(a);
+                }
+            }
+            IrOp::LoadParam { .. }
+            | IrOp::Label(_)
+            | IrOp::Branch(_)
+            | IrOp::Barrier
+            | IrOp::MemBar
+            | IrOp::Return => {}
+        }
+        if let Some(d) = op_dst(&inst.op) {
+            if let Some(c) = write_counts.get_mut(d as usize) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if inst.pred.is_none() {
+            match &inst.op {
+                IrOp::Mov {
+                    dst,
+                    src: IrOperand::Special(SpecialReg::TidX | SpecialReg::LaneId),
+                    ..
+                } => {
+                    lane_regs.insert(*dst);
+                }
+                IrOp::Bin {
+                    op: BinOp::And,
+                    dst,
+                    lhs,
+                    rhs: IrOperand::ImmU64(31),
+                    ..
+                } => {
+                    let is_lane = matches!(
+                        lhs,
+                        IrOperand::Special(SpecialReg::TidX | SpecialReg::LaneId)
+                    ) || matches!(lhs, IrOperand::Reg(r) if lane_regs.contains(r));
+                    if is_lane {
+                        lane_regs.insert(*dst);
+                    }
+                }
+                IrOp::Setp {
+                    cmp,
+                    dst,
+                    lhs,
+                    rhs: IrOperand::ImmU64(0),
+                    ..
+                } if matches!(cmp, CmpOp::Eq | CmpOp::Ne) => {
+                    let is_lane = matches!(
+                        lhs,
+                        IrOperand::Special(SpecialReg::TidX | SpecialReg::LaneId)
+                    ) || matches!(lhs, IrOperand::Reg(r) if lane_regs.contains(r));
+                    if is_lane {
+                        lane_zero_preds.insert(*dst, *cmp == CmpOp::Eq);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Track single-entry forward-skip lane-0 guard regions `[body_start..body_end)`.
+    let mut branch_targets: Vec<usize> = Vec::new();
+    for inst in &kernel.insts {
+        if let IrOp::Branch(lbl) = &inst.op {
+            if let Some(&t) = label_pcs.get(lbl.as_str()) {
+                branch_targets.push(t);
+            }
+        }
+    }
+    let mut lane0_ranges: Vec<(usize, usize)> = Vec::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        let (Some(pg), IrOp::Branch(lbl)) = (inst.pred, &inst.op) else {
+            continue;
+        };
+        let Some(&is_eq_zero) = lane_zero_preds.get(&pg.reg) else {
+            continue;
+        };
+        if write_counts.get(pg.reg as usize).copied() != Some(1) {
+            continue;
+        }
+        let skips_nonzero = is_eq_zero == pg.negated;
+        if !skips_nonzero {
+            continue;
+        }
+        let Some(&end_pc) = label_pcs.get(lbl.as_str()) else {
+            continue;
+        };
+        if end_pc > pc + 1 && !branch_targets.iter().any(|&t| t > pc && t < end_pc) {
+            lane0_ranges.push((pc + 1, end_pc));
+        }
+    }
+
+    let is_lane0_consumer = |use_pc: usize| -> bool {
+        if let Some(pg) = kernel.insts[use_pc].pred {
+            if let Some(&is_eq_zero) = lane_zero_preds.get(&pg.reg) {
+                if write_counts.get(pg.reg as usize).copied() == Some(1)
+                    && is_eq_zero != pg.negated
+                {
+                    return true;
+                }
+            }
+        }
+        lane0_ranges
+            .iter()
+            .any(|&(start, end)| use_pc >= start && use_pc < end)
+    };
+
+    let follow_single_use_movs = |mut reg: u32, start_pc: usize, limit_pred: Option<IrPredGuard>| -> (u32, usize) {
+        let mut cur_pc = start_pc;
+        for _ in 0..4 {
+            let Some(uses) = read_pcs.get(reg as usize) else {
+                break;
+            };
+            if uses.len() != 1 {
+                break;
+            }
+            let use_pc = uses[0];
+            if use_pc <= cur_pc || use_pc >= n {
+                break;
+            }
+            let inst = &kernel.insts[use_pc];
+            if inst.pred != limit_pred {
+                break;
+            }
+            let IrOp::Mov {
+                dst,
+                src: IrOperand::Reg(sr),
+                ..
+            } = inst.op
+            else {
+                break;
+            };
+            if sr != reg {
+                break;
+            }
+            reg = dst;
+            cur_pc = use_pc;
+        }
+        (reg, cur_pc)
+    };
+
+    const STAGES: [u64; 5] = [16, 8, 4, 2, 1];
+    let mut pc = 0usize;
+    while pc < n {
+        let IrOp::WarpShuffle {
+            dst: shfl0_dst,
+            mode: ShuffleMode::Down,
+            src: IrOperand::Reg(acc0),
+            lane_delta: IrOperand::ImmU64(16),
+            width: 32,
+        } = kernel.insts[pc].op
+        else {
+            pc += 1;
+            continue;
+        };
+        let chain_pred = kernel.insts[pc].pred;
+        let mut shfl_pcs = [0u32; 5];
+        let mut expected_acc = acc0;
+        let mut cur_shfl_pc = pc;
+        let mut cur_shfl_dst = shfl0_dst;
+        let mut reduce_op: Option<BinOp> = None;
+        let mut matched = true;
+
+        for (stage_idx, &delta) in STAGES.iter().enumerate() {
+            if stage_idx > 0 {
+                // Find the next instruction in the straight-line block starting at cur_shfl_pc + 1.
+                let mut found = None;
+                let mut scan = cur_shfl_pc + 1;
+                while scan < n && scan <= cur_shfl_pc + 4 {
+                    let si = &kernel.insts[scan];
+                    if si.pred != chain_pred
+                        || matches!(
+                            si.op,
+                            IrOp::Label(_)
+                                | IrOp::Branch(_)
+                                | IrOp::Barrier
+                                | IrOp::Return
+                                | IrOp::Call { .. }
+                        )
+                    {
+                        break;
+                    }
+                    if let IrOp::WarpShuffle {
+                        dst,
+                        mode: ShuffleMode::Down,
+                        src: IrOperand::Reg(sr),
+                        lane_delta: IrOperand::ImmU64(d),
+                        width: 32,
+                    } = si.op
+                    {
+                        if d == delta && sr == expected_acc {
+                            found = Some((scan, dst));
+                        }
+                        break;
+                    }
+                    scan += 1;
+                }
+                let Some((sp, sd)) = found else {
+                    matched = false;
+                    break;
+                };
+                cur_shfl_pc = sp;
+                cur_shfl_dst = sd;
+            }
+            shfl_pcs[stage_idx] = cur_shfl_pc as u32;
+
+            let (s_reg, s_pc) = follow_single_use_movs(cur_shfl_dst, cur_shfl_pc, chain_pred);
+            let Some(s_uses) = read_pcs.get(s_reg as usize) else {
+                matched = false;
+                break;
+            };
+            if s_uses.len() != 1 {
+                matched = false;
+                break;
+            }
+            let comb_pc = s_uses[0];
+            if comb_pc <= s_pc || comb_pc >= n || comb_pc > cur_shfl_pc + 6 {
+                matched = false;
+                break;
+            }
+            // Ensure straight-line segment with no control flow or barriers.
+            let seg_clean = ((cur_shfl_pc + 1)..comb_pc).all(|k| {
+                !matches!(
+                    kernel.insts[k].op,
+                    IrOp::Label(_)
+                        | IrOp::Branch(_)
+                        | IrOp::Barrier
+                        | IrOp::Return
+                        | IrOp::Call { .. }
+                )
+            });
+            if !seg_clean || kernel.insts[comb_pc].pred != chain_pred {
+                matched = false;
+                break;
+            }
+            let comb_op = if let Some(sp) = span_by_start.get(&(comb_pc as u32)) {
+                match &sp.op {
+                    LlvmCustomOp::Floating { op, .. } => op.as_ref(),
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            } else {
+                &kernel.insts[comb_pc].op
+            };
+            let IrOp::Bin {
+                op: bop,
+                dst: next_acc,
+                lhs: IrOperand::Reg(lr),
+                rhs: IrOperand::Reg(rr),
+                ..
+            } = *comb_op
+            else {
+                matched = false;
+                break;
+            };
+            if !is_associative_warp_reduce_op(bop) {
+                matched = false;
+                break;
+            }
+            let valid_pair =
+                (lr == expected_acc && rr == s_reg) || (rr == expected_acc && lr == s_reg);
+            if !valid_pair {
+                matched = false;
+                break;
+            }
+            if let Some(prev_op) = reduce_op {
+                if prev_op != bop {
+                    matched = false;
+                    break;
+                }
+            } else {
+                reduce_op = Some(bop);
+            }
+            if stage_idx < 4 {
+                // Intermediate accumulator may only feed the next shfl and combine.
+                let acc_uses = &read_pcs[next_acc as usize];
+                if acc_uses.len() != 2 || write_counts.get(next_acc as usize).copied() != Some(1) {
+                    matched = false;
+                    break;
+                }
+                expected_acc = next_acc;
+                cur_shfl_pc = comb_pc;
+            } else {
+                // Final accumulator must be consumed ONLY by lane-0 broadcast or lane-0 guards.
+                let (final_reg, _) = follow_single_use_movs(next_acc, comb_pc, chain_pred);
+                let final_uses = &read_pcs[final_reg as usize];
+                let ok_bcast = final_uses.len() == 1
+                    && matches!(
+                        kernel.insts[final_uses[0]].op,
+                        IrOp::WarpShuffle {
+                            mode: ShuffleMode::Idx,
+                            src: IrOperand::Reg(sr),
+                            lane_delta: IrOperand::ImmU64(0),
+                            width: 32,
+                            ..
+                        } if sr == final_reg
+                    );
+                let ok_lane0 =
+                    !final_uses.is_empty() && final_uses.iter().all(|&upc| is_lane0_consumer(upc));
+                if !(ok_bcast || ok_lane0) {
+                    matched = false;
+                    break;
+                }
+                cur_shfl_pc = comb_pc;
+            }
+        }
+
+        if matched {
+            out.extend(shfl_pcs);
+            pc = cur_shfl_pc + 1;
+        } else {
+            pc += 1;
+        }
+    }
+    out
 }
 
 /// Emits the `addrspace(5)` allocas for the virtual IR registers accessed in `body` (promoted to
@@ -19920,6 +21318,16 @@ fn count_reg_reads_in_kernel(
                         }
                     }
                 }
+                LlvmCustomOp::Cttz { dst, src, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    if let IrOperand::Reg(r) = src {
+                        add_reg_read(&mut reads, *r, 2);
+                    }
+                }
+                LlvmCustomOp::BarRed { dst, pred_reg, .. } => {
+                    add_reg_read(&mut reads, *dst, 2);
+                    add_reg_read(&mut reads, *pred_reg, 2);
+                }
             }
             pc = span_end + 1;
         } else {
@@ -20059,6 +21467,12 @@ fn custom_op_touches_any_reg(op: &LlvmCustomOp, regs: &[u32; 4]) -> bool {
                 || operand_reads_any_reg(hi, regs)
                 || operand_reads_any_reg(lo, regs)
         }
+        LlvmCustomOp::Cttz { dst, src, .. } => {
+            regs.contains(dst) || operand_reads_any_reg(src, regs)
+        }
+        LlvmCustomOp::BarRed { dst, pred_reg, .. } => {
+            regs.contains(dst) || regs.contains(pred_reg)
+        }
     }
 }
 
@@ -20071,7 +21485,9 @@ fn custom_op_writes_reg(op: &LlvmCustomOp, reg: u32) -> bool {
         | LlvmCustomOp::Popc { dst, .. }
         | LlvmCustomOp::Brev { dst, .. }
         | LlvmCustomOp::IsSpaceP { dst, .. }
-        | LlvmCustomOp::CvtBf16x2FromF32 { dst, .. } => *dst == reg,
+        | LlvmCustomOp::CvtBf16x2FromF32 { dst, .. }
+        | LlvmCustomOp::Cttz { dst, .. }
+        | LlvmCustomOp::BarRed { dst, .. } => *dst == reg,
         LlvmCustomOp::VolatileVecLoad { dsts, .. } | LlvmCustomOp::VecLoad { dsts, .. } => {
             dsts.contains(&reg)
         }
@@ -20837,6 +22253,24 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
             write_operand(w, hi);
             write_operand(w, lo);
         }
+        LlvmCustomOp::Cttz { dst, src, is_64 } => {
+            w.u8(16);
+            w.u32(*dst);
+            write_operand(w, src);
+            w.u8(u8::from(*is_64));
+        }
+        LlvmCustomOp::BarRed {
+            dst,
+            pred_reg,
+            op,
+            slot_off,
+        } => {
+            w.u8(17);
+            w.u32(*dst);
+            w.u32(*pred_reg);
+            w.u8(*op as u8);
+            w.u32(*slot_off);
+        }
     }
 }
 
@@ -21012,6 +22446,17 @@ fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
             dst: r.u32()?,
             hi: read_operand(r)?,
             lo: read_operand(r)?,
+        }),
+        16 => Ok(LlvmCustomOp::Cttz {
+            dst: r.u32()?,
+            src: read_operand(r)?,
+            is_64: r.u8()? != 0,
+        }),
+        17 => Ok(LlvmCustomOp::BarRed {
+            dst: r.u32()?,
+            pred_reg: r.u32()?,
+            op: BarRedOp::from_tag(r.u8()?)?,
+            slot_off: r.u32()?,
         }),
         t => Err(CompileError::InvalidIrPayload(format!(
             "unknown LlvmCustomOp tag {t}"
@@ -23369,5 +24814,292 @@ O_ZERO:
         let rt = IrModule::from_bytes(&bytes).expect("CvtBf16x2FromF32 roundtrip");
         assert_eq!(rt.kernels[0].llvm_spans, ir.kernels[0].llvm_spans);
         validate_llvm_ir(&llvm).expect("validate bf16 fast LLVM IR");
+    }
+
+    #[test]
+    fn m14p2_shfl_down_reduction_rewrites_to_dpp_swizzle_zero_bpermute() {
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry warp_sum_bcast(.param .u64 out_p, .param .u64 in_p) {
+    .reg .f32 %f<12>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    shfl.sync.down.b32 %f1, %f0, 16, 31, 0xffffffff;
+    add.f32 %f2, %f0, %f1;
+    shfl.sync.down.b32 %f3, %f2, 8, 31, 0xffffffff;
+    add.f32 %f4, %f2, %f3;
+    shfl.sync.down.b32 %f5, %f4, 4, 31, 0xffffffff;
+    add.f32 %f6, %f4, %f5;
+    shfl.sync.down.b32 %f7, %f6, 2, 31, 0xffffffff;
+    add.f32 %f8, %f6, %f7;
+    shfl.sync.down.b32 %f9, %f8, 1, 31, 0xffffffff;
+    add.f32 %f10, %f8, %f9;
+    shfl.sync.idx.b32 %f11, %f10, 0, 31, 0xffffffff;
+    st.global.f32 [%rd0], %f11;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let pcs = detect_shfl_down_reduction_pcs(&ir.kernels[0]);
+        assert_eq!(pcs.len(), 5, "expected all 5 shfl.down stages detected: {pcs:?}");
+        let primary = llvm
+            .split("define amdgpu_kernel void @warp_sum_bcast__amda_wp64")
+            .next()
+            .unwrap();
+        assert!(
+            !primary.contains("call i32 @llvm.amdgcn.ds.bpermute("),
+            "5-stage shfl.down reduction should emit 0 ds_bpermute:\n{primary}"
+        );
+        assert!(
+            primary.contains("@llvm.amdgcn.update.dpp.i32("),
+            "expected DPP butterfly ops for d=8,2,1:\n{primary}"
+        );
+        assert!(
+            primary.contains("@llvm.amdgcn.ds.swizzle("),
+            "expected ds.swizzle for d=16,4 and idx(0):\n{primary}"
+        );
+        validate_llvm_ir(&llvm).expect("validate warp_sum_bcast LLVM IR");
+
+        // Lane-0 predicated store consumer also qualifies.
+        let ptx_lane0 = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry warp_sum_lane0(.param .u64 out_p, .param .f32 x) {
+    .reg .pred %p<2>;
+    .reg .f32 %f<12>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.f32 %f0, [x];
+    mov.u32 %r0, %tid.x;
+    shfl.sync.down.b32 %f1, %f0, 16, 31, 0xffffffff;
+    add.f32 %f2, %f0, %f1;
+    shfl.sync.down.b32 %f3, %f2, 8, 31, 0xffffffff;
+    add.f32 %f4, %f2, %f3;
+    shfl.sync.down.b32 %f5, %f4, 4, 31, 0xffffffff;
+    add.f32 %f6, %f4, %f5;
+    shfl.sync.down.b32 %f7, %f6, 2, 31, 0xffffffff;
+    add.f32 %f8, %f6, %f7;
+    shfl.sync.down.b32 %f9, %f8, 1, 31, 0xffffffff;
+    add.f32 %f10, %f8, %f9;
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 st.global.f32 [%rd0], %f10;
+    ret;
+}
+"#;
+        let (ir_l0, llvm_l0) = lower_and_emit(ptx_lane0, IsaTarget::Gfx942);
+        assert_eq!(detect_shfl_down_reduction_pcs(&ir_l0.kernels[0]).len(), 5);
+        assert!(
+            !llvm_l0
+                .split("define amdgpu_kernel void @warp_sum_lane0__amda_wp64")
+                .next()
+                .unwrap()
+                .contains("call i32 @llvm.amdgcn.ds.bpermute(")
+        );
+        validate_llvm_ir(&llvm_l0).expect("validate warp_sum_lane0 LLVM IR");
+    }
+
+    #[test]
+    fn m14p2_standalone_shfl_down_up_dpp_and_const_pred_fold() {
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry shfl_dpp_k(.param .u64 out_p, .param .u32 v) {
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u32 %r0, [v];
+    shfl.sync.down.b32 %r1|%p0, %r0, 1, 31, 0xffffffff;
+    shfl.sync.down.b32 %r2, %r0, 4, 31, 0xffffffff;
+    shfl.sync.up.b32 %r3|%p1, %r0, 1, 0, 0xffffffff;
+    shfl.sync.up.b32 %r4, %r0, 2, 0, 0xffffffff;
+    shfl.sync.down.b32 %r5, %r0, 3, 0x101f, 0xffffffff;
+    shfl.sync.bfly.b32 %r6|%p2, %r0, 1, 31, 0xffffffff;
+    selp.u32 %r7, 1, 0, %p0;
+    selp.u32 %r8, 1, 0, %p1;
+    selp.u32 %r9, 1, 0, %p2;
+    add.u32 %r10, %r1, %r2;
+    add.u32 %r10, %r10, %r3;
+    add.u32 %r10, %r10, %r4;
+    add.u32 %r10, %r10, %r5;
+    add.u32 %r10, %r10, %r6;
+    add.u32 %r10, %r10, %r7;
+    add.u32 %r10, %r10, %r8;
+    add.u32 %r10, %r10, %r9;
+    st.global.u32 [%rd0], %r10;
+    ret;
+}
+"#;
+        // CDNA (gfx942): uses wave_shl:1 (304) and wave_shr:1 (312) + 0 ds_bpermute.
+        let (ir_cdna, llvm_cdna) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let p_cdna = llvm_cdna
+            .split("define amdgpu_kernel void @shfl_dpp_k__amda_wp64")
+            .next()
+            .unwrap();
+        assert!(!p_cdna.contains("call i32 @llvm.amdgcn.ds.bpermute("), "{p_cdna}");
+        assert!(p_cdna.contains("i32 304, i32 15, i32 15, i1 false"), "{p_cdna}");
+        assert!(p_cdna.contains("i32 312, i32 15, i32 15, i1 false"), "{p_cdna}");
+        assert!(p_cdna.contains("i32 260, i32 15, i32 15, i1 false"), "{p_cdna}");
+        assert!(p_cdna.contains("i32 284, i32 5, i32 15, i1 false"), "{p_cdna}");
+        assert!(p_cdna.contains("i32 274, i32 15, i32 15, i1 false"), "{p_cdna}");
+        assert!(p_cdna.contains("i32 270, i32 10, i32 15, i1 false"), "{p_cdna}");
+        // segmask=16 (eff_w=16), d=3 -> row_shl:3 (0x103 = 259).
+        assert!(p_cdna.contains("i32 259, i32 15, i32 15, i1 false"), "{p_cdna}");
+        // Verify constant-folded shfl predicates eliminated runtime segmask shift/xor.
+        assert!(
+            !ir_cdna.kernels[0].insts.iter().any(|i| matches!(
+                i.op,
+                IrOp::Bin {
+                    op: BinOp::Shr,
+                    rhs: IrOperand::ImmU64(8),
+                    ..
+                }
+            )),
+            "immediate shfl predicate should fold segmask shift at compile time"
+        );
+        validate_llvm_ir(&llvm_cdna).expect("validate gfx942 shfl_dpp_k");
+
+        // RDNA (gfx1100): MUST NOT emit wave_shl (304) or wave_shr (312); uses 3-op row_shl/shr+swizzle.
+        let (_, llvm_rdna) = lower_and_emit(ptx, IsaTarget::Gfx1100);
+        assert!(!llvm_rdna.contains("call i32 @llvm.amdgcn.ds.bpermute("), "{llvm_rdna}");
+        assert!(!llvm_rdna.contains("i32 304, i32 15"), "wave_shl forbidden on RDNA:\n{llvm_rdna}");
+        assert!(!llvm_rdna.contains("i32 312, i32 15"), "wave_shr forbidden on RDNA:\n{llvm_rdna}");
+        assert!(llvm_rdna.contains("i32 257, i32 15, i32 15, i1 false"), "{llvm_rdna}");
+        assert!(llvm_rdna.contains("i32 287, i32 5, i32 15, i1 false"), "{llvm_rdna}");
+        validate_llvm_ir(&llvm_rdna).expect("validate gfx1100 shfl_dpp_k");
+    }
+
+    #[test]
+    fn m14p2_hoisted_lane_cached_ballot_cttz_elect_and_wave_bar_red() {
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.visible .entry warp_meta_k(.param .u64 out_p, .param .u32 x) {
+    .reg .pred %p<6>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u32 %r0, [x];
+    mov.u32 %r1, %laneid;
+    setp.gt.u32 %p0, %r0, %r1;
+    vote.sync.all.pred %p1, %p0, 0xffffffff;
+    vote.sync.all.pred %p2, %p0, 0xffffffff;
+    elect.sync %r2|%p3, 0xffffffff;
+    bar.red.popc.u32 %r3, 0, %p0;
+    bar.red.or.pred %p4, 0, %p1;
+    selp.u32 %r4, 1, 0, %p2;
+    selp.u32 %r5, 1, 0, %p3;
+    selp.u32 %r6, 1, 0, %p4;
+    add.u32 %r7, %r2, %r3;
+    add.u32 %r7, %r7, %r4;
+    add.u32 %r7, %r7, %r5;
+    add.u32 %r7, %r7, %r6;
+    st.global.u32 [%rd0], %r7;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx942);
+        let (primary, wp64) = llvm
+            .split_once("define amdgpu_kernel void @warp_meta_k__amda_wp64")
+            .expect("expected wp64 companion for bar.red kernel");
+        // Entry-hoisted lane ID emitted exactly once in primary.
+        assert_eq!(
+            primary.matches("%__amda_hw_lane = call i32 @llvm.amdgcn.mbcnt.hi").count(),
+            1,
+            "expected single entry-hoisted hw_lane:\n{primary}"
+        );
+        // BB-cached ballot(true) shared across both vote.all and elect.sync before bar.red.
+        assert!(
+            primary.contains("@llvm.cttz.i32("),
+            "expected cttz.i32 for elect.sync:\n{primary}"
+        );
+        assert!(
+            primary.contains("@llvm.cttz.i64("),
+            "expected cttz.i64 wave leader for bar.red:\n{primary}"
+        );
+        assert!(
+            primary.contains("@llvm.ctpop.i64("),
+            "expected wave-reduced ctpop.i64 in bar.red.popc:\n{primary}"
+        );
+        // Wait: wp64 bar.red emits 0 LDS atomics and only 1 barrier per bar.red!
+        assert!(
+            !wp64.contains("atomicrmw "),
+            "wp64 bar.red must use zero LDS atomics:\n{wp64}"
+        );
+        assert!(
+            wp64.contains("@llvm.ctpop.i32("),
+            "wp64 bar.red.popc must use ctpop.i32 on subwarp ballot:\n{wp64}"
+        );
+        // Verify IR roundtrip preserves Cttz (tag 16) and BarRed (tag 17).
+        let bytes = ir.to_bytes();
+        let rt = IrModule::from_bytes(&bytes).expect("Cttz/BarRed roundtrip");
+        assert_eq!(rt.kernels[0].llvm_spans, ir.kernels[0].llvm_spans);
+        validate_llvm_ir(&llvm).expect("validate warp_meta_k LLVM IR");
+    }
+
+    #[test]
+    fn m14p2_warp_pack64_mixed_lds_global_and_dyn_shared() {
+        let ptx_dyn = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.extern .shared .align 16 .b8 dyn_smem[];
+
+.visible .entry wp64_dyn_mixed(.param .u64 out_p, .param .u64 in_p) {
+    .reg .f32 %f<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.f32 %f0, [%rd3];
+    mul.lo.u32 %r1, %r0, 4;
+    mov.u32 %r2, dyn_smem;
+    add.u32 %r2, %r2, %r1;
+    st.shared.f32 [%r2], %f0;
+    bar.sync 0;
+    ld.shared.f32 %f1, [%r2];
+    add.u64 %rd4, %rd0, %rd2;
+    st.f32 [%rd4], %f1;
+    ret;
+}
+"#;
+        let (ir, llvm) = lower_and_emit(ptx_dyn, IsaTarget::Gfx942);
+        assert!(
+            is_wave64_warp_pack_eligible(&ir.kernels[0], IsaTarget::Gfx942),
+            "mixed proven-global + dynamic .extern .shared kernel must be wp64-eligible"
+        );
+        assert!(
+            llvm.contains("@__amda_lds_wp64_dyn_mixed__amda_wp64 = external hidden addrspace(3) global [0 x i8], align 16"),
+            "expected dynamic external hidden LDS symbol for wp64:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("getelementptr inbounds i8, ptr addrspace(4) %__amda_wp_dp, i32 28"),
+            "expected dynamic group_segment_size load at dispatch_ptr+28:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("%__amda_wp_lds_stride = lshr i32 %__amda_wp_lds_tot, 1"),
+            "expected half-LDS dynamic stride shift:\n{llvm}"
+        );
+        validate_llvm_ir(&llvm).expect("validate wp64_dyn_mixed LLVM IR");
     }
 }

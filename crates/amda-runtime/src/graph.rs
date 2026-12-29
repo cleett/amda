@@ -7999,19 +7999,13 @@ fn apply_graph_warp_pack(
     block_dim: [u32; 3],
     shared_mem: u32,
 ) -> (KernelHandle, [u32; 3], [u32; 3], u32) {
-    if warp_pack_allowed
-        && shared_mem == 0
-        && block_dim == [32, 1, 1]
-        && grid_dim[0] >= 2
-        && grid_dim[0].is_multiple_of(2)
-    {
+    if warp_pack_allowed {
         if let Some((wp_handle, wp_lds)) = wp_cand {
-            return (
-                wp_handle,
-                [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
-                [64, 1, 1],
-                wp_lds,
-            );
+            if let Some((wp_grid, wp_block, wp_smem)) =
+                crate::context::resolve_warp_pack_launch(grid_dim, block_dim, shared_mem, wp_lds)
+            {
+                return (wp_handle, wp_grid, wp_block, wp_smem);
+            }
         }
     }
     (base_handle, grid_dim, block_dim, shared_mem)

@@ -332,7 +332,12 @@ fn verify_tier0_isa_and_tier1_llvm_ir_across_targets() {
                     assert!(llvm.contains("addrspace(3)"));
                 }
                 "warp_reduce" => {
-                    assert!(llvm.contains("call i32 @llvm.amdgcn.ds.bpermute("));
+                    assert!(
+                        !llvm.contains("call i32 @llvm.amdgcn.ds.bpermute("),
+                        "warp_reduce should lower shfl.down via DPP/ds_swizzle without ds.bpermute"
+                    );
+                    assert!(llvm.contains("call i32 @llvm.amdgcn.update.dpp.i32("));
+                    assert!(llvm.contains("call i32 @llvm.amdgcn.ds.swizzle("));
                     assert!(llvm.contains("call void @llvm.amdgcn.s.barrier()"));
                     assert!(llvm.contains("atomicrmw fadd ptr addrspace(1)"));
                 }
@@ -2959,6 +2964,128 @@ fn gfx1201_rdna4_asm_gemm_and_tile128_db_isa_verify() {
             assert!(dis.contains("v_wmma_f32_16x16x16_f16"));
             assert!(dis.contains("v_wmma_f32_16x16x16_fp8_fp8"));
             assert!(dis.contains("ds_load_b128"));
+        }
+    }
+}
+
+#[test]
+fn m14p2_dpp_shfl_cttz_bar_red_and_dyn_wp64_compile_and_disassemble() {
+    let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+
+.extern .shared .align 16 .b8 s_dyn[];
+
+.visible .entry m14p2_warp_ops(.param .u64 out_p, .param .u64 in_p) {
+    .reg .pred %p<4>;
+    .reg .f32 %f<16>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    shfl.sync.down.b32 %f1, %f0, 16, 31, 0xffffffff;
+    add.f32 %f2, %f0, %f1;
+    shfl.sync.down.b32 %f3, %f2, 8, 31, 0xffffffff;
+    add.f32 %f4, %f2, %f3;
+    shfl.sync.down.b32 %f5, %f4, 4, 31, 0xffffffff;
+    add.f32 %f6, %f4, %f5;
+    shfl.sync.down.b32 %f7, %f6, 2, 31, 0xffffffff;
+    add.f32 %f8, %f6, %f7;
+    shfl.sync.down.b32 %f9, %f8, 1, 31, 0xffffffff;
+    add.f32 %f10, %f8, %f9;
+    shfl.sync.idx.b32 %f11, %f10, 0, 31, 0xffffffff;
+
+    mov.b32 %r1, %f0;
+    shfl.sync.down.b32 %r2, %r1, 1, 31, 0xffffffff;
+    shfl.sync.down.b32 %r3, %r1, 2, 31, 0xffffffff;
+    shfl.sync.up.b32 %r4, %r1, 4, 0, 0xffffffff;
+    shfl.sync.up.b32 %r5, %r1, 8, 0, 0xffffffff;
+    setp.gt.f32 %p0, %f0, 0f00000000;
+    elect.sync %r6|%p1, 0xffffffff;
+    bar.red.popc.u32 %r7, 0, %p0;
+    add.u32 %r8, %r2, %r3;
+    add.u32 %r8, %r8, %r4;
+    add.u32 %r8, %r8, %r5;
+    add.u32 %r8, %r8, %r6;
+    add.u32 %r8, %r8, %r7;
+    add.u32 %r9, %r0, %r0;
+    shl.b32 %r9, %r0, 2;
+    mov.u32 %r10, s_dyn;
+    add.u32 %r10, %r10, %r9;
+    st.shared.u32 [%r10], %r8;
+    bar.sync 0;
+    ld.shared.u32 %r11, [%r10];
+    cvt.rn.f32.u32 %f12, %r11;
+    add.f32 %f13, %f11, %f12;
+    add.u64 %rd3, %rd0, %rd2;
+    st.global.f32 [%rd3], %f13;
+    ret;
+}
+
+.visible .entry m14p2_dyn_wp64(.param .u64 out_p, .param .u64 in_p) {
+    .reg .f32 %f<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [out_p];
+    ld.param.u64 %rd1, [in_p];
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.f32 %f0, [%rd3];
+    shl.b32 %r1, %r0, 2;
+    mov.u32 %r2, s_dyn;
+    add.u32 %r2, %r2, %r1;
+    st.shared.f32 [%r2], %f0;
+    bar.sync 0;
+    ld.shared.f32 %f1, [%r2];
+    add.u64 %rd4, %rd0, %rd2;
+    st.f32 [%rd4], %f1;
+    ret;
+}
+"#;
+    let parsed = parse_ptx(ptx).expect("parse m14p2_warp_ops");
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        let ir = lower_ptx_to_ir(&parsed, target).expect("lower m14p2_warp_ops");
+        let llvm = amda_compiler::emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm).expect("validate m14p2_warp_ops LLVM IR");
+        if target == IsaTarget::Gfx942 {
+            assert!(
+                llvm.contains("define amdgpu_kernel void @m14p2_warp_ops__amda_wp64"),
+                "expected static-slot wp64 companion for bar.red kernel on gfx942:\n{llvm}"
+            );
+            assert!(
+                llvm.contains("@__amda_lds_m14p2_dyn_wp64__amda_wp64 = external hidden addrspace(3) global [0 x i8], align 16"),
+                "expected dynamic external hidden LDS symbol for m14p2_dyn_wp64 on gfx942:\n{llvm}"
+            );
+            assert!(
+                llvm.contains("define amdgpu_kernel void @m14p2_dyn_wp64__amda_wp64"),
+                "expected dynamic-shared wp64 companion on gfx942:\n{llvm}"
+            );
+            assert!(llvm.contains("i32 304, i32 15"), "expected wave_shl:1 on gfx942");
+        } else {
+            assert!(!llvm.contains("i32 304, i32 15"), "wave_shl forbidden on gfx1100");
+            assert!(!llvm.contains("i32 312, i32 15"), "wave_shr forbidden on gfx1100");
+        }
+        if LlvmToolchain::discover().has_codegen_tools() {
+            let hsaco = compile_llvm_ir_to_hsaco(&llvm, target).expect("compile m14p2_warp_ops");
+            if let Some(dis) = disassemble_hsaco_with_objdump(&hsaco, target).expect("objdump") {
+                assert!(dis.contains("<m14p2_warp_ops>:"), "missing symbol in disasm");
+                if target == IsaTarget::Gfx942 {
+                    assert!(
+                        dis.contains("<m14p2_warp_ops__amda_wp64>:"),
+                        "missing wp64 symbol in gfx942 disasm"
+                    );
+                    assert!(
+                        dis.contains("<m14p2_dyn_wp64__amda_wp64>:"),
+                        "missing dynamic-shared wp64 symbol in gfx942 disasm"
+                    );
+                }
+            }
         }
     }
 }
