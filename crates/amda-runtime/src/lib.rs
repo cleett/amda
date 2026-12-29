@@ -11,6 +11,7 @@ pub mod memory;
 pub mod module;
 pub mod prefill;
 pub mod profile;
+pub mod softmax_w64;
 pub mod stream;
 pub mod trace;
 

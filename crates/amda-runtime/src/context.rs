@@ -52,7 +52,7 @@ use amda_hal::{
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const CONTEXT_MEMSET_CHUNK_BYTES: usize = 1024 * 1024;
@@ -298,6 +298,7 @@ impl Runtime {
             elided_fattn_fixups: Mutex::new(HashSet::new()),
             direct_fixups: Default::default(),
             prefill: Default::default(),
+            softmax_w64_table: OnceLock::new(),
             lds_spill: Default::default(),
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
@@ -442,6 +443,8 @@ pub struct Context {
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
     direct_fixups: Mutex<HashMap<QueueId, crate::prefill::UniformFixup>>,
     prefill: crate::prefill::Tables,
+    /// Lazily loaded Wave64 softmax module for PyTorch contiguous forward softmax interception.
+    softmax_w64_table: OnceLock<Option<crate::softmax_w64::SoftmaxW64NativeTable>>,
     /// VRAM backing for launches with more shared memory than LDS.
     pub(crate) lds_spill: Mutex<crate::lds_spill::LdsSpill>,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
@@ -610,6 +613,8 @@ cached_env_eq_1!(disable_compute_memset_env, "AMDA_DISABLE_COMPUTE_MEMSET");
 cached_env_eq_1!(trace_fattn_env, "AMDA_TRACE_FATTN");
 cached_env_eq_1!(disable_hybrid_native_env, "AMDA_DISABLE_HYBRID_NATIVE");
 cached_env_eq_1!(disable_rms_norm_2d_env, "AMDA_DISABLE_RMS_NORM_2D");
+cached_env_eq_1!(disable_softmax_w64_env, "AMDA_DISABLE_SOFTMAX_W64");
+cached_env_eq_1!(trace_softmax_w64_env, "AMDA_TRACE_SOFTMAX_W64");
 cached_env_eq_1!(disable_native_quantize_q8_1_env, "AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1");
 cached_env_eq_1!(disable_bf16_gemv_env, "AMDA_DISABLE_BF16_GEMV");
 cached_env_eq_1!(disable_topk_moe_env, "AMDA_DISABLE_TOPK_MOE");
@@ -2766,6 +2771,50 @@ impl Context {
         } else {
             None
         };
+        let softmax_w64_override = if prefill.is_none()
+            && mmq_override.is_none()
+            && mmvq_override.is_none()
+            && fattn_override.is_none()
+            && simple_override.is_none()
+            && self.device_info.backend_name == "kfd"
+            && self.device_info.isa.native_wave_size() == 64
+            && !disable_softmax_w64_env()
+        {
+            match crate::softmax_w64::decode_pytorch_softmax_w64_launch(
+                active_meta,
+                grid_dim,
+                block_dim,
+                raw_kernarg_bytes,
+            ) {
+                Some(dec) => {
+                    let tbl = self.softmax_w64_table.get_or_init(|| {
+                        let module = self
+                            .load_module(amda_compiler::SOFTMAX_W64_MODULE_SENTINEL.as_bytes())
+                            .ok()?;
+                        self.needs_sys_acquire.store(true, Ordering::Release);
+                        let built = crate::softmax_w64::SoftmaxW64NativeTable::from_module(module);
+                        if built.is_none() && trace_softmax_w64_env() {
+                            eprintln!("[amda:softmax_w64] failed to resolve softmax_w64 kernels");
+                        }
+                        built
+                    });
+                    if trace_softmax_w64_env() {
+                        eprintln!(
+                            "[amda:softmax_w64] {} sym={} grid={grid_dim:?}->{:?} block={block_dim:?}->{:?} dtype={:?}",
+                            if tbl.is_some() { "hit" } else { "load_miss" },
+                            active_meta.name,
+                            dec.grid_dim,
+                            dec.block_dim,
+                            dec.dtype
+                        );
+                    }
+                    tbl.as_ref().map(|t| (t.entry(dec.dtype), dec))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes): (
             KernelHandle,
             &KernelMetadata,
@@ -2815,6 +2864,16 @@ impl Context {
                 0,
                 false,
                 sk.as_slice(),
+            )
+        } else if let Some((entry, ref dec)) = softmax_w64_override {
+            (
+                entry.handle,
+                &entry.metadata,
+                dec.grid_dim,
+                dec.block_dim,
+                0,
+                false,
+                dec.kernarg.as_slice(),
             )
         } else if let Some((wp_handle, wp_grid, wp_block, wp_eff_smem)) =
             wp_candidate.and_then(|wp_handle| {
@@ -3993,6 +4052,9 @@ impl Drop for Context {
             }
         }
         std::mem::take(&mut self.prefill).unload(self);
+        if let Some(Some(tbl)) = self.softmax_w64_table.take() {
+            let _ = self.unload_module(tbl.module);
+        }
         self.drop_lds_spill();
         if let Ok(mut ft) = self.fattn_table.lock() {
             if let Some(Some(table)) = ft.take() {

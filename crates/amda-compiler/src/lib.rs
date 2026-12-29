@@ -29,6 +29,7 @@ pub mod mmq;
 pub mod nccl_xgmi;
 pub mod ptx;
 pub mod q4_gemv;
+pub mod softmax_w64;
 pub mod tier;
 pub mod tile;
 pub mod tile_m8;
@@ -110,6 +111,12 @@ pub use conv_igemm::{
     CONV_IGEMM_BF16_MFMA, CONV_IGEMM_BF16_MFMA_128X64, CONV_IGEMM_BLOCK_THREADS,
     CONV_IGEMM_F16_MFMA, CONV_IGEMM_F16_MFMA_128X64, CONV_IGEMM_F32_MFMA,
     CONV_IGEMM_KERNARG_BYTES, CONV_IGEMM_KERNEL_COUNT, CONV_IGEMM_MODULE_SENTINEL,
+};
+pub use softmax_w64::{
+    emit_softmax_w64_llvm_ir, is_softmax_w64_module_request, softmax_w64_kernel_metadata_list,
+    SOFTMAX_W64_BF16_KERNEL_NAME, SOFTMAX_W64_BLOCK_THREADS, SOFTMAX_W64_CACHE_TAG,
+    SOFTMAX_W64_F16_KERNEL_NAME, SOFTMAX_W64_F32_KERNEL_NAME, SOFTMAX_W64_KERNARG_BYTES,
+    SOFTMAX_W64_KERNEL_COUNT, SOFTMAX_W64_MODULE_PREFIX, SOFTMAX_W64_MODULE_SENTINEL,
 };
 pub use error::CompileError;
 pub use f32_mfma::{
@@ -1345,6 +1352,9 @@ impl Compiler {
         if is_conv_igemm_module_request(data) {
             return self.compile_conv_igemm_module(target);
         }
+        if is_softmax_w64_module_request(data) {
+            return self.compile_softmax_w64_module(target);
+        }
         let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
             let parsed = parse_hsaco(&bytes)
                 .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
@@ -1889,6 +1899,71 @@ impl Compiler {
                     hsaco,
                     llvm_ir: None,
                     native_asm: Some(asm),
+                    regalloc,
+                    ir: empty_ir(),
+                    cache_hit: false,
+                })
+            },
+        )
+    }
+
+    /// Compiles the standalone Wave64 zero-LDS softmax module (`; AMDA_SOFTMAX_W64_MODULE v1`)
+    /// lazily into the disk cache with `+0 B` `core_builtin.amda-aot` growth.
+    pub fn compile_softmax_w64_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if target.native_wave_size() != 64 {
+            return Err(CompileError::LoweringError(format!(
+                "Wave64 softmax module requires a Wave64 target (got {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            SOFTMAX_W64_CACHE_TAG,
+        );
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == SOFTMAX_W64_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "Wave64 softmax module requires external LLVM (llc + ld.lld)".to_owned(),
+                    ));
+                }
+                let llvm = emit_softmax_w64_llvm_ir(target);
+                let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+                let mut metas = softmax_w64_kernel_metadata_list(target);
+                let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                    .unwrap_or(llvm_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: Some(llvm),
+                    native_asm: None,
                     regalloc,
                     ir: empty_ir(),
                     cache_hit: false,
