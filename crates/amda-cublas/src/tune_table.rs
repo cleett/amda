@@ -854,7 +854,7 @@ pub(crate) fn lookup_curated_sku_strategy(
             }
             if batch == 1 && matches!(key.prec_tag, 1 | 2) && (key.ta == 0 || key.ta == 1) && key.tb == 0 {
                 // 2048x2048 (q/o 2048^3, lm_head dX K=4096, down/gate_up K=5632):
-                // Route to 4-wave DB Asm128x128 (256 WGs, split_k=1, 1 s_barrier/iter).
+                // Route to 8-wave DB Asm128x128 (256 WGs, split_k=1, 1 s_barrier/iter).
                 // Reverts the Run #14 Asm256x128 2048^3 regression (63.5/61.1 vs 55.4/57.4 us).
                 if m == 2048 && n == 2048 && k >= 1536 {
                     return pick_first_supported(

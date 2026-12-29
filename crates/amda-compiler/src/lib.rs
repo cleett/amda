@@ -1731,7 +1731,7 @@ impl Compiler {
     }
 
     /// Compiles the standalone CDNA3 (`gfx942`) double-buffered BF16/FP16 `.s` GEMM module
-    /// (`; AMDA_CDNA3_BF16_DB_MODULE v1`) purely via `llvm-mc` + `ld.lld` + disk cache without
+    /// (`; AMDA_CDNA3_BF16_DB_MODULE v2`) purely via `llvm-mc` + `ld.lld` + disk cache without
     /// modifying `core_builtin.amda-aot` or bumping `TILE_GEMM_AOT_TAG`.
     pub fn compile_cdna3_bf16_db_module(
         &self,

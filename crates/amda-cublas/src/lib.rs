@@ -774,6 +774,7 @@ struct FastKernels {
     /// Native CDNA FP32 MFMA Split-K GEMM module (`0` when unavailable or disabled).
     f32_mfma_module: usize,
     f32_mfma_splitk: usize,
+    f32_mfma_128x128_k16: usize,
     f32_mfma_m16x32: usize,
     f32_mfma_32xn16: usize,
     f32_mfma_m16x32_nt_lsu4: usize,
@@ -785,8 +786,6 @@ struct FastKernels {
     cdna3_bf16_db_module: usize,
     asm_db_128x128: [usize; 2],
     asm_db_128x128_nn: [usize; 2],
-    asm_db_256x224: [usize; 2],
-    asm_db_256x224_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -794,14 +793,13 @@ struct LoadedCdna3DbKernels {
     module: usize,
     k128x128: [usize; 2],
     k128x128_nn: [usize; 2],
-    k256x224: [usize; 2],
-    k256x224_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
 struct LoadedF32MfmaKernels {
     module: usize,
     gemm_64x64: usize,
+    gemm_128x128_k16: usize,
     m16x32: usize,
     n16x32: usize,
     m16x32_nt_lsu4: usize,
@@ -815,8 +813,8 @@ struct LoadedF32MfmaKernels {
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
-const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v7\0";
-const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v1\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v8\0";
+const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v2\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1340,28 +1338,16 @@ fn resolve_asm_launch(
 ) -> (usize, Option<u32>, Option<u32>, Option<u32>) {
     if arch == AsmArch::Cdna3 && matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
         let di = dt as usize;
-        match shape {
-            AsmShapeIdx::S128x128 => {
-                let h = if is_nn {
-                    fast.asm_db_128x128_nn[di]
-                } else {
-                    fast.asm_db_128x128[di]
-                };
-                if h != 0 {
-                    return (h, Some(128), Some(1), Some(256));
-                }
+        if shape == AsmShapeIdx::S128x128 {
+            let h = if is_nn {
+                fast.asm_db_128x128_nn[di]
+            } else {
+                fast.asm_db_128x128[di]
+            };
+            if h != 0 {
+                // 8-wave DB 128x128 (512 threads, 64 KiB LDS, 1 WG/CU).
+                return (h, Some(128), Some(1), Some(512));
             }
-            AsmShapeIdx::S256x224 => {
-                let h = if is_nn {
-                    fast.asm_db_256x224_nn[di]
-                } else {
-                    fast.asm_db_256x224[di]
-                };
-                if h != 0 {
-                    return (h, Some(64), Some(1), Some(512));
-                }
-            }
-            _ => {}
         }
     }
     let h = if is_nn {
@@ -2176,6 +2162,7 @@ impl FastKernels {
                     q4_ptx_fn,
                     f32_mfma_module: f32k.module,
                     f32_mfma_splitk: f32k.gemm_64x64,
+                    f32_mfma_128x128_k16: f32k.gemm_128x128_k16,
                     f32_mfma_m16x32: f32k.m16x32,
                     f32_mfma_32xn16: f32k.n16x32,
                     f32_mfma_m16x32_nt_lsu4: f32k.m16x32_nt_lsu4,
@@ -2186,8 +2173,6 @@ impl FastKernels {
                     cdna3_bf16_db_module: dbk.module,
                     asm_db_128x128: dbk.k128x128,
                     asm_db_128x128_nn: dbk.k128x128_nn,
-                    asm_db_256x224: dbk.k256x224,
-                    asm_db_256x224_nn: dbk.k256x224_nn,
                 }
             }
             _ => {
@@ -2408,6 +2393,7 @@ impl FastKernels {
         LoadedF32MfmaKernels {
             module: module as usize,
             gemm_64x64,
+            gemm_128x128_k16: get(c"amda_f32_mfma_gemm_128x128_k16"),
             m16x32: get(c"amda_f32_mfma_m16x32_splitk"),
             n16x32: get(c"amda_f32_mfma_32xn16_splitk"),
             m16x32_nt_lsu4: get(c"amda_f32_mfma_m16x32_nt_lsu4"),
@@ -2449,14 +2435,6 @@ impl FastKernels {
             k128x128_nn: [
                 get(c"amda_db_gemm_128x128_f16_nn"),
                 get(c"amda_db_gemm_128x128_bf16_nn"),
-            ],
-            k256x224: [
-                get(c"amda_db_gemm_256x224_f16"),
-                get(c"amda_db_gemm_256x224_bf16"),
-            ],
-            k256x224_nn: [
-                get(c"amda_db_gemm_256x224_f16_nn"),
-                get(c"amda_db_gemm_256x224_bf16_nn"),
             ],
         }
     }
@@ -4709,6 +4687,28 @@ fn dispatch_gemm(
                 (fast.f32_mfma_m16x32, 16u32, 32u32, 64u32, true, false)
             } else if (n as u32) <= 16 && fast.f32_mfma_32xn16 != 0 {
                 (fast.f32_mfma_32xn16, 32u32, 16u32, 64u32, true, false)
+            } else if (k as u32) == 16
+                && (m as u32) >= 1024
+                && (n as u32) >= 1024
+                && (m as u32).is_multiple_of(128)
+                && (n as u32).is_multiple_of(128)
+                && (ta_flag == 0 || ta_flag == 1)
+                && tb_flag == 0
+                && (lda as u32).is_multiple_of(4)
+                && (ldb as u32).is_multiple_of(4)
+                && ((d_a as u64) & 15) == 0
+                && ((d_b as u64) & 15) == 0
+                && dc_ok
+                && fast.f32_mfma_128x128_k16 != 0
+            {
+                (
+                    fast.f32_mfma_128x128_k16,
+                    128u32,
+                    128u32,
+                    fast_kernels::FAST_BLOCK_THREADS,
+                    false,
+                    false,
+                )
             } else {
                 (
                     fast.f32_mfma_splitk,
