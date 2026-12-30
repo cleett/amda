@@ -374,7 +374,7 @@ fn canonical_strategy_geometry(
         GemmStrategy::Db64x64 => (64, 64, 64, 2, 2, wave, 2, 0, xcd_grid(64, 64)),
         GemmStrategy::AsmPersistSk128x64 => (128, 64, 64, 4, 1, wave, 2, 0, "persist_sk"),
         GemmStrategy::Db128x112 => (128, 112, 64, 4, 1, wave, 2, 0, xcd_grid(128, 112)),
-        GemmStrategy::Db256x160 => (256, 160, 32, 4, 2, wave, 2, 0, xcd_grid(256, 160)),
+        GemmStrategy::Db256x160 => (256, 160, 64, 4, 2, wave, 1, 0, xcd_grid(256, 160)),
         GemmStrategy::Db128x96 => (128, 96, 32, 4, 2, wave, 2, 0, xcd_grid(128, 96)),
         GemmStrategy::Db128x128Fp8 => (128, 128, 128, 4, 2, wave, 2, 0, xcd_grid(128, 128)),
         GemmStrategy::Cdna4Pp256x256 => (256, 256, 64, 4, 2, wave, 2, 0, xcd_grid(256, 256)),
@@ -984,6 +984,21 @@ pub(crate) fn lookup_curated_sku_strategy(
             // CDNA3 MI300X / MI325X (304 CUs, 64 KiB LDS/CU):
             // 4096x4096 -> 16x19 = 304 WGs = exact 1.00 wave across all 304 CUs with Asm256x224.
             if m == 4096 && n == 4096 {
+                if key.prec_tag >= 3 {
+                    return pick_first_supported(
+                        &[
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ],
+                        m,
+                        n,
+                        batch,
+                        caps,
+                        include_tile64,
+                    );
+                }
                 return pick_first_supported(
                     &[
                         GemmStrategy::Asm256x224,
@@ -1136,8 +1151,9 @@ pub(crate) fn lookup_curated_sku_strategy(
                     }
                 }
             }
-            // Asm64x64 (2 WGs/CU, BK=256B, SPLITK<=2) wins on <=1536 medium GEMMs; underfilled
-            // non-square shapes (3584x512, 4096x256) prefer true .s Persistent Stream-K 128x64.
+            // Underfilled non-square shapes (3584x512, 4096x256) prefer Db64x64 (2 WGs/CU,
+            // validated 1.07x vs ROCm on 4096x256 f16 and 57.7 us vs 70.4 us on 3584x512 bf16)
+            // ahead of AsmPersistSk128x64.
             let tiles_128x64 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)));
             if key.ta == 1
                 && key.tb == 0
@@ -1151,6 +1167,7 @@ pub(crate) fn lookup_curated_sku_strategy(
             {
                 if let Some(s) = pick_first_supported(
                     &[
+                        GemmStrategy::Db64x64,
                         GemmStrategy::AsmPersistSk128x64,
                         GemmStrategy::Asm64x64,
                         GemmStrategy::Asm128x64,

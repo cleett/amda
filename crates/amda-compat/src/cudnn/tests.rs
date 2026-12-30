@@ -1736,28 +1736,6 @@ mod conv_gemm_tests {
             assert_eq!(tr.mfma_launches, 1);
             assert_eq!(tr.direct3x3_launches, 0);
         }
-        // Full total_m >= 128 and >= 64 WGs i197_256g8_3x3_nchw_f16 selects 128x64 MFMA tile (kg >= 32).
-        let tr_g8_128 = execute_mfma(
-            &ConvSpec {
-                ty: 2,
-                last: false,
-                x_dims: &[8, 256, 12, 12],
-                w_dims: &[256, 32, 3, 3],
-                y_dims: &[8, 256, 12, 12],
-                stride: [1, 1],
-                pad: [1, 1],
-                has_z: false,
-                z_scale: 1.0,
-                bias_ty: None,
-                bias_stride: 1,
-                relu: false,
-            },
-            8,
-            true,
-            "i197_256g8_3x3_nchw_f16_128x64",
-        );
-        assert_eq!(tr_g8_128.mfma_launches, 1);
-        assert_eq!(tr_g8_128.mfma_names[0], "amda_conv_igemm_f16_mfma_128x64");
 
         // conv3x3_grp4_nchw_f16 -> MFMA iGEMM
         let tr = execute_mfma(
@@ -1879,9 +1857,9 @@ mod conv_gemm_tests {
             assert_eq!(tr.mfma_launches, 0, "{label} should bypass MFMA iGEMM");
         }
 
-        // M17 G5: thin-K f32 with large reduction width `r >= 64` (e.g. i197_128to4_3x3_nchw_f32,
-        // r = 1152, K_g = 4) routes directly to zero-workspace `amda_conv_igemm_f32_mfma`
-        // eliminating the 72 MiB `im2col_tn` HBM round-trip!
+        // High-CU (>=128 CUs, 256 MiB LLC, e.g. MI300X): thin-K f32 with large reduction
+        // width `r >= 64` (e.g. i197_128to4_3x3_nchw_f32, r = 1152) routes to batched
+        // `im2col_tn + cublas` TN FP32 MFMA Split-K instead of 64-thread scalar direct 3x3!
         let tr = execute_mfma(
             &ConvSpec {
                 ty: 0,
@@ -1898,12 +1876,12 @@ mod conv_gemm_tests {
                 relu: false,
             },
             1,
-            true,
-            "i197_128to4_3x3_nchw_f32_high_cu_mfma",
+            false,
+            "i197_128to4_3x3_nchw_f32_high_cu_gemm",
         );
-        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.mfma_launches, 0);
         assert_eq!(tr.direct3x3_launches, 0);
-        assert_eq!(tr.gemm_calls, 0);
+        assert!(tr.gemm_calls >= 1);
 
         // Small-r thin-K f32 (`r = 27 < 64`) stays on zero-workspace conv_nchw_direct_3x3_kg4_f32
         // even on high-CU GPUs (and on <128-CU GPUs like RX 6800 XT all w.dim[0] < 16 stay direct).

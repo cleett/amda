@@ -5,16 +5,13 @@
 //! [`crate::ArtifactCache`], sharing the exact 120-byte kernarg ABI
 //! ([`amda_asm_gemm_kernel_args`]) with [`crate::cdna3_asm_gemm`].
 //!
-//! Emits 12 (`BK=128B`/`64B`) BF16/FP16 kernels:
-//! * `amda_db_gemm_128x112_{f16,bf16}{,_nn}`: `4`-wave (`256` threads, `4×1`), `BK=128B`,
-//!   double-buffered `64 KiB` LDS (`2 × 32 KiB`, `1 WG/CU`, `1 s_barrier/iter`), `PGR3` (`vmcnt(8)`),
-//!   `304/304` WGs (`100.0%` CU fill, `split_k = 1`) on `2048×2048`, `208` VGPRs, `56` AGPRs.
-//! * `amda_db_gemm_256x160_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`), `BK=64B`,
-//!   double-buffered `64 KiB` LDS (`2 × 32 KiB`, `1 WG/CU`, `1 s_barrier/iter`), `PGR3` (`vmcnt(4/6)`),
-//!   `286/288` WGs (`94.7%` CU fill on `5632×2048` / `2048×5632`), `196` VGPRs, `80` AGPRs.
-//! * `amda_db_gemm_128x96_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`), `BK=64B`,
-//!   double-buffered `32 KiB` LDS (`2 × 16 KiB`, `2 WGs/CU` = `608` slots on 304 CUs,
-//!   `1 s_barrier/iter`), `PGR3` (`vmcnt(2/3)`), `104` VGPRs, `24` AGPRs.
+//! Emits 8 (`BK=128B`) BF16/FP16 kernels:
+//! * `amda_db_gemm_128x112_{f16,bf16}{,_nn}`: `4`-wave (`256` threads, `4×1`), double-buffered
+//!   `64 KiB` LDS (`2 × 32 KiB`, `1 WG/CU`, `1 s_barrier/iter`), `PGR3` (`vmcnt(8)`), `304/304` WGs
+//!   (`100.0%` CU fill, `split_k = 1`) on `2048×2048`, `208` VGPRs, `56` AGPRs.
+//! * `amda_db_gemm_256x160_{f16,bf16}{,_nn}`: `8`-wave (`512` threads, `4×2`), single-buffered
+//!   `56 KiB` LDS (`1 WG/CU`, `PGR2 + SIA3`, `286/288` WGs = `94.7%` CU fill on `5632×2048` /
+//!   `2048×5632`), `196` VGPRs, `80` AGPRs.
 
 use crate::cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, emit_vgpr_udiv_rem, interleave_ops, AsmGemmDtype,
@@ -26,9 +23,9 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone CDNA3 BF16/FP16 module.
 pub const CDNA3_BF16_DB_MODULE_SENTINEL: &str = "; AMDA_CDNA3_BF16_DB_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v7";
+pub const CDNA3_BF16_DB_CACHE_TAG: &[u8] = b"; AMDA_CDNA3_BF16_DB_MODULE v6";
 /// Number of kernels exported by [`emit_cdna3_bf16_db_module`].
-pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 12;
+pub const CDNA3_BF16_DB_KERNEL_COUNT: usize = 8;
 /// Maximum static LDS reserved across kernels in this module (`2 × 32 KiB = 64 KiB`).
 pub const CDNA3_BF16_DB_LDS_BYTES: u32 = 65_536;
 
@@ -46,7 +43,6 @@ pub fn is_cdna3_bf16_db_module_request(data: &[u8]) -> bool {
 pub enum Cdna3DbShape {
     Tile128x112,
     Tile256x160,
-    Tile128x96,
 }
 
 impl Cdna3DbShape {
@@ -54,13 +50,12 @@ impl Cdna3DbShape {
         match self {
             Self::Tile128x112 => "128x112",
             Self::Tile256x160 => "256x160",
-            Self::Tile128x96 => "128x96",
         }
     }
 
     pub const fn bm(self) -> u32 {
         match self {
-            Self::Tile128x112 | Self::Tile128x96 => 128,
+            Self::Tile128x112 => 128,
             Self::Tile256x160 => 256,
         }
     }
@@ -69,15 +64,11 @@ impl Cdna3DbShape {
         match self {
             Self::Tile128x112 => 112,
             Self::Tile256x160 => 160,
-            Self::Tile128x96 => 96,
         }
     }
 
     pub const fn bk_bytes(self) -> u32 {
-        match self {
-            Self::Tile128x112 => 128,
-            Self::Tile256x160 | Self::Tile128x96 => 64,
-        }
+        128
     }
 
     pub const fn wave_m(self) -> u32 {
@@ -87,7 +78,7 @@ impl Cdna3DbShape {
     pub const fn wave_n(self) -> u32 {
         match self {
             Self::Tile128x112 => 1,
-            Self::Tile256x160 | Self::Tile128x96 => 2,
+            Self::Tile256x160 => 2,
         }
     }
 
@@ -120,18 +111,21 @@ impl Cdna3DbShape {
     }
 
     pub const fn is_double_buffered(self) -> bool {
-        true
+        matches!(self, Self::Tile128x112)
     }
 
     pub const fn gld_slots(self) -> u32 {
-        2
+        if self.is_double_buffered() {
+            2
+        } else {
+            1
+        }
     }
 
     pub const fn accum_offset(self) -> u32 {
         match self {
             Self::Tile128x112 => 152,
             Self::Tile256x160 => 116,
-            Self::Tile128x96 => 80,
         }
     }
 
@@ -166,7 +160,7 @@ pub fn cdna3_bf16_db_kernel_name(
     }
 }
 
-/// Canonical `(shape, dtype, is_nn)` kernel list (12 kernels).
+/// Canonical `(shape, dtype, is_nn)` kernel list (8 kernels).
 pub const CDNA3_BF16_DB_VARIANTS: [(Cdna3DbShape, AsmGemmDtype, bool); CDNA3_BF16_DB_KERNEL_COUNT] = [
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::F16, false),
     (Cdna3DbShape::Tile128x112, AsmGemmDtype::Bf16, false),
@@ -176,10 +170,6 @@ pub const CDNA3_BF16_DB_VARIANTS: [(Cdna3DbShape, AsmGemmDtype, bool); CDNA3_BF1
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, false),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::F16, true),
     (Cdna3DbShape::Tile256x160, AsmGemmDtype::Bf16, true),
-    (Cdna3DbShape::Tile128x96, AsmGemmDtype::F16, false),
-    (Cdna3DbShape::Tile128x96, AsmGemmDtype::Bf16, false),
-    (Cdna3DbShape::Tile128x96, AsmGemmDtype::F16, true),
-    (Cdna3DbShape::Tile128x96, AsmGemmDtype::Bf16, true),
 ];
 
 /// Returns [`KernelMetadata`] entries for all 8 standalone CDNA3 BF16/FP16 kernels.
@@ -236,13 +226,7 @@ fn emit_single_db_kernel(
     let chunks_per_row = bk_bytes / 16;
     let chunks_shift = chunks_per_row.trailing_zeros();
     let step_rows = threads / chunks_per_row;
-    let is_nn_bk64 = is_nn && bk_bytes == 64;
-    let a_chunks = if is_nn_bk64 {
-        bm / 64 // 4 for Tile256x160 (4x dwordx2), 2 for Tile128x96 (2x dwordx2)
-    } else {
-        bm / step_rows
-    };
-    let a_reg_per_chunk = if is_nn_bk64 { 2u32 } else { 4u32 };
+    let a_chunks = bm / step_rows;
     let b_chunks = bn.div_ceil(step_rows);
     let total_gld = a_chunks + b_chunks;
     let b_tail_rows = bn % step_rows;
@@ -266,7 +250,7 @@ fn emit_single_db_kernel(
     let ds_a_base = rd_lds_b_base + k_pairs;
     let ds_a_kxor = ds_a_base + 1;
     let gld0_base = (ds_a_kxor + 1).next_multiple_of(4);
-    let gld_slot_regs = a_chunks * a_reg_per_chunk + b_chunks * 4;
+    let gld_slot_regs = total_gld * 4;
     let op_base = gld0_base + shape.gld_slots() * gld_slot_regs;
     let pair_a_regs = m_sub * 4;
     let pair_b_regs = n_sub * 4;
@@ -526,55 +510,7 @@ fn emit_single_db_kernel(
     }
     let _ = writeln!(out, "  v_lshlrev_b32_e32 v{t1}, 4, v{t1}");
 
-    if is_nn_bk64 {
-        // Coalesced `buffer_load_dwordx2` (4 contiguous M elems x `a_chunks` K-rows per thread):
-        //   Tile256x160 (`a_chunks=4`): m_grp=tid&63, k_grp=tid>>6, chunk16=k_grp>>1, sub=(k_grp&1)*8
-        //   Tile128x96  (`a_chunks=2`): m_grp=tid&31, k_grp=tid>>5, chunk16=k_grp>>2, sub=(k_grp&3)*4
-        let m_grp_mask = (bm / 4) - 1;
-        let k_grp_shift = (bm / 4).trailing_zeros();
-        let k_row_shift = a_chunks.trailing_zeros();
-        let c16_shift = 3 - k_row_shift; // 1 for a_chunks=4 (8 B), 2 for a_chunks=2 (4 B)
-        let sub_mask = (1u32 << c16_shift) - 1;
-        let sub_shift = if a_chunks == 4 { 3u32 } else { 2u32 };
-        let _ = write!(
-            out,
-            "  v_and_b32_e32 v{t2}, {m_grp_mask}, v0\n\
-             \x20 v_lshrrev_b32_e32 v{t3}, {k_grp_shift}, v0\n\
-             \x20 v_lshlrev_b32_e32 v{t4}, 2, v{t2}\n\
-             \x20 v_lshrrev_b32_e32 v{t5}, {c16_shift}, v{t3}\n\
-             \x20 v_and_b32_e32 v{t6}, {sub_mask}, v{t3}\n\
-             \x20 v_lshlrev_b32_e32 v{t6}, {sub_shift}, v{t6}\n\
-             \x20 v_lshrrev_b32_e32 v{ds_a_kxor}, 1, v{t4}\n\
-             \x20 v_and_b32_e32 v{ds_a_kxor}, 3, v{ds_a_kxor}\n\
-             \x20 v_lshrrev_b32_e32 v{t2}, 3, v{t4}\n\
-             \x20 v_and_b32_e32 v{t2}, 3, v{t2}\n\
-             \x20 v_xor_b32_e32 v{ds_a_kxor}, v{ds_a_kxor}, v{t2}\n\
-             \x20 v_xor_b32_e32 v{t5}, v{t5}, v{ds_a_kxor}\n\
-             \x20 v_lshlrev_b32_e32 v{t5}, 4, v{t5}\n\
-             \x20 v_or_b32_e32 v{t5}, v{t5}, v{t6}\n\
-             \x20 v_lshlrev_b32_e32 v{t6}, 6, v{t4}\n\
-             \x20 v_or_b32_e32 v{ds_a_base}, v{t6}, v{t5}\n\
-             \x20 v_add_u32_e32 v{t4}, s45, v{t4}\n\
-             \x20 v_cmp_lt_u32_e64 s[50:51], v{t4}, s28\n\
-             \x20 v_lshlrev_b32_e32 v{t4}, 1, v{t4}\n\
-             \x20 v_lshlrev_b32_e32 v{t3}, {k_row_shift}, v{t3}\n\
-             \x20 v_mul_lo_u32 v{t5}, v{t3}, s31\n\
-             \x20 v_add_u32_e32 v{t5}, v{t5}, v{t4}\n\
-             \x20 v_mov_b32_e32 v{t6}, s62\n"
-        );
-        for c in 0..a_chunks {
-            let vdst = gld_a_voff_base + c;
-            if c == 0 {
-                let _ = writeln!(out, "  v_cndmask_b32_e64 v{vdst}, v{t6}, v{t5}, s[50:51]");
-            } else {
-                let _ = write!(
-                    out,
-                    "  v_add_u32_e32 v{t5}, s31, v{t5}\n\
-                     \x20 v_cndmask_b32_e64 v{vdst}, v{t6}, v{t5}, s[50:51]\n"
-                );
-            }
-        }
-    } else if is_nn {
+    if is_nn {
         debug_assert_eq!(a_chunks, 4);
         // Native NN (`ta=0`) matching cdna3_asm_gemm for BK=128B, a_chunks=4:
         // Tile128x128 (256t, bm=128): m_hi_bits=1, k_hi_shift=5.
@@ -745,27 +681,16 @@ fn emit_single_db_kernel(
     let gld_ops = |gslot: u32| -> Vec<String> {
         let gbase = gld0_base + gslot * gld_slot_regs;
         let mut ops = Vec::with_capacity(total_gld as usize);
-        if is_nn_bk64 {
-            for c in 0..a_chunks {
-                let vdst = gbase + c * 2;
-                ops.push(format!(
-                    "  buffer_load_dwordx2 v[{vdst}:{}], v{}, s[60:63], {a_soff} offen\n",
-                    vdst + 1,
-                    gld_a_voff_base + c
-                ));
-            }
-        } else {
-            for c in 0..a_chunks {
-                let vdst = gbase + c * 4;
-                ops.push(format!(
-                    "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], {a_soff} offen\n",
-                    vdst + 3,
-                    gld_a_voff_base + c
-                ));
-            }
+        for c in 0..a_chunks {
+            let vdst = gbase + c * 4;
+            ops.push(format!(
+                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], {a_soff} offen\n",
+                vdst + 3,
+                gld_a_voff_base + c
+            ));
         }
         for c in 0..b_chunks {
-            let vdst = gbase + a_chunks * a_reg_per_chunk + c * 4;
+            let vdst = gbase + a_chunks * 4 + c * 4;
             ops.push(format!(
                 "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[64:67], s55 offen\n",
                 vdst + 3,
@@ -777,79 +702,7 @@ fn emit_single_db_kernel(
 
     let dsw_ops = |gslot: u32, lds_base: u32, scratch_slot: u32| -> Vec<String> {
         let gbase = gld0_base + gslot * gld_slot_regs;
-        let mut ops = Vec::with_capacity(total_gld as usize + 4);
-        if is_nn_bk64 {
-            for c in 0..b_chunks {
-                let vsrc = gbase + a_chunks * a_reg_per_chunk + c * 4;
-                let off = lds_base + sb_off + c * step_rows * bk_bytes;
-                ops.push(format!(
-                    "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}\n",
-                    vsrc + 3
-                ));
-            }
-            let scr = op_base + scratch_slot * pair_stride;
-            let pt0 = scr;
-            let pt1 = scr + 1;
-            let pt2 = scr + 2;
-            let pt3 = scr + 3;
-            let paddr = scr + 4;
-            if a_chunks == 4 {
-                // 4x4 transpose per thread (`Tile256x160`): 4x ds_write_b64 (8 B aligned)
-                let (g0, g1, g2, g3, g4, g5, g6, g7) = (
-                    gbase, gbase + 1, gbase + 2, gbase + 3, gbase + 4, gbase + 5, gbase + 6, gbase + 7,
-                );
-                let o0 = lds_base;
-                let o1 = lds_base + bk_bytes;
-                let o2 = lds_base + 2 * bk_bytes;
-                let o3 = lds_base + 3 * bk_bytes;
-                ops.push(format!(
-                    "  v_perm_b32 v{pt0}, v{g2}, v{g0}, s86\n\
-                     \x20 v_perm_b32 v{pt1}, v{g6}, v{g4}, s86\n\
-                     \x20 ds_write_b64 v{ds_a_base}, v[{pt0}:{pt1}] offset:{o0}\n"
-                ));
-                ops.push(format!(
-                    "  v_perm_b32 v{pt2}, v{g2}, v{g0}, s87\n\
-                     \x20 v_perm_b32 v{pt3}, v{g6}, v{g4}, s87\n\
-                     \x20 ds_write_b64 v{ds_a_base}, v[{pt2}:{pt3}] offset:{o1}\n"
-                ));
-                ops.push(format!(
-                    "  v_xor_b32_e32 v{paddr}, 16, v{ds_a_base}\n\
-                     \x20 v_perm_b32 v{pt0}, v{g3}, v{g1}, s86\n\
-                     \x20 v_perm_b32 v{pt1}, v{g7}, v{g5}, s86\n\
-                     \x20 ds_write_b64 v{paddr}, v[{pt0}:{pt1}] offset:{o2}\n"
-                ));
-                ops.push(format!(
-                    "  v_perm_b32 v{pt2}, v{g3}, v{g1}, s87\n\
-                     \x20 v_perm_b32 v{pt3}, v{g7}, v{g5}, s87\n\
-                     \x20 ds_write_b64 v{paddr}, v[{pt2}:{pt3}] offset:{o3}\n"
-                ));
-            } else {
-                // 2x4 transpose per thread (`Tile128x96`): 4x ds_write_b32 (4 B aligned)
-                let (g0, g1, g2, g3) = (gbase, gbase + 1, gbase + 2, gbase + 3);
-                let o0 = lds_base;
-                let o1 = lds_base + bk_bytes;
-                let o2 = lds_base + 2 * bk_bytes;
-                let o3 = lds_base + 3 * bk_bytes;
-                ops.push(format!(
-                    "  v_perm_b32 v{pt0}, v{g2}, v{g0}, s86\n\
-                     \x20 ds_write_b32 v{ds_a_base}, v{pt0} offset:{o0}\n"
-                ));
-                ops.push(format!(
-                    "  v_perm_b32 v{pt1}, v{g2}, v{g0}, s87\n\
-                     \x20 ds_write_b32 v{ds_a_base}, v{pt1} offset:{o1}\n"
-                ));
-                ops.push(format!(
-                    "  v_xor_b32_e32 v{paddr}, 16, v{ds_a_base}\n\
-                     \x20 v_perm_b32 v{pt2}, v{g3}, v{g1}, s86\n\
-                     \x20 ds_write_b32 v{paddr}, v{pt2} offset:{o2}\n"
-                ));
-                ops.push(format!(
-                    "  v_perm_b32 v{pt3}, v{g3}, v{g1}, s87\n\
-                     \x20 ds_write_b32 v{paddr}, v{pt3} offset:{o3}\n"
-                ));
-            }
-            return ops;
-        }
+        let mut ops = Vec::with_capacity(total_gld as usize);
         if is_nn {
             for c in 0..b_chunks {
                 let vsrc = gbase + a_chunks * 4 + c * 4;
@@ -991,8 +844,8 @@ fn emit_single_db_kernel(
         ops
     };
 
-    // ==================== K-LOOP PIPELINE (DB+PGR3: k_pairs=1 or k_pairs=2) ====================
-    debug_assert!(k_pairs == 1 || k_pairs == 2);
+    // ==================== K-LOOP PIPELINE (DB+PGR3 or SB+PGR2) ====================
+    debug_assert_eq!(k_pairs, 2);
     for op in gld_ops(0) {
         out.push_str(&op);
     }
@@ -1011,34 +864,6 @@ fn emit_single_db_kernel(
             let cur_lds = cur_stage * stage_bytes;
             let nxt_lds = (cur_stage ^ 1) * stage_bytes;
             let cur_gslot = cur_stage;
-            if k_pairs == 1 {
-                let cur_op = cur_stage;
-                let nxt_op = cur_stage ^ 1;
-                // Step 1: wait for gslot (FIFO vmcnt) & cur_op dsr; MFMA(cur_op, h0) + dsw(cur_gslot -> nxt_lds, scratch=nxt_op).
-                let _ = writeln!(
-                    out,
-                    "  s_waitcnt vmcnt({wait_vmcnt}) lgkmcnt(0)\n  s_setprio 1"
-                );
-                let mf_0 = mfma_half_ops(cur_op, 0);
-                let dsw = dsw_ops(cur_gslot, nxt_lds, nxt_op);
-                interleave_ops(out, &mf_0, &dsw);
-                out.push_str("  s_setprio 0\n");
-                // Step 2: single barrier; MFMA(cur_op, h1) + [dsr(p0 -> nxt_op, nxt_lds) FIRST, gld(cur_gslot)].
-                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
-                let mf_1 = mfma_half_ops(cur_op, 1);
-                let r0 = dsr_ops(0, nxt_op, nxt_lds);
-                if do_gld {
-                    let g = gld_ops(cur_gslot);
-                    let mut comb = Vec::with_capacity(r0.len() + g.len());
-                    comb.extend(r0);
-                    comb.extend(g);
-                    interleave_ops(out, &mf_1, &comb);
-                } else {
-                    interleave_ops(out, &mf_1, &r0);
-                }
-                out.push_str("  s_setprio 0\n");
-                return;
-            }
             // Step 1: MFMA(slot 0, h0+h1) interleaved with dsr(p1 -> slot 1, cur_lds).
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
             let mut mf0 = mfma_half_ops(0, 0);
@@ -1072,15 +897,6 @@ fn emit_single_db_kernel(
         };
         let emit_drain = |out: &mut String, cur_stage: u32| {
             let cur_lds = cur_stage * stage_bytes;
-            if k_pairs == 1 {
-                let cur_op = cur_stage;
-                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                let mut mf = mfma_half_ops(cur_op, 0);
-                mf.extend(mfma_half_ops(cur_op, 1));
-                interleave_ops(out, &mf, &[]);
-                out.push_str("  s_setprio 0\n");
-                return;
-            }
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
             let mut mf0 = mfma_half_ops(0, 0);
             mf0.extend(mfma_half_ops(0, 1));
@@ -1749,7 +1565,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_descriptors_offsets_and_sentinel() {
-        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v7\0"));
+        assert!(is_cdna3_bf16_db_module_request(b"; AMDA_CDNA3_BF16_DB_MODULE v6\0"));
         assert!(is_cdna3_bf16_db_module_request(b"  \n; AMDA_CDNA3_BF16_DB_MODULE"));
         assert!(!is_cdna3_bf16_db_module_request(b"; AMDA_F32_MFMA_MODULE v8\0"));
 
@@ -1766,16 +1582,10 @@ mod tests {
         assert_eq!(Cdna3DbShape::Tile128x112.threads(), 256);
         assert_eq!(Cdna3DbShape::Tile128x112.accum_offset(), 152);
         assert_eq!(Cdna3DbShape::Tile128x112.total_vregs(), 208);
-        assert_eq!(Cdna3DbShape::Tile256x160.bk_bytes(), 64);
-        assert_eq!(Cdna3DbShape::Tile256x160.lds_bytes(), 65_536);
+        assert_eq!(Cdna3DbShape::Tile256x160.lds_bytes(), 57_344);
         assert_eq!(Cdna3DbShape::Tile256x160.threads(), 512);
         assert_eq!(Cdna3DbShape::Tile256x160.accum_offset(), 116);
         assert_eq!(Cdna3DbShape::Tile256x160.total_vregs(), 196);
-        assert_eq!(Cdna3DbShape::Tile128x96.bk_bytes(), 64);
-        assert_eq!(Cdna3DbShape::Tile128x96.lds_bytes(), 32_768);
-        assert_eq!(Cdna3DbShape::Tile128x96.threads(), 512);
-        assert_eq!(Cdna3DbShape::Tile128x96.accum_offset(), 80);
-        assert_eq!(Cdna3DbShape::Tile128x96.total_vregs(), 104);
 
         let asm = emit_cdna3_bf16_db_module();
         assert!(!asm.contains("amda_db_gemm_256x224"));
@@ -1784,24 +1594,18 @@ mod tests {
         assert!(asm.contains("amda_db_gemm_128x112_bf16_nn"));
         assert!(asm.contains("amda_db_gemm_256x160_bf16"));
         assert!(asm.contains("amda_db_gemm_256x160_bf16_nn"));
-        assert!(asm.contains("amda_db_gemm_128x96_bf16"));
-        assert!(asm.contains("amda_db_gemm_128x96_bf16_nn"));
         assert!(asm.contains("s_waitcnt vmcnt(8) lgkmcnt(0)"));
-        assert!(asm.contains("s_waitcnt vmcnt(4) lgkmcnt(0)"));
-        assert!(asm.contains("s_waitcnt vmcnt(2) lgkmcnt(0)"));
         for tok in asm.split("offset:").skip(1) {
             let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
             let off: u32 = digits.parse().expect("numeric offset immediate");
             assert!(off <= 65_535, "LDS/global offset {off} exceeds 16-bit immediate");
         }
         assert!(asm.contains(".amdhsa_group_segment_fixed_size 65536"));
-        assert!(asm.contains(".amdhsa_group_segment_fixed_size 32768"));
+        assert!(asm.contains(".amdhsa_group_segment_fixed_size 57344"));
         assert!(asm.contains(".amdhsa_next_free_vgpr 208"));
         assert!(asm.contains(".amdhsa_accum_offset 152"));
         assert!(asm.contains(".amdhsa_next_free_vgpr 196"));
         assert!(asm.contains(".amdhsa_accum_offset 116"));
-        assert!(asm.contains(".amdhsa_next_free_vgpr 104"));
-        assert!(asm.contains(".amdhsa_accum_offset 80"));
         assert!(asm.contains("v_and_b32_e32 v22, 3, v2"));
         assert!(asm.contains("v_lshrrev_b32_e32 v21, 2, v2"));
         assert!(asm.contains("v_mov_b32_e32 v28, 16"));
@@ -1812,11 +1616,7 @@ mod tests {
 
     #[test]
     fn cdna3_bf16_db_coalesced_epilogue_exact_and_inbounds_both_shapes() {
-        for shape in [
-            Cdna3DbShape::Tile128x112,
-            Cdna3DbShape::Tile256x160,
-            Cdna3DbShape::Tile128x96,
-        ] {
+        for shape in [Cdna3DbShape::Tile128x112, Cdna3DbShape::Tile256x160] {
             let bm = shape.bm();
             let bn = shape.bn();
             let waves = shape.wave_m() * shape.wave_n();
@@ -1925,24 +1725,18 @@ mod tests {
         let s87 = 0x0706_0302u32;
         let encode = |m: u32, k: u32| -> u16 { (((m & 0xFF) << 8) | (k & 0xFF)) as u16 };
 
-        for shape in [
-            Cdna3DbShape::Tile128x112,
-            Cdna3DbShape::Tile256x160,
-            Cdna3DbShape::Tile128x96,
-        ] {
+        for shape in [Cdna3DbShape::Tile128x112, Cdna3DbShape::Tile256x160] {
             let bm = shape.bm();
             let bn = shape.bn();
             let bk_bytes = shape.bk_bytes();
             let bk_elems = bk_bytes / 2;
             let bk_shift = bk_bytes.trailing_zeros();
-            let chunks_per_row = bk_bytes / 16;
-            let chunks_shift = chunks_per_row.trailing_zeros();
-            let chunk_mask = chunks_per_row - 1;
             let threads = shape.threads();
-            let step_rows = threads / chunks_per_row;
-            let a_chunks_tn = bm / step_rows;
+            let step_rows = threads / (bk_bytes / 16);
+            let a_chunks = bm / step_rows;
             let b_chunks = bn.div_ceil(step_rows);
             let b_tail_rows = bn % step_rows;
+            assert_eq!(a_chunks, 4);
             let k_pairs = shape.k_pairs();
             let wtm = shape.wave_tile_m();
             let wtn = shape.wave_tile_n();
@@ -1951,18 +1745,14 @@ mod tests {
             let sb_off = shape.sb_off();
             let lds_bytes = shape.lds_bytes();
 
-            // 1. TN layout for A and B (including b_tail_rows clamping).
+            // 1. TN layout for A and B (including b_tail_rows clamping for Tile256x160).
             let mut lds_tn = vec![0xDEADu16; (lds_bytes / 2) as usize];
             for tid in 0..threads {
-                let row0 = tid >> chunks_shift;
-                let chunk16 = tid & chunk_mask;
-                let swz_c16 = if bk_bytes == 64 {
-                    chunk16 ^ ((row0 >> 1) & 3)
-                } else {
-                    chunk16 ^ (row0 & 7)
-                };
+                let row0 = tid >> 3;
+                let chunk16 = tid & 7;
+                let swz_c16 = chunk16 ^ (row0 & 7);
                 let v1 = (row0 << bk_shift) | (swz_c16 << 4);
-                for c in 0..a_chunks_tn {
+                for c in 0..a_chunks {
                     let row = row0 + c * step_rows;
                     let base = (v1 + c * step_rows * bk_bytes) as usize / 2;
                     for j in 0..8u32 {
@@ -1991,11 +1781,7 @@ mod tests {
                     let lg = lane >> 4;
                     let m_row0 = wm * wtm + l16;
                     let n_row0 = wn * wtn + l16;
-                    let swz0 = if bk_bytes == 64 {
-                        (l16 >> 1) & 3
-                    } else {
-                        l16 & 7
-                    };
+                    let swz0 = l16 & 7;
                     for pair in 0..k_pairs {
                         let chunk16 = pair * 4 + lg;
                         let rd_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
@@ -2016,115 +1802,52 @@ mod tests {
                 }
             }
 
-            // 2. NN layout verification (BK=128B and BK=64B).
+            // 2. NN layout: a_chunks=4, v_perm_b32 + ds_write_b64 with XOR swizzle `chunk16 ^ (m_row & 7) ^ ((m_row >> 3) & 7)`.
+            let m_hi_count = bm / 64;
+            let m_hi_bits = m_hi_count.trailing_zeros();
+            let m_hi_mask = m_hi_count - 1;
+            let k_hi_shift = 4 + m_hi_bits;
             let mut lds_nn = vec![0xDEADu16; (bm * bk_elems) as usize];
-            if bk_bytes == 64 {
-                let a_chunks_nn = bm / 64;
-                let m_grp_mask = (bm / 4) - 1;
-                let k_grp_shift = (bm / 4).trailing_zeros();
-                let k_row_shift = a_chunks_nn.trailing_zeros();
-                let c16_shift = 3 - k_row_shift;
-                let sub_mask = (1u32 << c16_shift) - 1;
-                let sub_shift = if a_chunks_nn == 4 { 3u32 } else { 2u32 };
-                for tid in 0..threads {
-                    let t2 = tid & m_grp_mask;
-                    let t3 = tid >> k_grp_shift;
-                    let m_base = t2 << 2;
-                    let chunk16 = t3 >> c16_shift;
-                    let sub_off = (t3 & sub_mask) << sub_shift;
-                    let swz_base = ((m_base >> 1) & 3) ^ ((m_base >> 3) & 3);
-                    let ds_a_base = (m_base << 6) | (((chunk16 ^ swz_base) << 4) | sub_off);
-                    let k_base = t3 << k_row_shift;
-                    let mut gld = Vec::with_capacity((a_chunks_nn * 2) as usize);
-                    for c in 0..a_chunks_nn {
-                        let k_row = k_base + c;
-                        assert!(k_row < bk_elems);
-                        for j in (0..4u32).step_by(2) {
-                            let lo = encode(m_base + j, k_row) as u32;
-                            let hi = encode(m_base + j + 1, k_row) as u32;
-                            gld.push(lo | (hi << 16));
-                        }
-                    }
-                    if a_chunks_nn == 4 {
-                        let (g0, g1, g2, g3, g4, g5, g6, g7) = (
-                            gld[0], gld[1], gld[2], gld[3], gld[4], gld[5], gld[6], gld[7],
-                        );
-                        let writes = [
-                            (ds_a_base, v_perm_b32(g2, g0, s86), v_perm_b32(g6, g4, s86)),
-                            (ds_a_base + 64, v_perm_b32(g2, g0, s87), v_perm_b32(g6, g4, s87)),
-                            ((ds_a_base ^ 16) + 128, v_perm_b32(g3, g1, s86), v_perm_b32(g7, g5, s86)),
-                            ((ds_a_base ^ 16) + 192, v_perm_b32(g3, g1, s87), v_perm_b32(g7, g5, s87)),
-                        ];
-                        for (addr_b, p0, p1) in writes {
-                            let a = addr_b as usize / 2;
-                            lds_nn[a] = (p0 & 0xFFFF) as u16;
-                            lds_nn[a + 1] = (p0 >> 16) as u16;
-                            lds_nn[a + 2] = (p1 & 0xFFFF) as u16;
-                            lds_nn[a + 3] = (p1 >> 16) as u16;
-                        }
-                    } else {
-                        let (g0, g1, g2, g3) = (gld[0], gld[1], gld[2], gld[3]);
-                        let writes = [
-                            (ds_a_base, v_perm_b32(g2, g0, s86)),
-                            (ds_a_base + 64, v_perm_b32(g2, g0, s87)),
-                            ((ds_a_base ^ 16) + 128, v_perm_b32(g3, g1, s86)),
-                            ((ds_a_base ^ 16) + 192, v_perm_b32(g3, g1, s87)),
-                        ];
-                        for (addr_b, p0) in writes {
-                            let a = addr_b as usize / 2;
-                            lds_nn[a] = (p0 & 0xFFFF) as u16;
-                            lds_nn[a + 1] = (p0 >> 16) as u16;
-                        }
+            for tid in 0..threads {
+                let t2 = tid & 7;
+                let t3 = (tid >> 3) & 1;
+                let t4 = (((tid >> 4) & m_hi_mask) << 3) | t2;
+                let t5 = tid >> k_hi_shift;
+                let t6 = ((t5 << 1) | t3) << 2;
+                let m_base = t4 << 3;
+                let ds_a_base = (t4 << 10) | (t3 << 3);
+                let ds_a_kxor = t5 ^ t2;
+                let mut gld = Vec::with_capacity((a_chunks * 4) as usize);
+                for c in 0..a_chunks {
+                    let k_row = t6 + c;
+                    assert!(k_row < bk_elems);
+                    for j in (0..8u32).step_by(2) {
+                        let lo = encode(m_base + j, k_row) as u32;
+                        let hi = encode(m_base + j + 1, k_row) as u32;
+                        gld.push(lo | (hi << 16));
                     }
                 }
-            } else {
-                let a_chunks = a_chunks_tn;
-                assert_eq!(a_chunks, 4);
-                let m_hi_count = bm / 64;
-                let m_hi_bits = m_hi_count.trailing_zeros();
-                let m_hi_mask = m_hi_count - 1;
-                let k_hi_shift = 4 + m_hi_bits;
-                for tid in 0..threads {
-                    let t2 = tid & 7;
-                    let t3 = (tid >> 3) & 1;
-                    let t4 = (((tid >> 4) & m_hi_mask) << 3) | t2;
-                    let t5 = tid >> k_hi_shift;
-                    let t6 = ((t5 << 1) | t3) << 2;
-                    let m_base = t4 << 3;
-                    let ds_a_base = (t4 << 10) | (t3 << 3);
-                    let ds_a_kxor = t5 ^ t2;
-                    let mut gld = Vec::with_capacity((a_chunks * 4) as usize);
-                    for c in 0..a_chunks {
-                        let k_row = t6 + c;
-                        assert!(k_row < bk_elems);
-                        for j in (0..8u32).step_by(2) {
-                            let lo = encode(m_base + j, k_row) as u32;
-                            let hi = encode(m_base + j + 1, k_row) as u32;
-                            gld.push(lo | (hi << 16));
-                        }
-                    }
-                    for p in 0..4u32 {
-                        let g0 = gld[p as usize];
-                        let g1 = gld[(4 + p) as usize];
-                        let g2 = gld[(8 + p) as usize];
-                        let g3 = gld[(12 + p) as usize];
-                        let pt0 = v_perm_b32(g1, g0, s86);
-                        let pt1 = v_perm_b32(g3, g2, s86);
-                        let pt2 = v_perm_b32(g1, g0, s87);
-                        let pt3 = v_perm_b32(g3, g2, s87);
-                        let r0 = p * 2;
-                        let r1 = r0 + 1;
-                        let a0 = ((ds_a_base | ((r0 ^ ds_a_kxor) << 4)) + r0 * bk_bytes) as usize / 2;
-                        let a1 = ((ds_a_base | ((r1 ^ ds_a_kxor) << 4)) + r1 * bk_bytes) as usize / 2;
-                        lds_nn[a0] = (pt0 & 0xFFFF) as u16;
-                        lds_nn[a0 + 1] = (pt0 >> 16) as u16;
-                        lds_nn[a0 + 2] = (pt1 & 0xFFFF) as u16;
-                        lds_nn[a0 + 3] = (pt1 >> 16) as u16;
-                        lds_nn[a1] = (pt2 & 0xFFFF) as u16;
-                        lds_nn[a1 + 1] = (pt2 >> 16) as u16;
-                        lds_nn[a1 + 2] = (pt3 & 0xFFFF) as u16;
-                        lds_nn[a1 + 3] = (pt3 >> 16) as u16;
-                    }
+                for p in 0..4u32 {
+                    let g0 = gld[p as usize];
+                    let g1 = gld[(4 + p) as usize];
+                    let g2 = gld[(8 + p) as usize];
+                    let g3 = gld[(12 + p) as usize];
+                    let pt0 = v_perm_b32(g1, g0, s86);
+                    let pt1 = v_perm_b32(g3, g2, s86);
+                    let pt2 = v_perm_b32(g1, g0, s87);
+                    let pt3 = v_perm_b32(g3, g2, s87);
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    let a0 = ((ds_a_base | ((r0 ^ ds_a_kxor) << 4)) + r0 * bk_bytes) as usize / 2;
+                    let a1 = ((ds_a_base | ((r1 ^ ds_a_kxor) << 4)) + r1 * bk_bytes) as usize / 2;
+                    lds_nn[a0] = (pt0 & 0xFFFF) as u16;
+                    lds_nn[a0 + 1] = (pt0 >> 16) as u16;
+                    lds_nn[a0 + 2] = (pt1 & 0xFFFF) as u16;
+                    lds_nn[a0 + 3] = (pt1 >> 16) as u16;
+                    lds_nn[a1] = (pt2 & 0xFFFF) as u16;
+                    lds_nn[a1 + 1] = (pt2 >> 16) as u16;
+                    lds_nn[a1 + 2] = (pt3 & 0xFFFF) as u16;
+                    lds_nn[a1 + 3] = (pt3 >> 16) as u16;
                 }
             }
             let mut mismatches = 0usize;
@@ -2133,22 +1856,12 @@ mod tests {
                     let l16 = lane & 15;
                     let lg = lane >> 4;
                     let m_row0 = wm * wtm + l16;
-                    let swz0 = if bk_bytes == 64 {
-                        ((l16 >> 1) & 3) ^ ((l16 >> 3) & 3)
-                    } else {
-                        (l16 & 7) ^ ((m_row0 >> 3) & 7)
-                    };
+                    let swz0 = (l16 & 7) ^ ((m_row0 >> 3) & 7);
                     for pair in 0..k_pairs {
                         let chunk16 = pair * 4 + lg;
                         let rd_lds_a = (m_row0 << bk_shift) + ((chunk16 ^ swz0) << 4);
                         for mi in 0..m_sub {
-                            let xor_mask = if mi == 0 {
-                                0
-                            } else if bk_bytes == 64 {
-                                ((mi * 2) & 3) << 4
-                            } else {
-                                (mi * 2) << 4
-                            };
+                            let xor_mask = if mi == 0 { 0 } else { (mi * 2) << 4 };
                             let addr = ((rd_lds_a ^ xor_mask) + mi * 16 * bk_bytes) as usize / 2;
                             let m_row = m_row0 + mi * 16;
                             for j in 0..8u32 {

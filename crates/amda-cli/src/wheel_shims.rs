@@ -4538,30 +4538,77 @@ def _amda_flex_default_cfg(kind, head_dim, amd):
     }
 
 
+class _AmdaFlexConfig(dict):
+    """FlexAttention config wrapper supporting both attribute (`.num_stages`) and dict access."""
+
+    def __getattr__(self, name):
+        if name in self:
+            return self[name]
+        up = name.upper()
+        if up in self:
+            return self[up]
+        lo = name.lower()
+        if lo in self:
+            return self[lo]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+    @property
+    def _fields(self):
+        return tuple(self.keys())
+
+    def _replace(self, **kwargs):
+        merged = dict(self)
+        merged.update(kwargs)
+        return _AmdaFlexConfig(merged)
+
+    def copy(self):
+        return _AmdaFlexConfig(self)
+
+
+def _amda_map_flex_updates(valid, desired):
+    by_lower = {name.lower(): name for name in valid}
+    updates = {}
+    for k, v in desired.items():
+        if k in valid:
+            updates[k] = v
+        else:
+            mapped = by_lower.get(k.lower())
+            if mapped is not None:
+                updates[mapped] = v
+    if "matrix_instr_nonkdim" not in desired:
+        if "matrix_instr_nonkdim" in valid:
+            updates["matrix_instr_nonkdim"] = 0
+        if "kpack" in valid:
+            updates["kpack"] = None
+    return updates
+
+
 def _amda_apply_flex_cfg(orig_val, desired):
     if isinstance(orig_val, dict):
         merged = dict(orig_val)
+        existing_lower = {ek.lower(): ek for ek in merged if isinstance(ek, str)}
         for k, v in desired.items():
             merged[k] = v
+            lk = k.lower()
+            if lk in existing_lower and existing_lower[lk] != k:
+                merged[existing_lower[lk]] = v
         # Strip MFMA attrs on RDNA if inherited from upstream defaults.
         if "matrix_instr_nonkdim" not in desired:
             merged.pop("matrix_instr_nonkdim", None)
             merged.pop("kpack", None)
-        return merged
+        return _AmdaFlexConfig(merged)
     if dataclasses.is_dataclass(orig_val):
         valid = {f.name for f in dataclasses.fields(orig_val)}
-        updates = {k: v for k, v in desired.items() if k in valid}
-        if "matrix_instr_nonkdim" not in desired:
-            if "matrix_instr_nonkdim" in valid:
-                updates["matrix_instr_nonkdim"] = 0
-            if "kpack" in valid:
-                updates["kpack"] = None
+        updates = _amda_map_flex_updates(valid, desired)
         if updates:
             return dataclasses.replace(orig_val, **updates)
         return orig_val
     if hasattr(orig_val, "_replace") and hasattr(orig_val, "_fields"):
         valid = set(orig_val._fields)
-        updates = {k: v for k, v in desired.items() if k in valid}
+        updates = _amda_map_flex_updates(valid, desired)
         return orig_val._replace(**updates) if updates else orig_val
     if isinstance(orig_val, tuple):
         # Preserve tuple shape for legacy `(BLOCK_M, BLOCK_N, num_warps, num_stages)` helpers.
@@ -4572,7 +4619,34 @@ def _amda_apply_flex_cfg(orig_val, desired):
                 desired["BLOCK_M1"], desired["BLOCK_N1"], desired["BLOCK_M2"],
                 desired["BLOCK_N2"], desired["num_warps"], desired["num_stages"],
             )
-    return dict(desired)
+    if orig_val is not None and hasattr(orig_val, "num_stages"):
+        try:
+            import copy as _copy
+            cloned = _copy.copy(orig_val)
+            names = set(getattr(cloned, "__dict__", {}).keys()) | set(dir(cloned))
+            for k, v in _amda_map_flex_updates(names, desired).items():
+                try:
+                    setattr(cloned, k, v)
+                except (AttributeError, TypeError):
+                    pass
+            return cloned
+        except Exception:
+            pass
+    return _AmdaFlexConfig(desired)
+
+
+def _amda_materialize_flex_pool(orig_fn, args, kwargs, kind, amd, is_method=False, self_obj=None):
+    proto = None
+    try:
+        orig_res = orig_fn(self_obj, *args, **kwargs) if is_method else orig_fn(*args, **kwargs)
+        orig_list = list(orig_res) if orig_res is not None else []
+        if orig_list:
+            proto = orig_list[0]
+    except Exception:
+        proto = None
+    hd = _amda_extract_flex_head_dim(args, kwargs)
+    pool = _amda_build_flex_config_pool(kind, hd, amd)
+    return [_amda_apply_flex_cfg(proto, cfg) for cfg in pool]
 
 
 def _amda_extract_flex_head_dim(args, kwargs):
@@ -4738,8 +4812,7 @@ def _patch_inductor_flex_attention(mod):
                     amd = _amda_inductor_amd_props(0)
                     if amd is None:
                         return orig(*args, **kwargs)
-                    hd = _amda_extract_flex_head_dim(args, kwargs)
-                    return _amda_build_flex_config_pool(knd, hd, amd)
+                    return _amda_materialize_flex_pool(orig, args, kwargs, knd, amd)
                 return _wrapped
             setattr(mod, attr_name, _make_pool_fn(fn, kind))
 
@@ -4757,9 +4830,16 @@ def _patch_inductor_flex_attention(mod):
                         amd = _amda_inductor_amd_props(0)
                         if amd is not None:
                             hd = _amda_extract_flex_head_dim(args, kwargs)
-                            existing = kwargs.get("kernel_options")
-                            if existing is None or isinstance(existing, dict):
-                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, knd, hd, amd)
+                            if "kernel_options" in kwargs:
+                                existing = kwargs.get("kernel_options")
+                                if existing is None or isinstance(existing, dict):
+                                    kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, knd, hd, amd)
+                            elif len(args) >= 7 and isinstance(args[6], dict):
+                                args = list(args)
+                                args[6] = _amda_inject_flex_kernel_options(args[6], knd, hd, amd)
+                                args = tuple(args)
+                            elif len(args) < 7:
+                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(None, knd, hd, amd)
                     return orig(*args, **kwargs)
                 return _wrapped
             setattr(mod, attr_name, _make_kopt_wrap(fn, kind))
@@ -4786,8 +4866,7 @@ def _patch_inductor_flex_decoding(mod):
                     amd = _amda_inductor_amd_props(0)
                     if amd is None:
                         return orig(*args, **kwargs)
-                    hd = _amda_extract_flex_head_dim(args, kwargs)
-                    return _amda_build_flex_config_pool("decode", hd, amd)
+                    return _amda_materialize_flex_pool(orig, args, kwargs, "decode", amd)
                 return _wrapped
             setattr(mod, attr_name, _make_dec_pool(fn))
 
@@ -4800,9 +4879,16 @@ def _patch_inductor_flex_decoding(mod):
                         amd = _amda_inductor_amd_props(0)
                         if amd is not None:
                             hd = _amda_extract_flex_head_dim(args, kwargs)
-                            existing = kwargs.get("kernel_options")
-                            if existing is None or isinstance(existing, dict):
-                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, "decode", hd, amd)
+                            if "kernel_options" in kwargs:
+                                existing = kwargs.get("kernel_options")
+                                if existing is None or isinstance(existing, dict):
+                                    kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, "decode", hd, amd)
+                            elif len(args) >= 7 and isinstance(args[6], dict):
+                                args = list(args)
+                                args[6] = _amda_inject_flex_kernel_options(args[6], "decode", hd, amd)
+                                args = tuple(args)
+                            elif len(args) < 7:
+                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(None, "decode", hd, amd)
                     return orig(*args, **kwargs)
                 return _wrapped
             setattr(mod, attr_name, _make_dec_kopt(fn))
@@ -5043,8 +5129,7 @@ def _patch_inductor_choices(mod):
                     amd = _amda_inductor_amd_props(0)
                     if amd is None:
                         return orig(self, *args, **kwargs)
-                    hd = _amda_extract_flex_head_dim(args, kwargs)
-                    return _amda_build_flex_config_pool(knd, hd, amd)
+                    return _amda_materialize_flex_pool(orig, args, kwargs, knd, amd, is_method=True, self_obj=self)
                 return _wrapped
             setattr(choices_cls, method_name, _make_choice_flex(orig_m, kind))
 

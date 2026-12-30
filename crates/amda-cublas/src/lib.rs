@@ -845,7 +845,7 @@ const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
-const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v7\0";
+const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
 const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v1\0";
 const MAX_TUNE_C_TMP_BYTES: usize = 128 * 1024 * 1024;
 const TILE128_MN: u32 = 128;
@@ -860,6 +860,16 @@ const PERSIST_SK_MAX_TILES: u32 = 4096;
 const STREAMK_THREADS: u32 = 256;
 const STREAMK_PARTIAL_ELEMS: usize = 128 * 128;
 const ASM_SPLITK_WS_BYTES: usize = 64 * 1024 * 1024;
+const ASM_SPLITK_WS_BYTES_LARGE: usize = 256 * 1024 * 1024;
+
+#[inline]
+const fn asm_splitk_ws_bytes(cu_count: u32) -> usize {
+    if cu_count >= 128 {
+        ASM_SPLITK_WS_BYTES_LARGE
+    } else {
+        ASM_SPLITK_WS_BYTES
+    }
+}
 const STREAMK_MAX_WGS: u32 = 608;
 const Q4_SK_WS_PARTIAL_BYTES: usize = 48 * 1024 * 1024;
 const TILE_GEMV_ROWS: u32 = 4;
@@ -1355,6 +1365,21 @@ fn compute_asm_split_k_with_overrides(
         }
         return (n_tiles, sk, use_sp);
     }
+    if arch == AsmArch::Cdna3
+        && shape == AsmShapeIdx::S256x256
+        && dtype.is_fp8()
+        && n_tiles < cu_count
+        && max_sk >= 4
+    {
+        // On 304-CU CDNA3 (`4096^3` FP8 = 256 tiles), 4-way Split-K fills the CUs (`1024` WGs)
+        // when the 256 MiB workspace allows 4 single-pass slices (`1070 TF/s` vs `641 TF/s`).
+        let mut sk = (cu_count.saturating_mul(4) / n_tiles.max(1)).clamp(4, max_sk);
+        let iters = k_iters.div_ceil(sk);
+        while sk > 1 && k_iters.div_ceil(sk - 1) == iters {
+            sk -= 1;
+        }
+        return (n_tiles, sk, use_sp);
+    }
     let slots = cu_count
         .max(1)
         .saturating_mul(wgs_per_cu_override.unwrap_or_else(|| shape.wgs_per_cu(arch)));
@@ -1462,7 +1487,7 @@ fn resolve_asm_launch(
     if arch == AsmArch::Cdna3 && matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
         let di = dt as usize;
         if shape == AsmShapeIdx::S128x128 && batch == 1 {
-            let prefer_96 = std::env::var("AMDA_CDNA3_DB_128X96").as_deref() != Ok("0");
+            let prefer_96 = std::env::var("AMDA_CDNA3_DB_128X96").as_deref() == Ok("1");
             let t_128x96 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(96)));
             if prefer_96 && m == 2048 && n == 2048 && t_128x96 <= u64::from(cu_count).saturating_mul(2) {
                 let h = if is_nn {
@@ -1499,8 +1524,8 @@ fn resolve_asm_launch(
                     fast.asm_db_256x160[di]
                 };
                 if h != 0 {
-                    // 8-wave DB PGR3 256x160 (512 threads, BK=64B, 64 KiB LDS, 1 WG/CU -> 286/288 WGs on 5632x2048 / 2048x5632).
-                    return (h, Some(64), Some(1), Some(512), Some(160));
+                    // 8-wave SB 256x160 (512 threads, BK=128B, 56 KiB LDS, 1 WG/CU -> 286/288 WGs on 5632x2048 / 2048x5632).
+                    return (h, Some(128), Some(1), Some(512), Some(160));
                 }
             }
         }
@@ -1561,7 +1586,7 @@ fn launch_asm_gemm_kernel(
     let mut alpha_eff = asm_effective_alpha(dtype, alpha, is_fnuz_fp8);
     let (mut ws_p, mut ws_f, ws_bytes) = if let Some((wp, wf, nwgs)) = sk_ws {
         let bytes = (usize::try_from(nwgs).unwrap_or(0) * STREAMK_PARTIAL_ELEMS * 4)
-            .max(ASM_SPLITK_WS_BYTES);
+            .max(asm_splitk_ws_bytes(cu_count));
         (wp, wf, bytes)
     } else {
         (0, 0, 0)
@@ -3255,7 +3280,7 @@ fn ensure_streamk_workspace(
     let memset32 = ext.cu_memset_d32?;
     let num_wgs = cu_count.max(1).saturating_mul(2).min(STREAMK_MAX_WGS);
     let partials_bytes =
-        (usize::try_from(num_wgs).ok()? * STREAMK_PARTIAL_ELEMS * 4).max(ASM_SPLITK_WS_BYTES);
+        (usize::try_from(num_wgs).ok()? * STREAMK_PARTIAL_ELEMS * 4).max(asm_splitk_ws_bytes(cu_count));
     let flags_words = usize::try_from(num_wgs.max(PERSIST_SK_MAX_TILES)).ok()?;
     let flags_bytes = flags_words * 4;
     let mut p_ptr: CUdeviceptr = 0;
@@ -4743,7 +4768,7 @@ fn dispatch_gemm(
             }),
             GemmStrategy::Db256x160 => asm_prec.map(|(dt, _)| {
                 let h = if is_nn { fast.asm_db_256x160_nn[dt as usize] } else { fast.asm_db_256x160[dt as usize] };
-                (AsmShapeIdx::S256x224, h, Some(64), Some(1), Some(512), Some(256), Some(160))
+                (AsmShapeIdx::S256x224, h, Some(128), Some(1), Some(512), Some(256), Some(160))
             }),
             GemmStrategy::Db128x96 => asm_prec.map(|(dt, _)| {
                 let h = if is_nn { fast.asm_db_128x96_nn[dt as usize] } else { fast.asm_db_128x96[dt as usize] };
@@ -4928,7 +4953,7 @@ fn dispatch_gemm(
                         if n_tiles < (cu_count / 2).max(1) && (k as u32) >= 512 {
                             if let Some((ws_p, _, nwgs)) = sk_ws {
                                 let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4)
-                                    .max(ASM_SPLITK_WS_BYTES);
+                                    .max(asm_splitk_ws_bytes(cu_count));
                                 let mn_bytes = (m as usize) * (n as usize) * 4;
                                 if mn_bytes > 0 {
                                     let max_sk_ws = (ws_bytes / mn_bytes).min(32) as u32;
@@ -5313,7 +5338,7 @@ fn dispatch_gemm(
             let sk_ws_opt =
                 cached_sk_ws.or_else(|| ensure_streamk_workspace(ctx.handle_id, ext, cu_count));
             if let Some((ws_p, ws_f, nwgs)) = sk_ws_opt {
-                let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4).max(ASM_SPLITK_WS_BYTES);
+                let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4).max(asm_splitk_ws_bytes(cu_count));
                 let use_sp_skinny =
                     is_skinny16 && ws_f != 0 && n_tiles <= PERSIST_SK_MAX_TILES;
                 let slice_bytes = if use_sp_skinny {
@@ -5556,7 +5581,7 @@ fn dispatch_gemm(
     let has_db_128x112 = allow_asm && (is_tn_f16_bf16 || is_nn_f16_bf16) && gz == 1
         && has_asm_128 && di_opt.is_some_and(|di| if is_nn_f16_bf16 { fast.asm_db_128x112_nn[di] } else { fast.asm_db_128x112[di] } != 0);
     let has_db_256x160 = allow_asm && (is_tn_f16_bf16 || is_nn_f16_bf16) && gz == 1
-        && arg_k >= 32 && arg_k.is_multiple_of(32)
+        && arg_k >= 64 && arg_k.is_multiple_of(64)
         && has_asm_128 && di_opt.is_some_and(|di| if is_nn_f16_bf16 { fast.asm_db_256x160_nn[di] } else { fast.asm_db_256x160[di] } != 0);
     let has_db_128x96 = allow_asm && (is_tn_f16_bf16 || is_nn_f16_bf16) && gz == 1
         && arg_k >= 32 && arg_k.is_multiple_of(32)
@@ -8977,7 +9002,7 @@ fn dispatch_gemm_lt(
     let has_db_128x112 = allow_asm && (is_tn_lt_f16_bf16 || is_nn_lt_f16_bf16) && args.batch_count == 1
         && has_asm_128 && di_lt_opt.is_some_and(|di| if is_nn_lt_f16_bf16 { kernels.fast.asm_db_128x112_nn[di] } else { kernels.fast.asm_db_128x112[di] } != 0);
     let has_db_256x160 = allow_asm && (is_tn_lt_f16_bf16 || is_nn_lt_f16_bf16) && args.batch_count == 1
-        && k >= 32 && k.is_multiple_of(32)
+        && k >= 64 && k.is_multiple_of(64)
         && has_asm_128 && di_lt_opt.is_some_and(|di| if is_nn_lt_f16_bf16 { kernels.fast.asm_db_256x160_nn[di] } else { kernels.fast.asm_db_256x160[di] } != 0);
     let has_db_128x96 = allow_asm && (is_tn_lt_f16_bf16 || is_nn_lt_f16_bf16) && args.batch_count == 1
         && k >= 32 && k.is_multiple_of(32)
@@ -9119,7 +9144,7 @@ fn dispatch_gemm_lt(
             }),
             GemmStrategy::Db256x160 => dt_opt.map(|dt| {
                 let h = if is_nn { kernels.fast.asm_db_256x160_nn[dt as usize] } else { kernels.fast.asm_db_256x160[dt as usize] };
-                (AsmShapeIdx::S256x224, h, Some(64), Some(1), Some(512), Some(256), Some(160))
+                (AsmShapeIdx::S256x224, h, Some(128), Some(1), Some(512), Some(256), Some(160))
             }),
             GemmStrategy::Db128x96 => dt_opt.map(|dt| {
                 let h = if is_nn { kernels.fast.asm_db_128x96_nn[dt as usize] } else { kernels.fast.asm_db_128x96[dt as usize] };
@@ -13892,21 +13917,21 @@ pub(crate) mod tests {
         fast.asm_db_256x160[AsmDtypeIdx::Bf16 as usize] = 0x3001;
         fast.asm_db_256x160_nn[AsmDtypeIdx::Bf16 as usize] = 0x3002;
 
-        // 5632x2048 and 2048x5632 route to DB 256x160 (`bk_override = Some(64)`, `bn_override = Some(160)`).
+        // 5632x2048 and 2048x5632 route to SB 256x160 (`bk_override = Some(128)`, `bn_override = Some(160)`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 5632, 2048, 1, 304),
-            (0x3001, Some(64), Some(1), Some(512), Some(160))
+            (0x3001, Some(128), Some(1), Some(512), Some(160))
         );
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 5632, 1, 304),
-            (0x3002, Some(64), Some(1), Some(512), Some(160))
+            (0x3002, Some(128), Some(1), Some(512), Some(160))
         );
         // 4096x4096 stays on 256x224 (`304 WGs = 100% CU fill`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 4096, 4096, 1, 304),
             (0x1001, None, None, None, None)
         );
-        // 2048x2048 routes to 4-wave DB PGR3 128x112 when 128x96 is unloaded (`256 threads, 1 WG/CU, 304 WGs`).
+        // 2048x2048 routes to 4-wave DB PGR3 128x112 by default (`256 threads, 1 WG/CU, 304 WGs`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 2048, 2048, 1, 304),
             (0x2001, Some(128), Some(1), Some(256), Some(112))
@@ -13915,16 +13940,33 @@ pub(crate) mod tests {
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 2048, 1, 304),
             (0x2002, Some(128), Some(1), Some(256), Some(112))
         );
-        // With 128x96 loaded, 2048x2048 prefers 8-wave DB PGR3 128x96 (`32 KiB LDS, 2 WGs/CU`).
+        // Even with 128x96 loaded, 2048x2048 stays on 128x112 unless AMDA_CDNA3_DB_128X96=1.
         fast.asm_db_128x96[AsmDtypeIdx::Bf16 as usize] = 0x4001;
         fast.asm_db_128x96_nn[AsmDtypeIdx::Bf16 as usize] = 0x4002;
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 2048, 2048, 1, 304),
-            (0x4001, Some(64), Some(1), Some(512), Some(96))
+            (0x2001, Some(128), Some(1), Some(256), Some(112))
         );
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 2048, 1, 304),
-            (0x4002, Some(64), Some(1), Some(512), Some(96))
+            (0x2002, Some(128), Some(1), Some(256), Some(112))
+        );
+        // 4096^3 FP8 on CDNA3 with 256 MiB workspace selects 4-way single-pass Split-K.
+        assert_eq!(
+            compute_asm_split_k(
+                AsmShapeIdx::S256x256,
+                AsmDtypeIdx::E4m3E4m3,
+                AsmArch::Cdna3,
+                4096,
+                4096,
+                4096,
+                1,
+                304,
+                asm_splitk_ws_bytes(304),
+                true,
+                true,
+            ),
+            (256, 4, true)
         );
         // 14336x512 (`t_128x112 = 560 > 304`) falls back to `asm_handles[S128x128]`.
         assert_eq!(
