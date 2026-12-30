@@ -422,7 +422,7 @@ pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
         || crate::lds_spill::is_lds_spill_kernel(kernel)
         || kernel.shared_bytes != 0
         || !kernel.funcs.is_empty()
-        || kernel.reg_types.len() > 1024
+        || kernel.reg_types.len() > 2048
     {
         return false;
     }
@@ -28981,13 +28981,13 @@ $L_END:
         let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower elem_bf16");
         assert!(is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx942));
         assert!(!is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx1100));
-        // Unrolled ATen elementwise kernels with 600 virtual regs stay eligible up to 1024.
+        // Unrolled ATen elementwise kernels with 1500 virtual regs stay eligible up to 2048.
         let mut wide = ir.kernels[0].clone();
-        while wide.reg_types.len() < 600 {
+        while wide.reg_types.len() < 1500 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));
-        while wide.reg_types.len() <= 1024 {
+        while wide.reg_types.len() <= 2048 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(!is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));

@@ -465,7 +465,11 @@ pub(crate) fn write_file_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> st
 pub(crate) type CublasTuneRow = (AutotuneKey, TunedGemmChoice, u64);
 
 fn parse_split_k_grid_policy(raw: &str) -> Option<u8> {
-    raw.trim()
+    let trimmed = raw.trim();
+    if trimmed == "data_parallel" || trimmed.starts_with("xcd_remap:") {
+        return Some(1);
+    }
+    trimmed
         .strip_prefix("split_k:")
         .and_then(|s| s.parse::<u8>().ok())
         .filter(|&k| (2..=16).contains(&k))

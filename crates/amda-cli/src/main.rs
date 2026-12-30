@@ -3320,7 +3320,13 @@ fn launch_live_tune_candidate(
             let can_sp = n_tiles <= 4096
                 && sp_slice_bytes > 0
                 && ws_partial_bytes >= sp_slice_bytes.saturating_mul(req_sk as usize);
-            let sk = if req_sk > 1 && can_sp { req_sk } else { 1 };
+            if req_sk > 1 && !can_sp {
+                return Err(format!(
+                    "split_k={req_sk} exceeds single-pass workspace ({ws_partial_bytes} B < {} B)",
+                    sp_slice_bytes.saturating_mul(req_sk as usize)
+                ));
+            }
+            let sk = req_sk;
             (
                 n_tiles,
                 sk,
