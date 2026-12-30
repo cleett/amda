@@ -5242,6 +5242,204 @@ def _patch_tilelang_jit_kernel(mod):
 
 
 # ============================================================================
+# Native AMDA Numba-CUDA fast-path hook (numba.cuda & numba-cuda 0.30+)
+# ============================================================================
+
+_AMDA_NUMBA_NVVM_LIB = None
+_AMDA_NUMBA_TEST_COMPILER = None
+
+
+def _trace_numba(msg):
+    if os.environ.get("AMDA_TRACE_NUMBA_BACKEND") == "1":
+        sys.stderr.write(f"[amda_numba] {msg}\n")
+
+
+def _find_amda_nvvm_lib():
+    global _AMDA_NUMBA_NVVM_LIB
+    if _AMDA_NUMBA_NVVM_LIB is not None:
+        return _AMDA_NUMBA_NVVM_LIB
+    ch = _find_amda_cuda_home_dir()
+    dirs = [os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR]
+    if ch:
+        dirs.append(os.path.join(ch, "nvvm", "lib64"))
+        dirs.append(os.path.join(ch, "lib64"))
+    names = (
+        "libnvvm.so.4",
+        "libnvvm.so",
+        "libamda_nvrtc.so",
+        "libnvvm.4.dylib",
+        "libnvvm.dylib",
+        "libamda_nvrtc.dylib",
+    )
+    seen = set()
+    for d in dirs:
+        if not d:
+            continue
+        for n in names:
+            cand = os.path.join(d, n)
+            if cand in seen or not os.path.isfile(cand):
+                continue
+            seen.add(cand)
+            try:
+                mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
+                lib = ctypes.CDLL(cand, mode=mode)
+                if hasattr(lib, "amda_compile_nvvm_ir_to_hsaco") and hasattr(lib, "amda_free_buffer"):
+                    lib.amda_compile_nvvm_ir_to_hsaco.argtypes = [
+                        ctypes.POINTER(ctypes.c_char_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_int,
+                        ctypes.c_char_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    lib.amda_compile_nvvm_ir_to_hsaco.restype = ctypes.c_int
+                    lib.amda_free_buffer.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                    lib.amda_free_buffer.restype = None
+                    _AMDA_NUMBA_NVVM_LIB = lib
+                    _trace_numba(f"loaded native NVVM-IR->HSACO compiler from {cand}")
+                    return lib
+            except OSError:
+                continue
+    return None
+
+
+def _nvvm_ir_list_has_inline_ptx(ir_strs):
+    for ir in ir_strs:
+        for line in str(ir).splitlines():
+            code = line.split(";", 1)[0]
+            if ("call " in code or "invoke " in code) and (
+                " asm " in code or "\tasm " in code or " asm(" in code
+            ):
+                return True
+    return False
+
+
+def _compile_nvvm_irs_to_hsaco(ir_strs, arch=None):
+    if _AMDA_NUMBA_TEST_COMPILER is not None:
+        return _AMDA_NUMBA_TEST_COMPILER(list(ir_strs), arch)
+    lib = _find_amda_nvvm_lib()
+    if lib is None:
+        raise RuntimeError("AMDA libnvvm with amda_compile_nvvm_ir_to_hsaco not found")
+    encoded = [s.encode("utf-8") if isinstance(s, str) else bytes(s) for s in ir_strs]
+    n = len(encoded)
+    ptrs_t = ctypes.c_char_p * n
+    lens_t = ctypes.c_size_t * n
+    ptrs = ptrs_t(*encoded)
+    lens = lens_t(*[len(b) for b in encoded])
+    arch_b = arch.encode("utf-8") if arch else None
+    out_ptr = ctypes.c_void_p()
+    out_len = ctypes.c_size_t(0)
+    err_buf = ctypes.create_string_buffer(2048)
+    rc = lib.amda_compile_nvvm_ir_to_hsaco(
+        ptrs, lens, ctypes.c_int(n), arch_b,
+        ctypes.byref(out_ptr), ctypes.byref(out_len),
+        err_buf, ctypes.sizeof(err_buf),
+    )
+    if rc != 0:
+        msg = err_buf.value.decode("utf-8", errors="ignore")
+        raise RuntimeError(f"amda_compile_nvvm_ir_to_hsaco failed (rc={rc}): {msg}")
+    try:
+        raw = ctypes.string_at(out_ptr.value, out_len.value)
+    finally:
+        lib.amda_free_buffer(out_ptr, out_len.value)
+    if not raw.startswith(b"\x7fELF"):
+        raise RuntimeError("amda_compile_nvvm_ir_to_hsaco returned non-ELF payload")
+    return raw
+
+
+def _patch_numba_cuda_paths(mod):
+    if getattr(mod, "__amda_numba_paths_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") == "1":
+        return mod
+    _configure_cuda_home()
+    orig_get_paths = getattr(mod, "get_cuda_paths", None)
+    if callable(orig_get_paths):
+        def _amda_get_cuda_paths(*args, **kwargs):
+            _configure_cuda_home()
+            return orig_get_paths(*args, **kwargs)
+        mod.get_cuda_paths = _amda_get_cuda_paths
+    mod.__amda_numba_paths_shimmed__ = True
+    _trace_numba(f"patched {getattr(mod, '__name__', 'cuda_paths')} to ensure CUDA_HOME")
+    return mod
+
+
+def _patch_numba_cuda_codegen(mod):
+    if getattr(mod, "__amda_numba_codegen_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") == "1":
+        return mod
+    lib_cls = getattr(mod, "CUDACodeLibrary", None)
+    orig_get_cubin = getattr(lib_cls, "get_cubin", None) if lib_cls is not None else None
+    if not callable(orig_get_cubin):
+        return mod
+
+    def _amda_get_cubin(self, cc=None):
+        if (
+            os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") == "1"
+            or os.environ.get("AMDA_NUMBA_FORCE_PTX") == "1"
+            or bool(getattr(self, "_linking_files", None))
+            or bool(getattr(self, "needs_cudadevrt", False))
+            or bool(getattr(self, "_lto", False))
+        ):
+            return orig_get_cubin(self, cc=cc)
+
+        ensure_cc = getattr(self, "_ensure_cc", None)
+        if callable(ensure_cc):
+            eff_cc = ensure_cc(cc)
+        elif cc is not None:
+            eff_cc = cc
+        else:
+            dev_mod = getattr(mod, "devices", None)
+            try:
+                eff_cc = dev_mod.get_context().device.compute_capability if dev_mod else (8, 0)
+            except Exception:
+                eff_cc = (8, 0)
+
+        cache = getattr(self, "_cubin_cache", None)
+        if isinstance(cache, dict):
+            cached = cache.get(eff_cc)
+            if cached:
+                return cached
+
+        irs = list(getattr(self, "llvm_strs", ()) or ())
+        if not irs or _nvvm_ir_list_has_inline_ptx(irs):
+            if irs:
+                _trace_numba("inline PTX detected in NVVM IR; falling back to PTX->nvJitLink")
+            return orig_get_cubin(self, cc=cc)
+
+        props = _amda_inductor_amd_props(0) if _AMDA_NUMBA_TEST_COMPILER is None else {"arch": "gfx942"}
+        arch = props.get("arch") if isinstance(props, dict) else None
+        try:
+            hsaco = _compile_nvvm_irs_to_hsaco(irs, arch=arch)
+        except Exception as exc:
+            _trace_numba(f"native NVVM->HSACO failed, falling back to PTX: {exc}")
+            return orig_get_cubin(self, cc=cc)
+
+        driver_mod = getattr(mod, "driver", None)
+        obj_code_cls = getattr(driver_mod, "ObjectCode", None) if driver_mod is not None else None
+        if obj_code_cls is not None and callable(getattr(obj_code_cls, "from_cubin", None)):
+            result = obj_code_cls.from_cubin(hsaco)
+        else:
+            result = hsaco
+
+        if isinstance(cache, dict):
+            cache[eff_cc] = result
+        linfo = getattr(self, "_linkerinfo_cache", None)
+        if isinstance(linfo, dict):
+            linfo[eff_cc] = "amda-native-nvvm-hsaco"
+        _trace_numba(f"compiled {len(irs)} NVVM IR module(s) -> COv5 HSACO ({len(hsaco)} B)")
+        return result
+
+    lib_cls.get_cubin = _amda_get_cubin
+    mod.__amda_numba_codegen_shimmed__ = True
+    _trace_numba(f"patched {getattr(mod, '__name__', 'codegen')}.CUDACodeLibrary.get_cubin")
+    return mod
+
+
+# ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
 
@@ -5582,6 +5780,10 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_tilelang_jit_adapter_libgen
         elif fullname == "tilelang.jit.kernel" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
             hook = _patch_tilelang_jit_kernel
+        elif fullname in ("numba.cuda.codegen", "numba_cuda.numba.cuda.codegen") and os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") != "1":
+            hook = _patch_numba_cuda_codegen
+        elif fullname in ("numba.cuda.cuda_paths", "numba_cuda.numba.cuda.cuda_paths") and os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") != "1":
+            hook = _patch_numba_cuda_paths
 
         if hook is None:
             return None
@@ -5683,6 +5885,15 @@ def install():
             ("tilelang.transform", _patch_tilelang_transform),
             ("tilelang.jit.adapter.libgen", _patch_tilelang_jit_adapter_libgen),
             ("tilelang.jit.kernel", _patch_tilelang_jit_kernel),
+        ):
+            if mod_name in sys.modules:
+                patch_fn(sys.modules[mod_name])
+    if os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") != "1":
+        for mod_name, patch_fn in (
+            ("numba.cuda.cuda_paths", _patch_numba_cuda_paths),
+            ("numba_cuda.numba.cuda.cuda_paths", _patch_numba_cuda_paths),
+            ("numba.cuda.codegen", _patch_numba_cuda_codegen),
+            ("numba_cuda.numba.cuda.codegen", _patch_numba_cuda_codegen),
         ):
             if mod_name in sys.modules:
                 patch_fn(sys.modules[mod_name])
@@ -7100,6 +7311,181 @@ assert bt.determine_target("cuda") == "cuda"
         assert!(
             chk.status.success(),
             "tilelang hook check failed:\n{}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m16_numba_cuda_hook_covers_builtin_and_out_of_tree_stacks_offline() {
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("amda_m16_numba_hook_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+        fs::write(amda_lib.join("libamda_cuda.so"), b"stub").unwrap();
+        fs::create_dir_all(tmp.join("amda/bin")).unwrap();
+        let fake_bin = tmp.join("amda/bin/amda");
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let ch_sum = install_amda_cuda_home(&venv, &amda_lib, Some(&fake_bin), false, false)
+            .expect("install amda_cuda_home");
+        install_python_wheel_op_shims_with_cuda_home(
+            &sp,
+            &amda_lib,
+            Some(&ch_sum.cuda_home_dir),
+            false,
+            false,
+        )
+        .expect("install wheel shims");
+
+        let py_file = sp.join(WHEEL_SHIM_MODULE_FILENAME);
+        let pyc = Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&py_file)
+            .output()
+            .expect("py_compile");
+        assert!(
+            pyc.status.success(),
+            "py_compile failed:\n{}",
+            String::from_utf8_lossy(&pyc.stderr)
+        );
+
+        let chk = Command::new("python3")
+            .env("PYTHONPATH", &sp)
+            .env_remove("CUDA_HOME")
+            .env_remove("AMDA_DISABLE_NUMBA_BACKEND")
+            .env_remove("AMDA_NUMBA_FORCE_PTX")
+            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+            .args([
+                "-c",
+                r#"
+import os, sys, types
+
+def mkmod(name, **attrs):
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[name] = m
+    return m
+
+# Mock built-in numba.cuda (returns raw bytes)
+mkmod("numba")
+mkmod("numba.cuda")
+mkmod("numba.cuda.cuda_paths", get_cuda_paths=lambda: {"cuda_home": os.environ.get("CUDA_HOME")})
+
+builtin_orig_calls = []
+class BuiltinCodeLib:
+    def __init__(self, irs, linking=(), lto=False):
+        self.llvm_strs = list(irs)
+        self._linking_files = set(linking)
+        self.needs_cudadevrt = False
+        self._lto = lto
+        self._cubin_cache = {}
+        self._linkerinfo_cache = {}
+    def get_cubin(self, cc=None):
+        builtin_orig_calls.append(cc)
+        return b"PTX_FALLBACK_BYTES"
+    def get_asm_strs(self, cc=None):
+        return [".visible .entry demo() { ret; }"]
+
+mkmod("numba.cuda.codegen",
+      CUDACodeLibrary=BuiltinCodeLib,
+      devices=types.SimpleNamespace(get_context=lambda: types.SimpleNamespace(device=types.SimpleNamespace(compute_capability=(8, 0)))))
+
+# Mock out-of-tree numba-cuda 0.30+ (returns ObjectCode.from_cubin(hsaco))
+mkmod("numba_cuda")
+mkmod("numba_cuda.numba")
+mkmod("numba_cuda.numba.cuda")
+mkmod("numba_cuda.numba.cuda.cuda_paths", get_cuda_paths=lambda: {"cuda_home": os.environ.get("CUDA_HOME")})
+
+class FakeObjCode:
+    def __init__(self, raw):
+        self.raw = raw
+    @classmethod
+    def from_cubin(cls, raw):
+        return cls(raw)
+
+oot_orig_calls = []
+class OutOfTreeCodeLib:
+    def __init__(self, irs, linking=(), lto=False):
+        self.llvm_strs = list(irs)
+        self._linking_files = set(linking)
+        self.needs_cudadevrt = False
+        self._lto = lto
+        self._cubin_cache = {}
+        self._linkerinfo_cache = {}
+    def _ensure_cc(self, cc):
+        return cc or (8, 0)
+    def get_cubin(self, cc=None):
+        oot_orig_calls.append(cc)
+        return FakeObjCode(b"PTX_OOT_FALLBACK")
+    def get_asm_strs(self, cc=None):
+        return [".visible .entry oot() { ret; }"]
+
+mkmod("numba_cuda.numba.cuda.codegen",
+      CUDACodeLibrary=OutOfTreeCodeLib,
+      driver=types.SimpleNamespace(ObjectCode=FakeObjCode))
+
+import amda_wheel_shims as ws
+compiled = []
+def fake_compile(irs, arch):
+    compiled.append((len(irs), arch))
+    return b"\x7fELF_FAKE_NVVM_HSACO"
+ws._AMDA_NUMBA_TEST_COMPILER = fake_compile
+assert ws.install() is True
+
+import numba.cuda.cuda_paths as bpaths
+import numba.cuda.codegen as bcg
+import numba_cuda.numba.cuda.codegen as ocg
+
+# 1. cuda_paths ensures CUDA_HOME points at amda_cuda_home
+assert bpaths.get_cuda_paths()["cuda_home"].endswith("amda_cuda_home")
+
+# 2. Built-in numba.cuda returns raw ELF bytes and leaves get_asm_strs untouched
+bl = bcg.CUDACodeLibrary(["define void @k() { ret void }"])
+assert bl.get_cubin() == b"\x7fELF_FAKE_NVVM_HSACO"
+assert bl.get_cubin() == b"\x7fELF_FAKE_NVVM_HSACO"
+assert len(compiled) == 1
+assert bl.get_asm_strs()[0].startswith(".visible .entry")
+assert bl._linkerinfo_cache[(8, 0)] == "amda-native-nvvm-hsaco"
+
+# 3. Out-of-tree numba-cuda 0.30+ wraps ELF bytes in ObjectCode.from_cubin
+ol = ocg.CUDACodeLibrary(["define void @k() { ret void }"])
+obj = ol.get_cubin()
+assert isinstance(obj, FakeObjCode) and obj.raw == b"\x7fELF_FAKE_NVVM_HSACO"
+assert ol.get_asm_strs()[0].startswith(".visible .entry")
+
+# 4. _linking_files non-empty falls back to orig_get_cubin
+bl_link = bcg.CUDACodeLibrary(["define void @k() { ret void }"], linking=["extra.a"])
+assert bl_link.get_cubin() == b"PTX_FALLBACK_BYTES"
+
+# 5. Inline PTX falls back to orig_get_cubin
+ol_asm = ocg.CUDACodeLibrary(['  %v = call i32 asm "mov.u32 $0, %laneid;", "=r"()'])
+assert ol_asm.get_cubin().raw == b"PTX_OOT_FALLBACK"
+
+# 6. Opt-out / FORCE_PTX flags bypass fast path cleanly
+os.environ["AMDA_NUMBA_FORCE_PTX"] = "1"
+assert bcg.CUDACodeLibrary(["define void @k() { ret void }"]).get_cubin() == b"PTX_FALLBACK_BYTES"
+del os.environ["AMDA_NUMBA_FORCE_PTX"]
+os.environ["AMDA_DISABLE_NUMBA_BACKEND"] = "1"
+assert ocg.CUDACodeLibrary(["define void @k() { ret void }"]).get_cubin().raw == b"PTX_OOT_FALLBACK"
+"#,
+            ])
+            .output()
+            .expect("run numba hook test");
+        assert!(
+            chk.status.success(),
+            "numba hook check failed:\n{}",
             String::from_utf8_lossy(&chk.stderr)
         );
         let _ = fs::remove_dir_all(&tmp);
