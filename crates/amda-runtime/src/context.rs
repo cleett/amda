@@ -520,7 +520,7 @@ pub(crate) fn resolve_tc_coarsen_launch(
     let tc4_min = if allow_small {
         cus.saturating_mul(4)
     } else {
-        cus.saturating_mul(4).max(8192)
+        cus.saturating_mul(8).min(4096)
     };
     if has_tc4 && grid_dim[0] >= tc4_min && grid_dim[0].is_multiple_of(4) {
         return Some((4, [grid_dim[0] / 4, 1, 1], [256, 1, 1]));
@@ -4448,9 +4448,17 @@ mod tests {
 
     #[test]
     fn m14p3_resolve_tc_coarsen_launch_thresholds() {
-        // Default mode (`allow_small = false`): only tc4 at grid >= max(cus*4, 8192).
+        // Default mode (`allow_small = false`): tc4 at grid >= min(cus*8, 4096) (= 2432 on 304 CUs).
         assert_eq!(
             resolve_tc_coarsen_launch([4096, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            Some((4, [1024, 1, 1], [256, 1, 1]))
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([2432, 1, 1], [128, 1, 1], 0, 304, true, true, false),
+            Some((4, [608, 1, 1], [256, 1, 1]))
+        );
+        assert_eq!(
+            resolve_tc_coarsen_launch([512, 1, 1], [128, 1, 1], 0, 304, true, true, false),
             None
         );
         assert_eq!(

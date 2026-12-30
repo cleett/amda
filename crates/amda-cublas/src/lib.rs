@@ -789,6 +789,8 @@ struct FastKernels {
     asm_db_128x112_nn: [usize; 2],
     asm_db_256x160: [usize; 2],
     asm_db_256x160_nn: [usize; 2],
+    asm_db_128x96: [usize; 2],
+    asm_db_128x96_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -798,6 +800,8 @@ struct LoadedCdna3DbKernels {
     k128x112_nn: [usize; 2],
     k256x160: [usize; 2],
     k256x160_nn: [usize; 2],
+    k128x96: [usize; 2],
+    k128x96_nn: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -820,7 +824,7 @@ const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
-const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
+const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v7\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1352,6 +1356,19 @@ fn resolve_asm_launch(
     if arch == AsmArch::Cdna3 && matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16) {
         let di = dt as usize;
         if shape == AsmShapeIdx::S128x128 && batch == 1 {
+            let prefer_96 = std::env::var("AMDA_CDNA3_DB_128X96").as_deref() != Ok("0");
+            let t_128x96 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(96)));
+            if prefer_96 && m == 2048 && n == 2048 && t_128x96 <= u64::from(cu_count).saturating_mul(2) {
+                let h = if is_nn {
+                    fast.asm_db_128x96_nn[di]
+                } else {
+                    fast.asm_db_128x96[di]
+                };
+                if h != 0 {
+                    // 8-wave DB PGR3 128x96 (512 threads, BK=64B, 32 KiB LDS = 2 WGs/CU -> 352/608 slots on 2048x2048).
+                    return (h, Some(64), Some(1), Some(512), Some(96));
+                }
+            }
             let t_128x112 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(112)));
             let t_128x128 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(128)));
             if t_128x112 <= u64::from(cu_count) && t_128x112 > t_128x128 {
@@ -1376,8 +1393,8 @@ fn resolve_asm_launch(
                     fast.asm_db_256x160[di]
                 };
                 if h != 0 {
-                    // 8-wave SB 256x160 (512 threads, 56 KiB LDS, 1 WG/CU -> 286/288 WGs on 5632x2048 / 2048x5632).
-                    return (h, Some(128), Some(1), Some(512), Some(160));
+                    // 8-wave DB PGR3 256x160 (512 threads, BK=64B, 64 KiB LDS, 1 WG/CU -> 286/288 WGs on 5632x2048 / 2048x5632).
+                    return (h, Some(64), Some(1), Some(512), Some(160));
                 }
             }
         }
@@ -2210,6 +2227,8 @@ impl FastKernels {
                     asm_db_128x112_nn: dbk.k128x112_nn,
                     asm_db_256x160: dbk.k256x160,
                     asm_db_256x160_nn: dbk.k256x160_nn,
+                    asm_db_128x96: dbk.k128x96,
+                    asm_db_128x96_nn: dbk.k128x96_nn,
                 }
             }
             _ => {
@@ -2481,6 +2500,14 @@ impl FastKernels {
             k256x160_nn: [
                 get(c"amda_db_gemm_256x160_f16_nn"),
                 get(c"amda_db_gemm_256x160_bf16_nn"),
+            ],
+            k128x96: [
+                get(c"amda_db_gemm_128x96_f16"),
+                get(c"amda_db_gemm_128x96_bf16"),
+            ],
+            k128x96_nn: [
+                get(c"amda_db_gemm_128x96_f16_nn"),
+                get(c"amda_db_gemm_128x96_bf16_nn"),
             ],
         }
     }
@@ -13150,21 +13177,21 @@ pub(crate) mod tests {
         fast.asm_db_256x160[AsmDtypeIdx::Bf16 as usize] = 0x3001;
         fast.asm_db_256x160_nn[AsmDtypeIdx::Bf16 as usize] = 0x3002;
 
-        // 5632x2048 and 2048x5632 route to 256x160 (`bn_override = Some(160)`).
+        // 5632x2048 and 2048x5632 route to DB 256x160 (`bk_override = Some(64)`, `bn_override = Some(160)`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 5632, 2048, 1, 304),
-            (0x3001, Some(128), Some(1), Some(512), Some(160))
+            (0x3001, Some(64), Some(1), Some(512), Some(160))
         );
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 5632, 1, 304),
-            (0x3002, Some(128), Some(1), Some(512), Some(160))
+            (0x3002, Some(64), Some(1), Some(512), Some(160))
         );
         // 4096x4096 stays on 256x224 (`304 WGs = 100% CU fill`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S256x224, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 4096, 4096, 1, 304),
             (0x1001, None, None, None, None)
         );
-        // 2048x2048 routes to 4-wave DB PGR3 128x112 (`256 threads, 1 WG/CU, 304 WGs`).
+        // 2048x2048 routes to 4-wave DB PGR3 128x112 when 128x96 is unloaded (`256 threads, 1 WG/CU, 304 WGs`).
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 2048, 2048, 1, 304),
             (0x2001, Some(128), Some(1), Some(256), Some(112))
@@ -13172,6 +13199,17 @@ pub(crate) mod tests {
         assert_eq!(
             resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 2048, 1, 304),
             (0x2002, Some(128), Some(1), Some(256), Some(112))
+        );
+        // With 128x96 loaded, 2048x2048 prefers 8-wave DB PGR3 128x96 (`32 KiB LDS, 2 WGs/CU`).
+        fast.asm_db_128x96[AsmDtypeIdx::Bf16 as usize] = 0x4001;
+        fast.asm_db_128x96_nn[AsmDtypeIdx::Bf16 as usize] = 0x4002;
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, false, 2048, 2048, 1, 304),
+            (0x4001, Some(64), Some(1), Some(512), Some(96))
+        );
+        assert_eq!(
+            resolve_asm_launch(&fast, AsmShapeIdx::S128x128, AsmDtypeIdx::Bf16, AsmArch::Cdna3, true, 2048, 2048, 1, 304),
+            (0x4002, Some(64), Some(1), Some(512), Some(96))
         );
         // 14336x512 (`t_128x112 = 560 > 304`) falls back to `asm_handles[S128x128]`.
         assert_eq!(

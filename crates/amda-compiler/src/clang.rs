@@ -18,12 +18,13 @@ use crate::fatbin::{
 };
 use crate::llvm_toolchain::{discover_amda_install_prefixes, LlvmToolchain};
 use amda_elf::{parse_hsaco, IsaTarget};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const ELF_ET_REL: u16 = 1;
 const ELF_ET_DYN: u16 = 3;
@@ -1486,6 +1487,18 @@ fn compile_cu_to_amdgpu_obj(
         }
         idx += 1;
     }
+    if matches!(opts.target, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+        && env::var("AMDA_DISABLE_CLANG_HIP_SCHED").as_deref() != Ok("1")
+    {
+        let user_set_sched = step2_extra.iter().any(|f| {
+            f.contains("amdgpu-igrouplp") || f.contains("amdgpu-sched-")
+        });
+        if !user_set_sched {
+            for flag in probe_cdna_hip_sched_flags(clang) {
+                step2_extra.push(flag);
+            }
+        }
+    }
     let obj_res = Command::new(clang)
         .args([
             "-target",
@@ -1516,6 +1529,60 @@ fn compile_cu_to_amdgpu_obj(
         eprint!("{}", String::from_utf8_lossy(&obj_res.stderr));
     }
     Ok(())
+}
+
+fn probe_cdna_hip_sched_flags(clang: &Path) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+    let key = fs::canonicalize(clang).unwrap_or_else(|_| clang.to_path_buf());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return hit.clone();
+    }
+
+    let mut supported = Vec::new();
+    if let Ok(ws) = ClangWorkspace::create() {
+        let probe_ll = ws.root.join("amda_sched_probe.ll");
+        let probe_obj = ws.root.join("amda_sched_probe.o");
+        if fs::write(
+            &probe_ll,
+            "target triple = \"amdgcn-amd-amdhsa\"\n\
+             define amdgpu_kernel void @probe() { ret void }\n",
+        )
+        .is_ok()
+        {
+            for opt_name in [
+                "-amdgpu-igrouplp",
+                "-amdgpu-sched-group-barrier-pipeline-solver",
+            ] {
+                let ok = Command::new(clang)
+                    .args([
+                        "-target",
+                        "amdgcn-amd-amdhsa",
+                        "-mcpu=gfx942",
+                        "-mcode-object-version=5",
+                        "-nogpulib",
+                        "-c",
+                        "-mllvm",
+                        opt_name,
+                    ])
+                    .arg(&probe_ll)
+                    .arg("-o")
+                    .arg(&probe_obj)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if ok {
+                    supported.push("-mllvm".to_owned());
+                    supported.push(opt_name.to_owned());
+                }
+            }
+        }
+    }
+
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, supported.clone());
+    supported
 }
 
 fn link_amdgpu_objs_to_hsaco(

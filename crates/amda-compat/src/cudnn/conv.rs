@@ -242,12 +242,12 @@ impl Plan {
         let total_m = x.dim[0] * m;
         let cg = x.dim[1] / groups;
         let kg = w.dim[0] / groups;
-        let mfma_shape_ok = groups > 1 || cg <= 32;
+        let mfma_shape_ok = groups > 1 || cg <= 32 || (x.ty == 0 && kg < 16 && r >= 64);
         let mfma_layout = if is_2d
             && allow_mfma
             && !point
             && matches!(x.ty, 0 | 2 | 9)
-            && kg >= 16
+            && (kg >= 16 || (x.ty == 0 && kg >= 4 && r >= 64))
             && mfma_shape_ok
         {
             if x.dense(true) && w.dense(true) && y.dense(true) {
@@ -262,7 +262,7 @@ impl Plan {
         };
         let mfma_choice = mfma_layout.and_then(|last| {
             let want_128 = x.ty != 0
-                && kg > 32
+                && kg >= 32
                 && total_m >= 128
                 && total_m.div_ceil(128) * kg.div_ceil(64) * groups >= 64;
             let primary = if want_128 { 128 } else { 64 };
