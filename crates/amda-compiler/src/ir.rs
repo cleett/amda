@@ -439,8 +439,8 @@ pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
         trace_reject(&kernel.name, format_args!("funcs={}", kernel.funcs.len()));
         return false;
     }
-    if kernel.reg_types.len() > 4096 {
-        trace_reject(&kernel.name, format_args!("reg_types={}>4096", kernel.reg_types.len()));
+    if kernel.reg_types.len() > 2048 {
+        trace_reject(&kernel.name, format_args!("reg_types={}>2048", kernel.reg_types.len()));
         return false;
     }
     for inst in &kernel.insts {
@@ -29016,13 +29016,14 @@ $L_END:
         let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower elem_bf16");
         assert!(is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx942));
         assert!(!is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx1100));
-        // Unrolled ATen elementwise kernels with 3000 virtual regs stay eligible up to 4096.
+        // Unrolled ATen elementwise kernels above 2048 virtual regs skip tc4 coarsening to avoid
+        // LoadWithCast/StoreWithCast register pressure regressions.
         let mut wide = ir.kernels[0].clone();
-        while wide.reg_types.len() < 3000 {
+        while wide.reg_types.len() < 2000 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));
-        while wide.reg_types.len() <= 4096 {
+        while wide.reg_types.len() <= 2048 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(!is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));

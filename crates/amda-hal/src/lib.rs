@@ -26,7 +26,8 @@ pub use kfd::{
     format_kfd_dmabuf_ioctl_error, is_auxiliary_display_igpu, is_nonfatal_optional_ioctl_errno,
     parse_gfx_arch_override, parse_kfd_io_link_properties, parse_kfd_mem_bank_properties,
     parse_kfd_mem_bank_sizes, parse_kfd_topology_properties, patch_kernel_descriptor_entry_offset,
-    probe_kfd_system_abi, resolve_gfx_target_version, resolve_gfx_target_version_with_override,
+    preferred_vram_va_align, probe_kfd_system_abi, resolve_gfx_target_version,
+    resolve_gfx_target_version_with_override,
     resolve_hsaco_kernel_symbols, resolve_kernel_text_entry_offset, select_kfd_alloc_flags,
     try_open_kfd_backend, GfxTargetResolution, HostKernelKfdSummary, HsacoLoadLayout,
     HsaSignalStruct, KfdAbiVersion, KfdEventData, KfdGpuVaAllocator, KfdIoLink,
@@ -376,6 +377,16 @@ marketing_name AMD Radeon 8060S Graphics
         assert_ne!(fr0, d0);
         assert_ne!(fr1, d0);
         assert!(fr1 + 4096 <= fr0);
+    }
+
+    #[test]
+    fn preferred_vram_va_align_promotes_huge_and_fragment_pages() {
+        assert_eq!(preferred_vram_va_align(4096, 256), 4096);
+        assert_eq!(preferred_vram_va_align(64 * 1024, 256), 64 * 1024);
+        assert_eq!(preferred_vram_va_align(1024 * 1024, 256), 64 * 1024);
+        assert_eq!(preferred_vram_va_align(2 * 1024 * 1024, 256), 2 * 1024 * 1024);
+        assert_eq!(preferred_vram_va_align(16 * 1024 * 1024, 256), 2 * 1024 * 1024);
+        assert_eq!(preferred_vram_va_align(4096, 128 * 1024), 128 * 1024);
     }
 
     #[test]

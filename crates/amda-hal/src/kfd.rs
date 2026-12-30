@@ -118,7 +118,6 @@ pub const KFD_GFX12_SCRATCH_LANE_BYTES: usize = 4_096;
 pub const KFD_MAX_WAVE32_WAVES_PER_WORKGROUP: usize = 32;
 pub const KFD_SCRATCH_ALIGNMENT: usize = 65_536;
 // 2 MiB GPUVM L0 PDE size so queue control pointers occupy their own isolated page table.
-#[cfg(target_os = "linux")]
 const GPUVM_PDE_SIZE: usize = 2 * 1024 * 1024;
 
 // KFD user-mode SDMA queue pointer offsets inside the coherent 4 KiB pointers page
@@ -746,6 +745,25 @@ pub const fn select_kfd_alloc_flags(
         flags |= KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE;
     }
     flags
+}
+
+/// Returns the preferred GPUVM virtual-address alignment for a VRAM allocation of `size` bytes.
+/// Aligns `>= 2 MiB` allocations to `GPUVM_PDE_SIZE` (`2 MiB`) so `amdgpu` maps them with 2 MiB
+/// huge-page PTEs, and `>= 64 KiB` allocations to `64 KiB` for 64 KiB fragment PTEs, without
+/// inflating physical VRAM `map_len`.
+pub const fn preferred_vram_va_align(size: usize, align: usize) -> usize {
+    let base = if size >= GPUVM_PDE_SIZE {
+        GPUVM_PDE_SIZE
+    } else if size >= 64 * 1024 {
+        64 * 1024
+    } else {
+        PAGE_SIZE
+    };
+    if align > base {
+        align
+    } else {
+        base
+    }
 }
 
 /// Returns `true` when missing `HDP_MEM_FLUSH_CNTL` MMIO remap should fall back to coherent GTT.
@@ -3312,10 +3330,11 @@ pub mod linux {
             align: usize,
             executable: bool,
         ) -> Result<KfdAllocation, HalError> {
-            let rec = self.alloc_kfd_buffer(device, size, align, executable, false)?;
+            let effective_align = preferred_vram_va_align(size, align);
+            let rec = self.alloc_kfd_buffer(device, size, effective_align, executable, false)?;
             if rec.host_addr == 0 {
                 let _ = self.free_kfd_buffer(rec.gpu_va);
-                return self.alloc_kfd_buffer(device, size, align, executable, true);
+                return self.alloc_kfd_buffer(device, size, effective_align, executable, true);
             }
             Ok(rec)
         }
