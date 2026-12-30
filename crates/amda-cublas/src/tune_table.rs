@@ -211,6 +211,29 @@ pub(crate) fn dtype_str_to_prec_tag(raw: &str) -> Option<u8> {
     }
 }
 
+/// Combined strategy and optional explicit Split-K factor persisted in `# amda-tune-v1` col 17.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TunedGemmChoice {
+    pub strategy: GemmStrategy,
+    pub split_k_override: Option<u8>,
+}
+
+impl TunedGemmChoice {
+    pub(crate) const fn plain(strategy: GemmStrategy) -> Self {
+        Self {
+            strategy,
+            split_k_override: None,
+        }
+    }
+
+    pub(crate) const fn with_split_k(strategy: GemmStrategy, split_k: u8) -> Self {
+        Self {
+            strategy,
+            split_k_override: if split_k > 1 { Some(split_k) } else { None },
+        }
+    }
+}
+
 pub(crate) const fn strategy_to_tag(strat: GemmStrategy) -> &'static str {
     match strat {
         GemmStrategy::Asm256x256 => "asm_256x256",
@@ -219,6 +242,16 @@ pub(crate) const fn strategy_to_tag(strat: GemmStrategy) -> &'static str {
         GemmStrategy::Asm128x128 => "asm_128x128",
         GemmStrategy::Asm128x64 => "asm_128x64",
         GemmStrategy::Asm64x64 => "asm_64x64",
+        GemmStrategy::Skinny32x64 => "sk_32x64",
+        GemmStrategy::Skinny32x128 => "sk_32x128",
+        GemmStrategy::Skinny128x32 => "sk_128x32",
+        GemmStrategy::Db64x64 => "sk_db_64x64",
+        GemmStrategy::AsmPersistSk128x64 => "sk_persist_128x64",
+        GemmStrategy::Db128x112 => "db_128x112",
+        GemmStrategy::Db256x160 => "db_256x160",
+        GemmStrategy::Db128x96 => "db_128x96",
+        GemmStrategy::Db128x128Fp8 => "sk_db_128x128_fp8",
+        GemmStrategy::Cdna4Pp256x256 => "cdna4_pp_256x256",
         GemmStrategy::Tile256 => "tile256",
         GemmStrategy::PersistStreamK => "persist_sk",
         GemmStrategy::Skinny128x64 => "skinny_128x64",
@@ -237,6 +270,16 @@ pub(crate) fn strategy_from_tag(raw: &str) -> Option<GemmStrategy> {
         "asm_128x128" | "Asm128x128" => Some(GemmStrategy::Asm128x128),
         "asm_128x64" | "Asm128x64" => Some(GemmStrategy::Asm128x64),
         "asm_64x64" | "Asm64x64" => Some(GemmStrategy::Asm64x64),
+        "sk_32x64" | "Skinny32x64" => Some(GemmStrategy::Skinny32x64),
+        "sk_32x128" | "Skinny32x128" => Some(GemmStrategy::Skinny32x128),
+        "sk_128x32" | "Skinny128x32" => Some(GemmStrategy::Skinny128x32),
+        "sk_db_64x64" | "Db64x64" => Some(GemmStrategy::Db64x64),
+        "sk_persist_128x64" | "AsmPersistSk128x64" => Some(GemmStrategy::AsmPersistSk128x64),
+        "db_128x112" | "Db128x112" => Some(GemmStrategy::Db128x112),
+        "db_256x160" | "Db256x160" => Some(GemmStrategy::Db256x160),
+        "db_128x96" | "Db128x96" => Some(GemmStrategy::Db128x96),
+        "sk_db_128x128_fp8" | "Db128x128Fp8" => Some(GemmStrategy::Db128x128Fp8),
+        "cdna4_pp_256x256" | "Cdna4Pp256x256" => Some(GemmStrategy::Cdna4Pp256x256),
         "tile256" | "Tile256" => Some(GemmStrategy::Tile256),
         "persist_sk" | "PersistStreamK" => Some(GemmStrategy::PersistStreamK),
         "skinny_128x64" | "Skinny128x64" => Some(GemmStrategy::Skinny128x64),
@@ -325,6 +368,16 @@ fn canonical_strategy_geometry(
             0,
             xcd_grid(64, 64),
         ),
+        GemmStrategy::Skinny32x64 => (32, 64, 64, 1, 4, wave, 2, 0, xcd_grid(32, 64)),
+        GemmStrategy::Skinny32x128 => (32, 128, 64, 1, 4, wave, 2, 0, xcd_grid(32, 128)),
+        GemmStrategy::Skinny128x32 => (128, 32, 64, 4, 1, wave, 2, 0, xcd_grid(128, 32)),
+        GemmStrategy::Db64x64 => (64, 64, 64, 2, 2, wave, 2, 0, xcd_grid(64, 64)),
+        GemmStrategy::AsmPersistSk128x64 => (128, 64, 64, 4, 1, wave, 2, 0, "persist_sk"),
+        GemmStrategy::Db128x112 => (128, 112, 64, 4, 1, wave, 2, 0, xcd_grid(128, 112)),
+        GemmStrategy::Db256x160 => (256, 160, 32, 4, 2, wave, 2, 0, xcd_grid(256, 160)),
+        GemmStrategy::Db128x96 => (128, 96, 32, 4, 2, wave, 2, 0, xcd_grid(128, 96)),
+        GemmStrategy::Db128x128Fp8 => (128, 128, 128, 4, 2, wave, 2, 0, xcd_grid(128, 128)),
+        GemmStrategy::Cdna4Pp256x256 => (256, 256, 64, 4, 2, wave, 2, 0, xcd_grid(256, 256)),
         GemmStrategy::Tile256 => (256, 224, 64, 8, 1, wave, 1, 0, "data_parallel"),
         GemmStrategy::PersistStreamK => (128, 64, 32, 2, 2, wave, 2, 0, "persist_sk"),
         GemmStrategy::Skinny128x64 => (128, 64, 32, 2, 2, wave, 2, 0, "data_parallel"),
@@ -409,9 +462,16 @@ pub(crate) fn write_file_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> st
     Ok(())
 }
 
-pub(crate) type CublasTuneRow = (AutotuneKey, GemmStrategy, u64);
+pub(crate) type CublasTuneRow = (AutotuneKey, TunedGemmChoice, u64);
 
-/// Parses a `# amda-tune-v1` TSV table into `(AutotuneKey, GemmStrategy, median_ns)` entries.
+fn parse_split_k_grid_policy(raw: &str) -> Option<u8> {
+    raw.trim()
+        .strip_prefix("split_k:")
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|&k| (2..=16).contains(&k))
+}
+
+/// Parses a `# amda-tune-v1` TSV table into `(AutotuneKey, TunedGemmChoice, median_ns)` entries.
 pub(crate) fn parse_cublas_tuning_tsv(contents: &str) -> Result<Vec<CublasTuneRow>, String> {
     let mut saw_header = false;
     let mut out = Vec::new();
@@ -501,6 +561,7 @@ pub(crate) fn parse_cublas_tuning_tsv(contents: &str) -> Result<Vec<CublasTuneRo
         }
         let strat = strategy_from_tag(cols[8])
             .ok_or_else(|| format!("line {line_no}: unknown strategy '{}'", cols[8]))?;
+        let split_k_override = parse_split_k_grid_policy(cols[17]);
 
         out.push((
             AutotuneKey {
@@ -513,7 +574,10 @@ pub(crate) fn parse_cublas_tuning_tsv(contents: &str) -> Result<Vec<CublasTuneRo
                 n,
                 k,
             },
-            strat,
+            TunedGemmChoice {
+                strategy: strat,
+                split_k_override,
+            },
             median_ns,
         ));
     }
@@ -536,13 +600,20 @@ pub(crate) fn format_cublas_tuning_tsv(entries: &[CublasTuneRow]) -> String {
     out.push_str(TUNE_TSV_COLUMNS_COMMENT);
     out.push('\n');
 
-    for (key, strat, median_ns) in sorted {
+    for (key, choice, median_ns) in sorted {
         let Some(dtype_str) = prec_tag_to_dtype_str(key.prec_tag) else {
             continue;
         };
         let m_bkt = canonical_m_bucket(key.m_bucket);
-        let (bm, bn, bk, wm, wn, ws, stages, pad, grid) =
-            canonical_strategy_geometry(key.isa_tag, key.cu_count, m_bkt, key.n, strat);
+        let (bm, bn, bk, wm, wn, ws, stages, pad, default_grid) =
+            canonical_strategy_geometry(key.isa_tag, key.cu_count, m_bkt, key.n, choice.strategy);
+        let grid_owned;
+        let grid = if let Some(sk) = choice.split_k_override.filter(|&v| v > 1) {
+            grid_owned = format!("split_k:{sk}");
+            grid_owned.as_str()
+        } else {
+            default_grid
+        };
         let _ = writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -554,7 +625,7 @@ pub(crate) fn format_cublas_tuning_tsv(entries: &[CublasTuneRow]) -> String {
             m_bkt,
             key.n,
             key.k,
-            strategy_to_tag(strat),
+            strategy_to_tag(choice.strategy),
             bm,
             bn,
             bk,
@@ -570,10 +641,54 @@ pub(crate) fn format_cublas_tuning_tsv(entries: &[CublasTuneRow]) -> String {
     out
 }
 
+#[cfg(unix)]
+struct FlockGuard(std::fs::File);
+
+#[cfg(unix)]
+impl FlockGuard {
+    fn lock_exclusive(path: &Path) -> Option<Self> {
+        extern "C" {
+            fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        use std::os::unix::io::AsRawFd;
+        const LOCK_EX: std::os::raw::c_int = 2;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .ok()?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        if rc == 0 {
+            Some(Self(file))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        extern "C" {
+            fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        use std::os::unix::io::AsRawFd;
+        const LOCK_UN: std::os::raw::c_int = 8;
+        unsafe {
+            let _ = flock(self.0.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 #[derive(Default)]
 struct PersistentTuneStore {
     loaded_files: HashSet<(PathBuf, &'static str, u32)>,
-    entries: HashMap<AutotuneKey, (GemmStrategy, u64)>,
+    entries: HashMap<AutotuneKey, (TunedGemmChoice, u64)>,
 }
 
 static TUNE_STORE: OnceLock<RwLock<PersistentTuneStore>> = OnceLock::new();
@@ -613,42 +728,60 @@ fn ensure_sku_table_loaded(isa_tag: &'static str, cu_count: u32) {
     }
 }
 
-/// Looks up a previously measured or disk-persisted strategy for `key` (loading
+/// Looks up a previously measured or disk-persisted choice for `key` (loading
 /// `<tune_dir>/<isa>_<cu>cu_v1.tsv` at most once per `(tune_dir, isa_tag, cu_count)`).
-pub(crate) fn lookup_persisted_strategy(key: AutotuneKey) -> Option<GemmStrategy> {
+pub(crate) fn lookup_persisted_choice(key: AutotuneKey) -> Option<TunedGemmChoice> {
     ensure_sku_table_loaded(key.isa_tag, key.cu_count);
     let guard = tune_store()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.entries.get(&key).map(|&(s, _)| s)
+    guard.entries.get(&key).map(|&(c, _)| c)
 }
 
 /// Records an online-autotuned winner in memory and atomically persists the updated
-/// `<tune_dir>/<isa>_<cu>cu_v1.tsv` table when `AMDA_TUNE_DIR` or `AMDA_CACHE_DIR` is set.
-pub(crate) fn record_and_persist_strategy(
+/// `<tune_dir>/<isa>_<cu>cu_v1.tsv` table under an advisory `flock` when `AMDA_TUNE_DIR` or
+/// `AMDA_CACHE_DIR` is set.
+pub(crate) fn record_and_persist_choice(
     key: AutotuneKey,
-    strat: GemmStrategy,
+    choice: TunedGemmChoice,
     median_ns: u64,
 ) {
     ensure_sku_table_loaded(key.isa_tag, key.cu_count);
+    let tune_dir = resolve_tune_dir();
+    let fname = tuning_table_filename(key.isa_tag, key.cu_count);
+    #[cfg(unix)]
+    let _lock = tune_dir
+        .as_ref()
+        .and_then(|dir| FlockGuard::lock_exclusive(&dir.join(format!(".{fname}.lock"))));
+
+    // Merge any newer on-disk entries written by sibling processes before flushing.
+    let disk_rows = tune_dir
+        .as_ref()
+        .and_then(|dir| fs::read_to_string(dir.join(&fname)).ok())
+        .and_then(|text| parse_cublas_tuning_tsv(&text).ok());
+
     let snapshot_for_sku: Option<(PathBuf, Vec<CublasTuneRow>)> = {
         let mut guard = tune_store()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entries.insert(key, (strat, median_ns));
-        resolve_tune_dir().map(|dir| {
+        if let Some(rows) = disk_rows {
+            for (k, c, ns) in rows {
+                guard.entries.entry(k).or_insert((c, ns));
+            }
+        }
+        guard.entries.insert(key, (choice, median_ns));
+        tune_dir.map(|dir| {
             let rows: Vec<CublasTuneRow> = guard
                 .entries
                 .iter()
                 .filter(|(k, _)| k.isa_tag == key.isa_tag && k.cu_count == key.cu_count)
-                .map(|(&k, &(s, ns))| (k, s, ns))
+                .map(|(&k, &(c, ns))| (k, c, ns))
                 .collect();
             (dir, rows)
         })
     };
 
     if let Some((dir, rows)) = snapshot_for_sku {
-        let fname = tuning_table_filename(key.isa_tag, key.cu_count);
         let tsv = format_cublas_tuning_tsv(&rows);
         let _ = write_file_atomic(&dir, &fname, tsv.as_bytes());
     }
@@ -673,6 +806,18 @@ pub(crate) fn strategy_supported_for_call(
         GemmStrategy::Asm128x128 => caps.has_asm_128,
         GemmStrategy::Asm128x64 => caps.has_asm_128x64,
         GemmStrategy::Asm64x64 => caps.has_asm_64x64,
+        GemmStrategy::Skinny32x64 => caps.has_sk_32x64,
+        GemmStrategy::Skinny32x128 => caps.has_sk_32x128,
+        GemmStrategy::Skinny128x32 => caps.has_sk_128x32,
+        GemmStrategy::Db64x64 => caps.has_sk_db_64x64,
+        GemmStrategy::AsmPersistSk128x64 => {
+            caps.has_asm_persist_sk_128x64 && batch.max(1) == 1 && tiles_128x64 <= PERSIST_SK_MAX_TILES
+        }
+        GemmStrategy::Db128x112 => caps.has_db_128x112 && batch.max(1) == 1,
+        GemmStrategy::Db256x160 => caps.has_db_256x160 && batch.max(1) == 1,
+        GemmStrategy::Db128x96 => caps.has_db_128x96 && batch.max(1) == 1,
+        GemmStrategy::Db128x128Fp8 => caps.has_sk_db_128x128_fp8,
+        GemmStrategy::Cdna4Pp256x256 => caps.has_cdna4_pp_256x256 && m >= 512 && n >= 512,
         GemmStrategy::Tile256 => caps.has_256 && m >= TILE256_M && n >= TILE256_N,
         GemmStrategy::PersistStreamK => {
             caps.has_persist_sk
@@ -931,17 +1076,103 @@ pub(crate) fn lookup_curated_sku_strategy(
                 };
                 return pick_first_supported(prefs, m, n, batch, caps, include_tile64);
             }
-            // Asm64x64 (2 WGs/CU, BK=256B, SPLITK<=2) wins on TN (`ta=1, tb=0`) skinny & <=1536
-            // medium GEMMs (+47.6% on 3584x512, +32.8% on 4096x256, +26% on 1024^3) and shallow-K
-            // (k <= 1536) 2048x2048, whereas deep-K (k >= 2048) 2048x{1024,2048} shapes prefer
-            // 8-wave Asm128x128 (256..512 WGs with single-pass Split-K and 2x lower HBM traffic).
+            // Skinny-M / Skinny-N / Small-tile DB microkernels on MI300X (`gfx942`).
+            if key.ta == 1 && key.tb == 0 && batch == 1 && matches!(key.prec_tag, 1 | 2) {
+                if m <= 32 && n >= 256 {
+                    let prefs: &[GemmStrategy] = if n >= 512 {
+                        &[
+                            GemmStrategy::Skinny32x128,
+                            GemmStrategy::Skinny32x64,
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else {
+                        &[
+                            GemmStrategy::Skinny32x64,
+                            GemmStrategy::Skinny32x128,
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm64x64,
+                        ]
+                    };
+                    if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
+                        return Some(s);
+                    }
+                }
+                if n <= 32 && m >= 256 {
+                    let prefs: &[GemmStrategy] = if m >= 512 {
+                        &[
+                            GemmStrategy::Skinny128x32,
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else {
+                        &[
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Skinny128x32,
+                            GemmStrategy::Asm64x64,
+                        ]
+                    };
+                    if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
+                        return Some(s);
+                    }
+                }
+                if (m <= 64 && n >= 256) || (n <= 64 && m >= 256) {
+                    if let Some(s) = pick_first_supported(
+                        &[
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Asm128x64,
+                            GemmStrategy::Tile128,
+                        ],
+                        m,
+                        n,
+                        batch,
+                        caps,
+                        include_tile64,
+                    ) {
+                        return Some(s);
+                    }
+                }
+            }
+            // Asm64x64 (2 WGs/CU, BK=256B, SPLITK<=2) wins on <=1536 medium GEMMs; underfilled
+            // non-square shapes (3584x512, 4096x256) prefer true .s Persistent Stream-K 128x64.
+            let tiles_128x64 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)));
+            if key.ta == 1
+                && key.tb == 0
+                && batch == 1
+                && matches!(key.prec_tag, 1 | 2)
+                && m >= 256
+                && n >= 128
+                && k >= 1024
+                && ((n <= 512 && m <= 8192) || (m <= 512 && n <= 8192))
+                && tiles_128x64 < u64::from(key.cu_count.max(304))
+            {
+                if let Some(s) = pick_first_supported(
+                    &[
+                        GemmStrategy::AsmPersistSk128x64,
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::PersistStreamK,
+                        GemmStrategy::StreamK,
+                        GemmStrategy::Tile128,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                ) {
+                    return Some(s);
+                }
+            }
             if key.ta == 1
                 && key.tb == 0
                 && batch == 1
                 && ((((n <= 512 && (256..=8192).contains(&m))
                     || (m <= 512 && (256..=8192).contains(&n)))
-                    && u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)))
-                        < u64::from(key.cu_count.max(304)))
+                    && tiles_128x64 < u64::from(key.cu_count.max(304)))
                     || ((1024..=2048).contains(&m)
                         && (1024..=2048).contains(&n)
                         && ((m <= 1536 && n <= 1536) || k <= 1536)))

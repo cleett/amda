@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cdna3_asm_gemm;
 pub mod cdna3_bf16_db;
 pub mod cdna4_asm_gemm;
+pub mod cdna_skinny_sk;
 pub mod rdna4_asm_gemm;
 pub mod clang;
 pub mod conv_igemm;
@@ -95,6 +96,14 @@ pub use cdna3_bf16_db::{
     is_cdna3_bf16_db_module_request, Cdna3DbShape, CDNA3_BF16_DB_CACHE_TAG,
     CDNA3_BF16_DB_KERNEL_COUNT, CDNA3_BF16_DB_LDS_BYTES, CDNA3_BF16_DB_MODULE_SENTINEL,
     CDNA3_BF16_DB_VARIANTS,
+};
+pub use cdna_skinny_sk::{
+    cdna4_pp_256x256_kernel_name, cdna_skinny_sk_kernel_metadata_list,
+    db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, is_cdna_skinny_sk_module_request,
+    persist_sk_128x64_kernel_name, skinny_db_kernel_name, SkinnyDbShape,
+    CDNA_SKINNY_SK_CACHE_TAG, CDNA_SKINNY_SK_GFX942_KERNEL_COUNT,
+    CDNA_SKINNY_SK_GFX950_KERNEL_COUNT, CDNA_SKINNY_SK_MODULE_SENTINEL, DB_128X128_FP8_DTYPES,
+    SKINNY_DB_VARIANTS,
 };
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
@@ -1350,6 +1359,9 @@ impl Compiler {
         if is_cdna3_bf16_db_module_request(data) {
             return self.compile_cdna3_bf16_db_module(target);
         }
+        if is_cdna_skinny_sk_module_request(data) {
+            return self.compile_cdna_skinny_sk_module(target);
+        }
         if is_conv_igemm_module_request(data) {
             return self.compile_conv_igemm_module(target);
         }
@@ -1876,6 +1888,76 @@ impl Compiler {
                 let asm = emit_cdna3_bf16_db_module();
                 let raw_hsaco = compile_asm_to_hsaco(&[("cdna3_bf16_db", &asm)], target)?;
                 let mut metas = cdna3_bf16_db_kernel_metadata_list();
+                let descriptors = patch_metadata_from_linked_descriptors(&raw_hsaco, &mut metas);
+                let hsaco = amda_elf::append_amda_sections_to_hsaco(&raw_hsaco, &metas, None)
+                    .unwrap_or(raw_hsaco);
+                let text_len = parse_hsaco(&hsaco)
+                    .ok()
+                    .and_then(|img| {
+                        img.sections
+                            .iter()
+                            .find(|s| s.name == ".text")
+                            .map(|s| s.data.len())
+                    })
+                    .unwrap_or(0);
+                let regalloc = synthesize_regalloc_from_descriptors(
+                    target,
+                    &descriptors,
+                    text_len,
+                    &empty_ir(),
+                    Some(&metas),
+                );
+                Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: Some(asm),
+                    regalloc,
+                    ir: empty_ir(),
+                    cache_hit: false,
+                })
+            },
+        )
+    }
+
+    /// Compiles the standalone CDNA3/CDNA4 skinny-M/N, Persistent Stream-K, DB `128x128` FP8,
+    /// and CDNA4 `s_setprio` ping-pong `.s` GEMM module (`; AMDA_CDNA_SKINNY_SK_MODULE v1`)
+    /// purely via `llvm-mc` + `ld.lld` + disk cache (`+0 B` `core_builtin.amda-aot` growth).
+    pub fn compile_cdna_skinny_sk_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let expected_count = match target {
+            IsaTarget::Gfx942 => CDNA_SKINNY_SK_GFX942_KERNEL_COUNT,
+            IsaTarget::Gfx950 => CDNA_SKINNY_SK_GFX950_KERNEL_COUNT,
+            _ => {
+                return Err(CompileError::LoweringError(format!(
+                    "CDNA skinny/Stream-K module requires gfx942 or gfx950 (target {target})"
+                )));
+            }
+        };
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            CDNA_SKINNY_SK_CACHE_TAG,
+        );
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == expected_count,
+            || {
+                if !LlvmToolchain::discover().has_asm_tools() {
+                    return Err(CompileError::LoweringError(
+                        "CDNA skinny/Stream-K module requires llvm-mc + ld.lld".to_owned(),
+                    ));
+                }
+                let asm = emit_cdna_skinny_sk_module(target)?;
+                let raw_hsaco = compile_asm_to_hsaco(&[("cdna_skinny_sk", &asm)], target)?;
+                let mut metas = cdna_skinny_sk_kernel_metadata_list(target);
                 let descriptors = patch_metadata_from_linked_descriptors(&raw_hsaco, &mut metas);
                 let hsaco = amda_elf::append_amda_sections_to_hsaco(&raw_hsaco, &metas, None)
                     .unwrap_or(raw_hsaco);

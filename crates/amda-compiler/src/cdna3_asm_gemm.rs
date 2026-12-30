@@ -457,7 +457,7 @@ pub(crate) fn interleave_ops(out: &mut String, mfmas: &[String], mems: &[String]
     }
 }
 
-fn emit_fp8_swar_reg(out: &mut String, vr: u32, swar_vt0: u32) {
+pub(crate) fn emit_fp8_swar_reg(out: &mut String, vr: u32, swar_vt0: u32) {
     let _ = write!(
         out,
         "  v_and_b32_e32 v{swar_vt0}, s53, v{vr}\n\

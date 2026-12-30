@@ -101,6 +101,16 @@ pub enum TileStrategyKind {
     Asm128x128,
     Asm128x64,
     Asm64x64,
+    Skinny32x64,
+    Skinny32x128,
+    Skinny128x32,
+    Db64x64,
+    AsmPersistSk128x64,
+    Db128x112,
+    Db256x160,
+    Db128x96,
+    Db128x128Fp8,
+    Cdna4Pp256x256,
     Tile256,
     PersistStreamK,
     Skinny128x64,
@@ -121,6 +131,16 @@ impl TileStrategyKind {
         Self::Asm128x128,
         Self::Asm128x64,
         Self::Asm64x64,
+        Self::Skinny32x64,
+        Self::Skinny32x128,
+        Self::Skinny128x32,
+        Self::Db64x64,
+        Self::AsmPersistSk128x64,
+        Self::Db128x112,
+        Self::Db256x160,
+        Self::Db128x96,
+        Self::Db128x128Fp8,
+        Self::Cdna4Pp256x256,
         Self::Tile256,
         Self::PersistStreamK,
         Self::Skinny128x64,
@@ -141,6 +161,16 @@ impl TileStrategyKind {
             Self::Asm128x128 => "asm_128x128",
             Self::Asm128x64 => "asm_128x64",
             Self::Asm64x64 => "asm_64x64",
+            Self::Skinny32x64 => "sk_32x64",
+            Self::Skinny32x128 => "sk_32x128",
+            Self::Skinny128x32 => "sk_128x32",
+            Self::Db64x64 => "sk_db_64x64",
+            Self::AsmPersistSk128x64 => "sk_persist_128x64",
+            Self::Db128x112 => "db_128x112",
+            Self::Db256x160 => "db_256x160",
+            Self::Db128x96 => "db_128x96",
+            Self::Db128x128Fp8 => "sk_db_128x128_fp8",
+            Self::Cdna4Pp256x256 => "cdna4_pp_256x256",
             Self::Tile256 => "tile256",
             Self::PersistStreamK => "persist_sk",
             Self::Skinny128x64 => "skinny_128x64",
@@ -162,6 +192,16 @@ impl TileStrategyKind {
             "asm_128x128" | "Asm128x128" => Some(Self::Asm128x128),
             "asm_128x64" | "Asm128x64" => Some(Self::Asm128x64),
             "asm_64x64" | "Asm64x64" => Some(Self::Asm64x64),
+            "sk_32x64" | "Skinny32x64" => Some(Self::Skinny32x64),
+            "sk_32x128" | "Skinny32x128" => Some(Self::Skinny32x128),
+            "sk_128x32" | "Skinny128x32" => Some(Self::Skinny128x32),
+            "sk_db_64x64" | "Db64x64" => Some(Self::Db64x64),
+            "sk_persist_128x64" | "AsmPersistSk128x64" => Some(Self::AsmPersistSk128x64),
+            "db_128x112" | "Db128x112" => Some(Self::Db128x112),
+            "db_256x160" | "Db256x160" => Some(Self::Db256x160),
+            "db_128x96" | "Db128x96" => Some(Self::Db128x96),
+            "sk_db_128x128_fp8" | "Db128x128Fp8" => Some(Self::Db128x128Fp8),
+            "cdna4_pp_256x256" | "Cdna4Pp256x256" => Some(Self::Cdna4Pp256x256),
             "tile256" | "Tile256" => Some(Self::Tile256),
             "persist_sk" | "PersistStreamK" => Some(Self::PersistStreamK),
             "skinny_128x64" | "Skinny128x64" => Some(Self::Skinny128x64),
@@ -185,6 +225,16 @@ impl TileStrategyKind {
                 | Self::Asm128x128
                 | Self::Asm128x64
                 | Self::Asm64x64
+                | Self::Skinny32x64
+                | Self::Skinny32x128
+                | Self::Skinny128x32
+                | Self::Db64x64
+                | Self::AsmPersistSk128x64
+                | Self::Db128x112
+                | Self::Db256x160
+                | Self::Db128x96
+                | Self::Db128x128Fp8
+                | Self::Cdna4Pp256x256
         )
     }
 
@@ -446,9 +496,15 @@ impl TileConfig {
 
     /// Total static LDS bytes required per workgroup across `A` and `B` staging buffers.
     pub const fn required_lds_bytes(&self) -> u32 {
-        // CDNA3/CDNA4 `.s` 256x224 aligns `bn` up to `step_rows = 64` -> `256` rows in LDS.
-        let eff_bn = if self.strategy.is_asm() && self.bn == 224 {
-            256
+        // CDNA3/CDNA4 `.s` microkernels align `bn` up to `step_rows` in LDS.
+        let eff_bn = if self.strategy.is_asm() {
+            match (self.strategy, self.bn) {
+                (_, 224) => 256,
+                (TileStrategyKind::Db128x112, 112) => 128,
+                (TileStrategyKind::Db256x160, 160) => 256,
+                (TileStrategyKind::Db128x96, 96) => 128,
+                _ => self.bn,
+            }
         } else {
             self.bn
         };
@@ -509,6 +565,40 @@ impl TileConfig {
             }
             TileStrategyKind::Asm64x64 if !dtype.is_fp8() => {
                 Some(format!("amda_asm_gemm_64x64_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Skinny32x64 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_sk_gemm_32x64_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Skinny32x128 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_sk_gemm_32x128_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Skinny128x32 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_sk_gemm_128x32_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Db64x64 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_sk_gemm_64x64_{}", dtype.as_str()))
+            }
+            TileStrategyKind::AsmPersistSk128x64
+                if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) =>
+            {
+                Some(format!("amda_sk_persist_128x64_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Db128x112 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_db_gemm_128x112_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Db256x160 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_db_gemm_256x160_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Db128x96 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
+                Some(format!("amda_db_gemm_128x96_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Db128x128Fp8 if dtype.is_fp8() => {
+                Some(format!("amda_sk_db_128x128_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Cdna4Pp256x256
+                if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) =>
+            {
+                Some(format!("amda_sk_cdna4_pp_256x256_{}", dtype.as_str()))
             }
             TileStrategyKind::Tile256 => match dtype {
                 TuneDtype::F16 => Some(TILE256_GEMM_F16.to_owned()),
@@ -649,8 +739,8 @@ pub fn is_tile_config_feasible(
         return Err(TilePruneReason::NoMatrixCores(isa));
     }
     if !matches!(cfg.bm, 32 | 64 | 128 | 256)
-        || !matches!(cfg.bn, 32 | 64 | 128 | 224 | 256)
-        || !matches!(cfg.bk, 16 | 32 | 64)
+        || !matches!(cfg.bn, 32 | 64 | 96 | 112 | 128 | 160 | 224 | 256)
+        || !matches!(cfg.bk, 16 | 32 | 64 | 128)
     {
         return Err(TilePruneReason::InvalidMacroTile {
             bm: cfg.bm,
@@ -698,7 +788,20 @@ pub fn is_tile_config_feasible(
         }
     }
     if cfg.strategy.is_asm() {
-        if !matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+        let isa_ok = match cfg.strategy {
+            TileStrategyKind::Cdna4Pp256x256 => isa == IsaTarget::Gfx950 && cfg.elem_bytes == 2,
+            TileStrategyKind::Db128x128Fp8 => isa == IsaTarget::Gfx942 && cfg.elem_bytes == 1,
+            TileStrategyKind::Skinny32x64
+            | TileStrategyKind::Skinny32x128
+            | TileStrategyKind::Skinny128x32
+            | TileStrategyKind::Db64x64
+            | TileStrategyKind::AsmPersistSk128x64
+            | TileStrategyKind::Db128x112
+            | TileStrategyKind::Db256x160
+            | TileStrategyKind::Db128x96 => isa == IsaTarget::Gfx942 && cfg.elem_bytes == 2,
+            _ => matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950),
+        };
+        if !isa_ok {
             return Err(TilePruneReason::AsmUnsupportedOnIsa(isa));
         }
         if cfg.elem_bytes == 1
@@ -707,6 +810,7 @@ pub fn is_tile_config_feasible(
                 TileStrategyKind::Asm256x256
                     | TileStrategyKind::Asm256x224
                     | TileStrategyKind::Asm128x128
+                    | TileStrategyKind::Db128x128Fp8
             )
         {
             return Err(TilePruneReason::AsmFp8ShapeUnsupported(cfg.strategy));
@@ -813,6 +917,233 @@ pub fn enumerate_candidate_tile_configs_with_stats(
                 asm_elem,
             ));
         }
+    }
+
+    // 1b. Standalone lazy-JIT CDNA3/CDNA4 skinny/Stream-K/DB/ping-pong `.s` candidates.
+    if isa == IsaTarget::Gfx942 && matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) && k >= 64 {
+        let cu = cu_count.max(1);
+        if m <= 128 {
+            let t64 = m.div_ceil(32).saturating_mul(n.div_ceil(64)).max(1);
+            let t128 = m.div_ceil(32).saturating_mul(n.div_ceil(128)).max(1);
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Skinny32x64,
+                32,
+                64,
+                64,
+                1,
+                4,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Skinny32x128,
+                32,
+                128,
+                64,
+                1,
+                4,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            if t64 < cu && k >= 256 {
+                for sk in [2u8, 4, 8] {
+                    raw_candidates.push(TileConfig::new(
+                        TileStrategyKind::Skinny32x64,
+                        32,
+                        64,
+                        64,
+                        1,
+                        4,
+                        cdna_wave,
+                        2,
+                        0,
+                        TileGridPolicy::SplitK(sk),
+                        2,
+                    ));
+                }
+            }
+            if t128 < cu && k >= 256 {
+                for sk in [2u8, 4, 8] {
+                    raw_candidates.push(TileConfig::new(
+                        TileStrategyKind::Skinny32x128,
+                        32,
+                        128,
+                        64,
+                        1,
+                        4,
+                        cdna_wave,
+                        2,
+                        0,
+                        TileGridPolicy::SplitK(sk),
+                        2,
+                    ));
+                }
+            }
+        }
+        if n <= 128 {
+            let t = m.div_ceil(128).saturating_mul(n.div_ceil(32)).max(1);
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Skinny128x32,
+                128,
+                32,
+                64,
+                4,
+                1,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            if t < cu && k >= 256 {
+                for sk in [2u8, 4, 8] {
+                    raw_candidates.push(TileConfig::new(
+                        TileStrategyKind::Skinny128x32,
+                        128,
+                        32,
+                        64,
+                        4,
+                        1,
+                        cdna_wave,
+                        2,
+                        0,
+                        TileGridPolicy::SplitK(sk),
+                        2,
+                    ));
+                }
+            }
+        }
+        if m <= 1024 || n <= 1024 {
+            let t = m.div_ceil(64).saturating_mul(n.div_ceil(64)).max(1);
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Db64x64,
+                64,
+                64,
+                64,
+                2,
+                2,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            if t < cu && k >= 256 {
+                for sk in [2u8, 4] {
+                    raw_candidates.push(TileConfig::new(
+                        TileStrategyKind::Db64x64,
+                        64,
+                        64,
+                        64,
+                        2,
+                        2,
+                        cdna_wave,
+                        2,
+                        0,
+                        TileGridPolicy::SplitK(sk),
+                        2,
+                    ));
+                }
+            }
+        }
+        let tiles_128x64 = m.div_ceil(128).saturating_mul(n.div_ceil(64));
+        if tiles_128x64 <= 1024 && k >= 128 {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::AsmPersistSk128x64,
+                128,
+                64,
+                64,
+                4,
+                1,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::PersistStreamK,
+                2,
+            ));
+        }
+        if m <= 6144 && n <= 6144 && (m <= 2560 || n <= 2560) {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Db128x112,
+                128,
+                112,
+                64,
+                4,
+                1,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Db256x160,
+                256,
+                160,
+                32,
+                4,
+                2,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Db128x96,
+                128,
+                96,
+                32,
+                4,
+                2,
+                cdna_wave,
+                2,
+                0,
+                TileGridPolicy::DataParallel,
+                2,
+            ));
+        }
+    }
+    if isa == IsaTarget::Gfx942 && dtype.is_fp8() && k >= 128 {
+        raw_candidates.push(TileConfig::new(
+            TileStrategyKind::Db128x128Fp8,
+            128,
+            128,
+            128,
+            4,
+            2,
+            cdna_wave,
+            2,
+            0,
+            TileGridPolicy::XcdRemap(8),
+            1,
+        ));
+    }
+    if isa == IsaTarget::Gfx950
+        && matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16)
+        && m >= 512
+        && n >= 512
+        && k >= 64
+    {
+        raw_candidates.push(TileConfig::new(
+            TileStrategyKind::Cdna4Pp256x256,
+            256,
+            256,
+            64,
+            4,
+            2,
+            cdna_wave,
+            2,
+            0,
+            TileGridPolicy::XcdRemap(8),
+            2,
+        ));
     }
 
     // 2. M8 CDNA AGPR ping-pong & Stream-K tile kernels.
@@ -1064,7 +1395,13 @@ pub fn estimate_tile_config_latency_ns(
                 1
             }
         }
-        TileGridPolicy::PersistStreamK => (cu / base_tiles.max(1)).clamp(1, 8),
+        TileGridPolicy::PersistStreamK => {
+            if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
+                1
+            } else {
+                (cu / base_tiles.max(1)).clamp(1, 8)
+            }
+        }
         TileGridPolicy::DataParallel | TileGridPolicy::XcdRemap(_) => 1,
     };
     let total_wgs = base_tiles.saturating_mul(split_k);
@@ -1076,16 +1413,28 @@ pub fn estimate_tile_config_latency_ns(
         u64::from(wgs_per_cu_lds)
     };
     let concurrent_slots = cu.saturating_mul(wgs_per_cu).max(1);
-    let grid_waves = total_wgs.div_ceil(concurrent_slots).max(1);
+    let grid_waves = if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
+        1
+    } else {
+        total_wgs.div_ceil(concurrent_slots).max(1)
+    };
 
     // Effective padded compute work accounting for wave quantization across CUs.
     let k_padded = u64::from(k.div_ceil(cfg.bk).max(1)).saturating_mul(u64::from(cfg.bk));
-    let quantized_tile_ops = grid_waves
-        .saturating_mul(concurrent_slots)
-        .saturating_mul(u64::from(cfg.bm))
-        .saturating_mul(u64::from(cfg.bn))
-        .saturating_mul(k_padded.div_ceil(split_k))
-        .saturating_mul(2);
+    let quantized_tile_ops = if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
+        base_tiles
+            .saturating_mul(u64::from(cfg.bm))
+            .saturating_mul(u64::from(cfg.bn))
+            .saturating_mul(k_padded)
+            .saturating_mul(2)
+    } else {
+        grid_waves
+            .saturating_mul(concurrent_slots)
+            .saturating_mul(u64::from(cfg.bm))
+            .saturating_mul(u64::from(cfg.bn))
+            .saturating_mul(k_padded.div_ceil(split_k))
+            .saturating_mul(2)
+    };
 
     // Per-CU peak FP16/BF16 matrix-core GFLOP/s baseline (doubled for native FP8).
     let base_gflops_per_cu: u64 = match isa {
@@ -1112,6 +1461,16 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Asm128x128 => 835,
         TileStrategyKind::Asm128x64 => 800,
         TileStrategyKind::Asm64x64 => 740,
+        TileStrategyKind::Skinny32x64 => 815,
+        TileStrategyKind::Skinny32x128 => 835,
+        TileStrategyKind::Skinny128x32 => 835,
+        TileStrategyKind::Db64x64 => 845,
+        TileStrategyKind::AsmPersistSk128x64 => 885,
+        TileStrategyKind::Db128x112 => 905,
+        TileStrategyKind::Db256x160 => 915,
+        TileStrategyKind::Db128x96 => 895,
+        TileStrategyKind::Db128x128Fp8 => 920,
+        TileStrategyKind::Cdna4Pp256x256 => 955,
         TileStrategyKind::Tile256 => 820,
         TileStrategyKind::PersistStreamK => 790,
         TileStrategyKind::Skinny128x64 => 775,
@@ -1122,8 +1481,10 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Tile64 => 560,
         TileStrategyKind::CustomTileSpec => 620,
     };
-    // Software pipelining bonus on deep-LDS configs (especially 128-144 KiB 2/3-stage on gfx950).
-    if cfg.lds_stages == 2 {
+    // Software pipelining bonus on deep-LDS configs; penalize 2-barrier single-buffered schedules.
+    if cfg.lds_stages == 1 {
+        eff_permille = eff_permille.saturating_sub(35);
+    } else if cfg.lds_stages == 2 {
         eff_permille += 45;
     } else if cfg.lds_stages >= 3 {
         eff_permille += 35;
@@ -1414,6 +1775,172 @@ pub fn parse_tuning_tsv(contents: &str) -> Result<Vec<TuningRecord>, String> {
         return Err(format!("empty tuning TSV: missing '{TUNE_TSV_HEADER}' header"));
     }
     Ok(out)
+}
+
+/// Configuration for bounded hardware-timed beam search over [`TileConfig`] candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeamSearchConfig {
+    pub beam_width: usize,
+    pub max_depth: usize,
+    pub max_evals: usize,
+}
+
+impl Default for BeamSearchConfig {
+    fn default() -> Self {
+        Self {
+            beam_width: 4,
+            max_depth: 2,
+            max_evals: 10,
+        }
+    }
+}
+
+/// Output summary returned by [`beam_search_tile_configs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeamSearchResult {
+    pub best_config: TileConfig,
+    pub best_median_ns: u64,
+    pub evals_used: usize,
+}
+
+/// Generates local neighborhood mutations (Split-K grid policy tweaks and XCD remap toggles)
+/// around `cfg`, retaining only hardware-feasible configs.
+pub fn tile_config_neighbors(
+    cfg: &TileConfig,
+    isa: IsaTarget,
+    cu_count: u32,
+    lds_bytes_per_cu: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> Vec<TileConfig> {
+    let mut out = Vec::new();
+    let n_tiles = m.div_ceil(cfg.bm).saturating_mul(n.div_ceil(cfg.bn)).max(1);
+    if cfg.strategy.is_asm()
+        && cfg.strategy != TileStrategyKind::AsmPersistSk128x64
+        && k >= cfg.bk.saturating_mul(4)
+    {
+        for sk in [1u8, 2, 4, 8] {
+            let gp = if sk == 1 {
+                if matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+                    && cu_count >= 64
+                    && n_tiles >= 64
+                {
+                    TileGridPolicy::XcdRemap(8)
+                } else {
+                    TileGridPolicy::DataParallel
+                }
+            } else {
+                TileGridPolicy::SplitK(sk)
+            };
+            if gp == cfg.grid_policy {
+                continue;
+            }
+            let mut next = *cfg;
+            next.grid_policy = gp;
+            if is_tile_config_feasible(&next, isa, cu_count, lds_bytes_per_cu).is_ok()
+                && !out.contains(&next)
+            {
+                out.push(next);
+            }
+        }
+    }
+    out
+}
+
+/// Runs bounded hardware-timed beam search over `candidates`, pre-ranked by
+/// [`estimate_tile_config_latency_ns`], expanding [`tile_config_neighbors`] up to
+/// `search_cfg.max_depth` rounds without exceeding `search_cfg.max_evals` calls to `eval_fn`.
+#[allow(clippy::too_many_arguments)]
+pub fn beam_search_tile_configs<F>(
+    candidates: &[TileConfig],
+    isa: IsaTarget,
+    cu_count: u32,
+    lds_bytes_per_cu: u32,
+    dtype: TuneDtype,
+    m: u32,
+    n: u32,
+    k: u32,
+    search_cfg: BeamSearchConfig,
+    mut eval_fn: F,
+) -> Option<BeamSearchResult>
+where
+    F: FnMut(&TileConfig) -> Option<u64>,
+{
+    if candidates.is_empty() || search_cfg.beam_width == 0 || search_cfg.max_evals == 0 {
+        return None;
+    }
+    let mut ranked: Vec<TileConfig> = candidates.to_vec();
+    ranked.sort_by_key(|c| {
+        estimate_tile_config_latency_ns(c, isa, cu_count, lds_bytes_per_cu, dtype, m, n, k)
+    });
+    ranked.dedup();
+
+    let mut visited: Vec<TileConfig> = Vec::with_capacity(search_cfg.max_evals);
+    let mut beam: Vec<(TileConfig, u64)> = Vec::new();
+    let mut evals_used = 0usize;
+    let mut best: Option<(TileConfig, u64)> = None;
+
+    let mut eval_batch = |batch: Vec<TileConfig>,
+                          visited: &mut Vec<TileConfig>,
+                          evals_used: &mut usize,
+                          best: &mut Option<(TileConfig, u64)>|
+     -> Vec<(TileConfig, u64)> {
+        let mut scored = Vec::new();
+        for cfg in batch {
+            if *evals_used >= search_cfg.max_evals {
+                break;
+            }
+            if visited.contains(&cfg) {
+                continue;
+            }
+            visited.push(cfg);
+            *evals_used += 1;
+            if let Some(ns) = eval_fn(&cfg) {
+                if best.is_none_or(|(_, b_ns)| ns < b_ns) {
+                    *best = Some((cfg, ns));
+                }
+                scored.push((cfg, ns));
+            }
+        }
+        scored
+    };
+
+    let seed_count = search_cfg.beam_width.min(ranked.len());
+    let seeds = ranked.into_iter().take(seed_count).collect();
+    beam.extend(eval_batch(seeds, &mut visited, &mut evals_used, &mut best));
+    beam.sort_by_key(|&(_, ns)| ns);
+    beam.truncate(search_cfg.beam_width);
+
+    for _depth in 0..search_cfg.max_depth {
+        if evals_used >= search_cfg.max_evals || beam.is_empty() {
+            break;
+        }
+        let mut next_frontier = Vec::new();
+        for (parent, _) in &beam {
+            for nb in tile_config_neighbors(parent, isa, cu_count, lds_bytes_per_cu, m, n, k) {
+                if !visited.contains(&nb) && !next_frontier.contains(&nb) {
+                    next_frontier.push(nb);
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        next_frontier.sort_by_key(|c| {
+            estimate_tile_config_latency_ns(c, isa, cu_count, lds_bytes_per_cu, dtype, m, n, k)
+        });
+        let scored = eval_batch(next_frontier, &mut visited, &mut evals_used, &mut best);
+        beam.extend(scored);
+        beam.sort_by_key(|&(_, ns)| ns);
+        beam.truncate(search_cfg.beam_width);
+    }
+
+    best.map(|(best_config, best_median_ns)| BeamSearchResult {
+        best_config,
+        best_median_ns,
+        evals_used,
+    })
 }
 
 /// Atomically writes `records` to `path` via [`crate::cache::write_bytes_atomic`].
@@ -1786,5 +2313,65 @@ mod tests {
 
         assert!(parse_tuning_tsv("not-a-header\n").is_err());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn beam_search_respects_budget_discovers_splitk_and_handles_failures() {
+        let base = TileConfig::new(
+            TileStrategyKind::Db64x64,
+            64,
+            64,
+            64,
+            2,
+            2,
+            64,
+            2,
+            0,
+            TileGridPolicy::DataParallel,
+            2,
+        );
+        let alt = TileConfig::new(
+            TileStrategyKind::Skinny32x128,
+            32,
+            128,
+            64,
+            1,
+            4,
+            64,
+            2,
+            0,
+            TileGridPolicy::DataParallel,
+            2,
+        );
+        let res = beam_search_tile_configs(
+            &[base, alt],
+            IsaTarget::Gfx942,
+            304,
+            65_536,
+            TuneDtype::Bf16,
+            32,
+            4096,
+            4096,
+            BeamSearchConfig {
+                beam_width: 2,
+                max_depth: 1,
+                max_evals: 6,
+            },
+            |cfg| {
+                if cfg.strategy == TileStrategyKind::Db64x64 {
+                    return None; // Simulate parity/launch failure.
+                }
+                match cfg.grid_policy {
+                    TileGridPolicy::SplitK(4) => Some(12_000),
+                    TileGridPolicy::SplitK(2) => Some(18_000),
+                    _ => Some(25_000),
+                }
+            },
+        )
+        .expect("beam search should find a valid SplitK neighbor");
+        assert_eq!(res.best_config.strategy, TileStrategyKind::Skinny32x128);
+        assert_eq!(res.best_config.grid_policy, TileGridPolicy::SplitK(4));
+        assert_eq!(res.best_median_ns, 12_000);
+        assert!(res.evals_used <= 6);
     }
 }

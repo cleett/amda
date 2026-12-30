@@ -3258,7 +3258,7 @@ fn tune_launch_geometry(
 #[allow(clippy::too_many_arguments)]
 fn launch_live_tune_candidate(
     ctx: &amda_runtime::Context,
-    loaded_mod: &amda_runtime::LoadedModule,
+    loaded_mods: &[&amda_runtime::LoadedModule],
     isa: IsaTarget,
     cu_count: u32,
     cfg: &TileConfig,
@@ -3276,9 +3276,10 @@ fn launch_live_tune_candidate(
     let sym = cfg
         .kernel_symbol_for_dtype(dtype)
         .ok_or_else(|| format!("no kernel symbol for {} ({dtype})", cfg.strategy))?;
-    let kfn = loaded_mod
-        .get_function(&sym)
-        .map_err(|e| format!("lookup '{sym}': {e}"))?;
+    let kfn = loaded_mods
+        .iter()
+        .find_map(|m_ref| m_ref.get_function(&sym).ok())
+        .ok_or_else(|| format!("lookup '{sym}' across {} module(s)", loaded_mods.len()))?;
 
     let elem_b = u32::from(dtype.elem_bytes());
     let lda = k;
@@ -3295,21 +3296,39 @@ fn launch_live_tune_candidate(
         {
             return Err("shape alignment ineligible for .s microkernel".to_owned());
         }
+        let is_persist_sk = cfg.strategy == TileStrategyKind::AsmPersistSk128x64;
         let n_tiles = m.div_ceil(cfg.bm).saturating_mul(n.div_ceil(cfg.bn)).max(1);
-        let req_sk = match cfg.grid_policy {
-            TileGridPolicy::SplitK(sk) => u32::from(sk.max(1)),
-            _ => 1,
+        let (gx, gy, split_k, ws_p, ws_f) = if is_persist_sk {
+            if n_tiles > 4096 {
+                return Err("persistent Stream-K tile count > 4096".to_owned());
+            }
+            let k_iters = k.div_ceil(64).max(1);
+            let total_units = u64::from(n_tiles).saturating_mul(u64::from(k_iters));
+            let w_launch = u32::try_from(total_units.min(u64::from(cu_count.max(1))))
+                .unwrap_or(cu_count.max(1))
+                .max(1);
+            (w_launch, 1, w_launch, d_ws_partials, d_ws_flags)
+        } else {
+            let req_sk = match cfg.grid_policy {
+                TileGridPolicy::SplitK(sk) => u32::from(sk.clamp(1, 16)),
+                _ => 1,
+            };
+            let sp_slice_bytes = (n_tiles as usize)
+                .saturating_mul(cfg.bm as usize)
+                .saturating_mul(cfg.bn as usize)
+                .saturating_mul(4);
+            let can_sp = n_tiles <= 4096
+                && sp_slice_bytes > 0
+                && ws_partial_bytes >= sp_slice_bytes.saturating_mul(req_sk as usize);
+            let sk = if req_sk > 1 && can_sp { req_sk } else { 1 };
+            (
+                n_tiles,
+                sk,
+                sk,
+                if sk > 1 { d_ws_partials } else { 0 },
+                if sk > 1 { d_ws_flags } else { 0 },
+            )
         };
-        let sp_slice_bytes = (n_tiles as usize)
-            .saturating_mul(cfg.bm as usize)
-            .saturating_mul(cfg.bn as usize)
-            .saturating_mul(4);
-        let can_sp = n_tiles <= 4096
-            && sp_slice_bytes > 0
-            && ws_partial_bytes >= sp_slice_bytes.saturating_mul(req_sk as usize);
-        let split_k = if req_sk > 1 && can_sp { req_sk } else { 1 };
-        let ws_p = if split_k > 1 { d_ws_partials } else { 0 };
-        let ws_f = if split_k > 1 { d_ws_flags } else { 0 };
 
         let lda_bytes = lda.saturating_mul(elem_b);
         let ldb_bytes = ldb.saturating_mul(elem_b);
@@ -3342,8 +3361,8 @@ fn launch_live_tune_candidate(
 
         ctx.launch_kernel(
             &kfn,
-            [n_tiles, split_k, 1],
-            [512, 1, 1],
+            [gx, gy, 1],
+            [cfg.threads(), 1, 1],
             0,
             None,
             &[
@@ -3414,6 +3433,7 @@ fn launch_live_tune_candidate(
         }
         if cfg.strategy == TileStrategyKind::StreamK && pass2_split_k > 1 {
             let sk_b = pass2_split_k.to_le_bytes();
+            let loaded_mod = loaded_mods[0];
             if is_lt {
                 let red_fn = loaded_mod
                     .get_function(amda_compiler::TILE_SPLITK_REDUCE_LT)
@@ -3522,6 +3542,9 @@ struct TuneCliOptions {
     explicit_dtypes: Option<Vec<TuneDtype>>,
     warmup: usize,
     iters: usize,
+    beam_width: usize,
+    max_evals: usize,
+    exhaustive: bool,
     quick: bool,
     mock_flag: bool,
     output_override: Option<std::path::PathBuf>,
@@ -3535,6 +3558,9 @@ fn parse_tune_cli_options(args: &[String]) -> Result<TuneCliOptions, String> {
     let mut explicit_dtypes: Option<Vec<TuneDtype>> = None;
     let mut explicit_warmup: Option<usize> = None;
     let mut explicit_iters: Option<usize> = None;
+    let mut beam_width: usize = 4;
+    let mut max_evals: usize = 10;
+    let mut exhaustive = false;
     let mut quick = false;
     let mut mock_flag = false;
     let mut output_override: Option<std::path::PathBuf> = None;
@@ -3591,6 +3617,25 @@ fn parse_tune_cli_options(args: &[String]) -> Result<TuneCliOptions, String> {
                         .ok_or_else(|| format!("invalid --iters '{s}' (must be >= 1)"))?,
                 );
             }
+            "--beam-width" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing integer after --beam-width")?;
+                beam_width = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --beam-width '{s}' (must be >= 1)"))?;
+            }
+            "--max-evals" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing integer after --max-evals")?;
+                max_evals = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --max-evals '{s}' (must be >= 1)"))?;
+            }
+            "--exhaustive" => exhaustive = true,
             "--mock" => mock_flag = true,
             "-o" | "--output" => {
                 i += 1;
@@ -3605,6 +3650,9 @@ fn parse_tune_cli_options(args: &[String]) -> Result<TuneCliOptions, String> {
                     explicit_dtypes: None,
                     warmup: 0,
                     iters: 0,
+                    beam_width: 4,
+                    max_evals: 10,
+                    exhaustive: false,
                     quick: false,
                     mock_flag: false,
                     output_override: None,
@@ -3633,6 +3681,9 @@ fn parse_tune_cli_options(args: &[String]) -> Result<TuneCliOptions, String> {
         explicit_dtypes,
         warmup,
         iters,
+        beam_width,
+        max_evals,
+        exhaustive,
         quick,
         mock_flag,
         output_override,
@@ -3644,7 +3695,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
     let parsed = parse_tune_cli_options(args)?;
     if parsed.show_help {
         println!(
-            "USAGE: amda tune [--quick] [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--mock] [-o out.tsv]"
+            "USAGE: amda tune [--quick] [--target gfx942|gfx950|gfx1201|gfx1151|...] [--cu N] [--shapes 4096x4096x4096,...] [--dtypes f16,bf16] [--warmup 3] [--iters 9] [--beam-width 4] [--max-evals 10] [--exhaustive] [--mock] [-o out.tsv]"
         );
         return Ok(());
     }
@@ -3655,6 +3706,9 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
         explicit_dtypes,
         warmup,
         iters,
+        beam_width,
+        max_evals,
+        exhaustive,
         quick: _,
         mock_flag,
         output_override,
@@ -3694,10 +3748,11 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
         None => vec![TuneDtype::F16],
     };
 
-    // Load or compile the active target's GEMM HSACO and enforce zero VGPR/AGPR scratch spill
+    // Load or compile the active target's GEMM HSACO(s) and enforce zero VGPR/AGPR scratch spill
     // (`private_segment_fixed_size == 0`) + LDS <= `features.lds_bytes_per_cu`.
     let compiler = Compiler::new();
-    let (verified_hsaco, exported_kernels, is_tile_hsaco) = if tile_matrix_core_supported(isa) {
+    let mut extra_hsacos: Vec<Vec<u8>> = Vec::new();
+    let (verified_hsaco, mut exported_kernels, is_tile_hsaco) = if tile_matrix_core_supported(isa) {
         match compiler.compile_tile_gemm_module(isa) {
             Ok(art) => {
                 verify_hsaco_zero_spill(&art.hsaco)
@@ -3728,6 +3783,32 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("zero-spill HSACO check ({isa}): {e}"))?;
         (art.hsaco, std::collections::HashSet::new(), false)
     };
+    if is_tile_hsaco {
+        if isa == IsaTarget::Gfx942 {
+            if let Ok(art) = compiler.compile_cdna3_bf16_db_module(isa) {
+                verify_hsaco_zero_spill(&art.hsaco)
+                    .map_err(|e| format!("zero-spill HSACO check (cdna3_bf16_db {isa}): {e}"))?;
+                if let Ok(parsed) = parse_hsaco(&art.hsaco) {
+                    for k in parsed.kernels {
+                        exported_kernels.insert(k.name);
+                    }
+                    extra_hsacos.push(art.hsaco);
+                }
+            }
+        }
+        if matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950) {
+            if let Ok(art) = compiler.compile_cdna_skinny_sk_module(isa) {
+                verify_hsaco_zero_spill(&art.hsaco)
+                    .map_err(|e| format!("zero-spill HSACO check (cdna_skinny_sk {isa}): {e}"))?;
+                if let Ok(parsed) = parse_hsaco(&art.hsaco) {
+                    for k in parsed.kernels {
+                        exported_kernels.insert(k.name);
+                    }
+                    extra_hsacos.push(art.hsaco);
+                }
+            }
+        }
+    }
 
     let mode_label = if live_rt.is_some() {
         "live-/dev/kfd-aql-100mhz"
@@ -3760,10 +3841,17 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
     let live_ctx_and_mod = if let Some(ref rt) = live_rt {
         if is_tile_hsaco {
             let ctx = rt.create_context(0).map_err(|e| e.to_string())?;
-            let lmod = ctx
-                .load_module(&verified_hsaco)
-                .map_err(|e| format!("load tile HSACO onto GPU: {e}"))?;
-            Some((rt, ctx, lmod))
+            let mut mods = Vec::with_capacity(1 + extra_hsacos.len());
+            mods.push(
+                ctx.load_module(&verified_hsaco)
+                    .map_err(|e| format!("load tile HSACO onto GPU: {e}"))?,
+            );
+            for bytes in &extra_hsacos {
+                if let Ok(m) = ctx.load_module(bytes) {
+                    mods.push(m);
+                }
+            }
+            Some((rt, ctx, mods))
         } else {
             None
         }
@@ -3825,7 +3913,8 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                     );
                     continue;
                 }
-            } else if let Some((rt, ref ctx, ref lmod)) = live_ctx_and_mod {
+            } else if let Some((rt, ref ctx, ref lmods)) = live_ctx_and_mod {
+                let mod_refs: Vec<&amda_runtime::LoadedModule> = lmods.iter().collect();
                 // Deduplicate surviving configs by concrete runnable `(strategy, grid_policy)`.
                 let mut runnable: Vec<TileConfig> = Vec::new();
                 for &cand in &surviving {
@@ -3886,15 +3975,14 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                     let ev0 = ctx.create_event(0).map_err(|e| e.to_string())?;
                     let ev1 = ctx.create_event(0).map_err(|e| e.to_string())?;
                     let mut h_c_raw = vec![0u8; c_bytes];
-                    let mut best: Option<(TileConfig, u64)> = None;
 
-                    for &cand in &runnable {
+                    let mut eval_cand = |cand: &TileConfig| -> Option<u64> {
                         if launch_live_tune_candidate(
                             ctx,
-                            lmod,
+                            &mod_refs,
                             isa,
                             cu_count,
-                            &cand,
+                            cand,
                             dtype,
                             d_a,
                             d_b,
@@ -3908,24 +3996,24 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                         )
                         .is_err()
                         {
-                            continue;
+                            return None;
                         }
-                        ctx.synchronize().map_err(|e| e.to_string())?;
-                        ctx.copy_dtoh(&mut h_c_raw, d_c).map_err(|e| e.to_string())?;
-                        if verify_gemm_f32_output_parity(&h_a_f32, &h_b_f32, &h_c_raw, m, n, k, 1e-2)
+                        if ctx.synchronize().is_err()
+                            || ctx.copy_dtoh(&mut h_c_raw, d_c).is_err()
+                            || verify_gemm_f32_output_parity(
+                                &h_a_f32, &h_b_f32, &h_c_raw, m, n, k, 1e-2,
+                            )
                             .is_err()
                         {
-                            continue;
+                            return None;
                         }
-
-                        let mut warmup_ok = true;
                         for _ in 0..warmup {
                             if launch_live_tune_candidate(
                                 ctx,
-                                lmod,
+                                &mod_refs,
                                 isa,
                                 cu_count,
-                                &cand,
+                                cand,
                                 dtype,
                                 d_a,
                                 d_b,
@@ -3939,55 +4027,81 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                             )
                             .is_err()
                             {
-                                warmup_ok = false;
-                                break;
+                                return None;
                             }
                         }
-                        if !warmup_ok {
-                            continue;
+                        if ctx.synchronize().is_err() {
+                            return None;
                         }
-                        ctx.synchronize().map_err(|e| e.to_string())?;
-
                         let mut samples = Vec::with_capacity(iters);
                         for _ in 0..iters {
-                            ctx.record_event(&ev0, None).map_err(|e| e.to_string())?;
-                            if launch_live_tune_candidate(
-                                ctx,
-                                lmod,
-                                isa,
-                                cu_count,
-                                &cand,
-                                dtype,
-                                d_a,
-                                d_b,
-                                d_c,
-                                d_wsp,
-                                d_wsf,
-                                ws_partial_bytes,
-                                m,
-                                n,
-                                k,
-                            )
-                            .is_err()
+                            if ctx.record_event(&ev0, None).is_err()
+                                || launch_live_tune_candidate(
+                                    ctx,
+                                    &mod_refs,
+                                    isa,
+                                    cu_count,
+                                    cand,
+                                    dtype,
+                                    d_a,
+                                    d_b,
+                                    d_c,
+                                    d_wsp,
+                                    d_wsf,
+                                    ws_partial_bytes,
+                                    m,
+                                    n,
+                                    k,
+                                )
+                                .is_err()
+                                || ctx.record_event(&ev1, None).is_err()
+                                || ctx.synchronize_event(&ev1).is_err()
                             {
-                                samples.clear();
-                                break;
+                                return None;
                             }
-                            ctx.record_event(&ev1, None).map_err(|e| e.to_string())?;
-                            ctx.synchronize_event(&ev1).map_err(|e| e.to_string())?;
-                            if let Some(ns) = measure_event_pair_ns(rt.backend().as_ref(), &ev0, &ev1)
+                            if let Some(ns) =
+                                measure_event_pair_ns(rt.backend().as_ref(), &ev0, &ev1)
                             {
                                 samples.push(ns);
                             }
                         }
                         if samples.len() == iters {
                             samples.sort_unstable();
-                            let med = samples[iters / 2];
-                            if best.is_none_or(|(_, b_ns)| med < b_ns) {
-                                best = Some((cand, med));
+                            Some(samples[iters / 2])
+                        } else {
+                            None
+                        }
+                    };
+
+                    let best = if exhaustive {
+                        let mut best_ex: Option<(TileConfig, u64)> = None;
+                        for cand in &runnable {
+                            if let Some(med) = eval_cand(cand) {
+                                if best_ex.is_none_or(|(_, b_ns)| med < b_ns) {
+                                    best_ex = Some((*cand, med));
+                                }
                             }
                         }
-                    }
+                        best_ex
+                    } else {
+                        amda_compiler::beam_search_tile_configs(
+                            &runnable,
+                            isa,
+                            cu_count,
+                            features.lds_bytes_per_cu,
+                            dtype,
+                            m,
+                            n,
+                            k,
+                            amda_compiler::BeamSearchConfig {
+                                beam_width,
+                                max_depth: 2,
+                                max_evals,
+                            },
+                            &mut eval_cand,
+                        )
+                        .map(|r| (r.best_config, r.best_median_ns))
+                    };
                     let _ = ctx.destroy_event(ev0);
                     let _ = ctx.destroy_event(ev1);
                     best.ok_or_else(|| {
