@@ -754,3 +754,19 @@ Full-clock live `/dev/kfd` verification of PRs [`#289`](https://github.com/cleet
 | `max_autotune` `4096³` `mm` (`TRITON` / `DEFAULT`) | `0.3606` (`381.10`) / `0.3396 ms` (`404.76 TF/s`) | `0.3176` / `0.2964 ms` | `0.881×` / `0.873×` (`cos=1.0`) |
 | `max_autotune` `conv2d` (`32×128×64×64`, `3×3 p1`) | **`0.2230 ms` (`173.31 TF/s`)** | `0.2337 ms` (`165.41 TF/s`) | **`1.048×` WIN** (AMDA NHWC `ALLOW_TF32=True` vs ROCm NCHW, `cos=0.99999994`) |
 | `compile_sft` / `liger_sft` (50-step BF16) | **`255,504.3`** / **`238,565.3 tok/s`** | `255,307.3` / `216,430.8 tok/s` | **`1.0008×` WIN** / **`1.1023×` WIN** (`cos=0.999998`, `AmdaTritonDriver`) |
+
+### 28. M16 Native AMDA TileLang `0.1.16` & Numba-CUDA on live `1× MI300X` (`9f13f6e`, Run 8)
+
+Full-clock live `/dev/kfd` verification of PRs [`#298`](https://github.com/cleett/amda/pull/298)–[`#308`](https://github.com/cleett/amda/pull/308) (`+0 B` `core_builtin.amda-aot` at `11,704,439 B`, `M16_TAR_BYTES=17,301,940 B` `16.50 MiB`, `M16_BAD_LDD=0`, `bad_maps=0`, `M16_DMESG_DELTA=0`, `ROCM_SANITY_GEMM_TFLOPS=572.99`, droplet `635357901`, `488s`, `$0.2698`, **9/9 RC=0**). Full tables and `llvm-readobj --notes` register metadata: [`gfx942-20261230-9f13f6e.md`](hardware_reports/gfx942-20261230-9f13f6e.md).
+
+| Workload (`9f13f6e`, `tilelang 0.1.16` / `numba 0.68.1` / `numba-cuda 0.30.4`) | AMDA (`ms` / throughput) | Reference (`ROCm 10.2` / `FORCE_PTX`) | Ratio / Notes |
+| --- | ---: | ---: | --- |
+| TileLang `vecadd_16m_f16` (`tvm_ffi` cold / warm / `cython` / `FORCE_CUDA`) | `0.0343 / 0.0343 / 0.0541 / 0.0414 ms` | `0.0340 ms` (`rocm10.2`) | `1.009×` time; compile **`924.3 → 441.6 ms`** vs `2,363.0 ms` |
+| TileLang `reduce_4096_f16` (`tvm_ffi` cold) | `0.0085 ms` | `0.0071 ms` (`rocm10.2`) | `1.197×` time; compile **`768.4`** vs `2,272.2 ms` (`2.96×` faster) |
+| TileLang `gemm_4096_f16` (`tvm_ffi` cold / `cython`) | `0.4765` (`288.44`) / `0.4940 ms` (`278.22 TF/s`) | `0.4167 ms` (`329.82 TF/s`) | `1.144×` time; `0 B` scratch; compile **`1,536.5 → 1,042.7 ms`** vs `2,824.1 ms` |
+| TileLang `gemm_4096_bf16` (`tvm_ffi` cold) | `0.3859 ms` (`356.11 TF/s`) | `0.3737 ms` (`367.75 TF/s`) | `1.033×` time; `0 B` scratch; `cos=1.0` |
+| TileLang `fa_4x32x2048x128_f16` (`tvm_ffi` cold / `cython`) | **`1.7825` (`154.21`) / `1.7795 ms` (`154.47 TF/s`)** | `2.6441 ms` (`103.96 TF/s`) | **`1.48×` WIN** (`0.674×` time); `cos=1.0`; compile `2,816.7` vs `4,122.3 ms` |
+| TileLang `fa_4x32x2048x128_bf16` (`tvm_ffi` cold) | **`3.8985 ms` (`70.51 TF/s`)** | `4.2207 ms` (`65.13 TF/s`) | **`1.08×` WIN** (`0.924×` time); `cos=0.999996` |
+| Numba-CUDA `tiled_gemm_1024` (built-in / `numba-cuda 0.30.4`) | **`0.2984` / `0.2237 ms`** | `11.1707` / `10.4739 ms` (`FORCE_PTX`) | **`37.4×` / `46.8×` faster** (`10/10` + `10/10` COv5 HSACO) |
+| Numba-CUDA `vecadd_16m` (built-in / `numba-cuda 0.30.4`) | `0.2833` (`710.7`) / `0.0702 ms` (`2,866.5 GB/s`) | `0.6403` (`314.4`) / `0.0591 ms` (`3,404.1 GB/s`) | `max_err=0.0`, `asm_has_ptx_header=true` |
+| Numba-CUDA `math_libdevice_f32_f64` (both stacks) | `fp32=1.91e-6`, `fp64=1.48e-12` | — | Pure-IR zero-`libm` libdevice (`cov5=10`, `inl_ptx=1` auto-fallback) |
