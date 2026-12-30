@@ -613,8 +613,13 @@ fn rewrite_alloca_to_as5(line: &str) -> String {
     } else {
         format!("{rhs}, addrspace(5)")
     };
+    let as5_lhs = if let Some(inner) = lhs.strip_prefix("%\"").and_then(|s| s.strip_suffix('"')) {
+        format!("%\"{inner}.amda_as5\"")
+    } else {
+        format!("{lhs}.amda_as5")
+    };
     format!(
-        "{indent}{lhs}.amda_as5 = {new_rhs}{comment}\n{indent}{lhs} = addrspacecast ptr addrspace(5) {lhs}.amda_as5 to ptr\n"
+        "{indent}{as5_lhs} = {new_rhs}{comment}\n{indent}{lhs} = addrspacecast ptr addrspace(5) {as5_lhs} to ptr\n"
     )
 }
 
@@ -709,6 +714,10 @@ fn nvvm_intrinsic_body(name: &str, target: IsaTarget) -> Option<(&'static str, S
         "llvm.nvvm.membar.sys" => (
             "__amda_nvvm_membar_sys",
             "define internal void @__amda_nvvm_membar_sys() alwaysinline {\n  fence seq_cst\n  ret void\n}\n".to_owned(),
+        ),
+        "llvm.nvvm.shfl.sync.i32" => (
+            "__amda_nvvm_shfl_sync_i32",
+            "define internal { i32, i1 } @__amda_nvvm_shfl_sync_i32(i32 %mask, i32 %mode, i32 %val, i32 %index, i32 %clamp) alwaysinline {\n  %is_idx = icmp eq i32 %mode, 0\n  %is_up = icmp eq i32 %mode, 1\n  %is_down = icmp eq i32 %mode, 2\n  %lid = call i32 @__amda_nvvm_laneid()\n  %max_lane = and i32 %clamp, 63\n  %seg_shift = lshr i32 %clamp, 8\n  %seg_mask = and i32 %seg_shift, 63\n  %is_w32 = icmp eq i32 %max_lane, 31\n  %half_base = and i32 %lid, 32\n  %sub_base = select i1 %is_w32, i32 %half_base, i32 0\n  %idx_seg = and i32 %lid, %seg_mask\n  %idx_lane = and i32 %index, %max_lane\n  %idx_raw = or i32 %idx_seg, %idx_lane\n  %idx_dst = or i32 %idx_raw, %sub_base\n  %in_seg = and i32 %lid, %max_lane\n  %up_ok = icmp uge i32 %in_seg, %index\n  %up_cand = sub i32 %lid, %index\n  %up_dst = select i1 %up_ok, i32 %up_cand, i32 %lid\n  %dn_sum = add i32 %in_seg, %index\n  %dn_ok = icmp ule i32 %dn_sum, %max_lane\n  %dn_cand = add i32 %lid, %index\n  %dn_dst = select i1 %dn_ok, i32 %dn_cand, i32 %lid\n  %bf_dst = xor i32 %lid, %index\n  %d0 = select i1 %is_idx, i32 %idx_dst, i32 %bf_dst\n  %d1 = select i1 %is_up, i32 %up_dst, i32 %d0\n  %dst = select i1 %is_down, i32 %dn_dst, i32 %d1\n  %addr = shl i32 %dst, 2\n  %r = call i32 @llvm.amdgcn.ds.bpermute(i32 %addr, i32 %val)\n  %p0 = select i1 %is_up, i1 %up_ok, i1 true\n  %pred = select i1 %is_down, i1 %dn_ok, i1 %p0\n  %s0 = insertvalue { i32, i1 } undef, i32 %r, 0\n  %s1 = insertvalue { i32, i1 } %s0, i1 %pred, 1\n  ret { i32, i1 } %s1\n}\n".to_owned(),
         ),
         "llvm.nvvm.shfl.sync.idx.i32" => (
             "__amda_nvvm_shfl_idx_i32",
@@ -2054,8 +2063,6 @@ pub fn compile_nvvm_ir_to_ptx(
     }
     let opaque = link_nvvm_ir_modules(ir_modules, NVPTX64_DATALAYOUT, "nvptx64-nvidia-cuda")?;
     let kernels = parse_nvvm_kernel_names(&opaque);
-    let mut emitted_libdev = Vec::new();
-    let mut seen_libdev = HashSet::new();
 
     let mut out = String::with_capacity(opaque.len() + 4096);
     out.push_str(&format!("target datalayout = \"{NVPTX64_DATALAYOUT}\"\n"));
@@ -2063,25 +2070,15 @@ pub fn compile_nvvm_ir_to_ptx(
 
     let mut stripped = strip_nvvm_metadata(&opaque);
     // Keep `!nvvm.annotations` entries for NVPTX kernel promotion via `ptx_kernel` calling conv
-    // (modern LLVM 22 `llc -mtriple=nvptx64-nvidia-cuda` accepts `ptx_kernel` directly!).
+    // (modern LLVM 18-22 `llc -mtriple=nvptx64-nvidia-cuda` accepts `ptx_kernel` directly!).
+    // Leave `declare ... @__nv_*` declarations intact rather than expanding AMDGPU math
+    // intrinsics (`@llvm.sin.f32`, etc.), which crash LLVM 18 NVPTX ISel with SIGABRT.
     let mut body = String::with_capacity(stripped.len() + 4096);
     for line in stripped.lines() {
         let code = strip_ir_comment(line);
         let trimmed = code.trim();
         if trimmed.starts_with("target datalayout") || trimmed.starts_with("target triple") {
             continue;
-        }
-        if trimmed.starts_with("declare ") {
-            if let Some(sym) = extract_declared_symbol_name(trimmed) {
-                if sym.starts_with("__nv_") {
-                    if let Some(def) = emit_libdevice_body(&sym) {
-                        if seen_libdev.insert(sym) {
-                            emitted_libdev.push(def);
-                        }
-                        continue;
-                    }
-                }
-            }
         }
         if trimmed.starts_with("define ") {
             if let Some(fn_name) = extract_defined_func_name(trimmed) {
@@ -2097,17 +2094,7 @@ pub fn compile_nvvm_ir_to_ptx(
     }
     stripped.clear();
     out.push_str(&body);
-    let need_math_helpers = !emitted_libdev.is_empty();
-    for def in emitted_libdev {
-        out.push('\n');
-        out.push_str(&def);
-    }
-    if need_math_helpers {
-        out.push('\n');
-        out.push_str(PURE_IR_MATH_HELPERS);
-    }
     out.push('\n');
-    append_missing_intrinsic_decls(&mut out, COMMON_MATH_INTRINSIC_DECLS, None);
 
     let tools = LlvmToolchain::discover();
     let llc = tools.llc.ok_or_else(|| {
@@ -2414,5 +2401,71 @@ attributes #0 = { nounwind }
             .expect("multi-module NVVM IR -> COv5 HSACO");
         let img = parse_hsaco(&hsaco).expect("parse multi-module HSACO");
         assert!(img.kernels.iter().any(|k| k.name == "multi_k"));
+    }
+
+    #[test]
+    fn handles_quoted_alloca_generic_shfl_sync_and_extern_libdevice_in_ptx() {
+        let rewritten = rewrite_alloca_to_as5("  %\"$phi62.0\" = alloca i64, align 8\n");
+        assert!(
+            rewritten.contains("%\"$phi62.0.amda_as5\" = alloca i64, align 8, addrspace(5)"),
+            "unexpected quoted alloca rewrite:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("addrspacecast ptr addrspace(5) %\"$phi62.0.amda_as5\" to ptr"),
+            "unexpected quoted addrspacecast:\n{rewritten}"
+        );
+
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_codegen_tools() {
+            return;
+        }
+        let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+declare { i32, i1 } @llvm.nvvm.shfl.sync.i32(i32, i32, i32, i32, i32)
+declare float @__nv_sinf(float)
+
+define void @numba_shfl_math(i32* %oi, float* %of, float %x) {
+entry:
+  %"$phi62.0" = alloca i64, align 8
+  store i64 7, i64* %"$phi62.0", align 8
+  %s = call { i32, i1 } @llvm.nvvm.shfl.sync.i32(i32 -1, i32 2, i32 42, i32 1, i32 31)
+  %v = extractvalue { i32, i1 } %s, 0
+  store i32 %v, i32* %oi, align 4
+  %f = call float @__nv_sinf(float %x)
+  store float %f, float* %of, align 4
+  ret void
+}
+
+!nvvm.annotations = !{!0}
+!0 = !{void (i32*, float*, float)* @numba_shfl_math, !"kernel", i32 1}
+"#;
+        let hsaco = compile_nvvm_ir_to_hsaco(&[ir], IsaTarget::Gfx942, 2)
+            .expect("quoted alloca + shfl.sync.i32 + __nv_sinf -> COv5 HSACO");
+        let img = parse_hsaco(&hsaco).expect("parse shfl+math HSACO");
+        assert!(img.kernels.iter().any(|k| k.name == "numba_shfl_math"));
+
+        // PTX path keeps __nv_sinf extern decl (no LLVM 18 NVPTX fsin SIGABRT).
+        let math_only = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+declare float @__nv_sinf(float)
+
+define void @math_ptx_k(float* %of, float %x) {
+entry:
+  %f = call float @__nv_sinf(float %x)
+  store float %f, float* %of, align 4
+  ret void
+}
+
+!nvvm.annotations = !{!0}
+!0 = !{void (float*, float)* @math_ptx_k, !"kernel", i32 1}
+"#;
+        let ptx = compile_nvvm_ir_to_ptx(&[math_only], "sm_80", 2)
+            .expect("extern __nv_sinf PTX compile should not crash llc");
+        assert!(ptx.contains("math_ptx_k"), "unexpected PTX:\n{ptx}");
     }
 }
