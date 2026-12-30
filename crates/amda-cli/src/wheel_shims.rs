@@ -4617,6 +4617,585 @@ def _patch_inductor_codegen_triton(mod):
 
 
 # ============================================================================
+# Native AMDA TileLang backend hook (tilelang 0.1.16+, zero libamdhip64/libstub_hip)
+# ============================================================================
+
+_AMDA_TILELANG_TEST_PROPS = None
+_AMDA_TILELANG_HOST_CUDA_TLS = threading.local()
+_AMDA_TILELANG_FORCE_CUDA_TLS = threading.local()
+_AMDA_TILELANG_BRIDGE_REGISTERED = False
+
+
+def _trace_tilelang(msg):
+    if os.environ.get("AMDA_TRACE_TILELANG_BACKEND") == "1":
+        sys.stderr.write(f"[amda_tilelang] {msg}\n")
+
+
+def _find_amda_cuda_home_dir():
+    configured = _configure_cuda_home()
+    if configured and os.path.isdir(configured):
+        return configured
+    candidates = []
+    if DEFAULT_AMDA_CUDA_HOME:
+        candidates.append(DEFAULT_AMDA_CUDA_HOME)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "..", "..", "amda_cuda_home")))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "amda_cuda_home")))
+    candidates.append(os.path.join(here, "amda_cuda_home"))
+    for cand in candidates:
+        if cand and os.path.isdir(cand):
+            return cand
+    return None
+
+
+def _find_amda_hipcc():
+    ch = _find_amda_cuda_home_dir()
+    if not ch:
+        return None
+    hipcc = os.path.join(ch, "bin", "hipcc")
+    return hipcc if os.path.isfile(hipcc) else None
+
+
+def _amda_tilelang_arch_and_warp():
+    if _AMDA_TILELANG_TEST_PROPS is not None:
+        raw = _AMDA_TILELANG_TEST_PROPS
+    else:
+        raw = _amda_inductor_amd_props(0)
+    if not isinstance(raw, dict):
+        return None
+    arch = str(raw.get("arch", "") or "").split(":", 1)[0].strip()
+    if not arch.startswith("gfx"):
+        return None
+    ws = raw.get("warp_size", raw.get("warpSize"))
+    warp_size = int(ws) if ws else (64 if arch.startswith("gfx9") else 32)
+    max_shmem = int(raw.get("max_shared_mem", 0) or 0)
+    return (arch, warp_size, max_shmem)
+
+
+def _amda_native_tilelang_available():
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return False
+    if os.environ.get("AMDA_TILELANG_FORCE_CUDA") == "1":
+        return False
+    if getattr(_AMDA_TILELANG_FORCE_CUDA_TLS, "active", False):
+        return False
+    return bool(_amda_tilelang_arch_and_warp() is not None and _find_amda_hipcc())
+
+
+def _tilelang_cache_dir():
+    base = os.environ.get("AMDA_CACHE_DIR", "").strip()
+    if base:
+        return os.path.join(base, "tilelang")
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return os.path.join(xdg, "amda", "tilelang")
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        return os.path.join(home, ".cache", "amda", "tilelang")
+    return None
+
+
+def _make_amda_tilelang_hip_target(arch, warp_size):
+    target_dict = {
+        "kind": "hip",
+        "mcpu": arch,
+        "mtriple": "amdgcn-amd-amdhsa-hcc",
+        "thread_warp_size": warp_size,
+    }
+    try:
+        from tvm.target import Target
+        return Target(target_dict)
+    except Exception:
+        return target_dict
+
+
+def _tilelang_is_fallback_error(exc):
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "shared memory",
+            "exceeds",
+            "lds",
+            "outofresources",
+            "inline ptx",
+            "ptx instruction",
+            "unsupported ptx",
+        )
+    )
+
+
+def _patch_tilelang_contrib_rocm(mod):
+    if getattr(mod, "__amda_tilelang_rocm_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    orig_find_rocm = getattr(mod, "find_rocm_path", None)
+    orig_find_hipcc = getattr(mod, "find_hipcc", None)
+    orig_get_arch = getattr(mod, "get_rocm_arch", None)
+
+    def _amda_find_rocm_path():
+        if _amda_native_tilelang_available():
+            hipcc = _find_amda_hipcc()
+            if hipcc:
+                return os.path.dirname(os.path.dirname(hipcc))
+        return orig_find_rocm()
+
+    def _amda_find_hipcc():
+        if _amda_native_tilelang_available():
+            hipcc = _find_amda_hipcc()
+            if hipcc:
+                return hipcc
+        return orig_find_hipcc()
+
+    def _amda_get_rocm_arch(rocm_path=None):
+        if _amda_native_tilelang_available():
+            info = _amda_tilelang_arch_and_warp()
+            if info is not None:
+                return info[0]
+        return orig_get_arch(rocm_path) if orig_get_arch is not None else "gfx942"
+
+    if callable(orig_find_rocm):
+        mod.find_rocm_path = _amda_find_rocm_path
+    if callable(orig_find_hipcc):
+        mod.find_hipcc = _amda_find_hipcc
+    if callable(orig_get_arch):
+        mod.get_rocm_arch = _amda_get_rocm_arch
+    mod.__amda_tilelang_rocm_shimmed__ = True
+    _trace_tilelang("patched tilelang.contrib.rocm")
+    return mod
+
+
+def _patch_tilelang_contrib_hipcc(mod):
+    if getattr(mod, "__amda_tilelang_hipcc_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+
+    if hasattr(mod, "find_rocm_path"):
+        orig_fr = mod.find_rocm_path
+        mod.find_rocm_path = lambda: (
+            os.path.dirname(os.path.dirname(_find_amda_hipcc()))
+            if _amda_native_tilelang_available() and _find_amda_hipcc()
+            else orig_fr()
+        )
+    if hasattr(mod, "find_hipcc"):
+        orig_fh = mod.find_hipcc
+        mod.find_hipcc = lambda: (
+            _find_amda_hipcc()
+            if _amda_native_tilelang_available() and _find_amda_hipcc()
+            else orig_fh()
+        )
+    if hasattr(mod, "get_rocm_arch"):
+        orig_ga = mod.get_rocm_arch
+        mod.get_rocm_arch = lambda rocm_path=None: (
+            _amda_tilelang_arch_and_warp()[0]
+            if _amda_native_tilelang_available() and _amda_tilelang_arch_and_warp() is not None
+            else orig_ga(rocm_path)
+        )
+
+    orig_compile_hip = getattr(mod, "compile_hip", None)
+    if not callable(orig_compile_hip):
+        return mod
+
+    def _amda_compile_hip(code, target_format="hsaco", arch=None, options=None, path_target=None, verbose=False):
+        if not _amda_native_tilelang_available():
+            return orig_compile_hip(
+                code, target_format=target_format, arch=arch, options=options,
+                path_target=path_target, verbose=verbose,
+            )
+
+        info = _amda_tilelang_arch_and_warp()
+        eff_arch = arch or (info[0] if info is not None else "gfx942")
+        if isinstance(options, str):
+            norm_opts = [options]
+        elif options is None:
+            norm_opts = []
+        else:
+            norm_opts = list(options)
+        ch = _find_amda_cuda_home_dir()
+        if ch:
+            inc_flag = "-I" + os.path.join(ch, "include")
+            if inc_flag not in norm_opts:
+                norm_opts.append(inc_flag)
+
+        use_cache = path_target is None and os.environ.get("AMDA_DISABLE_TILELANG_CACHE") != "1"
+        cdir = _tilelang_cache_dir() if use_cache else None
+        if cdir:
+            import hashlib
+            h = hashlib.sha256()
+            h.update(eff_arch.encode("utf-8"))
+            h.update(b"\0")
+            h.update(str(target_format).encode("utf-8"))
+            h.update(b"\0")
+            for opt in norm_opts:
+                h.update(str(opt).encode("utf-8"))
+                h.update(b"\0")
+            h.update(code.encode("utf-8") if isinstance(code, str) else bytes(code))
+            key = h.hexdigest()
+            os.makedirs(cdir, exist_ok=True)
+            cache_path = os.path.join(cdir, f"{key}.{eff_arch}.hsaco")
+            if os.path.isfile(cache_path):
+                with open(cache_path, "rb") as f:
+                    cached = f.read()
+                if cached.startswith(b"\x7fELF"):
+                    _trace_tilelang(f"cache hit {key[:12]}.{eff_arch}.hsaco ({len(cached)} B)")
+                    return bytearray(cached)
+
+            lock_path = cache_path + ".lock"
+            try:
+                import fcntl
+                lock_fd = open(lock_path, "a+b")
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                lock_fd = None
+            try:
+                if os.path.isfile(cache_path):
+                    with open(cache_path, "rb") as f:
+                        cached = f.read()
+                    if cached.startswith(b"\x7fELF"):
+                        return bytearray(cached)
+                data = orig_compile_hip(
+                    code, target_format=target_format, arch=eff_arch, options=norm_opts,
+                    path_target=path_target, verbose=verbose,
+                )
+                raw = bytes(data)
+                if raw.startswith(b"\x7fELF"):
+                    tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw)
+                    os.replace(tmp_path, cache_path)
+                    _trace_tilelang(f"cache store {key[:12]}.{eff_arch}.hsaco ({len(raw)} B)")
+                return data
+            finally:
+                if lock_fd is not None:
+                    try:
+                        import fcntl
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    lock_fd.close()
+
+        return orig_compile_hip(
+            code, target_format=target_format, arch=eff_arch, options=norm_opts,
+            path_target=path_target, verbose=verbose,
+        )
+
+    mod.compile_hip = _amda_compile_hip
+    mod.__amda_tilelang_hipcc_shimmed__ = True
+    _trace_tilelang("patched tilelang.contrib.hipcc (AMDA hipcc + SHA-256 cache)")
+    return mod
+
+
+def _patch_tilelang_rocm_target(mod):
+    if getattr(mod, "__amda_tilelang_rocm_target_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    orig_avail = getattr(mod, "check_hip_availability", None)
+    orig_arch = getattr(mod, "_detect_rocm_arch", None)
+    orig_detect = getattr(mod, "_detect_rocm_target", None)
+
+    def _amda_check_hip_availability():
+        if _amda_native_tilelang_available():
+            return True
+        return orig_avail() if callable(orig_avail) else False
+
+    def _amda_detect_rocm_arch():
+        if _amda_native_tilelang_available():
+            info = _amda_tilelang_arch_and_warp()
+            if info is not None:
+                return info[0]
+        return orig_arch() if callable(orig_arch) else None
+
+    def _amda_detect_rocm_target():
+        if _amda_native_tilelang_available():
+            info = _amda_tilelang_arch_and_warp()
+            if info is not None:
+                return _make_amda_tilelang_hip_target(info[0], info[1])
+        return orig_detect() if callable(orig_detect) else None
+
+    mod.check_hip_availability = _amda_check_hip_availability
+    mod._detect_rocm_arch = _amda_detect_rocm_arch
+    mod._detect_rocm_target = _amda_detect_rocm_target
+    reg_fn = getattr(mod, "register_target_detector", None)
+    if callable(reg_fn):
+        try:
+            reg_fn("hip", _amda_detect_rocm_target, override=True)
+        except Exception:
+            pass
+    mod.__amda_tilelang_rocm_target_shimmed__ = True
+    _trace_tilelang("patched tilelang.rocm.target")
+    return mod
+
+
+def _patch_tilelang_backend_target(mod):
+    if getattr(mod, "__amda_tilelang_backend_target_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    orig_determine = getattr(mod, "determine_target", None)
+    if not callable(orig_determine):
+        return mod
+
+    def _amda_determine_target(target="auto", *args, **kwargs):
+        if _amda_native_tilelang_available():
+            is_cuda_kind = False
+            if target == "auto" or target == "cuda":
+                is_cuda_kind = True
+            elif isinstance(target, dict) and target.get("kind") == "cuda":
+                is_cuda_kind = True
+            else:
+                kind = getattr(getattr(target, "kind", None), "name", None)
+                if kind == "cuda":
+                    is_cuda_kind = True
+            if is_cuda_kind:
+                info = _amda_tilelang_arch_and_warp()
+                if info is not None:
+                    hip_target = _make_amda_tilelang_hip_target(info[0], info[1])
+                    _trace_tilelang(f"redirected target={target!r} -> hip ({info[0]}, warp={info[1]})")
+                    return orig_determine(hip_target, *args, **kwargs)
+        return orig_determine(target, *args, **kwargs)
+
+    mod.determine_target = _amda_determine_target
+    mod.__amda_tilelang_backend_target_shimmed__ = True
+    _trace_tilelang("patched tilelang.backend.target.determine_target")
+    return mod
+
+
+def _register_amda_rocm_to_cuda_module_bridge():
+    global _AMDA_TILELANG_BRIDGE_REGISTERED
+    if _AMDA_TILELANG_BRIDGE_REGISTERED:
+        return True
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return False
+    get_fn = None
+    reg_fn = None
+    for mod_name in ("tvm_ffi", "tvm.ffi", "tvm._ffi.registry"):
+        m = sys.modules.get(mod_name)
+        if m is None:
+            try:
+                m = __import__(mod_name, fromlist=["get_global_func", "register_global_func"])
+            except Exception:
+                continue
+        gf = getattr(m, "get_global_func", None)
+        rf = getattr(m, "register_global_func", None)
+        if callable(gf) and callable(rf):
+            get_fn = gf
+            reg_fn = rf
+            break
+    if get_fn is None or reg_fn is None:
+        return False
+    try:
+        cuda_create = get_fn("ffi.Module.create.cuda")
+        cuda_load = get_fn("ffi.Module.load_from_bytes.cuda")
+    except Exception:
+        return False
+    if cuda_create is None or cuda_load is None:
+        return False
+
+    def _amda_rocm_module_create(code, fmt, fmap, source):
+        fmt_str = str(fmt)
+        mapped_fmt = "cubin" if fmt_str == "hsaco" else fmt
+        _trace_tilelang(f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt})")
+        return cuda_create(code, mapped_fmt, fmap, source)
+
+    def _amda_rocm_module_load_bytes(data):
+        _trace_tilelang("bridging ffi.Module.load_from_bytes.{hsaco,hip} -> cuda")
+        return cuda_load(data)
+
+    try:
+        reg_fn("ffi.Module.create.rocm", f=_amda_rocm_module_create, override=True)
+        reg_fn("ffi.Module.load_from_bytes.hsaco", f=_amda_rocm_module_load_bytes, override=True)
+        reg_fn("ffi.Module.load_from_bytes.hip", f=_amda_rocm_module_load_bytes, override=True)
+    except TypeError:
+        reg_fn("ffi.Module.create.rocm", _amda_rocm_module_create, True)
+        reg_fn("ffi.Module.load_from_bytes.hsaco", _amda_rocm_module_load_bytes, True)
+        reg_fn("ffi.Module.load_from_bytes.hip", _amda_rocm_module_load_bytes, True)
+
+    _AMDA_TILELANG_BRIDGE_REGISTERED = True
+    _trace_tilelang("registered ROCm->CUDA TVM module bridge (zero libstub_hip/libamdhip64)")
+    return True
+
+
+def _patch_tilelang_rocm_codegen(mod):
+    if getattr(mod, "__amda_tilelang_rocm_codegen_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    _register_amda_rocm_to_cuda_module_bridge()
+    mod.__amda_tilelang_rocm_codegen_shimmed__ = True
+    return mod
+
+
+def _patch_tilelang_rocm_pipeline(mod):
+    if getattr(mod, "__amda_tilelang_rocm_pipeline_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    orig_pipeline = getattr(mod, "ROCMPassPipelineBody", None)
+    if not callable(orig_pipeline):
+        return mod
+
+    def _amda_rocm_pipeline_body(ir_mod, target):
+        _register_amda_rocm_to_cuda_module_bridge()
+        prev = getattr(_AMDA_TILELANG_HOST_CUDA_TLS, "active", False)
+        _AMDA_TILELANG_HOST_CUDA_TLS.active = _amda_native_tilelang_available()
+        try:
+            return orig_pipeline(ir_mod, target)
+        finally:
+            _AMDA_TILELANG_HOST_CUDA_TLS.active = prev
+
+    mod.ROCMPassPipelineBody = _amda_rocm_pipeline_body
+    mod.__amda_tilelang_rocm_pipeline_shimmed__ = True
+    _trace_tilelang("patched tilelang.rocm.pipeline.ROCMPassPipelineBody")
+    return mod
+
+
+def _rebind_host_primfuncs_to_cuda(ir_mod):
+    try:
+        from tvm.target import Target
+        from tvm import IRModule
+    except Exception:
+        Target = None
+        IRModule = None
+
+    funcs = getattr(ir_mod, "functions", None)
+    if not funcs:
+        return ir_mod
+    updated = {}
+    changed = False
+    for gvar, fn in funcs.items():
+        attrs = getattr(fn, "attrs", None)
+        tgt = attrs.get("target") if attrs is not None else None
+        kind_name = getattr(getattr(tgt, "kind", None), "name", None)
+        host = getattr(tgt, "host", None)
+        if kind_name == "hip" and host is not None:
+            new_tgt = Target("cuda", host=host) if Target is not None else types.SimpleNamespace(
+                kind=types.SimpleNamespace(name="cuda"), host=host
+            )
+            updated[gvar] = fn.with_attr("target", new_tgt)
+            changed = True
+            _trace_tilelang(f"rebound host PrimFunc {gvar} target hip -> cuda (kDLCUDA=2)")
+        else:
+            updated[gvar] = fn
+    if not changed:
+        return ir_mod
+    if IRModule is not None:
+        return IRModule(updated, attrs=getattr(ir_mod, "attrs", None))
+    return types.SimpleNamespace(functions=updated)
+
+
+def _patch_tilelang_transform(mod):
+    if getattr(mod, "__amda_tilelang_transform_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    orig_make_packed_api = getattr(mod, "MakePackedAPI", None)
+    if not callable(orig_make_packed_api):
+        return mod
+
+    def _amda_make_packed_api():
+        inner_pass = orig_make_packed_api()
+        def _run_pass(ir_mod, ctx=None):
+            if getattr(_AMDA_TILELANG_HOST_CUDA_TLS, "active", False) and _amda_native_tilelang_available():
+                ir_mod = _rebind_host_primfuncs_to_cuda(ir_mod)
+            return inner_pass(ir_mod)
+        try:
+            from tvm.ir.transform import module_pass
+            return module_pass(_run_pass, opt_level=0, name="AmdaTileLangMakePackedAPI")
+        except Exception:
+            return _run_pass
+
+    mod.MakePackedAPI = _amda_make_packed_api
+    mod.__amda_tilelang_transform_shimmed__ = True
+    _trace_tilelang("patched tilelang.transform.MakePackedAPI (host-only hip -> cuda)")
+    return mod
+
+
+def _patch_tilelang_jit_adapter_libgen(mod):
+    if getattr(mod, "__amda_tilelang_libgen_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    if hasattr(mod, "find_rocm_path"):
+        orig_fr = mod.find_rocm_path
+        mod.find_rocm_path = lambda: (
+            os.path.dirname(os.path.dirname(_find_amda_hipcc()))
+            if _amda_native_tilelang_available() and _find_amda_hipcc()
+            else orig_fr()
+        )
+    if hasattr(mod, "find_hipcc"):
+        orig_fh = mod.find_hipcc
+        mod.find_hipcc = lambda: (
+            _find_amda_hipcc()
+            if _amda_native_tilelang_available() and _find_amda_hipcc()
+            else orig_fh()
+        )
+    if hasattr(mod, "get_rocm_arch"):
+        orig_ga = mod.get_rocm_arch
+        mod.get_rocm_arch = lambda rocm_path=None: (
+            _amda_tilelang_arch_and_warp()[0]
+            if _amda_native_tilelang_available() and _amda_tilelang_arch_and_warp() is not None
+            else orig_ga(rocm_path)
+        )
+    lg_cls = getattr(mod, "LibraryGenerator", None)
+    orig_compile = getattr(lg_cls, "compile_lib", None) if lg_cls is not None else None
+    if callable(orig_compile):
+        def _amda_compile_lib(self, timeout=None):
+            if _amda_native_tilelang_available():
+                kind = getattr(getattr(getattr(self, "target", None), "kind", None), "name", None)
+                if kind == "hip":
+                    ch = _find_amda_cuda_home_dir()
+                    if ch:
+                        inc_flag = "-I" + os.path.join(ch, "include")
+                        flags = list(self.compile_flags or [])
+                        if inc_flag not in flags:
+                            flags.append(inc_flag)
+                            self.compile_flags = flags
+            return orig_compile(self, timeout=timeout)
+        lg_cls.compile_lib = _amda_compile_lib
+    mod.__amda_tilelang_libgen_shimmed__ = True
+    _trace_tilelang("patched tilelang.jit.adapter.libgen")
+    return mod
+
+
+def _patch_tilelang_jit_kernel(mod):
+    if getattr(mod, "__amda_tilelang_jit_kernel_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    jk_cls = getattr(mod, "JITKernel", None)
+    orig_init = getattr(jk_cls, "__init__", None) if jk_cls is not None else None
+    if not callable(orig_init):
+        return mod
+
+    def _amda_jit_kernel_init(self, *args, **kwargs):
+        if not _amda_native_tilelang_available():
+            return orig_init(self, *args, **kwargs)
+        req_target = kwargs.get("target", "auto")
+        if req_target not in ("auto", "cuda", None):
+            return orig_init(self, *args, **kwargs)
+        try:
+            return orig_init(self, *args, **kwargs)
+        except Exception as exc:
+            if not _tilelang_is_fallback_error(exc):
+                raise
+            _trace_tilelang(f"HIP compile fallback to CUDA/PTX due to: {exc}")
+            prev = getattr(_AMDA_TILELANG_FORCE_CUDA_TLS, "active", False)
+            _AMDA_TILELANG_FORCE_CUDA_TLS.active = True
+            try:
+                return orig_init(self, *args, **kwargs)
+            finally:
+                _AMDA_TILELANG_FORCE_CUDA_TLS.active = prev
+
+    jk_cls.__init__ = _amda_jit_kernel_init
+    mod.__amda_tilelang_jit_kernel_shimmed__ = True
+    _trace_tilelang("patched tilelang.jit.kernel.JITKernel")
+    return mod
+
+
+# ============================================================================
 # Post-import patching & synthetic fallback loader
 # ============================================================================
 
@@ -4939,6 +5518,24 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_inductor_codegen_triton_utils
         elif fullname == "torch._inductor.codegen.triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
             hook = _patch_inductor_codegen_triton
+        elif fullname == "tilelang.contrib.rocm" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_contrib_rocm
+        elif fullname == "tilelang.contrib.hipcc" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_contrib_hipcc
+        elif fullname == "tilelang.rocm.target" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_rocm_target
+        elif fullname == "tilelang.backend.target" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_backend_target
+        elif fullname == "tilelang.rocm.codegen" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_rocm_codegen
+        elif fullname == "tilelang.rocm.pipeline" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_rocm_pipeline
+        elif fullname == "tilelang.transform" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_transform
+        elif fullname == "tilelang.jit.adapter.libgen" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_jit_adapter_libgen
+        elif fullname == "tilelang.jit.kernel" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_jit_kernel
 
         if hook is None:
             return None
@@ -5029,6 +5626,20 @@ def install():
             ):
                 if mod_name in sys.modules:
                     patch_fn(sys.modules[mod_name])
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+        for mod_name, patch_fn in (
+            ("tilelang.contrib.rocm", _patch_tilelang_contrib_rocm),
+            ("tilelang.contrib.hipcc", _patch_tilelang_contrib_hipcc),
+            ("tilelang.rocm.target", _patch_tilelang_rocm_target),
+            ("tilelang.backend.target", _patch_tilelang_backend_target),
+            ("tilelang.rocm.codegen", _patch_tilelang_rocm_codegen),
+            ("tilelang.rocm.pipeline", _patch_tilelang_rocm_pipeline),
+            ("tilelang.transform", _patch_tilelang_transform),
+            ("tilelang.jit.adapter.libgen", _patch_tilelang_jit_adapter_libgen),
+            ("tilelang.jit.kernel", _patch_tilelang_jit_kernel),
+        ):
+            if mod_name in sys.modules:
+                patch_fn(sys.modules[mod_name])
     return True
 "#;
 
@@ -6209,6 +6820,238 @@ assert u.is_rocm() is False
             String::from_utf8_lossy(&active_chk.stderr)
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m16_tilelang_backend_hook_redirects_bridges_and_caches_end_to_end() {
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("amda_m16_tl_hook_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(amda_lib.join("libamda_cuda.so"), b"stub").unwrap();
+        fs::create_dir_all(tmp.join("amda/bin")).unwrap();
+        let fake_bin = tmp.join("amda/bin/amda");
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let ch_sum = install_amda_cuda_home(&venv, &amda_lib, Some(&fake_bin), false, false)
+            .expect("install amda_cuda_home");
+        install_python_wheel_op_shims_with_cuda_home(
+            &sp,
+            &amda_lib,
+            Some(&ch_sum.cuda_home_dir),
+            false,
+            false,
+        )
+        .expect("install wheel shims");
+
+        // Syntax check generated Python module
+        let py_file = sp.join(WHEEL_SHIM_MODULE_FILENAME);
+        let pyc = Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&py_file)
+            .output()
+            .expect("py_compile");
+        assert!(
+            pyc.status.success(),
+            "py_compile failed:\n{}",
+            String::from_utf8_lossy(&pyc.stderr)
+        );
+
+        let chk = Command::new("python3")
+            .env("PYTHONPATH", &sp)
+            .env("AMDA_CACHE_DIR", &cache_dir)
+            .env_remove("AMDA_DISABLE_TILELANG_BACKEND")
+            .env_remove("AMDA_TILELANG_FORCE_CUDA")
+            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+            .args([
+                "-c",
+                r#"
+import os, sys, types
+
+# Fake tvm_ffi registry capturing registered overrides
+reg_funcs = {}
+def fake_get(name):
+    if name == "ffi.Module.create.cuda":
+        return lambda code, fmt, fmap, source: ("CUDA_CREATE", fmt, code)
+    if name == "ffi.Module.load_from_bytes.cuda":
+        return lambda data: ("CUDA_LOAD", data)
+    return reg_funcs.get(name)
+def fake_reg(name, f=None, override=False):
+    reg_funcs[name] = f
+tvm_ffi = types.ModuleType("tvm_ffi")
+tvm_ffi.get_global_func = fake_get
+tvm_ffi.register_global_func = fake_reg
+sys.modules["tvm_ffi"] = tvm_ffi
+
+# Build mock tilelang package tree
+def mkmod(name, **attrs):
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[name] = m
+    return m
+
+mkmod("tilelang")
+mkmod("tilelang.contrib")
+mkmod("tilelang.rocm")
+mkmod("tilelang.backend")
+mkmod("tilelang.jit")
+mkmod("tilelang.jit.adapter")
+
+mkmod("tilelang.contrib.rocm",
+      find_rocm_path=lambda: "/opt/rocm",
+      find_hipcc=lambda: "/opt/rocm/bin/hipcc",
+      get_rocm_arch=lambda p=None: "gfx900")
+
+compile_calls = []
+def orig_compile_hip(code, target_format="hsaco", arch=None, options=None, path_target=None, verbose=False):
+    compile_calls.append((arch, target_format, list(options or [])))
+    return bytearray(b"\x7fELF_FAKE_HSACO_" + arch.encode())
+
+tl_hipcc = mkmod("tilelang.contrib.hipcc",
+      find_rocm_path=lambda: "/opt/rocm",
+      find_hipcc=lambda: "/opt/rocm/bin/hipcc",
+      get_rocm_arch=lambda p=None: "gfx900",
+      compile_hip=orig_compile_hip)
+
+detectors = {}
+mkmod("tilelang.backend.target",
+      determine_target=lambda target="auto", *a, **kw: target,
+      register_target_detector=lambda name, fn, override=False: detectors.__setitem__(name, fn))
+
+mkmod("tilelang.rocm.target",
+      check_hip_availability=lambda: False,
+      _detect_rocm_arch=lambda: None,
+      _detect_rocm_target=lambda: None,
+      register_target_detector=lambda name, fn, override=False: detectors.__setitem__(name, fn))
+
+class FakePrimFunc:
+    def __init__(self, target):
+        self.attrs = {"target": target}
+    def with_attr(self, k, v):
+        return FakePrimFunc(v)
+
+seen_targets = {}
+def orig_make_packed_api():
+    def _run(mod):
+        for name, fn in mod.functions.items():
+            seen_targets[name] = fn.attrs["target"].kind.name
+        return mod
+    return _run
+
+tl_transform = mkmod("tilelang.transform", MakePackedAPI=orig_make_packed_api)
+
+def orig_pipeline(mod, target):
+    return tl_transform.MakePackedAPI()(mod)
+
+mkmod("tilelang.rocm.pipeline", ROCMPassPipelineBody=orig_pipeline)
+mkmod("tilelang.rocm.codegen")
+
+class FakeLibGen:
+    def __init__(self, target):
+        self.target = target
+        self.compile_flags = []
+    def compile_lib(self, timeout=None):
+        return self.compile_flags
+
+mkmod("tilelang.jit.adapter.libgen",
+      find_rocm_path=lambda: "/opt/rocm",
+      find_hipcc=lambda: "/opt/rocm/bin/hipcc",
+      get_rocm_arch=lambda p=None: "gfx900",
+      LibraryGenerator=FakeLibGen)
+
+attempts = []
+class FakeJITKernel:
+    def __init__(self, target="auto"):
+        attempts.append((target, bool(getattr(ws._AMDA_TILELANG_FORCE_CUDA_TLS, "active", False))))
+        if len(attempts) == 1:
+            raise RuntimeError("shared memory exceeds limit")
+        self.ok = True
+
+mkmod("tilelang.jit.kernel", JITKernel=FakeJITKernel)
+
+import amda_wheel_shims as ws
+ws._AMDA_TILELANG_TEST_PROPS = {"arch": "gfx942", "warp_size": 64, "max_shared_mem": 65536}
+assert ws.install() is True
+
+import tilelang.contrib.rocm as cr
+import tilelang.contrib.hipcc as ch
+import tilelang.rocm.target as rt
+import tilelang.backend.target as bt
+import tilelang.rocm.pipeline as rp
+import tilelang.jit.adapter.libgen as lg
+import tilelang.jit.kernel as jk
+
+# 1. Target redirection (auto/cuda -> hip, cpu untouched)
+assert cr.find_rocm_path().endswith("amda_cuda_home")
+assert cr.find_hipcc().endswith("amda_cuda_home/bin/hipcc")
+assert ch.find_hipcc().endswith("amda_cuda_home/bin/hipcc")
+assert lg.find_hipcc().endswith("amda_cuda_home/bin/hipcc")
+assert cr.get_rocm_arch() == "gfx942"
+assert rt.check_hip_availability() is True
+assert detectors["hip"]()["kind"] == "hip"
+assert bt.determine_target("auto")["kind"] == "hip"
+assert bt.determine_target("cuda")["thread_warp_size"] == 64
+assert bt.determine_target("cpu") == "cpu"
+
+# 2. Host-only MakePackedAPI hip -> cuda rebind (device stays hip)
+host_fn = FakePrimFunc(types.SimpleNamespace(kind=types.SimpleNamespace(name="hip"), host="llvm"))
+dev_fn = FakePrimFunc(types.SimpleNamespace(kind=types.SimpleNamespace(name="hip"), host=None))
+fake_mod = types.SimpleNamespace(functions={"host_k": host_fn, "dev_k": dev_fn})
+rp.ROCMPassPipelineBody(fake_mod, {"kind": "hip"})
+assert seen_targets["host_k"] == "cuda", seen_targets
+assert seen_targets["dev_k"] == "hip", seen_targets
+
+# 3. TVM module bridge (rocm/hsaco -> cuda/cubin)
+assert reg_funcs["ffi.Module.create.rocm"](b"\x7fELF", "hsaco", {}, {}) == ("CUDA_CREATE", "cubin", b"\x7fELF")
+assert reg_funcs["ffi.Module.load_from_bytes.hsaco"](b"\x7fELF") == ("CUDA_LOAD", b"\x7fELF")
+
+# 4. SHA-256 disk cache hit skips second hipcc compile
+out1 = ch.compile_hip("__global__ void k(){}", target_format="hsaco")
+out2 = ch.compile_hip("__global__ void k(){}", target_format="hsaco")
+assert out1 == out2 and out1.startswith(b"\x7fELF")
+assert len(compile_calls) == 1, compile_calls
+assert any(f.startswith("-I") and f.endswith("amda_cuda_home/include") for f in compile_calls[0][2])
+
+# 5. libgen injects -I<amda_cuda_home>/include for HIP targets
+gen = lg.LibraryGenerator(types.SimpleNamespace(kind=types.SimpleNamespace(name="hip")))
+flags = gen.compile_lib()
+assert any(f.startswith("-I") and f.endswith("amda_cuda_home/include") for f in flags)
+
+# 6. Shared-memory overflow retries once with CUDA fallback TLS active
+jk_inst = jk.JITKernel(target="auto")
+assert jk_inst.ok is True
+assert attempts == [("auto", False), ("auto", True)], attempts
+
+# 7. Opt-out flags cleanly bypass redirection
+os.environ["AMDA_TILELANG_FORCE_CUDA"] = "1"
+assert bt.determine_target("cuda") == "cuda"
+assert bt.determine_target("auto") == "auto"
+del os.environ["AMDA_TILELANG_FORCE_CUDA"]
+os.environ["AMDA_DISABLE_TILELANG_BACKEND"] = "1"
+assert bt.determine_target("cuda") == "cuda"
+"#,
+            ])
+            .output()
+            .expect("run tilelang hook test");
+        assert!(
+            chk.status.success(),
+            "tilelang hook check failed:\n{}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
