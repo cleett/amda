@@ -95,6 +95,7 @@ __device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
 #endif
 
 #if !AMDA_ON_DEVICE
+#include <cstdio>
 static inline const char *hipGetErrorName(hipError_t err) { return cudaGetErrorName(err); }
 static inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }
 static inline hipError_t hipGetLastError(void) { return cudaGetLastError(); }
@@ -129,6 +130,11 @@ static inline hipError_t hipMemsetAsync(void *dst, int val, size_t size, hipStre
     kernel<<<(blocks), (threads), (smem), (stream)>>>(__VA_ARGS__)
 
 #if AMDA_ON_DEVICE
+
+template <typename... Args>
+__device__ __forceinline__ int printf(const char *, Args...) {
+    return 0;
+}
 
 __device__ __forceinline__ void __threadfence_system() {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);

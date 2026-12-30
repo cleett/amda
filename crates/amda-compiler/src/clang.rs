@@ -1424,6 +1424,11 @@ fn compile_cu_to_amdgpu_obj(
     let rdc_flag = if opts.rdc { "-fgpu-rdc" } else { "-fno-gpu-rdc" };
 
     let mut cmd = Command::new(clang);
+    if cu_path.extension().and_then(|s| s.to_str()) == Some("cu") {
+        // Expose `__CUDA__` for CUDA `.cu` sources compiled through `-x hip` so headers such as
+        // `cutlass/detail/helper_macros.hpp` mark `CUTLASS_HOST_DEVICE` as `__device__ __host__`.
+        cmd.arg("-D__CUDA__=1");
+    }
     cmd.args([
         "-x",
         "hip",

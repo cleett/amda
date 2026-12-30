@@ -1558,28 +1558,25 @@ entry:
   %gt1 = fcmp ogt double %ax, 1.0
   %inv = fdiv double 1.0, %ax
   %z = select i1 %gt1, double %inv, double %ax
-  %z2 = fmul double %z, %z
-  %p1 = call double @llvm.fma.f64(double 0xBFB3B13B13B13B14, double %z2, double 0x3FB745D1745D1746)
-  %p2 = call double @llvm.fma.f64(double %p1, double %z2, double 0xBFBC71C71C71C71C)
-  %p3 = call double @llvm.fma.f64(double %p2, double %z2, double 0x3FC2492492492492)
-  %p4 = call double @llvm.fma.f64(double %p3, double %z2, double 0xBFC999999999999A)
-  %p5 = call double @llvm.fma.f64(double %p4, double %z2, double 0x3FD5555555555555)
-  %p6 = call double @llvm.fma.f64(double %p5, double %z2, double -0.3333333333333333)
   %gt_mid = fcmp ogt double %z, 0.41421356237309503
   %tm_num = fsub double %z, 1.0
   %tm_den = fadd double %z, 1.0
   %tm = fdiv double %tm_num, %tm_den
   %u = select i1 %gt_mid, double %tm, double %z
   %u2 = fmul double %u, %u
-  %q1 = call double @llvm.fma.f64(double 0x3FA5D1745D1745D1, double %u2, double 0xBFAD41D41D41D41D)
-  %q2 = call double @llvm.fma.f64(double %q1, double %u2, double 0x3FB5D1745D1745D1)
-  %q3 = call double @llvm.fma.f64(double %q2, double %u2, double 0xBFBC71C71C71C71C)
-  %q4 = call double @llvm.fma.f64(double %q3, double %u2, double 0x3FC2492492492492)
-  %q5 = call double @llvm.fma.f64(double %q4, double %u2, double 0xBFC999999999999A)
-  %q6 = call double @llvm.fma.f64(double %q5, double %u2, double 0x3FD5555555555555)
-  %q7 = call double @llvm.fma.f64(double %q6, double %u2, double -0.3333333333333333)
+  %q1 = call double @llvm.fma.f64(double 0x3FA47AE147AE147B, double %u2, double 0xBFA642C8590B2164)
+  %q2 = call double @llvm.fma.f64(double %q1, double %u2, double 0x3FA8618618618618)
+  %q3 = call double @llvm.fma.f64(double %q2, double %u2, double 0xBFAAF286BCA1AF28)
+  %q4 = call double @llvm.fma.f64(double %q3, double %u2, double 0x3FAE1E1E1E1E1E1E)
+  %q5 = call double @llvm.fma.f64(double %q4, double %u2, double 0xBFB1111111111111)
+  %q6 = call double @llvm.fma.f64(double %q5, double %u2, double 0x3FB3B13B13B13B14)
+  %q7 = call double @llvm.fma.f64(double %q6, double %u2, double 0xBFB745D1745D1746)
+  %q8 = call double @llvm.fma.f64(double %q7, double %u2, double 0x3FBC71C71C71C71C)
+  %q9 = call double @llvm.fma.f64(double %q8, double %u2, double 0xBFC2492492492492)
+  %q10 = call double @llvm.fma.f64(double %q9, double %u2, double 0x3FC999999999999A)
+  %q11 = call double @llvm.fma.f64(double %q10, double %u2, double 0xBFD5555555555555)
   %u3 = fmul double %u, %u2
-  %base = call double @llvm.fma.f64(double %u3, double %q7, double %u)
+  %base = call double @llvm.fma.f64(double %u3, double %q11, double %u)
   %mid_adj = fadd double %base, 0x3FE921FB54442D18
   %a0 = select i1 %gt_mid, double %mid_adj, double %base
   %hi_adj = fsub double 0x3FF921FB54442D18, %a0
@@ -1617,6 +1614,33 @@ b_x0:
 define internal double @__amda_ld_erf(double %x_in) {
 entry:
   %ax = call double @llvm.fabs.f64(double %x_in)
+  %is_small = fcmp ole double %ax, 1.25
+  br i1 %is_small, label %small, label %large
+small:
+  %x2 = fmul double %ax, %ax
+  %s1 = call double @llvm.fma.f64(double 0x3C5377C2110F2083, double %x2, double 0xBC97271CBE5863EC)
+  %s2 = call double @llvm.fma.f64(double %s1, double %x2, double 0x3CDA173A167FBA4D)
+  %s3 = call double @llvm.fma.f64(double %s2, double %x2, double 0xBD1BC6250FB14231)
+  %s4 = call double @llvm.fma.f64(double %s3, double %x2, double 0x3D5BD577E658D020)
+  %s5 = call double @llvm.fma.f64(double %s4, double %x2, double 0xBD9A289EE7E40F74)
+  %s6 = call double @llvm.fma.f64(double %s5, double %x2, double 0x3DD6F448E13E85E1)
+  %s7 = call double @llvm.fma.f64(double %s6, double %x2, double 0xBE12B67310AA9F3A)
+  %s8 = call double @llvm.fma.f64(double %s7, double %x2, double 0x3E4C2E3054870B38)
+  %s9 = call double @llvm.fma.f64(double %s8, double %x2, double 0xBE83777C55568CCD)
+  %s10 = call double @llvm.fma.f64(double %s9, double %x2, double 0x3EB87A00187A0018)
+  %s11 = call double @llvm.fma.f64(double %s10, double %x2, double 0xBEEBBD779334EF0B)
+  %s12 = call double @llvm.fma.f64(double %s11, double %x2, double 0x3F1C01C01C01C01C)
+  %s13 = call double @llvm.fma.f64(double %s12, double %x2, double 0xBF48D3018D3018D3)
+  %s14 = call double @llvm.fma.f64(double %s13, double %x2, double 0x3F72F684BDA12F68)
+  %s15 = call double @llvm.fma.f64(double %s14, double %x2, double 0xBF98618618618618)
+  %s16 = call double @llvm.fma.f64(double %s15, double %x2, double 0x3FB999999999999A)
+  %s17 = call double @llvm.fma.f64(double %s16, double %x2, double 0xBFD5555555555555)
+  %s18 = call double @llvm.fma.f64(double %s17, double %x2, double 0x3FF0000000000000)
+  %scaled = fmul double %ax, 0x3FF20DD750429B6D
+  %smag = fmul double %scaled, %s18
+  %sres = call double @llvm.copysign.f64(double %smag, double %x_in)
+  ret double %sres
+large:
   %d1 = call double @llvm.fma.f64(double 0.3275911, double %ax, double 1.0)
   %t = fdiv double 1.0, %d1
   %p1 = call double @llvm.fma.f64(double 1.061405429, double %t, double -1.453152027)
