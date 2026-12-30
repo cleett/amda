@@ -4301,6 +4301,15 @@ pub extern "C" fn cudaStreamGetCaptureInfo_v3(
     )
 }
 
+pub(crate) fn exchange_stream_capture_mode_internal(
+    next: CudaStreamCaptureMode,
+) -> Result<CudaStreamCaptureMode, CudaErrorT> {
+    if (next as c_uint) > 2 {
+        return Err(CudaErrorT::CudaErrorInvalidValue);
+    }
+    Ok(CAPTURE_MODE.replace(next))
+}
+
 #[no_mangle]
 pub extern "C" fn cudaThreadExchangeStreamCaptureMode(
     mode: *mut CudaStreamCaptureMode,
@@ -4310,14 +4319,15 @@ pub extern "C" fn cudaThreadExchangeStreamCaptureMode(
             return CudaErrorT::CudaErrorInvalidValue;
         }
         let next = unsafe { *mode };
-        if (next as c_uint) > 2 {
-            return CudaErrorT::CudaErrorInvalidValue;
+        match exchange_stream_capture_mode_internal(next) {
+            Ok(prev) => {
+                unsafe {
+                    *mode = prev;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => e,
         }
-        let prev = CAPTURE_MODE.replace(next);
-        unsafe {
-            *mode = prev;
-        }
-        CudaErrorT::CudaSuccess
     })
 }
 

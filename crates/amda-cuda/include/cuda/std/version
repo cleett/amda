@@ -1,0 +1,28 @@
+/*
+ * Copyright 2026 AMDA Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Clean-room `<cuda/std/version>` compatibility header.
+ */
+#ifndef AMDA_CUDA_STD_VERSION
+#define AMDA_CUDA_STD_VERSION
+
+#pragma once
+
+#ifndef _LIBCUDACXX_CUDA_API_VERSION
+#define _LIBCUDACXX_CUDA_API_VERSION 0x00200800
+#endif
+
+#ifndef _CCCL_VERSION
+#define _CCCL_VERSION 2008000
+#endif
+
+#ifndef _CCCL_MAJOR_VERSION
+#define _CCCL_MAJOR_VERSION 2
+#endif
+
+#ifndef _CCCL_MINOR_VERSION
+#define _CCCL_MINOR_VERSION 8
+#endif
+
+#endif /* AMDA_CUDA_STD_VERSION */

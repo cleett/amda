@@ -173,6 +173,10 @@ for hdr in \
     cuda_fp16.h \
     cuda_bf16.h \
     cuda_fp8.h \
+    math_constants.h \
+    cuda/std/version \
+    cuda/std/cmath \
+    cuda/std/limits \
     mma.h \
     cooperative_groups.h \
     cooperative_groups/memcpy_async.h \
@@ -187,6 +191,7 @@ for hdr in \
     hip/amd_detail/amd_warp_functions.h \
     hip/amd_detail/amd_hip_fp8.h \
     rocwmma/rocwmma.hpp; do
+    mkdir -p "${CORE_STAGE}/include/$(dirname "${hdr}")"
     cp "${REPO_ROOT}/crates/amda-cuda/include/${hdr}" "${CORE_STAGE}/include/${hdr}"
 done
 cp "${REPO_ROOT}/crates/amda-cublas/include/amda_cublas.h" "${CORE_STAGE}/include/amda_cublas.h"

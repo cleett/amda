@@ -422,6 +422,22 @@ pub const CLEAN_ROOM_CUDA_HEADERS: &[(&str, &str)] = &[
         "cuda_fp8.h",
         include_str!("../../amda-cuda/include/cuda_fp8.h"),
     ),
+    (
+        "math_constants.h",
+        include_str!("../../amda-cuda/include/math_constants.h"),
+    ),
+    (
+        "cuda/std/version",
+        include_str!("../../amda-cuda/include/cuda/std/version"),
+    ),
+    (
+        "cuda/std/cmath",
+        include_str!("../../amda-cuda/include/cuda/std/cmath"),
+    ),
+    (
+        "cuda/std/limits",
+        include_str!("../../amda-cuda/include/cuda/std/limits"),
+    ),
     ("mma.h", include_str!("../../amda-cuda/include/mma.h")),
     (
         "cooperative_groups.h",

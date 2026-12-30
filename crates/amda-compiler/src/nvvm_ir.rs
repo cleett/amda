@@ -366,18 +366,52 @@ pub fn normalize_typed_pointers_to_opaque(ir: &str) -> String {
     out
 }
 
-/// Joins multiple NVVM IR modules cleanly, dropping duplicate `target datalayout`/`target triple`
-/// and identical `declare` lines.
-pub fn join_nvvm_ir_modules(modules: &[&str]) -> String {
-    if modules.len() == 1 {
-        return modules[0].to_owned();
+fn brace_delta_ignoring_comments_and_strings(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            ';' => break,
+            '"' => in_str = true,
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
     }
+    delta
+}
+
+/// Joins one or more NVVM IR modules cleanly, dropping duplicate `target datalayout`,
+/// `target triple`, `declare` lines, and duplicate `define` function blocks by name.
+pub fn join_nvvm_ir_modules(modules: &[&str]) -> String {
     let mut out = String::new();
     let mut seen_decls = HashSet::new();
+    let mut seen_defs = HashSet::new();
     let mut saw_layout = false;
     let mut saw_triple = false;
+    let mut skip_brace_depth: i32 = 0;
+    let mut skipping_def = false;
     for m in modules {
         for line in m.lines() {
+            if skipping_def {
+                skip_brace_depth += brace_delta_ignoring_comments_and_strings(line);
+                if skip_brace_depth <= 0 {
+                    skipping_def = false;
+                    skip_brace_depth = 0;
+                }
+                continue;
+            }
             let trimmed = line.trim();
             if trimmed.starts_with("target datalayout") {
                 if saw_layout {
@@ -391,12 +425,82 @@ pub fn join_nvvm_ir_modules(modules: &[&str]) -> String {
                 saw_triple = true;
             } else if trimmed.starts_with("declare ") && !seen_decls.insert(trimmed.to_owned()) {
                 continue;
+            } else if trimmed.starts_with("define ") {
+                if let Some(fn_name) = extract_defined_func_name(trimmed) {
+                    if !seen_defs.insert(fn_name) {
+                        let d = brace_delta_ignoring_comments_and_strings(line);
+                        if d > 0 {
+                            skipping_def = true;
+                            skip_brace_depth = d;
+                        }
+                        continue;
+                    }
+                }
             }
             out.push_str(line);
             out.push('\n');
         }
+        skipping_def = false;
+        skip_brace_depth = 0;
     }
     out
+}
+
+fn replace_target_header(ir: &str, datalayout: &str, triple: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 128);
+    out.push_str(&format!("target datalayout = \"{datalayout}\"\n"));
+    out.push_str(&format!("target triple = \"{triple}\"\n"));
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("target datalayout") || trimmed.starts_with("target triple") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn link_nvvm_ir_modules(
+    modules: &[&str],
+    unified_datalayout: &str,
+    unified_triple: &str,
+) -> Result<String, CompileError> {
+    if modules.len() <= 1 {
+        let joined = join_nvvm_ir_modules(modules);
+        return Ok(normalize_typed_pointers_to_opaque(&joined));
+    }
+    let tools = LlvmToolchain::discover();
+    let Some(llvm_link) = tools.llvm_link else {
+        let joined = join_nvvm_ir_modules(modules);
+        return Ok(normalize_typed_pointers_to_opaque(&joined));
+    };
+
+    let tmp = NvvmTempDir::create("nvvm_link")?;
+    let mut cmd = Command::new(&llvm_link);
+    cmd.arg("-S");
+    for (idx, m) in modules.iter().enumerate() {
+        let opaque = normalize_typed_pointers_to_opaque(m);
+        let unified = replace_target_header(&opaque, unified_datalayout, unified_triple);
+        let path = tmp.0.join(format!("mod_{idx}.ll"));
+        fs::write(&path, unified.as_bytes())
+            .map_err(|e| CompileError::CacheIo(format!("write NVVM link input {idx}: {e}")))?;
+        cmd.arg(&path);
+    }
+    let linked_path = tmp.0.join("linked.ll");
+    cmd.arg("-o").arg(&linked_path);
+    let res = cmd
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute llvm-link: {e}")))?;
+    if !res.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "llvm-link failed on NVVM IR modules ({}):\n{}",
+            res.status,
+            String::from_utf8_lossy(&res.stderr)
+        )));
+    }
+    fs::read_to_string(&linked_path)
+        .map_err(|e| CompileError::CacheIo(format!("read linked NVVM IR: {e}")))
 }
 
 fn parse_nvvm_kernel_names(ir: &str) -> BTreeSet<String> {
@@ -1698,8 +1802,15 @@ pub fn rewrite_nvvm_ir_to_amdgpu(nvvm_ir: &str, target: IsaTarget) -> Result<Str
         if trimmed.starts_with("define ") {
             in_define = true;
             if let Some(fn_name) = extract_defined_func_name(trimmed) {
-                if kernels.contains(&fn_name) && !trimmed.contains("amdgpu_kernel") {
-                    let mut rewritten = line.replacen("define ", "define amdgpu_kernel ", 1);
+                let is_ptx_kernel = trimmed.contains("ptx_kernel");
+                if (kernels.contains(&fn_name) || is_ptx_kernel)
+                    && !trimmed.contains("amdgpu_kernel")
+                {
+                    let mut rewritten = if is_ptx_kernel {
+                        line.replacen("ptx_kernel", "amdgpu_kernel", 1)
+                    } else {
+                        line.replacen("define ", "define amdgpu_kernel ", 1)
+                    };
                     if let Some(brace_pos) = rewritten.rfind('{') {
                         rewritten = format!(
                             "{} #{kern_attr_id} {}",
@@ -1708,6 +1819,11 @@ pub fn rewrite_nvvm_ir_to_amdgpu(nvvm_ir: &str, target: IsaTarget) -> Result<Str
                         );
                     }
                     out.push_str(&rewritten);
+                    out.push('\n');
+                    continue;
+                }
+                if trimmed.contains("ptx_device ") {
+                    out.push_str(&line.replacen("ptx_device ", "", 1));
                     out.push('\n');
                     continue;
                 }
@@ -1827,7 +1943,10 @@ pub fn compile_nvvm_ir_to_hsaco(
         }
     }
 
-    let amdgpu_ir = rewrite_nvvm_ir_to_amdgpu(&merged, target)?;
+    let amdgpu_ir = {
+        let linked = link_nvvm_ir_modules(ir_modules, NVPTX64_DATALAYOUT, "nvptx64-nvidia-cuda")?;
+        rewrite_nvvm_ir_to_amdgpu(&linked, target)?
+    };
     let tools = LlvmToolchain::discover();
     let llc = tools.llc.ok_or_else(|| {
         CompileError::LoweringError("llc not found (required for NVVM-IR -> HSACO)".to_owned())
@@ -1933,8 +2052,7 @@ pub fn compile_nvvm_ir_to_ptx(
             "no NVVM IR modules provided".to_owned(),
         ));
     }
-    let merged = join_nvvm_ir_modules(ir_modules);
-    let opaque = normalize_typed_pointers_to_opaque(&merged);
+    let opaque = link_nvvm_ir_modules(ir_modules, NVPTX64_DATALAYOUT, "nvptx64-nvidia-cuda")?;
     let kernels = parse_nvvm_kernel_names(&opaque);
     let mut emitted_libdev = Vec::new();
     let mut seen_libdev = HashSet::new();
@@ -2241,5 +2359,60 @@ entry:
             ptx.contains(".visible .entry numba_vecadd"),
             "unexpected PTX:\n{ptx}"
         );
+    }
+
+    #[test]
+    fn merges_duplicate_linkonce_odr_defs_and_metadata_across_modules() {
+        let m1 = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+define linkonce_odr i32 @dup_helper(i32 %x) #0 {
+entry:
+  %y = add i32 %x, 1
+  ret i32 %y
+}
+
+define void @multi_k(i32* %out, i32 %x) #0 {
+entry:
+  %v = call i32 @dup_helper(i32 %x)
+  store i32 %v, i32* %out, align 4
+  ret void
+}
+
+attributes #0 = { nounwind }
+!nvvm.annotations = !{!0}
+!0 = !{void (i32*, i32)* @multi_k, !"kernel", i32 1}
+"#;
+        let m2 = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+define linkonce_odr i32 @dup_helper(i32 %x) #0 {
+entry:
+  %y = add i32 %x, 1
+  ret i32 %y
+}
+
+attributes #0 = { nounwind }
+!nvvm.annotations = !{!0}
+!0 = !{i32 (i32)* @dup_helper, !"maxntidx", i32 256}
+"#;
+        let joined = join_nvvm_ir_modules(&[m1, m2]);
+        assert_eq!(joined.matches("define linkonce_odr i32 @dup_helper").count(), 1);
+        assert_eq!(joined.matches("define void @multi_k").count(), 1);
+
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_codegen_tools() {
+            return;
+        }
+        let ptx = compile_nvvm_ir_to_ptx(&[m1, m2], "sm_80", 2)
+            .expect("multi-module NVVM IR -> PTX");
+        assert!(ptx.contains(".visible .entry multi_k"), "unexpected PTX:\n{ptx}");
+        let hsaco = compile_nvvm_ir_to_hsaco(&[m1, m2], IsaTarget::Gfx942, 2)
+            .expect("multi-module NVVM IR -> COv5 HSACO");
+        let img = parse_hsaco(&hsaco).expect("parse multi-module HSACO");
+        assert!(img.kernels.iter().any(|k| k.name == "multi_k"));
     }
 }

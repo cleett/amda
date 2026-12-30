@@ -1,0 +1,61 @@
+/*
+ * Copyright 2026 AMDA Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Clean-room `<cuda/std/cmath>` compatibility header forwarding to `<cmath>`.
+ */
+#ifndef AMDA_CUDA_STD_CMATH
+#define AMDA_CUDA_STD_CMATH
+
+#pragma once
+
+#ifdef __cplusplus
+#include <cmath>
+
+namespace cuda {
+namespace std {
+using ::std::abs;
+using ::std::acos;
+using ::std::asin;
+using ::std::atan;
+using ::std::atan2;
+using ::std::ceil;
+using ::std::copysign;
+using ::std::cos;
+using ::std::cosh;
+using ::std::erf;
+using ::std::erfc;
+using ::std::exp;
+using ::std::exp2;
+using ::std::expm1;
+using ::std::fabs;
+using ::std::floor;
+using ::std::fma;
+using ::std::fmax;
+using ::std::fmin;
+using ::std::fmod;
+using ::std::frexp;
+using ::std::hypot;
+using ::std::isfinite;
+using ::std::isinf;
+using ::std::isnan;
+using ::std::ldexp;
+using ::std::log;
+using ::std::log10;
+using ::std::log1p;
+using ::std::log2;
+using ::std::modf;
+using ::std::pow;
+using ::std::round;
+using ::std::signbit;
+using ::std::sin;
+using ::std::sinh;
+using ::std::sqrt;
+using ::std::tan;
+using ::std::tanh;
+using ::std::trunc;
+} // namespace std
+} // namespace cuda
+#endif
+
+#endif /* AMDA_CUDA_STD_CMATH */

@@ -647,6 +647,105 @@ impl ExecutionGraph {
         )
     }
 
+    /// Updates a kernel launch node's function, launch dimensions, dynamic shared memory,
+    /// and packed kernarg buffer in place.
+    pub fn set_kernel_node_params(
+        &mut self,
+        node_idx: usize,
+        func: &KernelFunction,
+        grid_dim: [u32; 3],
+        block_dim: [u32; 3],
+        shared_mem: u32,
+        kernarg_bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        if grid_dim.contains(&0) || block_dim.contains(&0) {
+            return Err(RuntimeError::InvalidArgument(
+                "grid and block dimensions must be >= 1".to_owned(),
+            ));
+        }
+        let node = self
+            .nodes
+            .get_mut(node_idx)
+            .ok_or_else(|| RuntimeError::InvalidArgument("graph node index out of range".to_owned()))?;
+        match node {
+            GraphNode::KernelLaunch {
+                kernel_handle,
+                warp_packed,
+                mmvq_symbol,
+                mmq_symbol,
+                mmq_few_symbol,
+                is_mmq_fixup,
+                fattn_tile_symbol,
+                is_fattn_stream_k,
+                is_fattn_stream_k_fixup,
+                is_fattn_combine,
+                bf16_gemv_symbol,
+                topk_moe_symbol,
+                gdn_symbol,
+                gdn_mma_symbol,
+                is_concat_non_cont_u32,
+                is_dequant_q4_k_f16,
+                is_dequant_q5_k_f16,
+                is_dequant_iq4_xs_f16,
+                is_cvt_f32_to_f16_v4,
+                is_cvt_f16_to_f32_v4,
+                dsv4_hc_pre_symbol,
+                dsv4_hc_post_symbol,
+                quantize_mmq_symbol,
+                mm_ids_helper_symbol,
+                moe_weighted_reduction_symbol,
+                ssm_conv_state_symbol,
+                metadata,
+                ir_kernel,
+                grid_dim: cur_grid,
+                block_dim: cur_block,
+                shared_mem: cur_smem,
+                kernarg_bytes: cur_kernargs,
+                raw_args,
+            } => {
+                *kernel_handle = func.handle;
+                *warp_packed = func
+                    .warp_packed_handle
+                    .map(|h| (h, func.warp_packed_lds_bytes));
+                *mmvq_symbol = func.mmvq_symbol;
+                *mmq_symbol = func.mmq_symbol;
+                *mmq_few_symbol = func.mmq_few_symbol;
+                *is_mmq_fixup = func.is_mmq_fixup;
+                *fattn_tile_symbol = func.fattn_tile_symbol;
+                *is_fattn_stream_k = func.is_fattn_stream_k;
+                *is_fattn_stream_k_fixup = func.is_fattn_stream_k_fixup;
+                *is_fattn_combine = func.is_fattn_combine;
+                *bf16_gemv_symbol = func.bf16_gemv_symbol;
+                *topk_moe_symbol = func.topk_moe_symbol;
+                *gdn_symbol = func.gdn_symbol;
+                *gdn_mma_symbol = func.gdn_mma_symbol;
+                *is_concat_non_cont_u32 = func.is_concat_non_cont_u32;
+                *is_dequant_q4_k_f16 = func.is_dequant_q4_k_f16;
+                *is_dequant_q5_k_f16 = func.is_dequant_q5_k_f16;
+                *is_dequant_iq4_xs_f16 = func.is_dequant_iq4_xs_f16;
+                *is_cvt_f32_to_f16_v4 = func.is_cvt_f32_to_f16_v4;
+                *is_cvt_f16_to_f32_v4 = func.is_cvt_f16_to_f32_v4;
+                *dsv4_hc_pre_symbol = func.dsv4_hc_pre_symbol;
+                *dsv4_hc_post_symbol = func.dsv4_hc_post_symbol;
+                *quantize_mmq_symbol = func.quantize_mmq_symbol;
+                *mm_ids_helper_symbol = func.mm_ids_helper_symbol;
+                *moe_weighted_reduction_symbol = func.moe_weighted_reduction_symbol;
+                *ssm_conv_state_symbol = func.ssm_conv_state_symbol;
+                *metadata = func.metadata.clone();
+                *ir_kernel = func.ir_kernel.clone();
+                *cur_grid = grid_dim;
+                *cur_block = block_dim;
+                *cur_smem = shared_mem;
+                *cur_kernargs = kernarg_bytes;
+                *raw_args = None;
+                Ok(())
+            }
+            _ => Err(RuntimeError::InvalidArgument(
+                "graph node is not a kernel launch node".to_owned(),
+            )),
+        }
+    }
+
     /// Appends a device-to-device copy node and returns its node index.
     pub fn add_memcpy_dtod_node(
         &mut self,

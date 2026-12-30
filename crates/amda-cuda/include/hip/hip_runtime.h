@@ -77,6 +77,23 @@ static constexpr hipDeviceAttribute_t hipDeviceAttributeMultiprocessorCount =
     cudaDevAttrMultiProcessorCount;
 
 #ifdef __cplusplus
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+
+#if defined(__has_builtin) && !__has_builtin(__builtin_amdgcn_wavefrontsize)
+#if defined(__AMDGCN_WAVEFRONT_SIZE__)
+__device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
+    return __AMDGCN_WAVEFRONT_SIZE__;
+}
+#else
+__device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
+    return 64;
+}
+#endif
+#endif
+
 #if !AMDA_ON_DEVICE
 static inline const char *hipGetErrorName(hipError_t err) { return cudaGetErrorName(err); }
 static inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }

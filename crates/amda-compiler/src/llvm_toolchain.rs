@@ -60,13 +60,14 @@ impl Drop for DisableExternalLlvmGuard {
     }
 }
 
-/// Discovered external LLVM binary paths (`clang++`, `opt`, `llc`, `ld.lld`, `llvm-objdump`, `llvm-mc`).
+/// Discovered external LLVM binary paths (`clang++`, `opt`, `llc`, `ld.lld`, `llvm-link`, `llvm-objdump`, `llvm-mc`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlvmToolchain {
     pub clang_cxx: Option<PathBuf>,
     pub opt: Option<PathBuf>,
     pub llc: Option<PathBuf>,
     pub lld: Option<PathBuf>,
+    pub llvm_link: Option<PathBuf>,
     pub objdump: Option<PathBuf>,
     pub llvm_mc: Option<PathBuf>,
 }
@@ -102,6 +103,19 @@ impl LlvmToolchain {
                     "ld.lld-19",
                     "ld.lld-18",
                     "ld.lld-17",
+                ],
+            ),
+            llvm_link: find_tool(
+                "AMDA_LLVM_LINK",
+                &[
+                    "llvm-link",
+                    "llvm-link-23",
+                    "llvm-link-22",
+                    "llvm-link-21",
+                    "llvm-link-20",
+                    "llvm-link-19",
+                    "llvm-link-18",
+                    "llvm-link-17",
                 ],
             ),
             objdump: find_tool(

@@ -825,6 +825,10 @@ def _configure_cuda_home():
             else:
                 os.environ["CUDA_HOME"] = cand
             os.environ.setdefault("CUDA_PATH", cand)
+            if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+                if os.path.isfile(os.path.join(cand, "bin", "hipcc")):
+                    os.environ.setdefault("ROCM_PATH", cand)
+                    os.environ.setdefault("ROCM_HOME", cand)
             _trace(f"configured CUDA_HOME={cand}")
             return cand
     return None
@@ -4741,12 +4745,16 @@ def _tilelang_cache_dir():
     return None
 
 
-def _make_amda_tilelang_hip_target(arch, warp_size):
+def _make_amda_tilelang_hip_target(arch, warp_size, max_shmem=65536):
+    eff_shmem = int(max_shmem) if max_shmem and int(max_shmem) > 0 else 65536
     target_dict = {
         "kind": "hip",
         "mcpu": arch,
         "mtriple": "amdgcn-amd-amdhsa-hcc",
         "thread_warp_size": warp_size,
+        "max_shared_memory_per_block": eff_shmem,
+        "max_threads_per_block": 1024,
+        "max_num_threads": 1024,
     }
     try:
         from tvm.target import Target
@@ -4801,12 +4809,35 @@ def _patch_tilelang_contrib_rocm(mod):
                 return info[0]
         return orig_get_arch(rocm_path) if orig_get_arch is not None else "gfx942"
 
+    def _amda_have_matrixcore(compute_version=None):
+        if _amda_native_tilelang_available():
+            info = _amda_tilelang_arch_and_warp()
+            if info is not None:
+                arch = info[0]
+                return arch.startswith(("gfx9", "gfx11", "gfx12"))
+        return orig_have_mc(compute_version) if callable(orig_have_mc) else False
+
+    orig_have_mc = getattr(mod, "have_matrixcore", None)
     if callable(orig_find_rocm):
         mod.find_rocm_path = _amda_find_rocm_path
     if callable(orig_find_hipcc):
         mod.find_hipcc = _amda_find_hipcc
     if callable(orig_get_arch):
         mod.get_rocm_arch = _amda_get_rocm_arch
+    if callable(orig_have_mc):
+        mod.have_matrixcore = _amda_have_matrixcore
+    for reg_mod_name in ("tvm_ffi", "tvm.ffi", "tvm._ffi.registry"):
+        rm = sys.modules.get(reg_mod_name)
+        rf = getattr(rm, "register_global_func", None) if rm is not None else None
+        if callable(rf):
+            try:
+                rf("tvm_callback_rocm_get_arch", f=_amda_get_rocm_arch, override=True)
+            except TypeError:
+                try:
+                    rf("tvm_callback_rocm_get_arch", _amda_get_rocm_arch, True)
+                except Exception:
+                    pass
+            break
     mod.__amda_tilelang_rocm_shimmed__ = True
     _trace_tilelang("patched tilelang.contrib.rocm")
     return mod
@@ -4958,7 +4989,7 @@ def _patch_tilelang_rocm_target(mod):
         if _amda_native_tilelang_available():
             info = _amda_tilelang_arch_and_warp()
             if info is not None:
-                return _make_amda_tilelang_hip_target(info[0], info[1])
+                return _make_amda_tilelang_hip_target(info[0], info[1], info[2])
         return orig_detect() if callable(orig_detect) else None
 
     mod.check_hip_availability = _amda_check_hip_availability
@@ -4998,7 +5029,7 @@ def _patch_tilelang_backend_target(mod):
             if is_cuda_kind:
                 info = _amda_tilelang_arch_and_warp()
                 if info is not None:
-                    hip_target = _make_amda_tilelang_hip_target(info[0], info[1])
+                    hip_target = _make_amda_tilelang_hip_target(info[0], info[1], info[2])
                     _trace_tilelang(f"redirected target={target!r} -> hip ({info[0]}, warp={info[1]})")
                     return orig_determine(hip_target, *args, **kwargs)
         return orig_determine(target, *args, **kwargs)
@@ -5238,6 +5269,128 @@ def _patch_tilelang_jit_kernel(mod):
     jk_cls.__init__ = _amda_jit_kernel_init
     mod.__amda_tilelang_jit_kernel_shimmed__ = True
     _trace_tilelang("patched tilelang.jit.kernel.JITKernel")
+    return mod
+
+
+def _patch_tilelang_env(mod):
+    if getattr(mod, "__amda_tilelang_env_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    ch = _find_amda_cuda_home_dir()
+    if ch and os.path.isfile(os.path.join(ch, "bin", "hipcc")):
+        os.environ.setdefault("ROCM_PATH", ch)
+        os.environ.setdefault("ROCM_HOME", ch)
+        if hasattr(mod, "ROCM_HOME"):
+            mod.ROCM_HOME = ch
+        env_obj = getattr(mod, "env", None)
+        if env_obj is not None and hasattr(env_obj, "ROCM_HOME"):
+            try:
+                env_obj.ROCM_HOME = ch
+            except Exception:
+                pass
+    mod.__amda_tilelang_env_shimmed__ = True
+    _trace_tilelang(f"patched tilelang.env (ROCM_HOME={ch})")
+    return mod
+
+
+def _make_amda_tvm_rocm_proxy(info):
+    arch, warp_size, max_shmem = info
+    cuda_dev = None
+    try:
+        import tvm.runtime as _tvm_rt
+        cuda_fn = getattr(_tvm_rt, "cuda", None)
+        if callable(cuda_fn):
+            cuda_dev = cuda_fn(0)
+    except Exception:
+        cuda_dev = None
+    props = _amda_inductor_amd_props(0) if _AMDA_TILELANG_TEST_PROPS is None else _AMDA_TILELANG_TEST_PROPS
+    cu_count = int(props.get("multiprocessor_count", props.get("multi_processor_count", 304)) or 304) if isinstance(props, dict) else 304
+    l2_bytes = int(props.get("l2_cache_size_bytes", 0) or 0) if isinstance(props, dict) else 0
+    eff_shmem = int(max_shmem) if max_shmem and int(max_shmem) > 0 else 65536
+    comp_ver = "9.4" if arch.startswith("gfx94") else ("9.5" if arch.startswith("gfx95") else ("9.0" if arch.startswith("gfx9") else "11.0"))
+
+    _warp = int(warp_size)
+
+    class _AmdaRocmDeviceProxy:
+        exist = True
+        max_shared_memory_per_block = eff_shmem
+        warp_size = _warp
+        multi_processor_count = cu_count
+        compute_version = comp_ver
+        l2_cache_size_bytes = l2_bytes
+
+        def __getattr__(self, name):
+            if cuda_dev is not None:
+                return getattr(cuda_dev, name)
+            raise AttributeError(name)
+
+    return _AmdaRocmDeviceProxy()
+
+
+def _patch_tilelang_carver_arch(mod):
+    if getattr(mod, "__amda_tilelang_carver_arch_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    for cls_name in ("CDNA", "RDNA"):
+        cls = getattr(mod, cls_name, None)
+        orig_init = getattr(cls, "__init__", None) if cls is not None else None
+        if not callable(orig_init):
+            continue
+
+        def _make_init(orig):
+            def _amda_arch_init(self, *args, **kwargs):
+                if not _amda_native_tilelang_available():
+                    return orig(self, *args, **kwargs)
+                info = _amda_tilelang_arch_and_warp()
+                tvm_mod = getattr(mod, "tvm", None)
+                tvm_rt = getattr(tvm_mod, "runtime", None) if tvm_mod is not None else None
+                if info is None or tvm_rt is None or not hasattr(tvm_rt, "rocm"):
+                    return orig(self, *args, **kwargs)
+                orig_rocm = tvm_rt.rocm
+                proxy = _make_amda_tvm_rocm_proxy(info)
+                tvm_rt.rocm = lambda idx=0: proxy
+                try:
+                    return orig(self, *args, **kwargs)
+                finally:
+                    tvm_rt.rocm = orig_rocm
+            return _amda_arch_init
+
+        cls.__init__ = _make_init(orig_init)
+    mod.__amda_tilelang_carver_arch_shimmed__ = True
+    _trace_tilelang(f"patched {getattr(mod, '__name__', 'carver.arch')} (avoid tvm.runtime.rocm)")
+    return mod
+
+
+def _patch_tilelang_jit_adapter_utils(mod):
+    if getattr(mod, "__amda_tilelang_adapter_utils_shimmed__", False):
+        return mod
+    if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") == "1":
+        return mod
+    import re as _re
+    _pattern = r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?\w+"
+
+    def _amda_match_global_kernel(source, annotation="__global__"):
+        for line in source.split("\n"):
+            if annotation in line:
+                matched = _re.findall(_pattern, line)
+                if len(matched) >= 1:
+                    return source.index(matched[0])
+        raise ValueError("No global kernel found in the source code")
+
+    def _amda_match_declare_kernel(source, annotation="__global__"):
+        for line in source.split("\n"):
+            if annotation in line:
+                matched = _re.findall(_pattern, line)
+                if len(matched) >= 1:
+                    return source.index(matched[0] + "(")
+        raise ValueError("No global kernel found in the source code")
+
+    mod.match_global_kernel = _amda_match_global_kernel
+    mod.match_declare_kernel = _amda_match_declare_kernel
+    mod.__amda_tilelang_adapter_utils_shimmed__ = True
+    _trace_tilelang("patched tilelang.jit.adapter.utils (2-arg __launch_bounds__)")
     return mod
 
 
@@ -5762,6 +5915,8 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_inductor_codegen_triton_utils
         elif fullname == "torch._inductor.codegen.triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
             hook = _patch_inductor_codegen_triton
+        elif fullname == "tilelang.env" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_env
         elif fullname == "tilelang.contrib.rocm" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
             hook = _patch_tilelang_contrib_rocm
         elif fullname == "tilelang.contrib.hipcc" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
@@ -5776,6 +5931,12 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_tilelang_rocm_pipeline
         elif fullname == "tilelang.transform" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
             hook = _patch_tilelang_transform
+        elif fullname == "tilelang.carver.arch.cdna" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_carver_arch
+        elif fullname == "tilelang.carver.arch.rdna" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_carver_arch
+        elif fullname == "tilelang.jit.adapter.utils" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
+            hook = _patch_tilelang_jit_adapter_utils
         elif fullname == "tilelang.jit.adapter.libgen" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
             hook = _patch_tilelang_jit_adapter_libgen
         elif fullname == "tilelang.jit.kernel" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
@@ -5876,6 +6037,7 @@ def install():
                     patch_fn(sys.modules[mod_name])
     if os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
         for mod_name, patch_fn in (
+            ("tilelang.env", _patch_tilelang_env),
             ("tilelang.contrib.rocm", _patch_tilelang_contrib_rocm),
             ("tilelang.contrib.hipcc", _patch_tilelang_contrib_hipcc),
             ("tilelang.rocm.target", _patch_tilelang_rocm_target),
@@ -5883,6 +6045,9 @@ def install():
             ("tilelang.rocm.codegen", _patch_tilelang_rocm_codegen),
             ("tilelang.rocm.pipeline", _patch_tilelang_rocm_pipeline),
             ("tilelang.transform", _patch_tilelang_transform),
+            ("tilelang.carver.arch.cdna", _patch_tilelang_carver_arch),
+            ("tilelang.carver.arch.rdna", _patch_tilelang_carver_arch),
+            ("tilelang.jit.adapter.utils", _patch_tilelang_jit_adapter_utils),
             ("tilelang.jit.adapter.libgen", _patch_tilelang_jit_adapter_libgen),
             ("tilelang.jit.kernel", _patch_tilelang_jit_kernel),
         ):
@@ -7175,7 +7340,8 @@ mkmod("tilelang.jit.adapter")
 mkmod("tilelang.contrib.rocm",
       find_rocm_path=lambda: "/opt/rocm",
       find_hipcc=lambda: "/opt/rocm/bin/hipcc",
-      get_rocm_arch=lambda p=None: "gfx900")
+      get_rocm_arch=lambda p=None: "gfx900",
+      have_matrixcore=lambda compute_version=None: False)
 
 compile_calls = []
 def orig_compile_hip(code, target_format="hsaco", arch=None, options=None, path_target=None, verbose=False):
@@ -7243,6 +7409,26 @@ class FakeJITKernel:
         self.ok = True
 
 mkmod("tilelang.jit.kernel", JITKernel=FakeJITKernel)
+mkmod("tilelang.env", ROCM_HOME="/opt/rocm", env=types.SimpleNamespace(ROCM_HOME="/opt/rocm"))
+rocm_calls = []
+fake_tvm_rt = types.SimpleNamespace(
+    rocm=lambda idx=0: rocm_calls.append(idx),
+    cuda=lambda idx=0: types.SimpleNamespace(exist=True, max_shared_memory_per_block=65536),
+)
+fake_tvm_ns = types.SimpleNamespace(runtime=fake_tvm_rt)
+class FakeCDNA:
+    def __init__(self, target):
+        dev = fake_tvm_ns.runtime.rocm(0)
+        self.smem = dev.max_shared_memory_per_block
+        self.warp = dev.warp_size
+mkmod("tilelang.carver")
+mkmod("tilelang.carver.arch")
+mkmod("tilelang.carver.arch.cdna", CDNA=FakeCDNA, tvm=fake_tvm_ns)
+mkmod(
+    "tilelang.jit.adapter.utils",
+    match_declare_kernel=lambda s, a="__global__": 0,
+    match_global_kernel=lambda s, a="__global__": 0,
+)
 
 import amda_wheel_shims as ws
 ws._AMDA_TILELANG_TEST_PROPS = {"arch": "gfx942", "warp_size": 64, "max_shared_mem": 65536}
@@ -7296,6 +7482,23 @@ assert any(f.startswith("-I") and f.endswith("amda_cuda_home/include") for f in 
 jk_inst = jk.JITKernel(target="auto")
 assert jk_inst.ok is True
 assert attempts == [("auto", False), ("auto", True)], attempts
+
+# 6b. Run-2 fixes: env ROCM_HOME, have_matrixcore, CDNA proxy, 2-arg __launch_bounds__
+import tilelang.env as tl_env
+import tilelang.carver.arch.cdna as tl_cdna
+import tilelang.jit.adapter.utils as tl_au
+assert tl_env.ROCM_HOME.endswith("amda_cuda_home"), tl_env.ROCM_HOME
+assert tl_env.env.ROCM_HOME.endswith("amda_cuda_home")
+assert cr.have_matrixcore() is True
+assert reg_funcs["tvm_callback_rocm_get_arch"]() == "gfx942"
+cdna_dev = tl_cdna.CDNA({"kind": "hip"})
+assert cdna_dev.smem == 65536 and cdna_dev.warp == 64
+assert rocm_calls == [], rocm_calls
+src2 = 'extern "C" __global__ void __launch_bounds__(256, 1) main_kernel(float* x) {}'
+idx2 = tl_au.match_declare_kernel(src2, "main_kernel(")
+assert src2[idx2:].startswith("__global__ void __launch_bounds__(256, 1) main_kernel("), src2[idx2:]
+idxg = tl_au.match_global_kernel(src2, "main_kernel(")
+assert idxg == idx2
 
 # 7. Opt-out flags cleanly bypass redirection
 os.environ["AMDA_TILELANG_FORCE_CUDA"] = "1"

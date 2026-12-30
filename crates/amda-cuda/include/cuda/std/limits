@@ -1,0 +1,24 @@
+/*
+ * Copyright 2026 AMDA Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Clean-room `<cuda/std/limits>` compatibility header forwarding to `<limits>`.
+ */
+#ifndef AMDA_CUDA_STD_LIMITS
+#define AMDA_CUDA_STD_LIMITS
+
+#pragma once
+
+#ifdef __cplusplus
+#include <limits>
+
+namespace cuda {
+namespace std {
+using ::std::float_denorm_style;
+using ::std::float_round_style;
+using ::std::numeric_limits;
+} // namespace std
+} // namespace cuda
+#endif
+
+#endif /* AMDA_CUDA_STD_LIMITS */

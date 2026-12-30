@@ -196,6 +196,12 @@ struct StoredGreenCtx {
     resource: CUdevResource,
 }
 
+struct StoredUserObject {
+    ptr: usize,
+    destroy: Option<extern "C" fn(*mut c_void)>,
+    refcount: usize,
+}
+
 struct GlobalState {
     runtime: Option<Arc<Runtime>>,
     next_handle: usize,
@@ -218,6 +224,7 @@ struct GlobalState {
     current_mem_pools: HashMap<usize, usize>,
     ipc_events: HashMap<u64, (usize, usize)>,
     link_states: HashMap<usize, Vec<u8>>,
+    user_objects: HashMap<usize, StoredUserObject>,
 }
 
 impl GlobalState {
@@ -244,6 +251,7 @@ impl GlobalState {
             current_mem_pools: HashMap::new(),
             ipc_events: HashMap::new(),
             link_states: HashMap::new(),
+            user_objects: HashMap::new(),
         }
     }
 
@@ -6105,13 +6113,41 @@ fn resolve_driver_symbol_exact(symbol: &str) -> Option<*mut c_void> {
         "cuEventElapsedTime" => cuEventElapsedTime as *const c_void,
         "cuGraphCreate" => cuGraphCreate as *const c_void,
         "cuGraphAddKernelNode" => cuGraphAddKernelNode as *const c_void,
+        "cuGraphNodeSetParams" => cuGraphNodeSetParams as *const c_void,
+        "cuGraphNodeFindInClone" => cuGraphNodeFindInClone as *const c_void,
+        "cuGraphChildGraphNodeGetGraph" => cuGraphChildGraphNodeGetGraph as *const c_void,
         "cuGraphInstantiate" => cuGraphInstantiate as *const c_void,
         "cuGraphInstantiateWithFlags" => cuGraphInstantiateWithFlags as *const c_void,
+        "cuGraphInstantiateWithParams" => cuGraphInstantiateWithParams as *const c_void,
         "cuGraphLaunch" => cuGraphLaunch as *const c_void,
         "cuGraphExecUpdate" => cuGraphExecUpdate as *const c_void,
         "cuGraphExecUpdate_v2" => cuGraphExecUpdate_v2 as *const c_void,
         "cuGraphDestroy" => cuGraphDestroy as *const c_void,
         "cuGraphExecDestroy" => cuGraphExecDestroy as *const c_void,
+        "cuUserObjectCreate" => cuUserObjectCreate as *const c_void,
+        "cuUserObjectRelease" => cuUserObjectRelease as *const c_void,
+        "cuGraphRetainUserObject" => cuGraphRetainUserObject as *const c_void,
+        "cuGraphReleaseUserObject" => cuGraphReleaseUserObject as *const c_void,
+        "cuDeviceGetMemPool" => cuDeviceGetMemPool as *const c_void,
+        "cuMemPoolCreate" => cuMemPoolCreate as *const c_void,
+        "cuMemPoolDestroy" => cuMemPoolDestroy as *const c_void,
+        "cuMemPoolSetAccess" => cuMemPoolSetAccess as *const c_void,
+        "cuMemAllocFromPoolAsync" => cuMemAllocFromPoolAsync as *const c_void,
+        "cuMemPoolImportFromShareableHandle" => cuMemPoolImportFromShareableHandle as *const c_void,
+        "cuMemPoolImportPointer" => cuMemPoolImportPointer as *const c_void,
+        "cuLaunchHostFunc" => cuLaunchHostFunc as *const c_void,
+        "cuThreadExchangeStreamCaptureMode" => cuThreadExchangeStreamCaptureMode as *const c_void,
+        "cuGraphicsUnmapResources" => cuGraphicsUnmapResources as *const c_void,
+        "cuGraphicsUnregisterResource" => cuGraphicsUnregisterResource as *const c_void,
+        "cuArray3DCreate" | "cuArray3DCreate_v2" => cuArray3DCreate_v2 as *const c_void,
+        "cuArrayDestroy" => cuArrayDestroy as *const c_void,
+        "cuMipmappedArrayCreate" => cuMipmappedArrayCreate as *const c_void,
+        "cuMipmappedArrayDestroy" => cuMipmappedArrayDestroy as *const c_void,
+        "cuMipmappedArrayGetLevel" => cuMipmappedArrayGetLevel as *const c_void,
+        "cuTexObjectCreate" => cuTexObjectCreate as *const c_void,
+        "cuTexObjectDestroy" => cuTexObjectDestroy as *const c_void,
+        "cuSurfObjectCreate" => cuSurfObjectCreate as *const c_void,
+        "cuSurfObjectDestroy" => cuSurfObjectDestroy as *const c_void,
         "cuGetProcAddress" => cuGetProcAddress as *const c_void,
         "cuGetProcAddress_v2" => cuGetProcAddress_v2 as *const c_void,
         "cuGetExportTable" => cuGetExportTable as *const c_void,
@@ -7644,4 +7680,679 @@ mod pci_identity_tests {
         assert_eq!(regs, 32);
         assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
     }
+
+    extern "C" fn test_host_cb(data: *mut c_void) {
+        if !data.is_null() {
+            unsafe {
+                *(data as *mut usize) += 1;
+            }
+        }
+    }
+
+    extern "C" fn test_user_obj_dtor(data: *mut c_void) {
+        if !data.is_null() {
+            unsafe {
+                *(data as *mut usize) += 10;
+            }
+        }
+    }
+
+    #[test]
+    fn cu_driver_exports_all_cuda_core_cu13_symbols_and_round_trips() {
+        for sym_name in [
+            "cuArray3DCreate",
+            "cuArray3DCreate_v2",
+            "cuArrayDestroy",
+            "cuDeviceGetMemPool",
+            "cuGraphChildGraphNodeGetGraph",
+            "cuGraphInstantiateWithParams",
+            "cuGraphNodeFindInClone",
+            "cuGraphNodeSetParams",
+            "cuGraphReleaseUserObject",
+            "cuGraphRetainUserObject",
+            "cuGraphicsUnmapResources",
+            "cuGraphicsUnregisterResource",
+            "cuLaunchHostFunc",
+            "cuMemAllocFromPoolAsync",
+            "cuMemPoolCreate",
+            "cuMemPoolDestroy",
+            "cuMemPoolImportFromShareableHandle",
+            "cuMemPoolImportPointer",
+            "cuMemPoolSetAccess",
+            "cuMipmappedArrayCreate",
+            "cuMipmappedArrayDestroy",
+            "cuMipmappedArrayGetLevel",
+            "cuSurfObjectCreate",
+            "cuSurfObjectDestroy",
+            "cuTexObjectCreate",
+            "cuTexObjectDestroy",
+            "cuThreadExchangeStreamCaptureMode",
+            "cuUserObjectCreate",
+            "cuUserObjectRelease",
+        ] {
+            let sym = std::ffi::CString::new(sym_name).unwrap();
+            let mut pfn: *mut c_void = core::ptr::null_mut();
+            let mut status: c_int = -1;
+            assert_eq!(
+                cuGetProcAddress_v2(sym.as_ptr(), &mut pfn, 13000, 0, &mut status),
+                CUresult::CUDA_SUCCESS,
+                "expected {sym_name} to resolve"
+            );
+            assert!(!pfn.is_null(), "{sym_name} resolved to null");
+            assert_eq!(status, 0);
+        }
+
+        let _ = ensure_initialized_and_context(0).expect("ctx");
+
+        // MemPool lifecycle
+        let mut def_pool: CUmemoryPool = core::ptr::null_mut();
+        assert_eq!(cuDeviceGetMemPool(&mut def_pool, 0), CUresult::CUDA_SUCCESS);
+        assert!(!def_pool.is_null());
+        let props = crate::types::CudaMemPoolProps {
+            allocType: crate::types::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED,
+            handleTypes: crate::types::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE,
+            location: crate::types::CUmemLocation {
+                type_: crate::types::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                id: 0,
+            },
+            win32SecurityAttributes: core::ptr::null_mut(),
+            maxSize: 0,
+            reserved: [0; 56],
+        };
+        let mut pool: CUmemoryPool = core::ptr::null_mut();
+        assert_eq!(cuMemPoolCreate(&mut pool, &props), CUresult::CUDA_SUCCESS);
+        assert_eq!(
+            cuMemPoolSetAccess(pool, core::ptr::null(), 0),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuMemPoolDestroy(pool), CUresult::CUDA_SUCCESS);
+
+        // UserObject lifecycle
+        let mut dtor_count: usize = 0;
+        let mut uo: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cuUserObjectCreate(
+                &mut uo,
+                (&mut dtor_count as *mut usize).cast::<c_void>(),
+                Some(test_user_obj_dtor),
+                1,
+                0,
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut graph: CUgraph = core::ptr::null_mut();
+        assert_eq!(cuGraphCreate(&mut graph, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGraphRetainUserObject(graph, uo, 1, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuUserObjectRelease(uo, 1), CUresult::CUDA_SUCCESS);
+        assert_eq!(dtor_count, 0);
+        assert_eq!(cuGraphReleaseUserObject(graph, uo, 1), CUresult::CUDA_SUCCESS);
+        assert_eq!(dtor_count, 10);
+
+        // Thread stream capture mode exchange
+        let mut mode = crate::types::CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed;
+        assert_eq!(
+            cuThreadExchangeStreamCaptureMode(&mut mode),
+            CUresult::CUDA_SUCCESS
+        );
+        let prev = mode;
+        assert_eq!(
+            cuThreadExchangeStreamCaptureMode(&mut mode),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(mode, crate::types::CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed);
+        let mut restore = prev;
+        let _ = cuThreadExchangeStreamCaptureMode(&mut restore);
+
+        // Launch host func
+        let mut cb_count: usize = 0;
+        assert_eq!(
+            cuLaunchHostFunc(
+                core::ptr::null_mut(),
+                Some(test_host_cb),
+                (&mut cb_count as *mut usize).cast::<c_void>(),
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cb_count, 1);
+
+        // GraphNodeSetParams (kernel node)
+        let mut hmod: CUmodule = core::ptr::null_mut();
+        let ptx = b".version 8.0\n.target sm_80\n.address_size 64\n\
+            .visible .entry m16_gnode(.param .u64 p) { ret; }\n";
+        assert_eq!(
+            amda_module_load_data_sized(&mut hmod, ptx.as_ptr() as *const c_void, ptx.len()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut hfunc: CUfunction = core::ptr::null_mut();
+        assert_eq!(
+            cuModuleGetFunction(&mut hfunc, hmod, c"m16_gnode".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut arg0: u64 = 0;
+        let mut kparams = [(&mut arg0 as *mut u64).cast::<c_void>()];
+        let kp = CudaKernelNodeParams {
+            func: hfunc,
+            grid_dim_x: 1,
+            grid_dim_y: 1,
+            grid_dim_z: 1,
+            block_dim_x: 32,
+            block_dim_y: 1,
+            block_dim_z: 1,
+            shared_mem_bytes: 0,
+            kernel_params: kparams.as_mut_ptr(),
+            extra: core::ptr::null_mut(),
+        };
+        let mut node: CUgraphNode = core::ptr::null_mut();
+        assert_eq!(
+            cuGraphAddKernelNode(&mut node, graph, core::ptr::null(), 0, &kp),
+            CUresult::CUDA_SUCCESS
+        );
+        #[repr(C)]
+        struct TestGraphNodeParams {
+            node_type: c_int,
+            reserved0: [c_int; 3],
+            kernel: CudaKernelNodeParams,
+        }
+        let mut kp2 = kp;
+        kp2.grid_dim_x = 2;
+        let gnp = TestGraphNodeParams {
+            node_type: 0,
+            reserved0: [0; 3],
+            kernel: kp2,
+        };
+        assert_eq!(
+            cuGraphNodeSetParams(node, (&gnp as *const TestGraphNodeParams).cast::<c_void>()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut bad_gnp = gnp;
+        bad_gnp.node_type = 1;
+        assert_eq!(
+            cuGraphNodeSetParams(node, (&bad_gnp as *const TestGraphNodeParams).cast::<c_void>()),
+            CUresult::CUDA_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(cuGraphDestroy(graph), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
+    }
+}
+
+fn decode_graph_node_handle(node: CUgraphNode) -> Result<(usize, usize), CUresult> {
+    let raw = node as usize;
+    let graph_id = raw >> 32;
+    let node_idx = (raw & 0xFFFF_FFFF)
+        .checked_sub(1)
+        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+    Ok((graph_id, node_idx))
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphNodeSetParams(
+    hNode: CUgraphNode,
+    nodeParams: *const c_void,
+) -> CUresult {
+    ffi_try(|| {
+        if hNode.is_null() || nodeParams.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let node_type = unsafe { *(nodeParams as *const c_int) };
+        if node_type != 0 {
+            // Only CU_GRAPH_NODE_TYPE_KERNEL (0) is mutable in place today.
+            return Err(CUresult::CUDA_ERROR_NOT_SUPPORTED);
+        }
+        let (graph_id_low, node_idx) = decode_graph_node_handle(hNode)?;
+        let params = unsafe {
+            &*((nodeParams as *const u8).add(16) as *const CudaKernelNodeParams)
+        };
+        if params.func.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let mut g = global().lock().expect("global lock");
+        let (ctx_id, func) = g
+            .functions
+            .get(&(params.func as usize))
+            .map(|sf| (sf.ctx_id, sf.func.clone()))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let ctx = g
+            .contexts
+            .get(&ctx_id)
+            .cloned()
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let kernarg_bytes =
+            unsafe { extract_packed_kernargs(&func.metadata, params.kernel_params, params.extra)? };
+        let (func, shared_mem, kernarg_bytes) =
+            graph_kernel(&ctx, func, params.shared_mem_bytes, kernarg_bytes)?;
+        let matched_graph_id = g
+            .graphs
+            .keys()
+            .copied()
+            .find(|&id| (id & 0xFFFF_FFFF) == graph_id_low)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let sg = g
+            .graphs
+            .get_mut(&matched_graph_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        Arc::make_mut(&mut sg.graph)
+            .set_kernel_node_params(
+                node_idx,
+                &func,
+                [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z],
+                [params.block_dim_x, params.block_dim_y, params.block_dim_z],
+                shared_mem,
+                kernarg_bytes,
+            )
+            .map_err(map_runtime_err)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphInstantiateWithParams(
+    phGraphExec: *mut CUgraphExec,
+    hGraph: CUgraph,
+    instantiateParams: *const c_void,
+) -> CUresult {
+    if phGraphExec.is_null() || hGraph.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    let flags = if instantiateParams.is_null() {
+        0u64
+    } else {
+        unsafe { *(instantiateParams as *const u64) }
+    };
+    cuGraphInstantiate(phGraphExec, hGraph, flags)
+}
+
+#[no_mangle]
+pub extern "C" fn cuDeviceGetMemPool(pool: *mut CUmemoryPool, dev: CUdevice) -> CUresult {
+    ffi_try(|| {
+        if pool.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if dev < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let p = device_get_mem_pool_internal(dev as usize)?;
+        unsafe {
+            *pool = p;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPoolCreate(
+    pool: *mut CUmemoryPool,
+    poolProps: *const crate::types::CudaMemPoolProps,
+) -> CUresult {
+    ffi_try(|| {
+        if pool.is_null() || poolProps.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let props = unsafe { &*poolProps };
+        if props.location.id < 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let p = mem_pool_create_internal(props.location.id as usize)?;
+        unsafe {
+            *pool = p;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPoolDestroy(pool: CUmemoryPool) -> CUresult {
+    ffi_try(|| mem_pool_destroy_internal(pool))
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPoolSetAccess(
+    pool: CUmemoryPool,
+    _map: *const crate::types::CUmemAccessDesc,
+    _count: usize,
+) -> CUresult {
+    ffi_try(|| {
+        if pool.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let g = global().lock().expect("global lock");
+        if !g.mem_pools.contains_key(&(pool as usize)) {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAllocFromPoolAsync(
+    dptr: *mut CUdeviceptr,
+    bytesize: usize,
+    pool: CUmemoryPool,
+    hStream: CUstream,
+) -> CUresult {
+    ffi_try(|| {
+        if pool.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        {
+            let g = global().lock().expect("global lock");
+            if !g.mem_pools.contains_key(&(pool as usize)) {
+                return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+            }
+        }
+        match cuMemAllocAsync(dptr, bytesize, hStream) {
+            CUresult::CUDA_SUCCESS => Ok(()),
+            err => Err(err),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPoolImportFromShareableHandle(
+    pool_out: *mut CUmemoryPool,
+    handle: *mut c_void,
+    _handleType: c_int,
+    _flags: c_uint,
+) -> CUresult {
+    if pool_out.is_null() || handle.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemPoolImportPointer(
+    shareData_out: *mut CUdeviceptr,
+    pool: CUmemoryPool,
+    shareData: *mut c_void,
+) -> CUresult {
+    if shareData_out.is_null() || pool.is_null() || shareData.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuLaunchHostFunc(
+    hStream: CUstream,
+    fn_cb: Option<extern "C" fn(*mut c_void)>,
+    userData: *mut c_void,
+) -> CUresult {
+    ffi_try(|| {
+        let cb = fn_cb.ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let sync_rc = if hStream.is_null() {
+            cuCtxSynchronize()
+        } else {
+            cuStreamSynchronize(hStream)
+        };
+        if sync_rc != CUresult::CUDA_SUCCESS {
+            return Err(sync_rc);
+        }
+        cb(userData);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuThreadExchangeStreamCaptureMode(
+    mode: *mut crate::types::CudaStreamCaptureMode,
+) -> CUresult {
+    ffi_try(|| {
+        if mode.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let next = unsafe { *mode };
+        match crate::runtime::exchange_stream_capture_mode_internal(next) {
+            Ok(prev) => {
+                unsafe {
+                    *mode = prev;
+                }
+                Ok(())
+            }
+            Err(crate::types::CudaErrorT::CudaErrorInvalidValue) => {
+                Err(CUresult::CUDA_ERROR_INVALID_VALUE)
+            }
+            Err(_) => Err(CUresult::CUDA_ERROR_UNKNOWN),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuUserObjectCreate(
+    object_out: *mut *mut c_void,
+    ptr: *mut c_void,
+    destroy: Option<extern "C" fn(*mut c_void)>,
+    initialRefcount: c_uint,
+    _flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if object_out.is_null() || initialRefcount == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let mut g = global().lock().expect("global lock");
+        let id = g.alloc_handle();
+        g.user_objects.insert(
+            id,
+            StoredUserObject {
+                ptr: ptr as usize,
+                destroy,
+                refcount: initialRefcount as usize,
+            },
+        );
+        unsafe {
+            *object_out = id as *mut c_void;
+        }
+        Ok(())
+    })
+}
+
+fn release_user_object_internal(object: *mut c_void, count: c_uint) -> Result<(), CUresult> {
+    if object.is_null() || count == 0 {
+        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+    }
+    let id = object as usize;
+    let dtor = {
+        let mut g = global().lock().expect("global lock");
+        let uo = g
+            .user_objects
+            .get_mut(&id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        uo.refcount = uo.refcount.saturating_sub(count as usize);
+        if uo.refcount == 0 {
+            let removed = g.user_objects.remove(&id);
+            removed.and_then(|r| r.destroy.map(|f| (f, r.ptr as *mut c_void)))
+        } else {
+            None
+        }
+    };
+    if let Some((f, p)) = dtor {
+        f(p);
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub extern "C" fn cuUserObjectRelease(object: *mut c_void, count: c_uint) -> CUresult {
+    ffi_try(|| release_user_object_internal(object, count))
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphRetainUserObject(
+    hGraph: CUgraph,
+    object: *mut c_void,
+    count: c_uint,
+    _flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if hGraph.is_null() || object.is_null() || count == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let mut g = global().lock().expect("global lock");
+        if !g.graphs.contains_key(&(hGraph as usize)) {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        let uo = g
+            .user_objects
+            .get_mut(&(object as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        uo.refcount = uo.refcount.saturating_add(count as usize);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphReleaseUserObject(
+    hGraph: CUgraph,
+    object: *mut c_void,
+    count: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if hGraph.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        {
+            let g = global().lock().expect("global lock");
+            if !g.graphs.contains_key(&(hGraph as usize)) {
+                return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+            }
+        }
+        release_user_object_internal(object, count)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphNodeFindInClone(
+    phNode: *mut CUgraphNode,
+    hOriginalNode: CUgraphNode,
+    hClonedGraph: CUgraph,
+) -> CUresult {
+    if phNode.is_null() || hOriginalNode.is_null() || hClonedGraph.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphChildGraphNodeGetGraph(
+    hNode: CUgraphNode,
+    phGraph: *mut CUgraph,
+) -> CUresult {
+    if hNode.is_null() || phGraph.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphicsUnmapResources(
+    count: c_uint,
+    resources: *mut *mut c_void,
+    _hStream: CUstream,
+) -> CUresult {
+    if count > 0 && resources.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    if count == 0 {
+        CUresult::CUDA_SUCCESS
+    } else {
+        CUresult::CUDA_ERROR_INVALID_HANDLE
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuGraphicsUnregisterResource(resource: *mut c_void) -> CUresult {
+    if resource.is_null() {
+        CUresult::CUDA_ERROR_INVALID_HANDLE
+    } else {
+        CUresult::CUDA_ERROR_NOT_SUPPORTED
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuArray3DCreate_v2(
+    pHandle: *mut *mut c_void,
+    pAllocateArray: *const c_void,
+) -> CUresult {
+    if pHandle.is_null() || pAllocateArray.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuArray3DCreate(
+    pHandle: *mut *mut c_void,
+    pAllocateArray: *const c_void,
+) -> CUresult {
+    cuArray3DCreate_v2(pHandle, pAllocateArray)
+}
+
+#[no_mangle]
+pub extern "C" fn cuArrayDestroy(_hArray: *mut c_void) -> CUresult {
+    // 3D/2D CUarray objects are not supported, so no valid handle can exist.
+    CUresult::CUDA_ERROR_INVALID_HANDLE
+}
+
+#[no_mangle]
+pub extern "C" fn cuMipmappedArrayCreate(
+    pHandle: *mut *mut c_void,
+    pMipmappedArrayDesc: *const c_void,
+    _numMipmapLevels: c_uint,
+) -> CUresult {
+    if pHandle.is_null() || pMipmappedArrayDesc.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuMipmappedArrayDestroy(_hMipmappedArray: *mut c_void) -> CUresult {
+    // Mipmapped arrays are not supported, so no valid handle can exist.
+    CUresult::CUDA_ERROR_INVALID_HANDLE
+}
+
+#[no_mangle]
+pub extern "C" fn cuMipmappedArrayGetLevel(
+    pLevelArray: *mut *mut c_void,
+    hMipmappedArray: *mut c_void,
+    _level: c_uint,
+) -> CUresult {
+    if pLevelArray.is_null() || hMipmappedArray.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuTexObjectCreate(
+    pTexObject: *mut u64,
+    pResDesc: *const c_void,
+    pTexDesc: *const c_void,
+    _pResViewDesc: *const c_void,
+) -> CUresult {
+    if pTexObject.is_null() || pResDesc.is_null() || pTexDesc.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuTexObjectDestroy(_texObject: u64) -> CUresult {
+    // Texture objects are not supported, so no valid handle can exist.
+    CUresult::CUDA_ERROR_INVALID_HANDLE
+}
+
+#[no_mangle]
+pub extern "C" fn cuSurfObjectCreate(
+    pSurfObject: *mut u64,
+    pResDesc: *const c_void,
+) -> CUresult {
+    if pSurfObject.is_null() || pResDesc.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult::CUDA_ERROR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn cuSurfObjectDestroy(_surfObject: u64) -> CUresult {
+    // Surface objects are not supported, so no valid handle can exist.
+    CUresult::CUDA_ERROR_INVALID_HANDLE
 }
