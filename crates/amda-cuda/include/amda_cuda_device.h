@@ -1058,6 +1058,14 @@ __device__ __forceinline__ void __trap() {
     __builtin_trap();
 #endif
 }
+#ifdef __cplusplus
+extern "C" __device__ __forceinline__ __attribute__((__noreturn__)) void __assert_fail(
+    const char *, const char *, unsigned int, const char *
+) noexcept {
+    __trap();
+    __builtin_unreachable();
+}
+#endif
 __device__ __forceinline__ double __longlong_as_double(long long x) {
     double r = 0.0;
     __builtin_memcpy(&r, &x, 8);
@@ -1814,6 +1822,11 @@ __device__ size_t __cvta_generic_to_global(const void *ptr);
 __device__ void *__cvta_global_to_generic(size_t ptr);
 __device__ void __nanosleep(unsigned int ns);
 __device__ void __trap();
+#ifdef __cplusplus
+extern "C" __device__ __attribute__((__noreturn__)) void __assert_fail(
+    const char *, const char *, unsigned int, const char *
+) noexcept;
+#endif
 
 #endif /* AMDA_ON_DEVICE */
 

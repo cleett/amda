@@ -3296,6 +3296,12 @@ extern "C" __global__ void m16_cuda_math_smoke(__half *oh, __nv_bfloat16 *ob, fl
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 0))
 #include <cuda_fp8.h>
 #endif
+extern "C" void __assert_fail(const char *, const char *, unsigned int, const char *) noexcept __attribute__((__noreturn__));
+__device__ __forceinline__ void tl_device_assert(bool cond) {
+    if (!cond) {
+        __assert_fail("cond", "f.cu", 1u, "k");
+    }
+}
 extern "C" __global__ void m16_force_cuda_smoke(
     float *out, unsigned char *fp8_out, unsigned int *meta_out
 ) {
@@ -3317,6 +3323,7 @@ extern "C" __global__ void m16_force_cuda_smoke(
             + __half2float(__hadd_rn(h_from_i, h_from_u))
             + __bfloat162float(__hmax_nan(b_ru, b_rz));
     if (::isnan(f) || ::isinf(f)) f = __saturatef(f);
+    tl_device_assert(saddr != 0u);
     unsigned int lid = 0u;
     asm volatile("mov.u32 %0, %%laneid;" : "=r"(lid));
     out[0] = f;
@@ -3337,6 +3344,78 @@ extern "C" __global__ void m16_force_cuda_smoke(
         .expect("compile FORCE_CUDA smoke via Hybrid -> Ptx fallback");
         assert!(!fatbin.is_empty());
         assert!(kernels.iter().any(|k| k.contains("m16_force_cuda_smoke")));
+
+        // Verify TLHIPSourceWrapper-style `-x hip --mode amdgpu` compile (both device fatbin and
+        // `--offload-host-only` object generation).
+        let cython_cpp = ws.root.join("tl_cython_wrap.cpp");
+        let cython_obj = ws.root.join("tl_cython_wrap.o");
+        fs::write(
+            &cython_cpp,
+            r#"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+static char error_buf[1024];
+extern "C" __global__ void __launch_bounds__(256) main_kernel(const _Float16* A, _Float16* C) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    C[i] = A[i];
+}
+extern "C" int init() {
+    error_buf[0] = '\0';
+    int dev = 0;
+    hipError_t r = hipGetDevice(&dev);
+    if (r != hipSuccess) {
+        snprintf(error_buf, 1024, "err: %s", hipGetErrorString(r));
+        return -1;
+    }
+    int max_smem = 0;
+    hipError_t ar = hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
+    if (ar != hipSuccess || max_smem <= 0) {
+        snprintf(error_buf, 1024, "smem err: %s", hipGetErrorString(ar));
+        return -1;
+    }
+    return 0;
+}
+extern "C" int call(const _Float16* A, _Float16* C, hipStream_t stream = hipStreamDefault) {
+    main_kernel<<<dim3(16, 1, 1), dim3(256, 1, 1), 0, stream>>>(A, C);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let _cy_hsaco =
+            compile_cu_to_hsaco(&cython_cpp, IsaTarget::Gfx942, "c++17", "O2", &[])
+                .expect("compile TL cython wrapper device kernel to HSACO");
+        #[cfg(target_os = "linux")]
+        {
+            let cy_args: Vec<String> = vec![
+                "-x",
+                "hip",
+                "--mode",
+                "amdgpu",
+                "-std=c++17",
+                "-fPIC",
+                "--offload-arch=gfx942",
+                "-c",
+                "--save-temps",
+                "-g",
+                "-Rpass-analysis=kernel-resource-usage",
+                "-o",
+                cython_obj.to_str().unwrap(),
+                cython_cpp.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let NvccCliAction::Build { opts: cy_opts, .. } =
+                parse_nvcc_cli_args(&cy_args).expect("parse TL cython hip cli")
+            else {
+                panic!("expected Build");
+            };
+            let cy_summary = build_cu_target(&cy_opts).expect("compile TL cython wrapper object");
+            assert!(cy_summary.output_path.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cython_obj;
     }
 
     #[test]

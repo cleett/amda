@@ -5077,16 +5077,28 @@ def _register_amda_rocm_to_cuda_module_bridge():
         fmt_str = str(fmt)
         mapped_fmt = "cubin" if fmt_str == "hsaco" else fmt
         mapped_code = code if code else source
-        mapped_source = (
-            source
-            if source
-            else (code if fmt_str != "hsaco" and isinstance(code, str) else source)
-        )
-        _trace_tilelang(
-            f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt}, "
-            f"code_len={len(mapped_code) if hasattr(mapped_code, '__len__') else -1}, "
-            f"src_len={len(mapped_source) if hasattr(mapped_source, '__len__') else -1})"
-        )
+        if isinstance(source, dict) or (hasattr(source, "keys") and hasattr(source, "__getitem__")):
+            mapped_source = {str(k): str(source[k]) for k in source.keys()}
+            if "hip" in mapped_source and "cuda" not in mapped_source:
+                mapped_source["cuda"] = mapped_source["hip"]
+            src_keys = sorted(mapped_source.keys())
+            cuda_src_len = len(mapped_source.get("cuda", ""))
+            _trace_tilelang(
+                f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt}, "
+                f"code_len={len(mapped_code) if hasattr(mapped_code, '__len__') else -1}, "
+                f"src_keys={src_keys}, cuda_src_len={cuda_src_len})"
+            )
+        else:
+            mapped_source = (
+                source
+                if source
+                else (code if fmt_str != "hsaco" and isinstance(code, str) else source)
+            )
+            _trace_tilelang(
+                f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt}, "
+                f"code_len={len(mapped_code) if hasattr(mapped_code, '__len__') else -1}, "
+                f"src_len={len(mapped_source) if hasattr(mapped_source, '__len__') else -1})"
+            )
         return cuda_create(mapped_code, mapped_fmt, fmap, mapped_source)
 
     def _amda_rocm_module_load_bytes(data):
@@ -7554,8 +7566,14 @@ rp.ROCMPassPipelineBody(fake_mod, {"kind": "hip"})
 assert seen_targets["host_k"] == "cuda", seen_targets
 assert seen_targets["dev_k"] == "hip", seen_targets
 
-# 3. TVM module bridge (rocm/hsaco -> cuda/cubin, and bidirectional code/source bridging for cython)
+# 3. TVM module bridge (rocm/hsaco -> cuda/cubin, source_map["hip"] -> ["cuda"] for cython)
 assert reg_funcs["ffi.Module.create.rocm"](b"\x7fELF", "hsaco", {}, {}) == ("CUDA_CREATE", "cubin", b"\x7fELF", {})
+assert reg_funcs["ffi.Module.create.rocm"](b"ptx", "ptx", {}, {"hip": "__global__ void main_kernel() {}"}) == (
+    "CUDA_CREATE",
+    "ptx",
+    b"ptx",
+    {"hip": "__global__ void main_kernel() {}", "cuda": "__global__ void main_kernel() {}"},
+)
 assert reg_funcs["ffi.Module.create.rocm"]("", "ptx", {}, "__global__ void main_kernel() {}") == (
     "CUDA_CREATE", "ptx", "__global__ void main_kernel() {}", "__global__ void main_kernel() {}"
 )

@@ -1733,9 +1733,15 @@ fn next_free_attr_group_id(ir: &str) -> u32 {
 fn replace_all_intrinsic_refs(ir: &str, renames: &[(String, String)]) -> String {
     let mut out = ir.to_owned();
     for (old_name, new_name) in renames {
-        let needle = format!("@{old_name}");
+        let quoted_needle = format!("@\"{old_name}\"");
         let repl = format!("@{new_name}");
-        out = out.replace(&needle, &repl);
+        if out.contains(&quoted_needle) {
+            out = out.replace(&quoted_needle, &repl);
+        }
+        let needle = format!("@{old_name}");
+        if old_name != new_name && out.contains(&needle) {
+            out = out.replace(&needle, &repl);
+        }
     }
     out
 }
@@ -1827,6 +1833,7 @@ pub fn rewrite_nvvm_ir_to_amdgpu(nvvm_ir: &str, target: IsaTarget) -> Result<Str
                 }
                 if sym.starts_with("__nv_") {
                     if let Some(body) = emit_libdevice_body(&sym) {
+                        renames.push((sym.clone(), sym.clone()));
                         if seen_libdev_syms.insert(sym) {
                             emitted_libdev_bodies.push(body);
                         }
@@ -2496,5 +2503,58 @@ entry:
         let ptx = compile_nvvm_ir_to_ptx(&[math_only], "sm_80", 2)
             .expect("extern __nv_sinf PTX compile should not crash llc");
         assert!(ptx.contains("math_ptx_k"), "unexpected PTX:\n{ptx}");
+    }
+
+    #[test]
+    fn rewrites_quoted_nvvm_intrinsics_and_libdevice_in_single_module() {
+        let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @"llvm.nvvm.read.ptx.sreg.tid.x"()
+declare i32 @"llvm.nvvm.read.ptx.sreg.ntid.x"()
+declare i32 @"llvm.nvvm.read.ptx.sreg.ctaid.x"()
+declare { i32, i1 } @"llvm.nvvm.shfl.sync.i32"(i32, i32, i32, i32, i32)
+declare float @"__nv_sinf"(float)
+
+define void @quoted_oot_k(i32* %oi, float* %of, float %x) {
+entry:
+  %tid = call i32 @"llvm.nvvm.read.ptx.sreg.tid.x"()
+  %ntid = call i32 @"llvm.nvvm.read.ptx.sreg.ntid.x"()
+  %ctaid = call i32 @"llvm.nvvm.read.ptx.sreg.ctaid.x"()
+  %mul = mul i32 %ctaid, %ntid
+  %idx = add i32 %mul, %tid
+  %s = call { i32, i1 } @"llvm.nvvm.shfl.sync.i32"(i32 -1, i32 2, i32 %idx, i32 1, i32 31)
+  %v = extractvalue { i32, i1 } %s, 0
+  store i32 %v, i32* %oi, align 4
+  %f = call float @"__nv_sinf"(float %x)
+  store float %f, float* %of, align 4
+  ret void
+}
+
+!nvvm.annotations = !{!0}
+!0 = !{void (i32*, float*, float)* @quoted_oot_k, !"kernel", i32 1}
+"#;
+        let rewritten = rewrite_nvvm_ir_to_amdgpu(ir, IsaTarget::Gfx942)
+            .expect("rewrite quoted NVVM intrinsics");
+        assert!(
+            !rewritten.contains("llvm.nvvm."),
+            "unrewritten llvm.nvvm. reference remained:\n{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("@\"__nv_sinf\""),
+            "quoted libdevice call remained:\n{rewritten}"
+        );
+
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_codegen_tools() {
+            return;
+        }
+        let hsaco = compile_nvvm_ir_to_hsaco(&[ir], IsaTarget::Gfx942, 3)
+            .expect("compile single-module quoted NVVM IR -> COv5 HSACO");
+        let img = parse_hsaco(&hsaco).expect("parse quoted OOT HSACO");
+        assert_eq!(img.isa, IsaTarget::Gfx942);
+        assert!(img.kernels.iter().any(|k| k.name == "quoted_oot_k"));
     }
 }
