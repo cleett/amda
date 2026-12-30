@@ -111,6 +111,79 @@ __host__ __device__ __forceinline__ __half_raw __nv_cvt_fp8_to_halfraw(
     return __half_raw{(unsigned short)(sign | f16_exp | f16_mant)};
 }
 
+__host__ __device__ __forceinline__ __nv_fp8_storage_t __nv_cvt_halfraw_to_fp8(
+    const __half_raw x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    return __nv_cvt_float_to_fp8(__amda_f16_bits_to_f32(x.x), saturate, fp8_interpretation);
+}
+
+__host__ __device__ __forceinline__ __nv_fp8_storage_t __nv_cvt_bfloat16raw_to_fp8(
+    const __nv_bfloat16_raw x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    return __nv_cvt_float_to_fp8(__amda_bf16_bits_to_f32(x.x), saturate, fp8_interpretation);
+}
+
+__host__ __device__ __forceinline__ __nv_fp8_storage_t __nv_cvt_double_to_fp8(
+    const double x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    return __nv_cvt_float_to_fp8((float)x, saturate, fp8_interpretation);
+}
+
+__host__ __device__ __forceinline__ __nv_fp8x2_storage_t __nv_cvt_float2_to_fp8x2(
+    const float2 x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    __nv_fp8_storage_t lo = __nv_cvt_float_to_fp8(x.x, saturate, fp8_interpretation);
+    __nv_fp8_storage_t hi = __nv_cvt_float_to_fp8(x.y, saturate, fp8_interpretation);
+    return (__nv_fp8x2_storage_t)((uint16_t)lo | ((uint16_t)hi << 8));
+}
+
+__host__ __device__ __forceinline__ __nv_fp8x2_storage_t __nv_cvt_halfraw2_to_fp8x2(
+    const __half2_raw x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    __nv_fp8_storage_t lo = __nv_cvt_halfraw_to_fp8(__half_raw{x.x}, saturate, fp8_interpretation);
+    __nv_fp8_storage_t hi = __nv_cvt_halfraw_to_fp8(__half_raw{x.y}, saturate, fp8_interpretation);
+    return (__nv_fp8x2_storage_t)((uint16_t)lo | ((uint16_t)hi << 8));
+}
+
+__host__ __device__ __forceinline__ __nv_fp8x2_storage_t __nv_cvt_bfloat16raw2_to_fp8x2(
+    const __nv_bfloat162_raw x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    __nv_fp8_storage_t lo = __nv_cvt_bfloat16raw_to_fp8(__nv_bfloat16_raw{x.x}, saturate, fp8_interpretation);
+    __nv_fp8_storage_t hi = __nv_cvt_bfloat16raw_to_fp8(__nv_bfloat16_raw{x.y}, saturate, fp8_interpretation);
+    return (__nv_fp8x2_storage_t)((uint16_t)lo | ((uint16_t)hi << 8));
+}
+
+__host__ __device__ __forceinline__ __nv_fp8x2_storage_t __nv_cvt_double2_to_fp8x2(
+    const double2 x,
+    const __nv_saturation_t saturate,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    __nv_fp8_storage_t lo = __nv_cvt_double_to_fp8(x.x, saturate, fp8_interpretation);
+    __nv_fp8_storage_t hi = __nv_cvt_double_to_fp8(x.y, saturate, fp8_interpretation);
+    return (__nv_fp8x2_storage_t)((uint16_t)lo | ((uint16_t)hi << 8));
+}
+
+__host__ __device__ __forceinline__ __half2_raw __nv_cvt_fp8x2_to_halfraw2(
+    const __nv_fp8x2_storage_t x,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    __half_raw lo = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)(x & 0xFFu), fp8_interpretation);
+    __half_raw hi = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)((x >> 8) & 0xFFu), fp8_interpretation);
+    return __half2_raw{lo.x, hi.x};
+}
+
 struct __attribute__((aligned(1))) __nv_fp8_e4m3 {
     __nv_fp8_storage_t __x;
     __host__ __device__ __nv_fp8_e4m3() = default;

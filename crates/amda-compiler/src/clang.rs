@@ -3283,6 +3283,60 @@ extern "C" __global__ void m16_cuda_math_smoke(__half *oh, __nv_bfloat16 *ob, fl
         .unwrap();
         let _hsaco = compile_cu_to_hsaco(&cu_path, IsaTarget::Gfx942, "c++17", "O2", &[])
             .expect("compile CUDA half/bf16/float math smoke to HSACO");
+
+        // Verify CUDA 12.6 macros, fp8/half/bf16 rounding & int converters, ::isnan/::isinf,
+        // __cvta_generic_to_shared, and inline PTX fallback via Hybrid -> Ptx fatbin path.
+        let ptx_cu_path = ws.root.join("cuda_force_cuda_smoke.cu");
+        fs::write(
+            &ptx_cu_path,
+            r#"
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 0))
+#include <cuda_fp8.h>
+#endif
+extern "C" __global__ void m16_force_cuda_smoke(
+    float *out, unsigned char *fp8_out, unsigned int *meta_out
+) {
+    __shared__ float smem[4];
+    smem[0] = out[0];
+    unsigned int saddr = static_cast<unsigned int>(__cvta_generic_to_shared(smem));
+    __half h_rd = __float2half_rd(out[0]);
+    __half h_ru = __float2half_ru(out[0]);
+    __half h_rz = __float2half_rz(out[0]);
+    int hi = __half2int_rn(h_rd);
+    __half h_from_i = __int2half_rn(hi);
+    __half h_from_u = __uint2half_rn(static_cast<unsigned int>(hi >= 0 ? hi : 0));
+    __nv_bfloat16 b_rd = __float2bfloat16_rd(out[0]);
+    __nv_bfloat16 b_ru = __float2bfloat16_ru(out[0]);
+    __nv_bfloat16 b_rz = __float2bfloat16_rz(out[0]);
+    __nv_bfloat16_raw br = b_rd;
+    __nv_fp8_storage_t f8 = __nv_cvt_bfloat16raw_to_fp8(br, __NV_SATFINITE, __NV_E4M3);
+    float f = __half2float(__hmax_nan(h_ru, h_rz))
+            + __half2float(__hadd_rn(h_from_i, h_from_u))
+            + __bfloat162float(__hmax_nan(b_ru, b_rz));
+    if (::isnan(f) || ::isinf(f)) f = __saturatef(f);
+    unsigned int lid = 0u;
+    asm volatile("mov.u32 %0, %%laneid;" : "=r"(lid));
+    out[0] = f;
+    fp8_out[0] = f8;
+    meta_out[0] = saddr ^ lid ^ __brev(lid) ^ __byte_perm(saddr, lid, 0x3210u);
+}
+"#,
+        )
+        .unwrap();
+        let (fatbin, kernels) = compile_cu_to_fatbin(
+            &ptx_cu_path,
+            &[IsaTarget::Gfx942],
+            ClangDeviceMode::Hybrid,
+            "c++20",
+            "O2",
+            &[],
+        )
+        .expect("compile FORCE_CUDA smoke via Hybrid -> Ptx fallback");
+        assert!(!fatbin.is_empty());
+        assert!(kernels.iter().any(|k| k.contains("m16_force_cuda_smoke")));
     }
 
     #[test]

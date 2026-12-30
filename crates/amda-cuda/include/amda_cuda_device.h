@@ -36,6 +36,19 @@ using size_t = decltype(sizeof(0));
 #define AMDA_ON_DEVICE 0
 #endif
 
+#if defined(__CUDACC__) || defined(__NVPTX__)
+/* Advertise CUDA 12.6 (not 12.8) so CUTLASS/TileLang enable `<cuda_fp8.h>` without requesting `<cuda_fp4.h>`. */
+#ifndef __CUDACC_VER_MAJOR__
+#define __CUDACC_VER_MAJOR__ 12
+#endif
+#ifndef __CUDACC_VER_MINOR__
+#define __CUDACC_VER_MINOR__ 6
+#endif
+#ifndef __CUDACC_VER_BUILD__
+#define __CUDACC_VER_BUILD__ 85
+#endif
+#endif
+
 #if defined(__CUDACC__) || defined(__HIP__) || AMDA_ON_DEVICE
 #ifndef __global__
 #define __global__ __attribute__((global))
@@ -952,6 +965,19 @@ __device__ __forceinline__ int __ffs(int x) { return x ? (__builtin_ctz((unsigne
 __device__ __forceinline__ int __ffsll(long long x) { return x ? (__builtin_ctzll((unsigned long long)x) + 1) : 0; }
 __device__ __forceinline__ int __clz(int x) { return x ? __builtin_clz((unsigned int)x) : 32; }
 __device__ __forceinline__ int __clzll(long long x) { return x ? __builtin_clzll((unsigned long long)x) : 64; }
+__device__ __forceinline__ unsigned int __brev(unsigned int x) { return __builtin_bitreverse32(x); }
+__device__ __forceinline__ unsigned long long __brevll(unsigned long long x) { return __builtin_bitreverse64(x); }
+__device__ __forceinline__ unsigned int __byte_perm(unsigned int x, unsigned int y, unsigned int s) {
+    unsigned int r = 0u;
+    for (int i = 0; i < 4; ++i) {
+        unsigned int sel = (s >> (i * 4)) & 0x7u;
+        unsigned int byte = (sel < 4u)
+            ? ((x >> (sel * 8u)) & 0xFFu)
+            : ((y >> ((sel - 4u) * 8u)) & 0xFFu);
+        r |= byte << (i * 8);
+    }
+    return r;
+}
 __device__ __forceinline__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b) {
     return (unsigned long long)(((__uint128_t)a * (__uint128_t)b) >> 64);
 }
@@ -960,6 +986,78 @@ __device__ __forceinline__ long long __mul64hi(long long a, long long b) {
 }
 __device__ __forceinline__ float __fdiv_rn(float a, float b) { return a / b; }
 __device__ __forceinline__ float __fdividef(float a, float b) { return a / b; }
+__device__ __forceinline__ float __fadd_rn(float a, float b) { return a + b; }
+__device__ __forceinline__ float __fmul_rn(float a, float b) { return a * b; }
+__device__ __forceinline__ float __fmaf_rn(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+__device__ __forceinline__ float __frcp_rn(float x) { return 1.0f / x; }
+__device__ __forceinline__ float __frsqrt_rn(float x) { return 1.0f / __builtin_sqrtf(x); }
+__device__ __forceinline__ float __fsqrt_rn(float x) { return __builtin_sqrtf(x); }
+__device__ __forceinline__ float __saturatef(float x) {
+    if (x != x || x <= 0.0f) return 0.0f;
+    return x >= 1.0f ? 1.0f : x;
+}
+__device__ __forceinline__ int __float2int_rn(float x) { return (int)__builtin_rintf(x); }
+__device__ __forceinline__ int __float2int_rz(float x) { return (int)__builtin_truncf(x); }
+__device__ __forceinline__ int __float2int_rd(float x) { return (int)__builtin_floorf(x); }
+__device__ __forceinline__ int __float2int_ru(float x) { return (int)__builtin_ceilf(x); }
+__device__ __forceinline__ unsigned int __float2uint_rn(float x) { return (unsigned int)__builtin_rintf(x); }
+__device__ __forceinline__ unsigned int __float2uint_rz(float x) { return (unsigned int)__builtin_truncf(x); }
+__device__ __forceinline__ unsigned int __float2uint_rd(float x) { return (unsigned int)__builtin_floorf(x); }
+__device__ __forceinline__ unsigned int __float2uint_ru(float x) { return (unsigned int)__builtin_ceilf(x); }
+__device__ __forceinline__ float __int2float_rn(int x) { return (float)x; }
+__device__ __forceinline__ float __uint2float_rn(unsigned int x) { return (float)x; }
+__device__ __forceinline__ size_t __cvta_generic_to_shared(const void *ptr) {
+#if defined(__NVPTX__)
+    unsigned long long ret;
+    asm("cvta.to.shared.u64 %0, %1;" : "=l"(ret) : "l"(ptr));
+    return (size_t)ret;
+#else
+    return reinterpret_cast<size_t>(ptr);
+#endif
+}
+__device__ __forceinline__ void *__cvta_shared_to_generic(size_t ptr) {
+#if defined(__NVPTX__)
+    void *ret;
+    asm("cvta.shared.u64 %0, %1;" : "=l"(ret) : "l"(ptr));
+    return ret;
+#else
+    return reinterpret_cast<void *>(ptr);
+#endif
+}
+__device__ __forceinline__ size_t __cvta_generic_to_global(const void *ptr) {
+#if defined(__NVPTX__)
+    unsigned long long ret;
+    asm("cvta.to.global.u64 %0, %1;" : "=l"(ret) : "l"(ptr));
+    return (size_t)ret;
+#else
+    return reinterpret_cast<size_t>(ptr);
+#endif
+}
+__device__ __forceinline__ void *__cvta_global_to_generic(size_t ptr) {
+#if defined(__NVPTX__)
+    void *ret;
+    asm("cvta.global.u64 %0, %1;" : "=l"(ret) : "l"(ptr));
+    return ret;
+#else
+    return reinterpret_cast<void *>(ptr);
+#endif
+}
+__device__ __forceinline__ void __nanosleep(unsigned int ns) {
+#if defined(__AMDGCN__)
+    if (ns) __builtin_amdgcn_s_sleep(1);
+#elif defined(__NVPTX__)
+    asm volatile("nanosleep.u32 %0;" :: "r"(ns));
+#else
+    (void)ns;
+#endif
+}
+__device__ __forceinline__ void __trap() {
+#if defined(__NVPTX__)
+    asm volatile("trap;");
+#else
+    __builtin_trap();
+#endif
+}
 __device__ __forceinline__ double __longlong_as_double(long long x) {
     double r = 0.0;
     __builtin_memcpy(&r, &x, 8);
@@ -1096,6 +1194,20 @@ __device__ __forceinline__ bool isfinite(float x) {
 }
 __device__ __forceinline__ bool isfinite(double x) {
     return (((unsigned long long)__double_as_longlong(x)) & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+__device__ __forceinline__ bool isnan(float x) {
+    unsigned int b = __float_as_uint(x);
+    return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u;
+}
+__device__ __forceinline__ bool isnan(double x) {
+    unsigned long long b = (unsigned long long)__double_as_longlong(x);
+    return (b & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (b & 0x000fffffffffffffull) != 0ull;
+}
+__device__ __forceinline__ bool isinf(float x) {
+    return (__float_as_uint(x) & 0x7fffffffu) == 0x7f800000u;
+}
+__device__ __forceinline__ bool isinf(double x) {
+    return (((unsigned long long)__double_as_longlong(x)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull;
 }
 __device__ __forceinline__ double ldexp(double x, int exp) {
 #if defined(__AMDGCN__)
@@ -1663,15 +1775,45 @@ __device__ double cbrt(double x);
 __device__ double copysign(double x, double y);
 __device__ bool signbit(double x);
 __device__ bool isfinite(double x);
+__device__ bool isnan(float x);
+__device__ bool isnan(double x);
+__device__ bool isinf(float x);
+__device__ bool isinf(double x);
 
 __device__ int __ffs(int x);
 __device__ int __ffsll(long long x);
 __device__ int __clz(int x);
 __device__ int __clzll(long long x);
+__device__ unsigned int __brev(unsigned int x);
+__device__ unsigned long long __brevll(unsigned long long x);
+__device__ unsigned int __byte_perm(unsigned int x, unsigned int y, unsigned int s);
 __device__ int __popc(unsigned int x);
 __device__ int __popcll(unsigned long long x);
 __device__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b);
 __device__ long long __mul64hi(long long a, long long b);
+__device__ float __fadd_rn(float a, float b);
+__device__ float __fmul_rn(float a, float b);
+__device__ float __fmaf_rn(float a, float b, float c);
+__device__ float __frcp_rn(float x);
+__device__ float __frsqrt_rn(float x);
+__device__ float __fsqrt_rn(float x);
+__device__ float __saturatef(float x);
+__device__ int __float2int_rn(float x);
+__device__ int __float2int_rz(float x);
+__device__ int __float2int_rd(float x);
+__device__ int __float2int_ru(float x);
+__device__ unsigned int __float2uint_rn(float x);
+__device__ unsigned int __float2uint_rz(float x);
+__device__ unsigned int __float2uint_rd(float x);
+__device__ unsigned int __float2uint_ru(float x);
+__device__ float __int2float_rn(int x);
+__device__ float __uint2float_rn(unsigned int x);
+__device__ size_t __cvta_generic_to_shared(const void *ptr);
+__device__ void *__cvta_shared_to_generic(size_t ptr);
+__device__ size_t __cvta_generic_to_global(const void *ptr);
+__device__ void *__cvta_global_to_generic(size_t ptr);
+__device__ void __nanosleep(unsigned int ns);
+__device__ void __trap();
 
 #endif /* AMDA_ON_DEVICE */
 

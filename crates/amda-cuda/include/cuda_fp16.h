@@ -25,6 +25,87 @@ __host__ __device__ __forceinline__ __half __short_as_half(short s) {
     return __half(__half_raw{(unsigned short)s});
 }
 
+__host__ __device__ __forceinline__ __half __float2half_rd(float v) {
+    unsigned short h = __amda_f32_to_f16_bits(v);
+    if (v != v) return __half(__half_raw{h});
+    float r = __amda_f16_bits_to_f32(h);
+    if (r > v) {
+        if ((h & 0x7FFFu) == 0u) return __half(__half_raw{0x8001u});
+        h = (unsigned short)((h & 0x8000u) ? (h + 1u) : (h - 1u));
+    }
+    return __half(__half_raw{h});
+}
+__host__ __device__ __forceinline__ __half __float2half_ru(float v) {
+    unsigned short h = __amda_f32_to_f16_bits(v);
+    if (v != v) return __half(__half_raw{h});
+    float r = __amda_f16_bits_to_f32(h);
+    if (r < v) {
+        if ((h & 0x7FFFu) == 0u) return __half(__half_raw{0x0001u});
+        h = (unsigned short)((h & 0x8000u) ? (h - 1u) : (h + 1u));
+    }
+    return __half(__half_raw{h});
+}
+__host__ __device__ __forceinline__ __half __float2half_rz(float v) {
+    unsigned short h = __amda_f32_to_f16_bits(v);
+    if (v != v) return __half(__half_raw{h});
+    float r = __amda_f16_bits_to_f32(h);
+    if (((v >= 0.0f && r > v) || (v < 0.0f && r < v)) && (h & 0x7FFFu) != 0u) {
+        h = (unsigned short)(h - 1u);
+    }
+    return __half(__half_raw{h});
+}
+__host__ __device__ __forceinline__ __half __double2half(double d) { return __float2half((float)d); }
+
+__host__ __device__ __forceinline__ int __half2int_rn(__half h) { return (int)__builtin_rintf(__half2float(h)); }
+__host__ __device__ __forceinline__ int __half2int_rz(__half h) { return (int)__builtin_truncf(__half2float(h)); }
+__host__ __device__ __forceinline__ int __half2int_rd(__half h) { return (int)__builtin_floorf(__half2float(h)); }
+__host__ __device__ __forceinline__ int __half2int_ru(__half h) { return (int)__builtin_ceilf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned int __half2uint_rn(__half h) { return (unsigned int)__builtin_rintf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned int __half2uint_rz(__half h) { return (unsigned int)__builtin_truncf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned int __half2uint_rd(__half h) { return (unsigned int)__builtin_floorf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned int __half2uint_ru(__half h) { return (unsigned int)__builtin_ceilf(__half2float(h)); }
+__host__ __device__ __forceinline__ short __half2short_rn(__half h) { return (short)__half2int_rn(h); }
+__host__ __device__ __forceinline__ short __half2short_rz(__half h) { return (short)__half2int_rz(h); }
+__host__ __device__ __forceinline__ short __half2short_rd(__half h) { return (short)__half2int_rd(h); }
+__host__ __device__ __forceinline__ short __half2short_ru(__half h) { return (short)__half2int_ru(h); }
+__host__ __device__ __forceinline__ unsigned short __half2ushort_rn(__half h) { return (unsigned short)__half2uint_rn(h); }
+__host__ __device__ __forceinline__ unsigned short __half2ushort_rz(__half h) { return (unsigned short)__half2uint_rz(h); }
+__host__ __device__ __forceinline__ unsigned short __half2ushort_rd(__half h) { return (unsigned short)__half2uint_rd(h); }
+__host__ __device__ __forceinline__ unsigned short __half2ushort_ru(__half h) { return (unsigned short)__half2uint_ru(h); }
+__host__ __device__ __forceinline__ long long __half2ll_rn(__half h) { return (long long)__builtin_rintf(__half2float(h)); }
+__host__ __device__ __forceinline__ long long __half2ll_rz(__half h) { return (long long)__builtin_truncf(__half2float(h)); }
+__host__ __device__ __forceinline__ long long __half2ll_rd(__half h) { return (long long)__builtin_floorf(__half2float(h)); }
+__host__ __device__ __forceinline__ long long __half2ll_ru(__half h) { return (long long)__builtin_ceilf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned long long __half2ull_rn(__half h) { return (unsigned long long)__builtin_rintf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned long long __half2ull_rz(__half h) { return (unsigned long long)__builtin_truncf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned long long __half2ull_rd(__half h) { return (unsigned long long)__builtin_floorf(__half2float(h)); }
+__host__ __device__ __forceinline__ unsigned long long __half2ull_ru(__half h) { return (unsigned long long)__builtin_ceilf(__half2float(h)); }
+
+__host__ __device__ __forceinline__ __half __int2half_rn(int n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __int2half_rz(int n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __int2half_rd(int n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __int2half_ru(int n) { return __float2half_ru((float)n); }
+__host__ __device__ __forceinline__ __half __uint2half_rn(unsigned int n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __uint2half_rz(unsigned int n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __uint2half_rd(unsigned int n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __uint2half_ru(unsigned int n) { return __float2half_ru((float)n); }
+__host__ __device__ __forceinline__ __half __short2half_rn(short n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __short2half_rz(short n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __short2half_rd(short n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __short2half_ru(short n) { return __float2half_ru((float)n); }
+__host__ __device__ __forceinline__ __half __ushort2half_rn(unsigned short n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __ushort2half_rz(unsigned short n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __ushort2half_rd(unsigned short n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __ushort2half_ru(unsigned short n) { return __float2half_ru((float)n); }
+__host__ __device__ __forceinline__ __half __ll2half_rn(long long n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __ll2half_rz(long long n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __ll2half_rd(long long n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __ll2half_ru(long long n) { return __float2half_ru((float)n); }
+__host__ __device__ __forceinline__ __half __ull2half_rn(unsigned long long n) { return __float2half_rn((float)n); }
+__host__ __device__ __forceinline__ __half __ull2half_rz(unsigned long long n) { return __float2half_rz((float)n); }
+__host__ __device__ __forceinline__ __half __ull2half_rd(unsigned long long n) { return __float2half_rd((float)n); }
+__host__ __device__ __forceinline__ __half __ull2half_ru(unsigned long long n) { return __float2half_ru((float)n); }
+
 __host__ __device__ __forceinline__ __half2 __floats2half2_rn(float a, float b) {
     return __half2(__float2half(a), __float2half(b));
 }
@@ -84,6 +165,28 @@ __host__ __device__ __forceinline__ bool __hisnan(__half a) {
 __host__ __device__ __forceinline__ int __hisinf(__half a) {
     if ((a.__x & 0x7FFFu) != 0x7C00u) return 0;
     return (a.__x & 0x8000u) ? -1 : 1;
+}
+__host__ __device__ __forceinline__ __half __hmax_nan(__half a, __half b) {
+    if (__hisnan(a)) return a;
+    if (__hisnan(b)) return b;
+    return __hmax(a, b);
+}
+__host__ __device__ __forceinline__ __half __hmin_nan(__half a, __half b) {
+    if (__hisnan(a)) return a;
+    if (__hisnan(b)) return b;
+    return __hmin(a, b);
+}
+__host__ __device__ __forceinline__ __half2 __hmax2(__half2 a, __half2 b) {
+    return __half2(__hmax(a.x, b.x), __hmax(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hmin2(__half2 a, __half2 b) {
+    return __half2(__hmin(a.x, b.x), __hmin(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hmax2_nan(__half2 a, __half2 b) {
+    return __half2(__hmax_nan(a.x, b.x), __hmax_nan(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hmin2_nan(__half2 a, __half2 b) {
+    return __half2(__hmin_nan(a.x, b.x), __hmin_nan(a.y, b.y));
 }
 
 __host__ __device__ __forceinline__ __half2 __hadd2(__half2 a, __half2 b) {

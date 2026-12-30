@@ -23,9 +23,11 @@ pub const NVJITLINK_ERROR_INTERNAL: c_int = 6;
 
 const NVJITLINK_INPUT_CUBIN: c_int = 1;
 const NVJITLINK_INPUT_PTX: c_int = 2;
+const NVJITLINK_INPUT_LTOIR: c_int = 3;
 const NVJITLINK_INPUT_FATBIN: c_int = 4;
 const NVJITLINK_INPUT_OBJECT: c_int = 5;
 const NVJITLINK_INPUT_LIBRARY: c_int = 6;
+const NVJITLINK_INPUT_INDEX: c_int = 7;
 const NVJITLINK_INPUT_ANY: c_int = 10;
 
 #[derive(Default)]
@@ -121,7 +123,11 @@ fn ingest_bytes(st: &mut LinkState, input_type: c_int, data: &[u8]) -> Result<()
             st.ptx_modules.push(s.to_owned());
             Ok(())
         }
-        NVJITLINK_INPUT_OBJECT | NVJITLINK_INPUT_LIBRARY | NVJITLINK_INPUT_ANY => {
+        NVJITLINK_INPUT_LTOIR
+        | NVJITLINK_INPUT_OBJECT
+        | NVJITLINK_INPUT_LIBRARY
+        | NVJITLINK_INPUT_INDEX
+        | NVJITLINK_INPUT_ANY => {
             if is_elf(data) || is_fatbin(data) {
                 st.binary_images.push(data.to_vec());
                 return Ok(());
@@ -131,7 +137,11 @@ fn ingest_bytes(st: &mut LinkState, input_type: c_int, data: &[u8]) -> Result<()
                 None => data,
             };
             if let Ok(s) = core::str::from_utf8(clean) {
-                if s.contains(".entry") || s.contains(".version") || s.contains(".func") {
+                if s.contains(".entry")
+                    || s.contains(".version")
+                    || s.contains(".func")
+                    || s.contains(".target")
+                {
                     st.ptx_modules.push(s.to_owned());
                     return Ok(());
                 }
@@ -469,6 +479,58 @@ mod tests {
         let elf = b"\x7fELF\x02\x01\x01\x00FAKEHSACO";
         assert_eq!(
             nvJitLinkAddData(h2, NVJITLINK_INPUT_CUBIN, elf.as_ptr() as *const c_void, elf.len(), core::ptr::null()),
+            NVJITLINK_SUCCESS
+        );
+        assert_eq!(nvJitLinkComplete(h2), NVJITLINK_SUCCESS);
+        let mut csz = 0usize;
+        assert_eq!(nvJitLinkGetLinkedCubinSize(h2, &mut csz), NVJITLINK_SUCCESS);
+        let mut cbuf = vec![0u8; csz];
+        assert_eq!(
+            nvJitLinkGetLinkedCubin(h2, cbuf.as_mut_ptr() as *mut c_void),
+            NVJITLINK_SUCCESS
+        );
+        assert_eq!(cbuf.as_slice(), elf);
+        assert_eq!(nvJitLinkDestroy(&mut h2), NVJITLINK_SUCCESS);
+    }
+
+    #[test]
+    fn nvjitlink_accepts_ltoir_ptx_and_index_elf() {
+        let mut h: nvJitLinkHandle = core::ptr::null_mut();
+        assert_eq!(nvJitLinkCreate(&mut h, 0, core::ptr::null()), NVJITLINK_SUCCESS);
+        let lto_ptx = b".target sm_80\n.visible .entry lto_k() { ret; }\n\0";
+        assert_eq!(
+            nvJitLinkAddData(
+                h,
+                NVJITLINK_INPUT_LTOIR,
+                lto_ptx.as_ptr() as *const c_void,
+                lto_ptx.len(),
+                core::ptr::null()
+            ),
+            NVJITLINK_SUCCESS
+        );
+        assert_eq!(nvJitLinkComplete(h), NVJITLINK_SUCCESS);
+        let mut ptx_sz = 0usize;
+        assert_eq!(nvJitLinkGetLinkedPtxSize(h, &mut ptx_sz), NVJITLINK_SUCCESS);
+        let mut ptx_buf = vec![0u8; ptx_sz];
+        assert_eq!(
+            nvJitLinkGetLinkedPtx(h, ptx_buf.as_mut_ptr() as *mut c_char),
+            NVJITLINK_SUCCESS
+        );
+        let linked = CStr::from_bytes_until_nul(&ptx_buf).unwrap().to_str().unwrap();
+        assert!(linked.contains(".entry lto_k()"));
+        assert_eq!(nvJitLinkDestroy(&mut h), NVJITLINK_SUCCESS);
+
+        let mut h2: nvJitLinkHandle = core::ptr::null_mut();
+        assert_eq!(nvJitLinkCreate(&mut h2, 0, core::ptr::null()), NVJITLINK_SUCCESS);
+        let elf = b"\x7fELF\x02\x01\x01\x00INDEX";
+        assert_eq!(
+            nvJitLinkAddData(
+                h2,
+                NVJITLINK_INPUT_INDEX,
+                elf.as_ptr() as *const c_void,
+                elf.len(),
+                core::ptr::null()
+            ),
             NVJITLINK_SUCCESS
         );
         assert_eq!(nvJitLinkComplete(h2), NVJITLINK_SUCCESS);

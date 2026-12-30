@@ -5076,9 +5076,18 @@ def _register_amda_rocm_to_cuda_module_bridge():
     def _amda_rocm_module_create(code, fmt, fmap, source):
         fmt_str = str(fmt)
         mapped_fmt = "cubin" if fmt_str == "hsaco" else fmt
-        mapped_code = source if (fmt_str != "hsaco" and not code and source) else code
-        _trace_tilelang(f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt})")
-        return cuda_create(mapped_code, mapped_fmt, fmap, source)
+        mapped_code = code if code else source
+        mapped_source = (
+            source
+            if source
+            else (code if fmt_str != "hsaco" and isinstance(code, str) else source)
+        )
+        _trace_tilelang(
+            f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt}, "
+            f"code_len={len(mapped_code) if hasattr(mapped_code, '__len__') else -1}, "
+            f"src_len={len(mapped_source) if hasattr(mapped_source, '__len__') else -1})"
+        )
+        return cuda_create(mapped_code, mapped_fmt, fmap, mapped_source)
 
     def _amda_rocm_module_load_bytes(data):
         _trace_tilelang("bridging ffi.Module.load_from_bytes.{hsaco,hip} -> cuda")
@@ -5387,7 +5396,9 @@ def _amda_match_global_kernel(source, annotation="__global__"):
             matched = _amda_tl_re.findall(_AMDA_TL_KERNEL_PAT, line)
             if len(matched) >= 1:
                 return source.index(matched[0])
-    raise ValueError("No global kernel found in the source code")
+    raise ValueError(
+        f"No global kernel found in the source code (len={len(source)}, annotation={annotation!r})"
+    )
 
 
 def _amda_match_declare_kernel(source, annotation="__global__"):
@@ -5396,7 +5407,9 @@ def _amda_match_declare_kernel(source, annotation="__global__"):
             matched = _amda_tl_re.findall(_AMDA_TL_KERNEL_PAT, line)
             if len(matched) >= 1:
                 return source.index(matched[0] + "(")
-    raise ValueError("No global kernel found in the source code")
+    raise ValueError(
+        f"No global kernel found in the source code (len={len(source)}, annotation={annotation!r})"
+    )
 
 
 def _patch_tilelang_jit_adapter_utils(mod):
@@ -5587,13 +5600,16 @@ def _patch_numba_cuda_codegen(mod):
         return mod
 
     def _amda_get_cubin(self, cc=None):
-        if (
-            os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") == "1"
-            or os.environ.get("AMDA_NUMBA_FORCE_PTX") == "1"
-            or bool(getattr(self, "_linking_files", None))
-            or bool(getattr(self, "needs_cudadevrt", False))
-            or bool(getattr(self, "_lto", False))
-        ):
+        if os.environ.get("AMDA_DISABLE_NUMBA_BACKEND") == "1":
+            return orig_get_cubin(self, cc=cc)
+        if os.environ.get("AMDA_NUMBA_FORCE_PTX") == "1":
+            _trace_numba("AMDA_NUMBA_FORCE_PTX=1; using PTX->nvJitLink fallback")
+            return orig_get_cubin(self, cc=cc)
+        if bool(getattr(self, "_linking_files", None)):
+            _trace_numba("_linking_files non-empty; using PTX->nvJitLink fallback")
+            return orig_get_cubin(self, cc=cc)
+        if bool(getattr(self, "needs_cudadevrt", False)):
+            _trace_numba("needs_cudadevrt=True; using PTX->nvJitLink fallback")
             return orig_get_cubin(self, cc=cc)
 
         ensure_cc = getattr(self, "_ensure_cc", None)
@@ -7374,7 +7390,7 @@ import os, sys, types
 reg_funcs = {}
 def fake_get(name):
     if name == "ffi.Module.create.cuda":
-        return lambda code, fmt, fmap, source: ("CUDA_CREATE", fmt, code)
+        return lambda code, fmt, fmap, source: ("CUDA_CREATE", fmt, code, source)
     if name == "ffi.Module.load_from_bytes.cuda":
         return lambda data: ("CUDA_LOAD", data)
     if name == "device_api.cuda":
@@ -7538,10 +7554,13 @@ rp.ROCMPassPipelineBody(fake_mod, {"kind": "hip"})
 assert seen_targets["host_k"] == "cuda", seen_targets
 assert seen_targets["dev_k"] == "hip", seen_targets
 
-# 3. TVM module bridge (rocm/hsaco -> cuda/cubin, and empty code + source -> source for cython)
-assert reg_funcs["ffi.Module.create.rocm"](b"\x7fELF", "hsaco", {}, {}) == ("CUDA_CREATE", "cubin", b"\x7fELF")
+# 3. TVM module bridge (rocm/hsaco -> cuda/cubin, and bidirectional code/source bridging for cython)
+assert reg_funcs["ffi.Module.create.rocm"](b"\x7fELF", "hsaco", {}, {}) == ("CUDA_CREATE", "cubin", b"\x7fELF", {})
 assert reg_funcs["ffi.Module.create.rocm"]("", "ptx", {}, "__global__ void main_kernel() {}") == (
-    "CUDA_CREATE", "ptx", "__global__ void main_kernel() {}"
+    "CUDA_CREATE", "ptx", "__global__ void main_kernel() {}", "__global__ void main_kernel() {}"
+)
+assert reg_funcs["ffi.Module.create.rocm"]("__global__ void hip_k() {}", "hip", {}, "") == (
+    "CUDA_CREATE", "hip", "__global__ void hip_k() {}", "__global__ void hip_k() {}"
 )
 assert reg_funcs["ffi.Module.load_from_bytes.hsaco"](b"\x7fELF") == ("CUDA_LOAD", b"\x7fELF")
 
@@ -7748,8 +7767,8 @@ assert len(compiled) == 1
 assert bl.get_asm_strs()[0].startswith(".visible .entry")
 assert bl._linkerinfo_cache[(8, 0)] == "amda-native-nvvm-hsaco"
 
-# 3. Out-of-tree numba-cuda 0.30+ wraps ELF bytes in ObjectCode.from_cubin
-ol = ocg.CUDACodeLibrary(["define void @k() { ret void }"])
+# 3. Out-of-tree numba-cuda 0.30+ (including _lto=True default) wraps ELF bytes in ObjectCode.from_cubin
+ol = ocg.CUDACodeLibrary(["define void @k() { ret void }"], lto=True)
 obj = ol.get_cubin()
 assert isinstance(obj, FakeObjCode) and obj.raw == b"\x7fELF_FAKE_NVVM_HSACO"
 assert ol.get_asm_strs()[0].startswith(".visible .entry")
