@@ -126,6 +126,7 @@ pub enum TileStrategyKind {
     Skinny128x32,
     Db64x64,
     AsmPersistSk128x64,
+    AsmPersistSk256x256,
     Db128x112,
     Db256x160,
     Db128x96,
@@ -158,6 +159,7 @@ impl TileStrategyKind {
         Self::Skinny128x32,
         Self::Db64x64,
         Self::AsmPersistSk128x64,
+        Self::AsmPersistSk256x256,
         Self::Db128x112,
         Self::Db256x160,
         Self::Db128x96,
@@ -190,6 +192,7 @@ impl TileStrategyKind {
             Self::Skinny128x32 => "sk_128x32",
             Self::Db64x64 => "sk_db_64x64",
             Self::AsmPersistSk128x64 => "sk_persist_128x64",
+            Self::AsmPersistSk256x256 => "sk_persist_256x256",
             Self::Db128x112 => "db_128x112",
             Self::Db256x160 => "db_256x160",
             Self::Db128x96 => "db_128x96",
@@ -223,6 +226,7 @@ impl TileStrategyKind {
             "sk_128x32" | "Skinny128x32" => Some(Self::Skinny128x32),
             "sk_db_64x64" | "Db64x64" => Some(Self::Db64x64),
             "sk_persist_128x64" | "AsmPersistSk128x64" => Some(Self::AsmPersistSk128x64),
+            "sk_persist_256x256" | "AsmPersistSk256x256" => Some(Self::AsmPersistSk256x256),
             "db_128x112" | "Db128x112" => Some(Self::Db128x112),
             "db_256x160" | "Db256x160" => Some(Self::Db256x160),
             "db_128x96" | "Db128x96" => Some(Self::Db128x96),
@@ -258,6 +262,7 @@ impl TileStrategyKind {
                 | Self::Skinny128x32
                 | Self::Db64x64
                 | Self::AsmPersistSk128x64
+                | Self::AsmPersistSk256x256
                 | Self::Db128x112
                 | Self::Db256x160
                 | Self::Db128x96
@@ -613,6 +618,9 @@ impl TileConfig {
             {
                 Some(format!("amda_sk_persist_128x64_{}", dtype.as_str()))
             }
+            TileStrategyKind::AsmPersistSk256x256 => {
+                Some(format!("amda_sk_persist_256x256_{}", dtype.as_str()))
+            }
             TileStrategyKind::Db128x112 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) => {
                 Some(format!("amda_db_gemm_128x112_{}", dtype.as_str()))
             }
@@ -826,6 +834,9 @@ pub fn is_tile_config_feasible(
     if cfg.strategy.is_asm() {
         let isa_ok = match cfg.strategy {
             TileStrategyKind::Cdna4Pp256x256 => isa == IsaTarget::Gfx950 && cfg.elem_bytes == 2,
+            TileStrategyKind::AsmPersistSk256x256 => {
+                isa == IsaTarget::Gfx942 && matches!(cfg.elem_bytes, 1 | 2)
+            }
             TileStrategyKind::Db128x128Fp8
             | TileStrategyKind::Swar256x256Fp8
             | TileStrategyKind::Swar256x224Fp8 => isa == IsaTarget::Gfx942 && cfg.elem_bytes == 1,
@@ -848,6 +859,7 @@ pub fn is_tile_config_feasible(
                 TileStrategyKind::Asm256x256
                     | TileStrategyKind::Asm256x224
                     | TileStrategyKind::Asm128x128
+                    | TileStrategyKind::AsmPersistSk256x256
                     | TileStrategyKind::Db128x128Fp8
                     | TileStrategyKind::Swar256x256Fp8
                     | TileStrategyKind::Swar256x224Fp8
@@ -1126,6 +1138,29 @@ pub fn enumerate_candidate_tile_configs_with_stats(
                 2,
             ));
         }
+        let tiles_256 = m.div_ceil(256).saturating_mul(n.div_ceil(256));
+        let k_iters_256 = k.div_ceil(64);
+        if m >= 256
+            && n >= 256
+            && (16..=8192).contains(&tiles_256)
+            && k_iters_256 >= 16
+            && u64::from(tiles_256) * 100
+                < u64::from(tiles_256.div_ceil(cu)) * u64::from(cu) * 88
+        {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::AsmPersistSk256x256,
+                256,
+                256,
+                64,
+                4,
+                2,
+                cdna_wave,
+                1,
+                0,
+                TileGridPolicy::PersistStreamK,
+                2,
+            ));
+        }
         if m <= 6144 && n <= 6144 && (m <= 2560 || n <= 2560) {
             raw_candidates.push(TileConfig::new(
                 TileStrategyKind::Db128x112,
@@ -1194,6 +1229,30 @@ pub fn enumerate_candidate_tile_configs_with_stats(
                 1,
                 0,
                 TileGridPolicy::XcdRemap(8),
+                1,
+            ));
+        }
+        let cu = cu_count.max(1);
+        let tiles_256 = m.div_ceil(256).saturating_mul(n.div_ceil(256));
+        let k_iters_256 = k.div_ceil(128);
+        if m >= 256
+            && n >= 256
+            && (16..=8192).contains(&tiles_256)
+            && k_iters_256 >= 16
+            && u64::from(tiles_256) * 100
+                < u64::from(tiles_256.div_ceil(cu)) * u64::from(cu) * 88
+        {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::AsmPersistSk256x256,
+                256,
+                256,
+                128,
+                4,
+                2,
+                cdna_wave,
+                1,
+                0,
+                TileGridPolicy::PersistStreamK,
                 1,
             ));
         }
@@ -1469,7 +1528,10 @@ pub fn estimate_tile_config_latency_ns(
             }
         }
         TileGridPolicy::PersistStreamK => {
-            if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
+            if matches!(
+                cfg.strategy,
+                TileStrategyKind::AsmPersistSk128x64 | TileStrategyKind::AsmPersistSk256x256
+            ) {
                 1
             } else {
                 (cu / base_tiles.max(1)).clamp(1, 8)
@@ -1488,7 +1550,10 @@ pub fn estimate_tile_config_latency_ns(
     // Effective padded compute work accounting for wave quantization across CUs
     // without penalizing 1-wave kernels when `wgs_per_cu >= 2`.
     let k_padded = u64::from(k.div_ceil(cfg.bk).max(1)).saturating_mul(u64::from(cfg.bk));
-    let quantized_tile_ops = if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
+    let quantized_tile_ops = if matches!(
+        cfg.strategy,
+        TileStrategyKind::AsmPersistSk128x64 | TileStrategyKind::AsmPersistSk256x256
+    ) {
         base_tiles
             .saturating_mul(u64::from(cfg.bm))
             .saturating_mul(u64::from(cfg.bn))
@@ -1534,6 +1599,7 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Skinny128x32 => 835,
         TileStrategyKind::Db64x64 => 845,
         TileStrategyKind::AsmPersistSk128x64 => 885,
+        TileStrategyKind::AsmPersistSk256x256 => 960,
         TileStrategyKind::Db128x112 => 905,
         TileStrategyKind::Db256x160 => 915,
         TileStrategyKind::Db128x96 => 895,
@@ -1890,7 +1956,10 @@ pub fn tile_config_neighbors(
     let mut out = Vec::new();
     let n_tiles = m.div_ceil(cfg.bm).saturating_mul(n.div_ceil(cfg.bn)).max(1);
     if cfg.strategy.is_asm()
-        && cfg.strategy != TileStrategyKind::AsmPersistSk128x64
+        && !matches!(
+            cfg.strategy,
+            TileStrategyKind::AsmPersistSk128x64 | TileStrategyKind::AsmPersistSk256x256
+        )
         && k >= cfg.bk.saturating_mul(4)
     {
         for sk in [1u8, 2, 4, 8] {
@@ -2481,6 +2550,7 @@ mod tests {
                 c.strategy,
                 TileStrategyKind::Asm256x256
                     | TileStrategyKind::Asm128x128
+                    | TileStrategyKind::AsmPersistSk256x256
                     | TileStrategyKind::Db128x128Fp8
                     | TileStrategyKind::Swar256x256Fp8
                     | TileStrategyKind::Swar256x224Fp8
@@ -2523,12 +2593,14 @@ mod tests {
         assert_eq!(res.evals_used, 4);
         assert!(
             seen.iter().any(|c| {
-                matches!(
+                (matches!(
                     c.strategy,
                     TileStrategyKind::Swar256x256Fp8 | TileStrategyKind::Asm256x256
-                ) && c.grid_policy == TileGridPolicy::XcdRemap(8)
+                ) && c.grid_policy == TileGridPolicy::XcdRemap(8))
+                    || (c.strategy == TileStrategyKind::AsmPersistSk256x256
+                        && c.grid_policy == TileGridPolicy::PersistStreamK)
             }),
-            "expected Swar256x256Fp8 or Asm256x256 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
+            "expected AsmPersistSk256x256 PersistStreamK or Swar256x256Fp8/Asm256x256 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
         );
         assert!(
             seen.iter().any(|c| {

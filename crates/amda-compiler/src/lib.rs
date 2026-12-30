@@ -100,12 +100,13 @@ pub use cdna3_bf16_db::{
 };
 pub use cdna_skinny_sk::{
     cdna4_pp_256x256_kernel_name, cdna_skinny_sk_kernel_metadata_list,
-    db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, is_cdna_skinny_sk_module_request,
-    nn_256x256_kernel_name, persist_sk_128x64_kernel_name, skinny_db_kernel_name,
-    swar_256x224_fp8_kernel_name, swar_256x256_fp8_kernel_name, SkinnyDbShape,
-    CDNA_SKINNY_SK_CACHE_TAG, CDNA_SKINNY_SK_GFX942_KERNEL_COUNT,
-    CDNA_SKINNY_SK_GFX950_KERNEL_COUNT, CDNA_SKINNY_SK_MODULE_SENTINEL, DB_128X128_FP8_DTYPES,
-    SKINNY_DB_VARIANTS,
+    db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, gemv_tn_kernel_name,
+    is_cdna_skinny_sk_module_request, nn_256x256_kernel_name, persist_sk_128x64_kernel_name,
+    persist_sk_256x256_fp8_kernel_name, persist_sk_256x256_nn_kernel_name,
+    persist_sk_256x256_tn_kernel_name, skinny_db_kernel_name, swar_256x224_fp8_kernel_name,
+    swar_256x256_fp8_kernel_name, SkinnyDbShape, CDNA_SKINNY_SK_CACHE_TAG,
+    CDNA_SKINNY_SK_GFX942_KERNEL_COUNT, CDNA_SKINNY_SK_GFX950_KERNEL_COUNT,
+    CDNA_SKINNY_SK_MODULE_SENTINEL, DB_128X128_FP8_DTYPES, SKINNY_DB_VARIANTS,
 };
 pub use cdna4_asm_gemm::{
     cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,

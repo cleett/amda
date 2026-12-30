@@ -1337,11 +1337,11 @@ local_mem_size 0
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 192 * 1024 * 1024 * 1024, false),
-            65_536
+            16_384
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 128 * 1024 * 1024 * 1024, true),
-            65_536
+            16_384
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1030, 16 * 1024 * 1024 * 1024, false),
@@ -1359,7 +1359,63 @@ local_mem_size 0
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1151, 128 * 1024 * 1024 * 1024, true),
             8_192
         );
-        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx942, 8), 32);
+        // CDNA reserves at least one full 1024-thread Wave64 workgroup (16 waves) per SE per XCC:
+        // MI300X SPX (32 SEs / 8 XCCs = 4 SEs/XCC) and CPX (4 SEs / 1 XCC) both get 64 waves/XCC.
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx942, 32, 8),
+            64
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx942, 4, 1),
+            64
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx942, 0, 8),
+            32
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx950, 32, 8),
+            64
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx90a, 4, 1),
+            64
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_topology(IsaTarget::Gfx908, 8, 1),
+            128
+        );
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx942, 4), 64);
+        // Full-CU cooperative sizing on CDNA: MI300X 304 CUs/8 XCCs/32 SEs -> 640 waves/XCC (5 GiB),
+        // MI355X 256 CUs/8 XCCs/32 SEs -> 512 waves/XCC (4 GiB).
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_device(IsaTarget::Gfx942, 32, 8, 304),
+            640
+        );
+        assert_eq!(
+            8usize * 640 * 64 * kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 192 * 1024 * 1024 * 1024, false),
+            5 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_device(IsaTarget::Gfx950, 32, 8, 256),
+            512
+        );
+        assert_eq!(
+            8usize * 512 * 64 * kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx950, 288 * 1024 * 1024 * 1024, false),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_device(IsaTarget::Gfx90a, 8, 1, 104),
+            1664
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_device(IsaTarget::Gfx908, 8, 1, 120),
+            1920
+        );
+        assert_eq!(
+            kfd::kfd_scratch_waves_per_xcc_for_device(IsaTarget::Gfx942, 32, 8, 0),
+            64
+        );
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1100, 6), 192);
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1101, 3), 96);
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1102, 2), 64);

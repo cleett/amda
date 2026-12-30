@@ -116,6 +116,8 @@ pub const KFD_GFX12_SCRATCH_WAVES_PER_SE: usize = 64;
 pub const KFD_GFX12_SCRATCH_LANE_BYTES: usize = 4_096;
 // Wave32 waves in one maximal (1024-thread) workgroup.
 pub const KFD_MAX_WAVE32_WAVES_PER_WORKGROUP: usize = 32;
+// Wave64 waves in one maximal (1024-thread) workgroup.
+pub const KFD_MAX_WAVE64_WAVES_PER_WORKGROUP: usize = 16;
 pub const KFD_SCRATCH_ALIGNMENT: usize = 65_536;
 // 2 MiB GPUVM L0 PDE size so queue control pointers occupy their own isolated page table.
 const GPUVM_PDE_SIZE: usize = 2 * 1024 * 1024;
@@ -814,24 +816,43 @@ pub const fn build_kfd_sdma_create_queue_args(
     }
 }
 
-/// Returns the scratch wave budget for one XCC (the `WAVES` value before encoding).
+/// Returns the scratch wave budget for one XCC (the `WAVES` value before encoding)
+/// given total `num_shader_engines` and `num_xcc`.
 ///
-/// On gfx1030 and gfx11xx, the `WAVES` count is shared across shader engines: with the flat
-/// default of 32 and 3–6 SEs, a 512-thread Wave32 workgroup (16 waves) that uses private memory
-/// cannot fit on a single SE (`32 / 3 = 10` on RX 7800 XT gfx1101, `32 / 6 = 5` on gfx1100) and
-/// the dispatch hangs silently (RX 6800 XT: `WAVES=60` hangs, `WAVES=64` runs). Reserve one full
-/// 1024-thread Wave32 workgroup per SE instead.
+/// On CDNA (`gfx908`/`gfx90a`/`gfx942`/`gfx950`), `COMPUTE_TMPRING_SIZE.WAVES` is
+/// per-XCC and divided across the XCC's shader engines (`se_per_xcc = num_shader_engines
+/// / num_xcc`). With the flat default of 32 and 4 SEs/XCC on MI300X (`gfx942`), each SE
+/// only receives `32 / 4 = 8` scratch waves, so a 1024-thread Wave64 workgroup (`16` waves,
+/// e.g. Triton `num_warps=16` with private spill) cannot be scheduled and hangs in the AQL
+/// queue. Reserve at least one full 1024-thread Wave64 workgroup per SE per XCC
+/// (`16 * se_per_xcc`, e.g. `64` waves/XCC on 4-SE/XCC `gfx942`/`gfx950`).
 ///
-/// On gfx1200/gfx1201, `WAVES` is per-SE: reserving 64 waves/SE gives 256 total waves on a
-/// 4-SE gfx1201 (vs. 32 with the flat default), avoiding severe serialization on any kernel
-/// that uses private scratch. Other targets keep the default.
-pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize) -> usize {
+/// On gfx1030 and gfx11xx, the `WAVES` count is shared across shader engines: reserve one
+/// full 1024-thread Wave32 workgroup (`32` waves) per SE.
+///
+/// On gfx1200/gfx1201, `WAVES` is per-SE: reserve `64` waves/SE (`256` total on 4-SE
+/// `gfx1201`).
+pub const fn kfd_scratch_waves_per_xcc_for_topology(
+    isa: IsaTarget,
+    num_shader_engines: usize,
+    num_xcc: usize,
+) -> usize {
     let se = if num_shader_engines > 0 {
         num_shader_engines
     } else {
         1
     };
+    let xccs = if num_xcc > 0 { num_xcc } else { 1 };
     match isa {
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => {
+            let se_per_xcc = if se / xccs > 0 { se / xccs } else { 1 };
+            let waves = KFD_MAX_WAVE64_WAVES_PER_WORKGROUP.saturating_mul(se_per_xcc);
+            if waves > KFD_DEFAULT_SCRATCH_WAVES_PER_XCC {
+                waves
+            } else {
+                KFD_DEFAULT_SCRATCH_WAVES_PER_XCC
+            }
+        }
         IsaTarget::Gfx1030
         | IsaTarget::Gfx1100
         | IsaTarget::Gfx1101
@@ -854,11 +875,78 @@ pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize
                 KFD_DEFAULT_SCRATCH_WAVES_PER_XCC
             }
         }
-        _ => KFD_DEFAULT_SCRATCH_WAVES_PER_XCC,
+    }
+}
+
+/// Single-XCC convenience wrapper around [`kfd_scratch_waves_per_xcc_for_topology`].
+pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize) -> usize {
+    kfd_scratch_waves_per_xcc_for_topology(isa, num_shader_engines, 1)
+}
+
+/// Returns the scratch wave budget for one XCC sized for full-CU cooperative dispatches on CDNA.
+///
+/// On CDNA (`gfx908`/`gfx90a`/`gfx942`/`gfx950`), persistent cooperative kernels such as vLLM's
+/// `topk_topp_triton._filter_kernel` launch one maximal 1024-thread Wave64 workgroup (`16` waves)
+/// per CU and spin-wait at a GPU-wide barrier. Reserves `16 * ceil(cus_per_xcc / se_per_xcc) *
+/// se_per_xcc` waves/XCC (clamped to `[KFD_DEFAULT_SCRATCH_WAVES_PER_XCC, 0xFFF]`), giving `640`
+/// waves/XCC on MI300X (`304` CUs / `8` XCCs / `32` SEs) and `512` waves/XCC on MI355X (`256` CUs /
+/// `8` XCCs / `32` SEs). Falls back to [`kfd_scratch_waves_per_xcc_for_topology`] when
+/// `compute_units == 0` or on non-CDNA targets.
+pub const fn kfd_scratch_waves_per_xcc_for_device(
+    isa: IsaTarget,
+    num_shader_engines: usize,
+    num_xcc: usize,
+    compute_units: usize,
+) -> usize {
+    match isa {
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => {
+            if compute_units == 0 {
+                return kfd_scratch_waves_per_xcc_for_topology(isa, num_shader_engines, num_xcc);
+            }
+            let se = if num_shader_engines > 0 {
+                num_shader_engines
+            } else {
+                1
+            };
+            let xccs = if num_xcc > 0 { num_xcc } else { 1 };
+            let se_per_xcc = if se / xccs > 0 { se / xccs } else { 1 };
+            let cus_per_xcc = if compute_units / xccs > 0 {
+                compute_units / xccs
+            } else {
+                1
+            };
+            let cus_per_se = cus_per_xcc.div_ceil(se_per_xcc);
+            let waves = KFD_MAX_WAVE64_WAVES_PER_WORKGROUP
+                .saturating_mul(cus_per_se)
+                .saturating_mul(se_per_xcc);
+            if waves < KFD_DEFAULT_SCRATCH_WAVES_PER_XCC {
+                KFD_DEFAULT_SCRATCH_WAVES_PER_XCC
+            } else if waves > 0xFFF {
+                0xFFF
+            } else {
+                waves
+            }
+        }
+        IsaTarget::Gfx1030
+        | IsaTarget::Gfx1100
+        | IsaTarget::Gfx1101
+        | IsaTarget::Gfx1102
+        | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151
+        | IsaTarget::Gfx1200
+        | IsaTarget::Gfx1201 => {
+            kfd_scratch_waves_per_xcc_for_topology(isa, num_shader_engines, num_xcc)
+        }
     }
 }
 
 /// Returns the default per-lane private scratch size in bytes for `isa` and device memory class.
+///
+/// On CDNA (`gfx908`/`gfx90a`/`gfx942`/`gfx950`), pairing `16 KiB/lane` with CU-full cooperative
+/// wave slots from [`kfd_scratch_waves_per_xcc_for_device`] keeps scratch VRAM at `5.0 GiB`
+/// (`2.6%` of `192 GiB`) on MI300X and `4.0 GiB` (`1.4%` of `288 GiB`) on MI355X while covering
+/// observed PyTorch/vLLM/Triton kernels up to `8.5 KiB/lane` with ~`2×` headroom.
 ///
 /// On GFX12 (`gfx1200`/`gfx1201`), pairing `4 KiB/lane` with [`KFD_GFX12_SCRATCH_WAVES_PER_SE`]
 /// keeps scratch VRAM at `64 MiB` on a 4-SE `gfx1201` (`256` waves) and `32 MiB` on a 2-SE
@@ -874,7 +962,7 @@ pub const fn kfd_scratch_default_lane_bytes(
     const GIB: u64 = 1024 * 1024 * 1024;
     match isa {
         IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => KFD_GFX12_SCRATCH_LANE_BYTES,
-        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => 65_536,
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => 16_384,
         _ if !is_apu && vram_bytes >= 32 * GIB => 65_536,
         _ if !is_apu && vram_bytes >= 12 * GIB => 36_864,
         _ if !is_apu => 32_768,
@@ -4787,7 +4875,12 @@ pub mod linux {
                 .unwrap_or(default_lane_bytes)
                 .div_ceil(16)
                 * 16;
-            let default_waves_per_xcc = kfd_scratch_waves_per_xcc(rt.isa, rt.num_shader_engines);
+            let default_waves_per_xcc = kfd_scratch_waves_per_xcc_for_device(
+                rt.isa,
+                rt.num_shader_engines,
+                rt.num_xcc,
+                rt.compute_units as usize,
+            );
             let min_waves = match rt.isa {
                 IsaTarget::Gfx1100
                 | IsaTarget::Gfx1101

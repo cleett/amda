@@ -159,7 +159,7 @@ done
 )
 
 # Public & drop-in C/C++ headers
-mkdir -p "${CORE_STAGE}/include/cooperative_groups" "${CORE_STAGE}/include/nvtx3" "${CORE_STAGE}/include/hip/amd_detail" "${CORE_STAGE}/include/rocwmma"
+mkdir -p "${CORE_STAGE}/include/cooperative_groups" "${CORE_STAGE}/include/cub" "${CORE_STAGE}/include/nvtx3" "${CORE_STAGE}/include/hip/amd_detail" "${CORE_STAGE}/include/rocwmma"
 for hdr in \
     amda_cuda.h \
     amda_cuda_device.h \
@@ -173,6 +173,7 @@ for hdr in \
     cuda_fp16.h \
     cuda_bf16.h \
     cuda_fp8.h \
+    cuda_fp4.h \
     math_constants.h \
     cuda/std/version \
     cuda/std/cmath \
@@ -180,6 +181,8 @@ for hdr in \
     mma.h \
     cooperative_groups.h \
     cooperative_groups/memcpy_async.h \
+    cooperative_groups/reduce.h \
+    cub/cub.cuh \
     nvToolsExt.h \
     nvtx3/nvToolsExt.h \
     cublas_v2.h \

@@ -3321,17 +3321,36 @@ fn launch_live_tune_candidate(
         {
             return Err("shape alignment ineligible for .s microkernel".to_owned());
         }
-        let is_persist_sk = cfg.strategy == TileStrategyKind::AsmPersistSk128x64;
+        let is_persist_sk = matches!(
+            cfg.strategy,
+            TileStrategyKind::AsmPersistSk128x64 | TileStrategyKind::AsmPersistSk256x256
+        );
         let n_tiles = m.div_ceil(cfg.bm).saturating_mul(n.div_ceil(cfg.bn)).max(1);
         let (gx, gy, split_k, ws_p, ws_f) = if is_persist_sk {
-            if n_tiles > 4096 {
-                return Err("persistent Stream-K tile count > 4096".to_owned());
+            if n_tiles > 8192 {
+                return Err("persistent Stream-K tile count > 8192".to_owned());
             }
-            let k_iters = k.div_ceil(64).max(1);
+            let is_p256 = cfg.strategy == TileStrategyKind::AsmPersistSk256x256;
+            let k_iters = k.div_ceil(cfg.bk).max(1);
             let total_units = u64::from(n_tiles).saturating_mul(u64::from(k_iters));
-            let w_launch = u32::try_from(total_units.min(u64::from(cu_count.max(1))))
-                .unwrap_or(cu_count.max(1))
+            let wg_cap = if is_p256 {
+                cu_count.clamp(1, 304)
+            } else {
+                cu_count.max(1)
+            };
+            let w_launch = u32::try_from(total_units.min(u64::from(wg_cap)))
+                .unwrap_or(wg_cap)
                 .max(1);
+            if is_p256 {
+                let req_bytes = (w_launch as usize)
+                    .saturating_mul(2)
+                    .saturating_mul(256 * 256 * 4);
+                if ws_partial_bytes < req_bytes {
+                    return Err(format!(
+                        "persist_sk_256x256 workspace too small ({ws_partial_bytes} B < {req_bytes} B)"
+                    ));
+                }
+            }
             (w_launch, 1, w_launch, d_ws_partials, d_ws_flags)
         } else {
             let req_sk = match cfg.grid_policy {
@@ -4004,8 +4023,15 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                 let h_b_raw = encode_tune_matrix_bytes(&h_b_f32, dtype, true);
 
                 let ws_wgs = cu_count.max(1).saturating_mul(2).min(608) as usize;
-                let ws_partial_bytes = (ws_wgs * 128 * 128 * 4).max(64 * 1024 * 1024);
-                let ws_flag_bytes = ws_wgs.max(4096) * 4;
+                let needs_p256 = runnable
+                    .iter()
+                    .any(|r| r.strategy == TileStrategyKind::AsmPersistSk256x256);
+                let mut ws_partial_bytes = (ws_wgs * 128 * 128 * 4).max(64 * 1024 * 1024);
+                if needs_p256 {
+                    let p256_bytes = cu_count.clamp(1, 304) as usize * 2 * 256 * 256 * 4;
+                    ws_partial_bytes = ws_partial_bytes.max(p256_bytes);
+                }
+                let ws_flag_bytes = ws_wgs.max(8192) * 4;
 
                 let d_a = ctx.alloc(h_a_raw.len().max(256)).map_err(|e| e.to_string())?;
                 let d_b = ctx.alloc(h_b_raw.len().max(256)).map_err(|e| e.to_string())?;

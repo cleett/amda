@@ -1,6 +1,16 @@
 #ifndef AMDA_CUBLAS_H
 #define AMDA_CUBLAS_H
 
+#ifndef CUBLAS_VER_MAJOR
+#define CUBLAS_VER_MAJOR 12
+#endif
+#ifndef CUBLAS_VER_MINOR
+#define CUBLAS_VER_MINOR 8
+#endif
+#ifndef CUBLAS_VER_PATCH
+#define CUBLAS_VER_PATCH 0
+#endif
+
 #include "amda_cuda.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -690,6 +700,27 @@ cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
     int *returnAlgoCount
 );
 
+cublasStatus_t cublasLtMatmulAlgoCapGetAttribute(
+    const cublasLtMatmulAlgo_t *algo,
+    int attr,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten
+);
+
+cublasStatus_t cublasLtMatmulAlgoGetIds(
+    cublasLtHandle_t lightHandle,
+    int computeType,
+    int scaleType,
+    int Atype,
+    int Btype,
+    int Ctype,
+    int Dtype,
+    int requestedAlgoCount,
+    int *algoIdsArray,
+    int *returnAlgoCount
+);
+
 cublasStatus_t cublasLtMatmul(
     cublasLtHandle_t lightHandle,
     cublasLtMatmulDesc_t computeDesc,
@@ -774,6 +805,38 @@ cublasStatus_t amdaGemvQ4_0F32(
     const void *W_q4_0,
     const float *x_f32,
     float *y_f32
+);
+
+typedef enum cublasFillMode_t {
+    CUBLAS_FILL_MODE_LOWER = 0,
+    CUBLAS_FILL_MODE_UPPER = 1,
+    CUBLAS_FILL_MODE_FULL = 2
+} cublasFillMode_t;
+
+typedef enum cublasDiagType_t {
+    CUBLAS_DIAG_NON_UNIT = 0,
+    CUBLAS_DIAG_UNIT = 1
+} cublasDiagType_t;
+
+typedef enum cublasSideMode_t {
+    CUBLAS_SIDE_LEFT = 0,
+    CUBLAS_SIDE_RIGHT = 1
+} cublasSideMode_t;
+
+cublasStatus_t cublasStrsmBatched(
+    cublasHandle_t handle,
+    cublasSideMode_t side,
+    cublasFillMode_t uplo,
+    cublasOperation_t trans,
+    cublasDiagType_t diag,
+    int m,
+    int n,
+    const float *alpha,
+    const float *const A[],
+    int lda,
+    float *const B[],
+    int ldb,
+    int batchCount
 );
 
 #ifdef __cplusplus

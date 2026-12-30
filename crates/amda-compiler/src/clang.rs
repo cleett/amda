@@ -314,39 +314,51 @@ pub fn relink_object_device_payloads(
     Ok(Some((fatbin, kernel_names)))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn format_incbin_relfatbin_asm(bin_path: &Path) -> String {
+    let escaped = bin_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        ".section __nv_relfatbin,\"a\",@progbits\n\
+         .balign 8\n\
+         __amda_rdc_relfatbin_data:\n\
+         .incbin \"{escaped}\"\n\
+         .section .note.GNU-stack,\"\",@progbits\n"
+    )
+}
+
+fn should_relink_object_device_payloads(
+    obj_payloads: &[ExtractedObjectDevicePayloads],
+    has_cu_inputs: bool,
+) -> bool {
+    let has_rel_objs = obj_payloads.iter().any(|p| !p.amdgpu_rel_objs.is_empty());
+    let has_ptx_externs = obj_payloads
+        .iter()
+        .any(|p| p.ptx_modules.iter().any(|m| m.contains(".extern .func")));
+    has_rel_objs || (has_ptx_externs && (obj_payloads.len() >= 2 || has_cu_inputs))
+}
+
 #[cfg(target_os = "linux")]
 fn compile_embedded_relfatbin_stub(
     clang: &Path,
     ws: &ClangWorkspace,
     fatbin: &[u8],
-    is_shared: bool,
+    _is_shared: bool,
 ) -> Result<PathBuf, CompileError> {
-    let stub_c = ws.root.join("amda_rdc_relfatbin.c");
+    let stub_bin = ws.root.join("amda_rdc_relfatbin.bin");
+    let stub_s = ws.root.join("amda_rdc_relfatbin.s");
     let stub_o = ws.root.join("amda_rdc_relfatbin.o");
-    let mut src = String::with_capacity(fatbin.len() * 5 + 256);
-    src.push_str(
-        "__attribute__((section(\"__nv_relfatbin\"), aligned(8), used))\n\
-         static const unsigned char __amda_rdc_relfatbin_data[] = {\n",
-    );
-    for chunk in fatbin.chunks(16) {
-        src.push_str("  ");
-        for b in chunk {
-            src.push_str(&format!("0x{b:02x},"));
-        }
-        src.push('\n');
-    }
-    src.push_str("};\n");
-    fs::write(&stub_c, src)
-        .map_err(|e| CompileError::CacheIo(format!("write RDC relfatbin stub: {e}")))?;
+    fs::write(&stub_bin, fatbin)
+        .map_err(|e| CompileError::CacheIo(format!("write RDC relfatbin blob: {e}")))?;
+    let asm = format_incbin_relfatbin_asm(&stub_bin);
+    fs::write(&stub_s, asm)
+        .map_err(|e| CompileError::CacheIo(format!("write RDC relfatbin asm: {e}")))?;
 
-    let mut cmd = Command::new(clang);
-    cmd.args(["-x", "c", "-O1"]);
-    if is_shared {
-        cmd.arg("-fPIC");
-    }
-    let out = cmd
-        .arg("-c")
-        .arg(&stub_c)
+    let out = Command::new(clang)
+        .args(["-x", "assembler", "-c"])
+        .arg(&stub_s)
         .arg("-o")
         .arg(&stub_o)
         .output()
@@ -420,6 +432,10 @@ pub const CLEAN_ROOM_CUDA_HEADERS: &[(&str, &str)] = &[
         include_str!("../../amda-cuda/include/cuda_bf16.h"),
     ),
     (
+        "cuda_fp4.h",
+        include_str!("../../amda-cuda/include/cuda_fp4.h"),
+    ),
+    (
         "cuda_fp8.h",
         include_str!("../../amda-cuda/include/cuda_fp8.h"),
     ),
@@ -447,6 +463,14 @@ pub const CLEAN_ROOM_CUDA_HEADERS: &[(&str, &str)] = &[
     (
         "cooperative_groups/memcpy_async.h",
         include_str!("../../amda-cuda/include/cooperative_groups/memcpy_async.h"),
+    ),
+    (
+        "cooperative_groups/reduce.h",
+        include_str!("../../amda-cuda/include/cooperative_groups/reduce.h"),
+    ),
+    (
+        "cub/cub.cuh",
+        include_str!("../../amda-cuda/include/cub/cub.cuh"),
     ),
     (
         "nvToolsExt.h",
@@ -674,8 +698,47 @@ fn parse_cc_targets_csv(csv: &str) -> Result<Vec<IsaTarget>, String> {
     Ok(out)
 }
 
+/// Splits an `nvcc` `-Xcompiler` argument on top-level commas and whitespace outside quotes.
+pub fn split_nvcc_xcompiler_options(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            if let Some(nxt) = chars.next() {
+                cur.push(nxt);
+                continue;
+            }
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && (ch == ',' || ch.is_ascii_whitespace()) {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
 fn push_xcompiler_options(raw: &str, opts: &mut ClangBuildOptions) {
-    for part in split_nvcc_comma_options(raw) {
+    for part in split_nvcc_xcompiler_options(raw) {
         if part == "-fno-gnu-unique" {
             // GCC-only flag emitted by `torch.utils.cpp_extension`; rejected by upstream Clang.
             continue;
@@ -920,6 +983,8 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
             | "--ptxas-options"
             | "-Xfatbin"
             | "--fatbin-options"
+            | "-compress-mode"
+            | "--compress-mode"
             | "-Xnvlink"
             | "--nvlink-options"
             | "--diag-suppress"
@@ -950,6 +1015,8 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
                 || a.starts_with("--ptxas-options=")
                 || a.starts_with("-Xfatbin=")
                 || a.starts_with("--fatbin-options=")
+                || a.starts_with("-compress-mode=")
+                || a.starts_with("--compress-mode=")
                 || a.starts_with("-Xnvlink=")
                 || a.starts_with("--nvlink-options=")
                 || a.starts_with("--diag-suppress=")
@@ -1428,9 +1495,9 @@ fn compile_cu_to_amdgpu_obj(
 
     let mut cmd = Command::new(clang);
     if cu_path.extension().and_then(|s| s.to_str()) == Some("cu") {
-        // Expose `__CUDA__` for CUDA `.cu` sources compiled through `-x hip` so headers such as
-        // `cutlass/detail/helper_macros.hpp` mark `CUTLASS_HOST_DEVICE` as `__device__ __host__`.
-        cmd.arg("-D__CUDA__=1");
+        // Expose `__CUDA__` and `__CUDACC__` for CUDA `.cu` sources compiled through `-x hip` so
+        // CUTLASS (`CUTLASS_HOST_DEVICE`) and CMake's `CMakeCUDACompilerId.cu` compile cleanly.
+        cmd.arg("-D__CUDA__=1").args(CUDACC_COMPAT_DEFINES);
     }
     cmd.args([
         "-x",
@@ -1730,6 +1797,21 @@ pub fn compile_multi_cu_to_fatbin(
     }
 }
 
+const CUDACC_COMPAT_DEFINES: [&str; 4] = [
+    "-D__CUDACC__=1",
+    "-D__CUDACC_VER_MAJOR__=12",
+    "-D__CUDACC_VER_MINOR__=8",
+    "-D__CUDACC_VER_BUILD__=93",
+];
+
+fn rewrite_cuda_link_flag(flag: &str) -> Option<&str> {
+    match flag {
+        "-lcudadevrt" | "-lculibos" => None,
+        "-lcudart_static" => Some("-lcudart"),
+        other => Some(other),
+    }
+}
+
 /// Compiles a `.cu` source file to portable `sm_80` PTX assembly via upstream
 /// `clang++ -x cuda -nocudainc -nocudalib --cuda-device-only` (**zero `nvcc`**).
 pub fn compile_cu_to_ptx(
@@ -1747,6 +1829,7 @@ pub fn compile_cu_to_ptx(
     let dev_flags = filter_device_compatible_flags(extra_cflags);
 
     let mut cmd = Command::new(&clang);
+    cmd.args(CUDACC_COMPAT_DEFINES);
     cmd.args([
         "-x",
         "cuda",
@@ -2168,6 +2251,7 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
                     .arg(&opt_flag);
             } else {
                 host_cmd
+                    .args(CUDACC_COMPAT_DEFINES)
                     .args([
                         "-x",
                         "cuda",
@@ -2344,10 +2428,8 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
                 }
             }
         }
-        let has_rel_objs = obj_payloads.iter().any(|p| !p.amdgpu_rel_objs.is_empty());
-        let should_relink = obj_payloads.len() >= 2
-            || has_rel_objs
-            || (!cu_inputs.is_empty() && !obj_payloads.is_empty());
+        let should_relink =
+            should_relink_object_device_payloads(&obj_payloads, !cu_inputs.is_empty());
         if should_relink {
             if let Some((relinked_fb, relinked_kernels)) =
                 relink_object_device_payloads(&obj_payloads, &[])?
@@ -2460,7 +2542,11 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
         }
     }
 
-    link_cmd.args(&opts.extra_ldflags);
+    for flag in &opts.extra_ldflags {
+        if let Some(mapped) = rewrite_cuda_link_flag(flag) {
+            link_cmd.arg(mapped);
+        }
+    }
     if cfg!(target_os = "linux") {
         link_cmd.args(["-ldl", "-lpthread", "-lm"]);
     }
@@ -2853,6 +2939,42 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
     }
 
     #[test]
+    fn incbin_relfatbin_asm_and_non_rdc_relink_gating() {
+        let asm = format_incbin_relfatbin_asm(Path::new("/tmp/foo.bin"));
+        assert!(asm.contains(".section __nv_relfatbin,\"a\",@progbits"));
+        assert!(asm.contains(".balign 8"));
+        assert!(asm.contains(".incbin \"/tmp/foo.bin\""));
+        assert!(asm.contains(".section .note.GNU-stack,\"\",@progbits"));
+
+        let non_rdc = ExtractedObjectDevicePayloads {
+            amdgpu_rel_objs: Vec::new(),
+            amdgpu_hsacos: vec![(IsaTarget::Gfx942, vec![1, 2, 3])],
+            ptx_modules: vec![".visible .entry k() { ret; }".to_owned()],
+        };
+        assert!(!should_relink_object_device_payloads(
+            &[non_rdc.clone(), non_rdc.clone()],
+            false
+        ));
+
+        let with_rel = ExtractedObjectDevicePayloads {
+            amdgpu_rel_objs: vec![(IsaTarget::Gfx942, vec![4, 5, 6])],
+            amdgpu_hsacos: Vec::new(),
+            ptx_modules: Vec::new(),
+        };
+        assert!(should_relink_object_device_payloads(&[with_rel], false));
+
+        let with_extern = ExtractedObjectDevicePayloads {
+            amdgpu_rel_objs: Vec::new(),
+            amdgpu_hsacos: Vec::new(),
+            ptx_modules: vec![".extern .func callee();".to_owned()],
+        };
+        assert!(should_relink_object_device_payloads(
+            &[non_rdc, with_extern],
+            false
+        ));
+    }
+
+    #[test]
     fn nvcc_cli_flag_parity_parses_torch_cpp_extension_flashinfer_and_ninja_flags() {
         for vflag in ["--version", "-V"] {
             let act = parse_nvcc_cli_args(&[vflag.to_owned()]).expect("parse version");
@@ -2882,11 +3004,14 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
             "-Xcompiler",
             "-fPIC,-O2,-fno-gnu-unique",
             "-Xcompiler=-Wall,\"-DSTR=x,y\"",
+            "-Xcompiler",
+            "-Wmissing-declarations -Wmissing-noreturn \"-DMSG=a b\"",
             "-Xcudafe",
             "--diag_suppress=177",
             "-Xptxas=-v,-O3",
             "-Xfatbin",
             "-compress-all",
+            "-compress-mode=size",
             "--diag-suppress=20012,186",
             "-Wno-deprecated-gpu-targets",
             "--generate-line-info",
@@ -2936,6 +3061,9 @@ __device__ unsigned long ff_p_add(unsigned long a, unsigned long b) {
             "-fPIC",
             "-Wall",
             "-DSTR=x,y",
+            "-Wmissing-declarations",
+            "-Wmissing-noreturn",
+            "-DMSG=a b",
             "-U__CUDA_NO_HALF_OPERATORS__",
             "-isystem",
             "-iquote",
@@ -3576,5 +3704,53 @@ extern "C" __global__ void m16_hip_header_smoke(
             .find(|k| k.name == "m16_hip_header_smoke")
             .expect("kernel present in HSACO");
         assert_eq!(k.private_segment_fixed_size, 0, "expected zero scratch spill");
+    }
+
+    #[test]
+    fn cmake_cuda_compiler_id_defines_cudacc() {
+        let clang = LlvmToolchain::discover().clang_cxx;
+        if clang.is_none() || env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1") {
+            return;
+        }
+        let ws = ClangWorkspace::create().expect("workspace");
+        let cu_path = ws.root.join("CMakeCUDACompilerId.cu");
+        let obj_path = ws.root.join("CMakeCUDACompilerId.o");
+        fs::write(
+            &cu_path,
+            r#"
+#ifndef __CUDACC__
+#error "A C or C++ compiler has been selected for CUDA"
+#endif
+extern "C" __global__ void cmake_id_probe(int *out) { *out = __CUDACC_VER_MAJOR__; }
+int main() { return 0; }
+"#,
+        )
+        .unwrap();
+        let args: Vec<String> = vec![
+            "-c",
+            "-arch=sm_89",
+            "-o",
+            obj_path.to_str().unwrap(),
+            cu_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts, .. } =
+            parse_nvcc_cli_args(&args).expect("parse cmake id cli")
+        else {
+            panic!("expected Build");
+        };
+        let summary = build_cu_target(&opts).expect("compile CMakeCUDACompilerId.cu");
+        assert!(summary.output_path.exists());
+    }
+
+    #[test]
+    fn rewrite_cuda_link_flag_handles_static_cudart_and_cudadevrt() {
+        assert_eq!(rewrite_cuda_link_flag("-lcudadevrt"), None);
+        assert_eq!(rewrite_cuda_link_flag("-lculibos"), None);
+        assert_eq!(rewrite_cuda_link_flag("-lcudart_static"), Some("-lcudart"));
+        assert_eq!(rewrite_cuda_link_flag("-lpthread"), Some("-lpthread"));
+        assert_eq!(rewrite_cuda_link_flag("-L/tmp/lib"), Some("-L/tmp/lib"));
     }
 }

@@ -473,6 +473,9 @@ impl Default for VmmRegistry {
     }
 }
 
+const VMM_SHADOW_MAX_HANDLE_BYTES: usize = 64 * 1024 * 1024;
+const VMM_SHADOW_MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
 impl VmmRegistry {
     pub fn new() -> Self {
         Self {
@@ -944,6 +947,36 @@ impl VmmRegistry {
         Ok(segments)
     }
 
+    /// Returns `true` only when snapshotting `seg_size` bytes of `handle` to host RAM on
+    /// `cuMemUnmap` stays within bounded per-handle (`64 MiB`) and total (`128 MiB`) shadow
+    /// budgets. Large multi-GiB VMM pools (e.g. vLLM `extensible_kv_cache`) skip host copies
+    /// so `cuMemUnmap` + `cuMemRelease` runs in O(1) without host OOM.
+    pub(crate) fn should_shadow_on_unmap(&self, handle: u64, seg_size: usize) -> bool {
+        if seg_size == 0 || seg_size > VMM_SHADOW_MAX_HANDLE_BYTES {
+            return false;
+        }
+        let st = self.state.lock().expect("vmm registry lock");
+        let Some(phys) = st.physical_handles.get(&handle) else {
+            return false;
+        };
+        if phys.released || phys.size > VMM_SHADOW_MAX_HANDLE_BYTES {
+            return false;
+        }
+        let mut total_shadow = 0usize;
+        for (&h, p) in &st.physical_handles {
+            let cur = p.shadow_data.lock().expect("vmm shadow lock").len();
+            total_shadow = total_shadow.saturating_add(if h == handle && cur == 0 {
+                p.size
+            } else {
+                cur
+            });
+            if total_shadow > VMM_SHADOW_MAX_TOTAL_BYTES {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Writes snapshotted GPU bytes into `handle`'s host shadow buffer at `offset`.
     pub(crate) fn write_shadow_slice(&self, handle: u64, offset: usize, src: &[u8]) {
         let st = self.state.lock().expect("vmm registry lock");
@@ -1145,5 +1178,16 @@ mod tests {
         assert_eq!(p2, p1);
         assert_eq!(pool.stats().pool_hits, 1);
         pool.free(&backend, 0, p2).unwrap();
+    }
+
+    #[test]
+    fn vmm_unmap_shadow_budget_skips_large_handles() {
+        let vmm = super::VmmRegistry::new();
+        let small = vmm.create_physical(2 * 1024 * 1024, 0).unwrap();
+        let large = vmm.create_physical(128 * 1024 * 1024, 0).unwrap();
+        assert!(vmm.should_shadow_on_unmap(small, 2 * 1024 * 1024));
+        assert!(!vmm.should_shadow_on_unmap(large, 128 * 1024 * 1024));
+        vmm.release_physical(small).unwrap();
+        vmm.release_physical(large).unwrap();
     }
 }

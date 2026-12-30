@@ -497,7 +497,7 @@ fn emit_single_kernel(
     } else {
         cdna3_asm_gemm_kernel_name(shape, dtype)
     };
-    emit_single_kernel_with_opts(out, kid, &name, shape, dtype, is_nn, InterleaveOpt::None);
+    emit_single_kernel_with_opts(out, kid, &name, shape, dtype, is_nn, InterleaveOpt::None, false);
 }
 
 /// Emits a `256×256` OCP-to-FNUZ FP8 TN CDNA3 kernel with 3-inst SWAR interleaved across
@@ -517,6 +517,7 @@ pub(crate) fn emit_cdna3_fp8_256x256_interleaved_swar_kernel(
         dtype,
         false,
         InterleaveOpt::Fp8Swar3,
+        false,
     );
 }
 
@@ -537,6 +538,7 @@ pub(crate) fn emit_cdna3_fp8_256x224_interleaved_swar_kernel(
         dtype,
         false,
         InterleaveOpt::Fp8Swar3,
+        false,
     );
 }
 
@@ -560,9 +562,77 @@ pub(crate) fn emit_cdna3_bf16_256x256_nn_interleaved_kernel(
         dtype,
         true,
         InterleaveOpt::NnTransposePair2,
+        false,
     );
 }
 
+/// Emits a Family H Persistent Stream-K `256×256` TN `f16`/`bf16` CDNA3 kernel (`w_launch <= cu`).
+pub(crate) fn emit_cdna3_persist_sk_256x256_tn_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(
+        matches!(dtype, AsmGemmDtype::F16 | AsmGemmDtype::Bf16),
+        "persistent SK 256x256 TN kernel requires f16 or bf16"
+    );
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x256,
+        dtype,
+        false,
+        InterleaveOpt::None,
+        true,
+    );
+}
+
+/// Emits a Family H Persistent Stream-K `256×256` NN `f16`/`bf16` CDNA3 kernel (`w_launch <= cu`).
+pub(crate) fn emit_cdna3_persist_sk_256x256_nn_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(
+        matches!(dtype, AsmGemmDtype::F16 | AsmGemmDtype::Bf16),
+        "persistent SK 256x256 NN kernel requires f16 or bf16"
+    );
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x256,
+        dtype,
+        true,
+        InterleaveOpt::NnTransposePair2,
+        true,
+    );
+}
+
+/// Emits a Family H Persistent Stream-K `256×256` FP8 TN CDNA3 kernel with 3-inst interleaved SWAR.
+pub(crate) fn emit_cdna3_persist_sk_256x256_fp8_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(dtype.is_fp8(), "persistent SK 256x256 FP8 kernel requires FP8 dtype");
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x256,
+        dtype,
+        false,
+        InterleaveOpt::Fp8Swar3,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_single_kernel_with_opts(
     out: &mut String,
     kid: usize,
@@ -571,6 +641,7 @@ fn emit_single_kernel_with_opts(
     dtype: AsmGemmDtype,
     is_nn: bool,
     interleave_opt: InterleaveOpt,
+    persist_sk: bool,
 ) {
     let lpfx = format!(".Lk{kid}");
     let bm = shape.bm();
@@ -655,8 +726,10 @@ fn emit_single_kernel_with_opts(
          \x20 s_load_dwordx4 s[40:43], s[0:1], 0x60\n\
          \x20 s_load_dwordx2 s[84:85], s[0:1], 0x70\n",
     );
-    for a in 0..acc_regs {
-        let _ = writeln!(out, "  v_accvgpr_write_b32 a{a}, 0");
+    if !persist_sk {
+        for a in 0..acc_regs {
+            let _ = writeln!(out, "  v_accvgpr_write_b32 a{a}, 0");
+        }
     }
     out.push_str("  s_waitcnt lgkmcnt(0)\n");
 
@@ -670,199 +743,331 @@ fn emit_single_kernel_with_opts(
          \x20 s_cbranch_scc1 {lpfx}_exit\n"
     );
 
-    let _ = write!(
-        out,
-        "  s_cmp_eq_u32 s4, 0\n\
-         \x20 s_cbranch_scc1 {lpfx}_no_batch\n\
-         \x20 v_mov_b32_e32 v14, s4\n\
-         \x20 v_mov_b32_e32 v15, s38\n\
-         \x20 v_mul_lo_u32 v16, v14, v15\n\
-         \x20 v_mul_hi_u32 v17, v14, v15\n\
-         \x20 v_mul_lo_u32 v18, v14, s39\n\
-         \x20 v_add_u32_e32 v17, v17, v18\n\
-         \x20 v_add_co_u32 v16, vcc, s16, v16\n\
-         \x20 v_mov_b32_e32 v18, s17\n\
-         \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
-         \x20 s_nop 0\n\
-         \x20 v_readfirstlane_b32 s16, v16\n\
-         \x20 v_readfirstlane_b32 s17, v17\n\
-         \x20 v_mov_b32_e32 v15, s40\n\
-         \x20 v_mul_lo_u32 v16, v14, v15\n\
-         \x20 v_mul_hi_u32 v17, v14, v15\n\
-         \x20 v_mul_lo_u32 v18, v14, s41\n\
-         \x20 v_add_u32_e32 v17, v17, v18\n\
-         \x20 v_add_co_u32 v16, vcc, s18, v16\n\
-         \x20 v_mov_b32_e32 v18, s19\n\
-         \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
-         \x20 s_nop 0\n\
-         \x20 v_readfirstlane_b32 s18, v16\n\
-         \x20 v_readfirstlane_b32 s19, v17\n\
-         \x20 s_mov_b32 s68, 2\n\
-         \x20 s_cmp_eq_u32 s35, 1\n\
-         \x20 s_cselect_b32 s68, 4, s68\n\
-         \x20 v_mov_b32_e32 v15, s42\n\
-         \x20 v_mul_lo_u32 v16, v14, v15\n\
-         \x20 v_mul_hi_u32 v17, v14, v15\n\
-         \x20 v_mul_lo_u32 v18, v14, s43\n\
-         \x20 v_add_u32_e32 v17, v17, v18\n\
-         \x20 v_mov_b32_e32 v19, s68\n\
-         \x20 v_mul_lo_u32 v20, v16, v19\n\
-         \x20 v_mul_hi_u32 v21, v16, v19\n\
-         \x20 v_mul_lo_u32 v22, v17, v19\n\
-         \x20 v_add_u32_e32 v21, v21, v22\n\
-         \x20 v_add_co_u32 v20, vcc, s20, v20\n\
-         \x20 v_mov_b32_e32 v22, s21\n\
-         \x20 v_addc_co_u32 v21, vcc, v22, v21, vcc\n\
-         \x20 s_nop 0\n\
-         \x20 v_readfirstlane_b32 s20, v20\n\
-         \x20 v_readfirstlane_b32 s21, v21\n\
-         {lpfx}_no_batch:\n"
-    );
-
-    let _ = write!(
-        out,
-        "  s_add_u32 s68, s28, {}\n\
-         \x20 s_lshr_b32 s68, s68, {bm_shift}\n",
-        bm - 1,
-    );
-    if bn.is_power_of_two() {
-        let bn_shift = bn.trailing_zeros();
+    if persist_sk {
+        assert_eq!(shape, AsmGemmShape::Tile256x256);
+        let a_srd_dim = if is_nn { "s30" } else { "s28" };
         let _ = write!(
             out,
-            "  s_add_u32 s69, s29, {}\n\
-             \x20 s_lshr_b32 s69, s69, {bn_shift}\n",
+            "  s_cmp_lg_u32 s4, 0\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n\
+             \x20 s_add_u32 s96, s28, {}\n\
+             \x20 s_lshr_b32 s96, s96, {bm_shift}\n\
+             \x20 s_add_u32 s97, s29, {}\n\
+             \x20 s_lshr_b32 s97, s97, {bm_shift}\n\
+             \x20 s_mul_i32 s40, s96, s97\n\
+             \x20 s_add_u32 s88, s30, {}\n\
+             \x20 s_lshr_b32 s88, s88, {bk_elems_shift}\n\
+             \x20 s_cmp_eq_u32 s88, 0\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n\
+             \x20 s_mul_i32 s70, s40, s88\n\
+             \x20 s_max_u32 s43, s36, 1\n\
+             \x20 s_min_u32 s43, s43, s70\n\
+             \x20 s_cmp_ge_u32 s2, s43\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n\
+             \x20 s_mov_b32 s98, s2\n\
+             \x20 s_cmp_lt_u32 s43, 64\n\
+             \x20 s_cbranch_scc1 {lpfx}_no_xcd_wg\n\
+             \x20 s_and_b32 s72, s2, 7\n\
+             \x20 s_lshr_b32 s73, s2, 3\n\
+             \x20 s_lshr_b32 s74, s43, 3\n\
+             \x20 s_and_b32 s75, s43, 7\n\
+             \x20 s_min_u32 s76, s72, s75\n\
+             \x20 s_mul_i32 s77, s72, s74\n\
+             \x20 s_add_u32 s77, s77, s76\n\
+             \x20 s_add_u32 s98, s77, s73\n\
+             {lpfx}_no_xcd_wg:\n\
+             \x20 v_mov_b32_e32 v14, s70\n\
+             \x20 v_mov_b32_e32 v15, s43\n",
+            bm - 1,
             bn - 1,
+            bk_elems - 1,
         );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s89, v16\n\
+             \x20 v_readfirstlane_b32 s90, v17\n\
+             \x20 s_add_u32 s71, s89, 1\n\
+             \x20 s_mul_i32 s91, s90, s71\n\
+             \x20 s_min_u32 s72, s98, s90\n\
+             \x20 s_mul_i32 s92, s98, s89\n\
+             \x20 s_add_u32 s92, s92, s72\n\
+             \x20 s_add_u32 s73, s98, 1\n\
+             \x20 s_min_u32 s74, s73, s90\n\
+             \x20 s_mul_i32 s93, s73, s89\n\
+             \x20 s_add_u32 s93, s93, s74\n\
+             \x20 s_mov_b32 s36, 1\n\
+             \x20 s_mov_b32 s44, 0\n\
+             \x20 s_and_b32 s60, s16, -1\n\
+             \x20 s_and_b32 s61, s17, 0xffff\n\
+             \x20 s_mul_i32 s62, {a_srd_dim}, s31\n\
+             \x20 s_mov_b32 s63, 0x20000\n\
+             \x20 s_and_b32 s64, s18, -1\n\
+             \x20 s_and_b32 s65, s19, 0xffff\n\
+             \x20 s_mul_i32 s66, s29, s32\n\
+             \x20 s_mov_b32 s67, 0x20000\n\
+             \x20 s_mov_b32 s52, 0xffff0000\n\
+             \x20 s_mov_b32 s53, 0x7f7f7f7f\n\
+             \x20 s_mov_b32 s58, 0x7fc00000\n"
+        );
+        if is_nn {
+            let _ = write!(
+                out,
+                "  s_lshl_b32 s59, s31, {bk_elems_shift}\n\
+                 \x20 s_mov_b32 s86, 0x05040100\n\
+                 \x20 s_mov_b32 s87, 0x07060302\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "{lpfx}_tile_hdr:\n\
+             \x20 s_cmp_ge_u32 s92, s93\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n\
+             \x20 v_mov_b32_e32 v14, s92\n\
+             \x20 v_mov_b32_e32 v15, s88\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s95, v16\n\
+             \x20 v_readfirstlane_b32 s38, v17\n\
+             \x20 s_add_u32 s71, s95, 1\n\
+             \x20 s_mul_i32 s72, s71, s88\n\
+             \x20 s_min_u32 s94, s93, s72\n\
+             \x20 s_mul_i32 s73, s95, s88\n\
+             \x20 s_sub_u32 s39, s94, s73\n\
+             \x20 s_lshl_b32 s72, s96, 3\n\
+             \x20 v_mov_b32_e32 v14, s95\n\
+             \x20 v_mov_b32_e32 v15, s72\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        out.push_str(
+            "  v_readfirstlane_b32 s73, v16\n\
+             \x20 v_readfirstlane_b32 s74, v17\n\
+             \x20 s_lshl_b32 s75, s73, 3\n\
+             \x20 s_sub_u32 s76, s97, s75\n\
+             \x20 s_min_u32 s76, s76, 8\n\
+             \x20 s_nop 1\n\
+             \x20 v_mov_b32_e32 v14, s74\n\
+             \x20 v_mov_b32_e32 v15, s76\n",
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s77, v16\n\
+             \x20 v_readfirstlane_b32 s78, v17\n\
+             \x20 s_nop 1\n\
+             \x20 s_add_u32 s78, s75, s78\n\
+             \x20 s_mul_i32 s45, s77, {bm}\n\
+             \x20 s_mul_i32 s46, s78, {bn}\n\
+             \x20 s_lshl_b32 s55, s38, {bk_shift}\n\
+             \x20 s_sub_u32 s56, s39, s38\n"
+        );
+        if is_nn {
+            let _ = write!(
+                out,
+                "  s_lshl_b32 s79, s38, {bk_elems_shift}\n\
+                 \x20 s_mul_i32 s54, s79, s31\n"
+            );
+        }
+        for a in 0..acc_regs {
+            let _ = writeln!(out, "  v_accvgpr_write_b32 a{a}, 0");
+        }
     } else {
         let _ = write!(
             out,
-            "  s_add_u32 s69, s29, {}\n\
-             \x20 s_mov_b32 s79, {bn}\n\
-             \x20 v_mov_b32_e32 v14, s69\n\
-             \x20 v_mov_b32_e32 v15, s79\n",
-            bn - 1,
+            "  s_cmp_eq_u32 s4, 0\n\
+             \x20 s_cbranch_scc1 {lpfx}_no_batch\n\
+             \x20 v_mov_b32_e32 v14, s4\n\
+             \x20 v_mov_b32_e32 v15, s38\n\
+             \x20 v_mul_lo_u32 v16, v14, v15\n\
+             \x20 v_mul_hi_u32 v17, v14, v15\n\
+             \x20 v_mul_lo_u32 v18, v14, s39\n\
+             \x20 v_add_u32_e32 v17, v17, v18\n\
+             \x20 v_add_co_u32 v16, vcc, s16, v16\n\
+             \x20 v_mov_b32_e32 v18, s17\n\
+             \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
+             \x20 s_nop 0\n\
+             \x20 v_readfirstlane_b32 s16, v16\n\
+             \x20 v_readfirstlane_b32 s17, v17\n\
+             \x20 v_mov_b32_e32 v15, s40\n\
+             \x20 v_mul_lo_u32 v16, v14, v15\n\
+             \x20 v_mul_hi_u32 v17, v14, v15\n\
+             \x20 v_mul_lo_u32 v18, v14, s41\n\
+             \x20 v_add_u32_e32 v17, v17, v18\n\
+             \x20 v_add_co_u32 v16, vcc, s18, v16\n\
+             \x20 v_mov_b32_e32 v18, s19\n\
+             \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
+             \x20 s_nop 0\n\
+             \x20 v_readfirstlane_b32 s18, v16\n\
+             \x20 v_readfirstlane_b32 s19, v17\n\
+             \x20 s_mov_b32 s68, 2\n\
+             \x20 s_cmp_eq_u32 s35, 1\n\
+             \x20 s_cselect_b32 s68, 4, s68\n\
+             \x20 v_mov_b32_e32 v15, s42\n\
+             \x20 v_mul_lo_u32 v16, v14, v15\n\
+             \x20 v_mul_hi_u32 v17, v14, v15\n\
+             \x20 v_mul_lo_u32 v18, v14, s43\n\
+             \x20 v_add_u32_e32 v17, v17, v18\n\
+             \x20 v_mov_b32_e32 v19, s68\n\
+             \x20 v_mul_lo_u32 v20, v16, v19\n\
+             \x20 v_mul_hi_u32 v21, v16, v19\n\
+             \x20 v_mul_lo_u32 v22, v17, v19\n\
+             \x20 v_add_u32_e32 v21, v21, v22\n\
+             \x20 v_add_co_u32 v20, vcc, s20, v20\n\
+             \x20 v_mov_b32_e32 v22, s21\n\
+             \x20 v_addc_co_u32 v21, vcc, v22, v21, vcc\n\
+             \x20 s_nop 0\n\
+             \x20 v_readfirstlane_b32 s20, v20\n\
+             \x20 v_readfirstlane_b32 s21, v21\n\
+             {lpfx}_no_batch:\n"
+        );
+
+        let _ = write!(
+            out,
+            "  s_add_u32 s68, s28, {}\n\
+             \x20 s_lshr_b32 s68, s68, {bm_shift}\n",
+            bm - 1,
+        );
+        if bn.is_power_of_two() {
+            let bn_shift = bn.trailing_zeros();
+            let _ = write!(
+                out,
+                "  s_add_u32 s69, s29, {}\n\
+                 \x20 s_lshr_b32 s69, s69, {bn_shift}\n",
+                bn - 1,
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  s_add_u32 s69, s29, {}\n\
+                 \x20 s_mov_b32 s79, {bn}\n\
+                 \x20 v_mov_b32_e32 v14, s69\n\
+                 \x20 v_mov_b32_e32 v15, s79\n",
+                bn - 1,
+            );
+            emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+            out.push_str("  v_readfirstlane_b32 s69, v16\n  s_nop 1\n");
+        }
+        out.push_str(&format!(
+            "  s_mul_i32 s70, s68, s69\n\
+             \x20 s_cmp_ge_u32 s2, s70\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n"
+        ));
+        // XCD remap on all multi-wave/cube grids (`n_tiles >= 64`) keeps adjacent tiles on the same
+        // XCD so all 8 XCD L2 caches hit instead of thrashing cross-XCD.
+        let _ = write!(
+            out,
+            "  s_mov_b32 s71, s2\n\
+             \x20 s_cmp_lt_u32 s70, 64\n\
+             \x20 s_cbranch_scc1 {lpfx}_no_xcd\n\
+             \x20 s_and_b32 s72, s2, 7\n\
+             \x20 s_lshr_b32 s73, s2, 3\n\
+             \x20 s_lshr_b32 s74, s70, 3\n\
+             \x20 s_and_b32 s75, s70, 7\n\
+             \x20 s_min_u32 s76, s72, s75\n\
+             \x20 s_mul_i32 s77, s72, s74\n\
+             \x20 s_add_u32 s77, s77, s76\n\
+             \x20 s_add_u32 s71, s77, s73\n\
+             {lpfx}_no_xcd:\n"
+        );
+        out.push_str(
+            "  s_lshl_b32 s72, s68, 3\n\
+             \x20 v_mov_b32_e32 v14, s71\n\
+             \x20 v_mov_b32_e32 v15, s72\n",
         );
         emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
-        out.push_str("  v_readfirstlane_b32 s69, v16\n  s_nop 1\n");
-    }
-    out.push_str(&format!(
-        "  s_mul_i32 s70, s68, s69\n\
-         \x20 s_cmp_ge_u32 s2, s70\n\
-         \x20 s_cbranch_scc1 {lpfx}_exit\n"
-    ));
-    // XCD remap on all multi-wave/cube grids (`n_tiles >= 64`) keeps adjacent tiles on the same
-    // XCD so all 8 XCD L2 caches hit instead of thrashing cross-XCD.
-    let _ = write!(
-        out,
-        "  s_mov_b32 s71, s2\n\
-         \x20 s_cmp_lt_u32 s70, 64\n\
-         \x20 s_cbranch_scc1 {lpfx}_no_xcd\n\
-         \x20 s_and_b32 s72, s2, 7\n\
-         \x20 s_lshr_b32 s73, s2, 3\n\
-         \x20 s_lshr_b32 s74, s70, 3\n\
-         \x20 s_and_b32 s75, s70, 7\n\
-         \x20 s_min_u32 s76, s72, s75\n\
-         \x20 s_mul_i32 s77, s72, s74\n\
-         \x20 s_add_u32 s77, s77, s76\n\
-         \x20 s_add_u32 s71, s77, s73\n\
-         {lpfx}_no_xcd:\n"
-    );
-    out.push_str(
-        "  s_lshl_b32 s72, s68, 3\n\
-         \x20 v_mov_b32_e32 v14, s71\n\
-         \x20 v_mov_b32_e32 v15, s72\n",
-    );
-    emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
-    out.push_str(
-        "  v_readfirstlane_b32 s73, v16\n\
-         \x20 v_readfirstlane_b32 s74, v17\n\
-         \x20 s_lshl_b32 s75, s73, 3\n\
-         \x20 s_sub_u32 s76, s69, s75\n\
-         \x20 s_min_u32 s76, s76, 8\n\
-         \x20 s_nop 1\n\
-         \x20 v_mov_b32_e32 v14, s74\n\
-         \x20 v_mov_b32_e32 v15, s76\n",
-    );
-    emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
-    let _ = write!(
-        out,
-        "  v_readfirstlane_b32 s77, v16\n\
-         \x20 v_readfirstlane_b32 s78, v17\n\
-         \x20 s_nop 1\n\
-         \x20 s_add_u32 s78, s75, s78\n\
-         \x20 s_mul_i32 s45, s77, {bm}\n\
-         \x20 s_mul_i32 s46, s78, {bn}\n"
-    );
-
-    let _ = write!(
-        out,
-        "  s_add_u32 s71, s30, {}\n\
-         \x20 s_lshr_b32 s71, s71, {bk_elems_shift}\n\
-         \x20 s_cmp_eq_u32 s71, 0\n\
-         \x20 s_cbranch_scc1 {lpfx}_exit\n\
-         \x20 s_mov_b32 s44, 0\n\
-         \x20 s_mov_b32 s55, 0\n\
-         \x20 s_mov_b32 s56, s71\n",
-        bk_elems - 1,
-    );
-    if is_nn {
+        out.push_str(
+            "  v_readfirstlane_b32 s73, v16\n\
+             \x20 v_readfirstlane_b32 s74, v17\n\
+             \x20 s_lshl_b32 s75, s73, 3\n\
+             \x20 s_sub_u32 s76, s69, s75\n\
+             \x20 s_min_u32 s76, s76, 8\n\
+             \x20 s_nop 1\n\
+             \x20 v_mov_b32_e32 v14, s74\n\
+             \x20 v_mov_b32_e32 v15, s76\n",
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
         let _ = write!(
             out,
-            "  s_mov_b32 s54, 0\n\
-             \x20 s_lshl_b32 s59, s31, {bk_elems_shift}\n\
-             \x20 s_mov_b32 s86, 0x05040100\n\
-             \x20 s_mov_b32 s87, 0x07060302\n"
+            "  v_readfirstlane_b32 s77, v16\n\
+             \x20 v_readfirstlane_b32 s78, v17\n\
+             \x20 s_nop 1\n\
+             \x20 s_add_u32 s78, s75, s78\n\
+             \x20 s_mul_i32 s45, s77, {bm}\n\
+             \x20 s_mul_i32 s46, s78, {bn}\n"
         );
-    }
-    let _ = write!(
-        out,
-        "  s_cmp_le_u32 s36, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_sk_done\n\
-         \x20 s_mov_b32 s44, s3\n\
-         \x20 v_mov_b32_e32 v14, s71\n\
-         \x20 v_mov_b32_e32 v15, s36\n"
-    );
-    emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
-    let _ = write!(
-        out,
-        "  v_readfirstlane_b32 s72, v16\n\
-         \x20 v_readfirstlane_b32 s73, v17\n\
-         \x20 s_min_u32 s74, s44, s73\n\
-         \x20 s_mul_i32 s75, s44, s72\n\
-         \x20 s_add_u32 s75, s75, s74\n\
-         \x20 s_add_u32 s76, s44, 1\n\
-         \x20 s_min_u32 s77, s76, s73\n\
-         \x20 s_mul_i32 s78, s76, s72\n\
-         \x20 s_add_u32 s78, s78, s77\n\
-         \x20 s_cmp_ge_u32 s75, s78\n\
-         \x20 s_cbranch_scc1 {lpfx}_epi\n\
-         \x20 s_sub_u32 s56, s78, s75\n\
-         \x20 s_lshl_b32 s55, s75, {bk_shift}\n"
-    );
-    if is_nn {
+
         let _ = write!(
             out,
-            "  s_lshl_b32 s79, s75, {bk_elems_shift}\n\
-             \x20 s_mul_i32 s54, s79, s31\n"
+            "  s_add_u32 s71, s30, {}\n\
+             \x20 s_lshr_b32 s71, s71, {bk_elems_shift}\n\
+             \x20 s_cmp_eq_u32 s71, 0\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n\
+             \x20 s_mov_b32 s44, 0\n\
+             \x20 s_mov_b32 s55, 0\n\
+             \x20 s_mov_b32 s56, s71\n",
+            bk_elems - 1,
+        );
+        if is_nn {
+            let _ = write!(
+                out,
+                "  s_mov_b32 s54, 0\n\
+                 \x20 s_lshl_b32 s59, s31, {bk_elems_shift}\n\
+                 \x20 s_mov_b32 s86, 0x05040100\n\
+                 \x20 s_mov_b32 s87, 0x07060302\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "  s_cmp_le_u32 s36, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_sk_done\n\
+             \x20 s_mov_b32 s44, s3\n\
+             \x20 v_mov_b32_e32 v14, s71\n\
+             \x20 v_mov_b32_e32 v15, s36\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s72, v16\n\
+             \x20 v_readfirstlane_b32 s73, v17\n\
+             \x20 s_min_u32 s74, s44, s73\n\
+             \x20 s_mul_i32 s75, s44, s72\n\
+             \x20 s_add_u32 s75, s75, s74\n\
+             \x20 s_add_u32 s76, s44, 1\n\
+             \x20 s_min_u32 s77, s76, s73\n\
+             \x20 s_mul_i32 s78, s76, s72\n\
+             \x20 s_add_u32 s78, s78, s77\n\
+             \x20 s_cmp_ge_u32 s75, s78\n\
+             \x20 s_cbranch_scc1 {lpfx}_epi\n\
+             \x20 s_sub_u32 s56, s78, s75\n\
+             \x20 s_lshl_b32 s55, s75, {bk_shift}\n"
+        );
+        if is_nn {
+            let _ = write!(
+                out,
+                "  s_lshl_b32 s79, s75, {bk_elems_shift}\n\
+                 \x20 s_mul_i32 s54, s79, s31\n"
+            );
+        }
+        let _ = writeln!(out, "{lpfx}_sk_done:");
+
+        let a_srd_dim = if is_nn { "s30" } else { "s28" };
+        let _ = write!(
+            out,
+            "  s_and_b32 s60, s16, -1\n\
+             \x20 s_and_b32 s61, s17, 0xffff\n\
+             \x20 s_mul_i32 s62, {a_srd_dim}, s31\n\
+             \x20 s_mov_b32 s63, 0x20000\n\
+             \x20 s_and_b32 s64, s18, -1\n\
+             \x20 s_and_b32 s65, s19, 0xffff\n\
+             \x20 s_mul_i32 s66, s29, s32\n\
+             \x20 s_mov_b32 s67, 0x20000\n\
+             \x20 s_mov_b32 s52, 0xffff0000\n\
+             \x20 s_mov_b32 s53, 0x7f7f7f7f\n\
+             \x20 s_mov_b32 s58, 0x7fc00000\n"
         );
     }
-    let _ = writeln!(out, "{lpfx}_sk_done:");
-
-    let a_srd_dim = if is_nn { "s30" } else { "s28" };
-    let _ = write!(
-        out,
-        "  s_and_b32 s60, s16, -1\n\
-         \x20 s_and_b32 s61, s17, 0xffff\n\
-         \x20 s_mul_i32 s62, {a_srd_dim}, s31\n\
-         \x20 s_mov_b32 s63, 0x20000\n\
-         \x20 s_and_b32 s64, s18, -1\n\
-         \x20 s_and_b32 s65, s19, 0xffff\n\
-         \x20 s_mul_i32 s66, s29, s32\n\
-         \x20 s_mov_b32 s67, 0x20000\n\
-         \x20 s_mov_b32 s52, 0xffff0000\n\
-         \x20 s_mov_b32 s53, 0x7f7f7f7f\n\
-         \x20 s_mov_b32 s58, 0x7fc00000\n"
-    );
 
     let t0 = gld0_base;
     let t1 = gld0_base + 1;
@@ -1614,237 +1819,441 @@ fn emit_single_kernel_with_opts(
     let total_quads = m_sub * n_sub * quads_per_slot;
     let wave_elems = wtm * wtn;
     let tile_elems = bm * bn;
-    let _ = write!(
-        out,
-        "  s_cmp_le_u32 s36, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_epi_store\n\
-         \x20 s_or_b64 s[72:73], s[84:85], s[84:85]\n\
-         \x20 s_cbranch_scc0 {lpfx}_epi_store\n\
-         \x20 s_barrier\n\
-         \x20 s_mul_i32 s72, s2, s36\n\
-         \x20 s_add_u32 s72, s72, s44\n\
-         \x20 s_mov_b32 s73, {tile_elems}\n\
-         \x20 v_mov_b32_e32 v14, s72\n\
-         \x20 v_mov_b32_e32 v15, s73\n\
-         \x20 v_mul_lo_u32 v16, v14, v15\n\
-         \x20 v_mul_hi_u32 v17, v14, v15\n\
-         \x20 s_mov_b32 s73, {wave_elems}\n\
-         \x20 v_mul_lo_u32 v18, s73, v1\n\
-         \x20 v_lshlrev_b32_e32 v19, 2, v2\n\
-         \x20 v_add_u32_e32 v18, v18, v19\n\
-         \x20 v_add_co_u32 v16, vcc, v16, v18\n\
-         \x20 v_addc_co_u32 v17, vcc, 0, v17, vcc\n\
-         \x20 v_lshrrev_b32_e32 v18, 30, v16\n\
-         \x20 v_lshlrev_b32_e32 v17, 2, v17\n\
-         \x20 v_or_b32_e32 v17, v17, v18\n\
-         \x20 v_lshlrev_b32_e32 v16, 2, v16\n\
-         \x20 v_add_co_u32 v26, vcc, s22, v16\n\
-         \x20 v_mov_b32_e32 v19, s23\n\
-         \x20 v_addc_co_u32 v27, vcc, v19, v17, vcc\n"
-    );
-    for q in (0..total_quads).step_by(4) {
-        let batch = 4u32.min(total_quads - q);
-        for j in 0..batch {
-            let a0 = (q + j) * 4;
-            let v0 = 32 + j * 4;
-            for e in 0..4u32 {
-                let _ = writeln!(out, "  v_accvgpr_read_b32 v{}, a{}", v0 + e, a0 + e);
+    let latch_lbl = format!("{lpfx}_tile_latch");
+    let store_exit_lbl = if persist_sk {
+        latch_lbl.clone()
+    } else {
+        format!("{lpfx}_exit")
+    };
+    if persist_sk {
+        let tile_shift = (tile_elems * 4).trailing_zeros();
+        assert_eq!(tile_shift, 18);
+        let _ = write!(
+            out,
+            "  s_cmp_eq_u32 s38, 0\n\
+             \x20 s_cbranch_scc0 {lpfx}_ps_split\n\
+             \x20 s_cmp_eq_u32 s39, s88\n\
+             \x20 s_cbranch_scc1 {lpfx}_epi_store\n\
+             {lpfx}_ps_split:\n\
+             \x20 s_barrier\n\
+             \x20 s_lshl_b32 s72, s98, 1\n\
+             \x20 s_cmp_eq_u32 s38, 0\n\
+             \x20 s_cselect_b32 s73, 1, 0\n\
+             \x20 s_add_u32 s72, s72, s73\n\
+             \x20 s_lshl_b32 s72, s72, {tile_shift}\n\
+             \x20 s_mov_b32 s73, {wave_elems}\n\
+             \x20 v_mul_lo_u32 v18, s73, v1\n\
+             \x20 v_lshlrev_b32_e32 v19, 2, v2\n\
+             \x20 v_add_u32_e32 v18, v18, v19\n\
+             \x20 v_lshlrev_b32_e32 v18, 2, v18\n\
+             \x20 v_add_u32_e32 v18, s72, v18\n\
+             \x20 v_add_co_u32 v26, vcc, s22, v18\n\
+             \x20 v_mov_b32_e32 v19, s23\n\
+             \x20 v_addc_co_u32 v27, vcc, v19, 0, vcc\n"
+        );
+        for q in (0..total_quads).step_by(4) {
+            let batch = 4u32.min(total_quads - q);
+            for j in 0..batch {
+                let a0 = (q + j) * 4;
+                let v0 = 32 + j * 4;
+                for e in 0..4u32 {
+                    let _ = writeln!(out, "  v_accvgpr_read_b32 v{}, a{}", v0 + e, a0 + e);
+                }
+            }
+            for j in 0..batch {
+                let v0 = 32 + j * 4;
+                let off = j * 1024;
+                let _ = writeln!(
+                    out,
+                    "  global_store_dwordx4 v[26:27], v[{v0}:{}], off offset:{off} sc0 sc1",
+                    v0 + 3
+                );
+            }
+            if q + batch < total_quads {
+                out.push_str(
+                    "  v_add_co_u32 v26, vcc, 4096, v26\n\
+                     \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n",
+                );
             }
         }
-        for j in 0..batch {
-            let v0 = 32 + j * 4;
-            let off = j * 1024;
-            let _ = writeln!(
-                out,
-                "  global_store_dwordx4 v[26:27], v[{v0}:{}], off offset:{off} sc0 sc1",
-                v0 + 3
-            );
+        let _ = write!(
+            out,
+            "  s_mul_i32 s72, s95, s88\n\
+             \x20 s_add_u32 s73, s72, s88\n\
+             \x20 s_sub_u32 s73, s73, 1\n\
+             \x20 s_add_u32 s74, s89, 1\n\
+             \x20 s_cmp_lt_u32 s72, s91\n\
+             \x20 s_cbranch_scc0 {lpfx}_pf_slow\n\
+             \x20 v_mov_b32_e32 v14, s72\n\
+             \x20 v_mov_b32_e32 v15, s74\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s41, v16\n\
+             \x20 s_branch {lpfx}_pf_done\n\
+             {lpfx}_pf_slow:\n\
+             \x20 s_sub_u32 s75, s72, s91\n\
+             \x20 v_mov_b32_e32 v14, s75\n\
+             \x20 v_mov_b32_e32 v15, s89\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s41, v16\n\
+             \x20 s_add_u32 s41, s41, s90\n\
+             {lpfx}_pf_done:\n\
+             \x20 s_cmp_lt_u32 s73, s91\n\
+             \x20 s_cbranch_scc0 {lpfx}_pl_slow\n\
+             \x20 v_mov_b32_e32 v14, s73\n\
+             \x20 v_mov_b32_e32 v15, s74\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s42, v16\n\
+             \x20 s_branch {lpfx}_pl_done\n\
+             {lpfx}_pl_slow:\n\
+             \x20 s_sub_u32 s75, s73, s91\n\
+             \x20 v_mov_b32_e32 v14, s75\n\
+             \x20 v_mov_b32_e32 v15, s89\n"
+        );
+        emit_vgpr_udiv_rem(out, 14, 15, 16, 17, 18);
+        let _ = write!(
+            out,
+            "  v_readfirstlane_b32 s42, v16\n\
+             \x20 s_add_u32 s42, s42, s90\n\
+             {lpfx}_pl_done:\n\
+             \x20 s_sub_u32 s76, s42, s41\n\
+             \x20 s_add_u32 s76, s76, 1\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             \x20 s_barrier\n\
+             \x20 v_cmp_eq_u32_e64 s[50:51], 0, v0\n\
+             \x20 s_and_saveexec_b64 s[80:81], s[50:51]\n\
+             \x20 s_cbranch_execz {lpfx}_ps_not0\n\
+             \x20 s_lshl_b32 s72, s95, 2\n\
+             \x20 v_mov_b32_e32 v14, s72\n\
+             \x20 v_mov_b32_e32 v15, 1\n\
+             \x20 v_mov_b32_e32 v16, 0\n\
+             \x20 global_atomic_add v17, v14, v15, s[84:85] sc0 sc1\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             \x20 ds_write_b32 v16, v17\n\
+             \x20 s_waitcnt lgkmcnt(0)\n\
+             \x20 v_add_u32_e32 v18, 1, v17\n\
+             \x20 v_cmp_eq_u32_e32 vcc, s76, v18\n\
+             \x20 s_and_b64 exec, vcc, exec\n\
+             \x20 s_cbranch_execz {lpfx}_ps_not0\n\
+             \x20 global_store_dword v14, v16, s[84:85] sc0 sc1\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             {lpfx}_ps_not0:\n\
+             \x20 s_mov_b64 exec, s[48:49]\n\
+             \x20 s_barrier\n\
+             \x20 v_mov_b32_e32 v16, 0\n\
+             \x20 ds_read_b32 v17, v16\n\
+             \x20 s_waitcnt lgkmcnt(0)\n\
+             \x20 v_readfirstlane_b32 s72, v17\n\
+             \x20 s_add_u32 s72, s72, 1\n\
+             \x20 s_cmp_lt_u32 s72, s76\n\
+             \x20 s_cbranch_scc1 {latch_lbl}\n\
+             \x20 s_mov_b32 s73, {wave_elems}\n\
+             \x20 v_mul_lo_u32 v20, s73, v1\n\
+             \x20 v_lshlrev_b32_e32 v21, 2, v2\n\
+             \x20 v_add_u32_e32 v20, v20, v21\n\
+             \x20 v_lshlrev_b32_e32 v20, 2, v20\n\
+             \x20 s_mov_b32 s75, s41\n\
+             {lpfx}_ps_peer_loop:\n\
+             \x20 s_cmp_gt_u32 s75, s42\n\
+             \x20 s_cbranch_scc1 {lpfx}_epi_store\n\
+             \x20 s_cmp_eq_u32 s75, s98\n\
+             \x20 s_cbranch_scc1 {lpfx}_ps_peer_next\n\
+             \x20 s_lshl_b32 s72, s75, 1\n\
+             \x20 s_cmp_eq_u32 s75, s41\n\
+             \x20 s_cselect_b32 s73, 1, 0\n\
+             \x20 s_add_u32 s72, s72, s73\n\
+             \x20 s_lshl_b32 s72, s72, {tile_shift}\n\
+             \x20 v_add_u32_e32 v24, s72, v20\n\
+             \x20 v_add_co_u32 v26, vcc, s22, v24\n\
+             \x20 v_mov_b32_e32 v19, s23\n\
+             \x20 v_addc_co_u32 v27, vcc, v19, 0, vcc\n"
+        );
+        for q in (0..total_quads).step_by(4) {
+            let batch = 4u32.min(total_quads - q);
+            for j in 0..batch {
+                let ld0 = 48 + j * 4;
+                let off = j * 1024;
+                let _ = writeln!(
+                    out,
+                    "  global_load_dwordx4 v[{ld0}:{}], v[26:27], off offset:{off} sc0 sc1",
+                    ld0 + 3
+                );
+            }
+            out.push_str("  s_waitcnt vmcnt(0)\n");
+            for j in 0..batch {
+                let a0 = (q + j) * 4;
+                let ld0 = 48 + j * 4;
+                for e in 0..4u32 {
+                    let _ = write!(
+                        out,
+                        "  v_accvgpr_read_b32 v32, a{}\n\
+                         \x20 v_add_f32_e32 v32, v32, v{}\n\
+                         \x20 v_accvgpr_write_b32 a{}, v32\n",
+                        a0 + e,
+                        ld0 + e,
+                        a0 + e
+                    );
+                }
+            }
+            if q + batch < total_quads {
+                out.push_str(
+                    "  v_add_co_u32 v26, vcc, 4096, v26\n\
+                     \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n",
+                );
+            }
         }
-        if q + batch < total_quads {
-            out.push_str(
-                "  v_add_co_u32 v26, vcc, 4096, v26\n\
-                 \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n",
-            );
+        let _ = write!(
+            out,
+            "{lpfx}_ps_peer_next:\n\
+             \x20 s_add_u32 s75, s75, 1\n\
+             \x20 s_branch {lpfx}_ps_peer_loop\n"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "  s_cmp_le_u32 s36, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_epi_store\n\
+             \x20 s_or_b64 s[72:73], s[84:85], s[84:85]\n\
+             \x20 s_cbranch_scc0 {lpfx}_epi_store\n\
+             \x20 s_barrier\n\
+             \x20 s_mul_i32 s72, s2, s36\n\
+             \x20 s_add_u32 s72, s72, s44\n\
+             \x20 s_mov_b32 s73, {tile_elems}\n\
+             \x20 v_mov_b32_e32 v14, s72\n\
+             \x20 v_mov_b32_e32 v15, s73\n\
+             \x20 v_mul_lo_u32 v16, v14, v15\n\
+             \x20 v_mul_hi_u32 v17, v14, v15\n\
+             \x20 s_mov_b32 s73, {wave_elems}\n\
+             \x20 v_mul_lo_u32 v18, s73, v1\n\
+             \x20 v_lshlrev_b32_e32 v19, 2, v2\n\
+             \x20 v_add_u32_e32 v18, v18, v19\n\
+             \x20 v_add_co_u32 v16, vcc, v16, v18\n\
+             \x20 v_addc_co_u32 v17, vcc, 0, v17, vcc\n\
+             \x20 v_lshrrev_b32_e32 v18, 30, v16\n\
+             \x20 v_lshlrev_b32_e32 v17, 2, v17\n\
+             \x20 v_or_b32_e32 v17, v17, v18\n\
+             \x20 v_lshlrev_b32_e32 v16, 2, v16\n\
+             \x20 v_add_co_u32 v26, vcc, s22, v16\n\
+             \x20 v_mov_b32_e32 v19, s23\n\
+             \x20 v_addc_co_u32 v27, vcc, v19, v17, vcc\n"
+        );
+        for q in (0..total_quads).step_by(4) {
+            let batch = 4u32.min(total_quads - q);
+            for j in 0..batch {
+                let a0 = (q + j) * 4;
+                let v0 = 32 + j * 4;
+                for e in 0..4u32 {
+                    let _ = writeln!(out, "  v_accvgpr_read_b32 v{}, a{}", v0 + e, a0 + e);
+                }
+            }
+            for j in 0..batch {
+                let v0 = 32 + j * 4;
+                let off = j * 1024;
+                let _ = writeln!(
+                    out,
+                    "  global_store_dwordx4 v[26:27], v[{v0}:{}], off offset:{off} sc0 sc1",
+                    v0 + 3
+                );
+            }
+            if q + batch < total_quads {
+                out.push_str(
+                    "  v_add_co_u32 v26, vcc, 4096, v26\n\
+                     \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n",
+                );
+            }
         }
-    }
-    let _ = write!(
-        out,
-        "  s_waitcnt vmcnt(0)\n\
-         \x20 s_barrier\n\
-         \x20 v_cmp_eq_u32_e64 s[50:51], 0, v0\n\
-         \x20 s_and_saveexec_b64 s[80:81], s[50:51]\n\
-         \x20 s_cbranch_execz {lpfx}_sk_not0\n\
-         \x20 s_lshl_b32 s72, s2, 2\n\
-         \x20 v_mov_b32_e32 v14, s72\n\
-         \x20 v_mov_b32_e32 v15, 1\n\
-         \x20 v_mov_b32_e32 v16, 0\n\
-         \x20 global_atomic_add v17, v14, v15, s[84:85] sc0 sc1\n\
-         \x20 s_waitcnt vmcnt(0)\n\
-         \x20 ds_write_b32 v16, v17\n\
-         \x20 s_waitcnt lgkmcnt(0)\n\
-         \x20 v_add_u32_e32 v18, 1, v17\n\
-         \x20 v_cmp_eq_u32_e32 vcc, s36, v18\n\
-         \x20 s_and_b64 exec, vcc, exec\n\
-         \x20 s_cbranch_execz {lpfx}_sk_not0\n\
-         \x20 global_store_dword v14, v16, s[84:85] sc0 sc1\n\
-         \x20 s_waitcnt vmcnt(0)\n\
-         {lpfx}_sk_not0:\n\
-         \x20 s_mov_b64 exec, s[48:49]\n\
-         \x20 s_barrier\n\
-         \x20 v_mov_b32_e32 v16, 0\n\
-         \x20 ds_read_b32 v17, v16\n\
-         \x20 s_waitcnt lgkmcnt(0)\n\
-         \x20 v_readfirstlane_b32 s72, v17\n\
-         \x20 s_add_u32 s72, s72, 1\n\
-         \x20 s_cmp_lt_u32 s72, s36\n\
-         \x20 s_cbranch_scc1 {lpfx}_exit\n"
-    );
+        let _ = write!(
+            out,
+            "  s_waitcnt vmcnt(0)\n\
+             \x20 s_barrier\n\
+             \x20 v_cmp_eq_u32_e64 s[50:51], 0, v0\n\
+             \x20 s_and_saveexec_b64 s[80:81], s[50:51]\n\
+             \x20 s_cbranch_execz {lpfx}_sk_not0\n\
+             \x20 s_lshl_b32 s72, s2, 2\n\
+             \x20 v_mov_b32_e32 v14, s72\n\
+             \x20 v_mov_b32_e32 v15, 1\n\
+             \x20 v_mov_b32_e32 v16, 0\n\
+             \x20 global_atomic_add v17, v14, v15, s[84:85] sc0 sc1\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             \x20 ds_write_b32 v16, v17\n\
+             \x20 s_waitcnt lgkmcnt(0)\n\
+             \x20 v_add_u32_e32 v18, 1, v17\n\
+             \x20 v_cmp_eq_u32_e32 vcc, s36, v18\n\
+             \x20 s_and_b64 exec, vcc, exec\n\
+             \x20 s_cbranch_execz {lpfx}_sk_not0\n\
+             \x20 global_store_dword v14, v16, s[84:85] sc0 sc1\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             {lpfx}_sk_not0:\n\
+             \x20 s_mov_b64 exec, s[48:49]\n\
+             \x20 s_barrier\n\
+             \x20 v_mov_b32_e32 v16, 0\n\
+             \x20 ds_read_b32 v17, v16\n\
+             \x20 s_waitcnt lgkmcnt(0)\n\
+             \x20 v_readfirstlane_b32 s72, v17\n\
+             \x20 s_add_u32 s72, s72, 1\n\
+             \x20 s_cmp_lt_u32 s72, s36\n\
+             \x20 s_cbranch_scc1 {lpfx}_exit\n"
+        );
 
-    let _ = write!(
-        out,
-        "  s_mul_i32 s72, s2, s36\n\
-         \x20 s_mov_b32 s73, {tile_elems}\n\
-         \x20 v_mov_b32_e32 v14, s72\n\
-         \x20 v_mov_b32_e32 v15, s73\n\
-         \x20 v_mul_lo_u32 v16, v14, v15\n\
-         \x20 v_mul_hi_u32 v17, v14, v15\n\
-         \x20 s_mov_b32 s73, {wave_elems}\n\
-         \x20 v_mul_lo_u32 v18, s73, v1\n\
-         \x20 v_lshlrev_b32_e32 v19, 2, v2\n\
-         \x20 v_add_u32_e32 v18, v18, v19\n\
-         \x20 v_add_co_u32 v16, vcc, v16, v18\n\
-         \x20 v_addc_co_u32 v17, vcc, 0, v17, vcc\n\
-         \x20 v_lshrrev_b32_e32 v18, 30, v16\n\
-         \x20 v_lshlrev_b32_e32 v17, 2, v17\n\
-         \x20 v_or_b32_e32 v17, v17, v18\n\
-         \x20 v_lshlrev_b32_e32 v16, 2, v16\n\
-         \x20 v_add_co_u32 v24, vcc, s22, v16\n\
-         \x20 v_mov_b32_e32 v19, s23\n\
-         \x20 v_addc_co_u32 v25, vcc, v19, v17, vcc\n\
-         \x20 s_mov_b32 s74, {}\n",
-        tile_elems * 4
-    );
-    // Double-buffer `global_load_dwordx4` across slices in single-pass Split-K reduction.
-    // Use batch=4 (buf0=v[48:63], buf1=v[64:79]) when `accum_off >= 80`, else batch=2 (v[48:55]/v[56:63]).
-    let red_step = if accum_off >= 80 { 4u32 } else { 2u32 };
-    let buf1_base = if red_step == 4 { 64u32 } else { 56u32 };
-    let emit_red_loads = |out: &mut String, batch: u32, reg_base: u32| {
-        for j in 0..batch {
-            let ld0 = reg_base + j * 4;
-            let off = j * 1024;
-            let _ = writeln!(
-                out,
-                "  global_load_dwordx4 v[{ld0}:{}], v[26:27], off offset:{off} sc0 sc1",
-                ld0 + 3
-            );
-        }
-    };
-    let emit_red_accum = |out: &mut String, batch: u32, reg_base: u32| {
-        for j in 0..batch {
-            let v0 = 32 + j * 4;
-            let ld0 = reg_base + j * 4;
-            for e in 0..4u32 {
-                let _ = writeln!(out, "  v_add_f32_e32 v{}, v{}, v{}", v0 + e, v0 + e, ld0 + e);
+        let _ = write!(
+            out,
+            "  s_mul_i32 s72, s2, s36\n\
+             \x20 s_mov_b32 s73, {tile_elems}\n\
+             \x20 v_mov_b32_e32 v14, s72\n\
+             \x20 v_mov_b32_e32 v15, s73\n\
+             \x20 v_mul_lo_u32 v16, v14, v15\n\
+             \x20 v_mul_hi_u32 v17, v14, v15\n\
+             \x20 s_mov_b32 s73, {wave_elems}\n\
+             \x20 v_mul_lo_u32 v18, s73, v1\n\
+             \x20 v_lshlrev_b32_e32 v19, 2, v2\n\
+             \x20 v_add_u32_e32 v18, v18, v19\n\
+             \x20 v_add_co_u32 v16, vcc, v16, v18\n\
+             \x20 v_addc_co_u32 v17, vcc, 0, v17, vcc\n\
+             \x20 v_lshrrev_b32_e32 v18, 30, v16\n\
+             \x20 v_lshlrev_b32_e32 v17, 2, v17\n\
+             \x20 v_or_b32_e32 v17, v17, v18\n\
+             \x20 v_lshlrev_b32_e32 v16, 2, v16\n\
+             \x20 v_add_co_u32 v24, vcc, s22, v16\n\
+             \x20 v_mov_b32_e32 v19, s23\n\
+             \x20 v_addc_co_u32 v25, vcc, v19, v17, vcc\n\
+             \x20 s_mov_b32 s74, {}\n",
+            tile_elems * 4
+        );
+        // Double-buffer `global_load_dwordx4` across slices in single-pass Split-K reduction.
+        // Use batch=4 (buf0=v[48:63], buf1=v[64:79]) when `accum_off >= 80`, else batch=2 (v[48:55]/v[56:63]).
+        let red_step = if accum_off >= 80 { 4u32 } else { 2u32 };
+        let buf1_base = if red_step == 4 { 64u32 } else { 56u32 };
+        let emit_red_loads = |out: &mut String, batch: u32, reg_base: u32| {
+            for j in 0..batch {
+                let ld0 = reg_base + j * 4;
+                let off = j * 1024;
+                let _ = writeln!(
+                    out,
+                    "  global_load_dwordx4 v[{ld0}:{}], v[26:27], off offset:{off} sc0 sc1",
+                    ld0 + 3
+                );
             }
-        }
-    };
-    let emit_red_advance = |out: &mut String, tag: &str| {
-        let _ = write!(
-            out,
-            "  v_add_co_u32 v26, vcc, s74, v26\n\
-             \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
-             \x20 s_add_u32 s75, s75, 1\n\
-             \x20 s_cmp_eq_u32 s75, s44\n\
-             \x20 s_cbranch_scc0 {tag}\n\
-             \x20 v_add_co_u32 v26, vcc, s74, v26\n\
-             \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
-             \x20 s_add_u32 s75, s75, 1\n\
-             {tag}:\n"
-        );
-    };
-    for q in (0..total_quads).step_by(red_step as usize) {
-        let batch = red_step.min(total_quads - q);
-        for j in 0..batch {
-            let a0 = (q + j) * 4;
-            let v0 = 32 + j * 4;
-            for e in 0..4u32 {
-                let _ = writeln!(out, "  v_accvgpr_read_b32 v{}, a{}", v0 + e, a0 + e);
+        };
+        let emit_red_accum = |out: &mut String, batch: u32, reg_base: u32| {
+            for j in 0..batch {
+                let v0 = 32 + j * 4;
+                let ld0 = reg_base + j * 4;
+                for e in 0..4u32 {
+                    let _ = writeln!(out, "  v_add_f32_e32 v{}, v{}, v{}", v0 + e, v0 + e, ld0 + e);
+                }
             }
-        }
-        let _ = write!(
-            out,
-            "  v_mov_b32_e32 v26, v24\n\
-             \x20 v_mov_b32_e32 v27, v25\n\
-             \x20 s_mov_b32 s75, 0\n\
-             \x20 s_cmp_eq_u32 s75, s44\n\
-             \x20 s_cbranch_scc0 {lpfx}_red_p0_{q}\n\
-             \x20 v_add_co_u32 v26, vcc, s74, v26\n\
-             \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
-             \x20 s_add_u32 s75, s75, 1\n\
-             {lpfx}_red_p0_{q}:\n"
-        );
-        emit_red_loads(out, batch, 48);
-        emit_red_advance(out, &format!("{lpfx}_red_a0_{q}"));
-        let _ = write!(
-            out,
-            "  s_cmp_ge_u32 s75, s36\n\
-             \x20 s_cbranch_scc1 {lpfx}_red_d0_{q}\n\
-             {lpfx}_red_loop_{q}:\n"
-        );
-        emit_red_loads(out, batch, buf1_base);
-        let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
-        emit_red_accum(out, batch, 48);
-        emit_red_advance(out, &format!("{lpfx}_red_a1_{q}"));
-        let _ = write!(
-            out,
-            "  s_cmp_ge_u32 s75, s36\n\
-             \x20 s_cbranch_scc1 {lpfx}_red_d1_{q}\n"
-        );
-        emit_red_loads(out, batch, 48);
-        let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
-        emit_red_accum(out, batch, buf1_base);
-        emit_red_advance(out, &format!("{lpfx}_red_a2_{q}"));
-        let _ = write!(
-            out,
-            "  s_cmp_lt_u32 s75, s36\n\
-             \x20 s_cbranch_scc1 {lpfx}_red_loop_{q}\n\
-             {lpfx}_red_d0_{q}:\n\
-             \x20 s_waitcnt vmcnt(0)\n"
-        );
-        emit_red_accum(out, batch, 48);
-        let _ = write!(
-            out,
-            "  s_branch {lpfx}_red_done_{q}\n\
-             {lpfx}_red_d1_{q}:\n\
-             \x20 s_waitcnt vmcnt(0)\n"
-        );
-        emit_red_accum(out, batch, buf1_base);
-        let _ = writeln!(out, "{lpfx}_red_done_{q}:");
-        for j in 0..batch {
-            let a0 = (q + j) * 4;
-            let v0 = 32 + j * 4;
-            for e in 0..4u32 {
-                let _ = writeln!(out, "  v_accvgpr_write_b32 a{}, v{}", a0 + e, v0 + e);
-            }
-        }
-        if q + batch < total_quads {
+        };
+        let emit_red_advance = |out: &mut String, tag: &str| {
             let _ = write!(
                 out,
-                "  v_add_co_u32 v24, vcc, {}, v24\n\
-                 \x20 v_addc_co_u32 v25, vcc, 0, v25, vcc\n",
-                red_step * 1024
+                "  v_add_co_u32 v26, vcc, s74, v26\n\
+                 \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
+                 \x20 s_add_u32 s75, s75, 1\n\
+                 \x20 s_cmp_eq_u32 s75, s44\n\
+                 \x20 s_cbranch_scc0 {tag}\n\
+                 \x20 v_add_co_u32 v26, vcc, s74, v26\n\
+                 \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
+                 \x20 s_add_u32 s75, s75, 1\n\
+                 {tag}:\n"
             );
+        };
+        for q in (0..total_quads).step_by(red_step as usize) {
+            let batch = red_step.min(total_quads - q);
+            for j in 0..batch {
+                let a0 = (q + j) * 4;
+                let v0 = 32 + j * 4;
+                for e in 0..4u32 {
+                    let _ = writeln!(out, "  v_accvgpr_read_b32 v{}, a{}", v0 + e, a0 + e);
+                }
+            }
+            let _ = write!(
+                out,
+                "  v_mov_b32_e32 v26, v24\n\
+                 \x20 v_mov_b32_e32 v27, v25\n\
+                 \x20 s_mov_b32 s75, 0\n\
+                 \x20 s_cmp_eq_u32 s75, s44\n\
+                 \x20 s_cbranch_scc0 {lpfx}_red_p0_{q}\n\
+                 \x20 v_add_co_u32 v26, vcc, s74, v26\n\
+                 \x20 v_addc_co_u32 v27, vcc, 0, v27, vcc\n\
+                 \x20 s_add_u32 s75, s75, 1\n\
+                 {lpfx}_red_p0_{q}:\n"
+            );
+            emit_red_loads(out, batch, 48);
+            emit_red_advance(out, &format!("{lpfx}_red_a0_{q}"));
+            let _ = write!(
+                out,
+                "  s_cmp_ge_u32 s75, s36\n\
+                 \x20 s_cbranch_scc1 {lpfx}_red_d0_{q}\n\
+                 {lpfx}_red_loop_{q}:\n"
+            );
+            emit_red_loads(out, batch, buf1_base);
+            let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
+            emit_red_accum(out, batch, 48);
+            emit_red_advance(out, &format!("{lpfx}_red_a1_{q}"));
+            let _ = write!(
+                out,
+                "  s_cmp_ge_u32 s75, s36\n\
+                 \x20 s_cbranch_scc1 {lpfx}_red_d1_{q}\n"
+            );
+            emit_red_loads(out, batch, 48);
+            let _ = writeln!(out, "  s_waitcnt vmcnt({batch})");
+            emit_red_accum(out, batch, buf1_base);
+            emit_red_advance(out, &format!("{lpfx}_red_a2_{q}"));
+            let _ = write!(
+                out,
+                "  s_cmp_lt_u32 s75, s36\n\
+                 \x20 s_cbranch_scc1 {lpfx}_red_loop_{q}\n\
+                 {lpfx}_red_d0_{q}:\n\
+                 \x20 s_waitcnt vmcnt(0)\n"
+            );
+            emit_red_accum(out, batch, 48);
+            let _ = write!(
+                out,
+                "  s_branch {lpfx}_red_done_{q}\n\
+                 {lpfx}_red_d1_{q}:\n\
+                 \x20 s_waitcnt vmcnt(0)\n"
+            );
+            emit_red_accum(out, batch, buf1_base);
+            let _ = writeln!(out, "{lpfx}_red_done_{q}:");
+            for j in 0..batch {
+                let a0 = (q + j) * 4;
+                let v0 = 32 + j * 4;
+                for e in 0..4u32 {
+                    let _ = writeln!(out, "  v_accvgpr_write_b32 a{}, v{}", a0 + e, v0 + e);
+                }
+            }
+            if q + batch < total_quads {
+                let _ = write!(
+                    out,
+                    "  v_add_co_u32 v24, vcc, {}, v24\n\
+                     \x20 v_addc_co_u32 v25, vcc, 0, v25, vcc\n",
+                    red_step * 1024
+                );
+            }
         }
+        out.push_str("  s_mov_b32 s36, 1\n");
     }
-    out.push_str("  s_mov_b32 s36, 1\n");
 
     let _ = writeln!(out, "{lpfx}_epi_store:");
+    let _ = writeln!(out, "  s_mov_b32 s70, s34");
+    if !persist_sk {
+        let _ = write!(
+            out,
+            "  s_cmp_gt_u32 s36, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_skip_scales\n"
+        );
+    }
     let _ = write!(
         out,
-        "  s_mov_b32 s70, s34\n\
-         \x20 s_cmp_gt_u32 s36, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_skip_scales\n\
-         \x20 s_or_b64 s[72:73], s[24:25], s[24:25]\n\
+        "  s_or_b64 s[72:73], s[24:25], s[24:25]\n\
          \x20 s_cbranch_scc0 {lpfx}_no_asc\n\
          \x20 s_load_dword s74, s[24:25], 0x0 glc\n\
          {lpfx}_no_asc:\n\
@@ -1886,11 +2295,16 @@ fn emit_single_kernel_with_opts(
          \x20 v_add_u32_e32 v17, v17, v3\n"
     );
 
+    if !persist_sk {
+        let _ = write!(
+            out,
+            "  s_cmp_gt_u32 s36, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_epi_splitk\n"
+        );
+    }
     let _ = write!(
         out,
-        "  s_cmp_gt_u32 s36, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_epi_splitk\n\
-         \x20 s_cmp_eq_u32 s35, 0\n\
+        "  s_cmp_eq_u32 s35, 0\n\
          \x20 s_cbranch_scc1 {lpfx}_epi_f16\n\
          \x20 s_cmp_eq_u32 s35, 2\n\
          \x20 s_cbranch_scc1 {lpfx}_epi_bf16\n\
@@ -2055,7 +2469,7 @@ fn emit_single_kernel_with_opts(
                     }
                 }
             }
-            let _ = writeln!(out, "  s_branch {lpfx}_exit\n{edge_lbl}:");
+            let _ = writeln!(out, "  s_branch {store_exit_lbl}\n{edge_lbl}:");
         }
         if is_splitk {
             out.push_str(
@@ -2151,14 +2565,25 @@ fn emit_single_kernel_with_opts(
                 }
             }
         }
-        let _ = writeln!(out, "  s_branch {lpfx}_exit");
+        let _ = writeln!(out, "  s_branch {store_exit_lbl}");
     };
 
     emit_store_mode("f16");
     emit_store_mode("bf16");
     emit_store_mode("f32");
-    emit_store_mode("splitk");
+    if persist_sk {
+        let _ = write!(
+            out,
+            "{latch_lbl}:\n\
+             \x20 s_barrier\n\
+             \x20 s_mov_b32 s92, s94\n\
+             \x20 s_branch {lpfx}_tile_hdr\n"
+        );
+    } else {
+        emit_store_mode("splitk");
+    }
 
+    let next_free_sgpr = if persist_sk { 100u32 } else { 96u32 };
     let _ = write!(
         out,
         "{lpfx}_exit:\n\
@@ -2179,7 +2604,7 @@ fn emit_single_kernel_with_opts(
          \x20 .amdhsa_system_vgpr_workitem_id 0\n\
          \x20 .amdhsa_next_free_vgpr {total_vregs}\n\
          \x20 .amdhsa_accum_offset {accum_off}\n\
-         \x20 .amdhsa_next_free_sgpr 96\n\
+         \x20 .amdhsa_next_free_sgpr {next_free_sgpr}\n\
          \x20 .amdhsa_reserve_vcc 1\n\
          \x20 .amdhsa_float_denorm_mode_32 3\n\
          \x20 .amdhsa_float_denorm_mode_16_64 3\n\

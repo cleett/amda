@@ -247,6 +247,7 @@ pub(crate) const fn strategy_to_tag(strat: GemmStrategy) -> &'static str {
         GemmStrategy::Skinny128x32 => "sk_128x32",
         GemmStrategy::Db64x64 => "sk_db_64x64",
         GemmStrategy::AsmPersistSk128x64 => "sk_persist_128x64",
+        GemmStrategy::AsmPersistSk256x256 => "sk_persist_256x256",
         GemmStrategy::Db128x112 => "db_128x112",
         GemmStrategy::Db256x160 => "db_256x160",
         GemmStrategy::Db128x96 => "db_128x96",
@@ -277,6 +278,7 @@ pub(crate) fn strategy_from_tag(raw: &str) -> Option<GemmStrategy> {
         "sk_128x32" | "Skinny128x32" => Some(GemmStrategy::Skinny128x32),
         "sk_db_64x64" | "Db64x64" => Some(GemmStrategy::Db64x64),
         "sk_persist_128x64" | "AsmPersistSk128x64" => Some(GemmStrategy::AsmPersistSk128x64),
+        "sk_persist_256x256" | "AsmPersistSk256x256" => Some(GemmStrategy::AsmPersistSk256x256),
         "db_128x112" | "Db128x112" => Some(GemmStrategy::Db128x112),
         "db_256x160" | "Db256x160" => Some(GemmStrategy::Db256x160),
         "db_128x96" | "Db128x96" => Some(GemmStrategy::Db128x96),
@@ -377,6 +379,7 @@ fn canonical_strategy_geometry(
         GemmStrategy::Skinny128x32 => (128, 32, 64, 4, 1, wave, 2, 0, xcd_grid(128, 32)),
         GemmStrategy::Db64x64 => (64, 64, 64, 2, 2, wave, 2, 0, xcd_grid(64, 64)),
         GemmStrategy::AsmPersistSk128x64 => (128, 64, 64, 4, 1, wave, 2, 0, "persist_sk"),
+        GemmStrategy::AsmPersistSk256x256 => (256, 256, 64, 4, 2, wave, 1, 0, "persist_sk"),
         GemmStrategy::Db128x112 => (128, 112, 64, 4, 1, wave, 2, 0, xcd_grid(128, 112)),
         GemmStrategy::Db256x160 => (256, 160, 64, 4, 2, wave, 1, 0, xcd_grid(256, 160)),
         GemmStrategy::Db128x96 => (128, 96, 32, 4, 2, wave, 2, 0, xcd_grid(128, 96)),
@@ -823,6 +826,14 @@ pub(crate) fn strategy_supported_for_call(
         GemmStrategy::AsmPersistSk128x64 => {
             caps.has_asm_persist_sk_128x64 && batch.max(1) == 1 && tiles_128x64 <= PERSIST_SK_MAX_TILES
         }
+        GemmStrategy::AsmPersistSk256x256 => {
+            let tiles_256 = m.div_ceil(256).saturating_mul(n.div_ceil(256));
+            caps.has_asm_persist_sk_256x256
+                && batch.max(1) == 1
+                && m >= 256
+                && n >= 256
+                && (16..=PERSIST_SK_MAX_TILES).contains(&tiles_256)
+        }
         GemmStrategy::Db128x112 => caps.has_db_128x112 && batch.max(1) == 1,
         GemmStrategy::Db256x160 => caps.has_db_256x160 && batch.max(1) == 1,
         GemmStrategy::Db128x96 => caps.has_db_128x96 && batch.max(1) == 1,
@@ -994,25 +1005,81 @@ pub(crate) fn lookup_curated_sku_strategy(
         }
         "gfx942" => {
             // CDNA3 MI300X / MI325X (304 CUs, 64 KiB LDS/CU):
-            // Large FP8 GEMMs (>= 3072x3072) prefer 256x224 3-inst interleaved-SWAR (exact 16x19=304 WGs on 4096^3).
-            if m >= 3072 && n >= 3072 && key.prec_tag >= 3 {
-                return pick_first_supported(
-                    &[
-                        GemmStrategy::Swar256x224Fp8,
-                        GemmStrategy::Asm256x224,
-                        GemmStrategy::Swar256x256Fp8,
-                        GemmStrategy::Asm256x256,
-                        GemmStrategy::Db128x128Fp8,
-                        GemmStrategy::Asm128x128,
-                        GemmStrategy::Tile256,
-                        GemmStrategy::Tile128,
-                    ],
-                    m,
-                    n,
-                    batch,
-                    caps,
-                    include_tile64,
-                );
+            // Large FP8 GEMMs (>= 1024x1024) prefer 256x224/256x256 SWAR (1 wave vs 2-wave 64 KiB-LDS Db128x128Fp8).
+            if m >= 1024 && n >= 1024 && key.prec_tag >= 3 {
+                let cu = u64::from(key.cu_count.max(304));
+                let tiles_256 =
+                    u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(256)));
+                let tiles_224 =
+                    u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(224)));
+                let fill_256_pct = tiles_256 * 100 / (tiles_256.div_ceil(cu) * cu);
+                let fill_224_pct = tiles_224 * 100 / (tiles_224.div_ceil(cu) * cu);
+                let deep_wide =
+                    tiles_256 >= 64 && k >= 6144 && (m >= 16384 || n >= 16384 || k >= 16384);
+                let persist_ok = batch == 1
+                    && (16..=u64::from(PERSIST_SK_MAX_TILES)).contains(&tiles_256)
+                    && (tiles_256 > cu || deep_wide)
+                    && fill_256_pct < 88
+                    && fill_224_pct < 88;
+                let prefs: &[GemmStrategy] =
+                    if fill_224_pct >= 88 && fill_224_pct >= fill_256_pct {
+                        &[
+                            GemmStrategy::Swar256x224Fp8,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Swar256x256Fp8,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Db128x128Fp8,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if fill_256_pct >= 88 {
+                        &[
+                            GemmStrategy::Swar256x256Fp8,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Swar256x224Fp8,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Db128x128Fp8,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if persist_ok {
+                        &[
+                            GemmStrategy::AsmPersistSk256x256,
+                            GemmStrategy::Swar256x224Fp8,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Swar256x256Fp8,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Db128x128Fp8,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if fill_256_pct > fill_224_pct {
+                        &[
+                            GemmStrategy::Swar256x256Fp8,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Swar256x224Fp8,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Db128x128Fp8,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else {
+                        &[
+                            GemmStrategy::Swar256x224Fp8,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Swar256x256Fp8,
+                            GemmStrategy::Asm256x256,
+                            GemmStrategy::Db128x128Fp8,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile256,
+                            GemmStrategy::Tile128,
+                        ]
+                    };
+                return pick_first_supported(prefs, m, n, batch, caps, include_tile64);
             }
             // 4096x4096 -> 16x19 = 304 WGs = exact 1.00 wave across all 304 CUs with Asm256x224.
             if m == 4096 && n == 4096 {
@@ -1132,7 +1199,19 @@ pub(crate) fn lookup_curated_sku_strategy(
                     }
                 }
                 if n <= 32 && m >= 256 {
-                    let prefs: &[GemmStrategy] = if m >= 512 {
+                    let cu = u64::from(key.cu_count.max(304));
+                    let tiles_128x32 = u64::from(m.div_ceil(128));
+                    let tail_cliff = tiles_128x32 > cu
+                        && tiles_128x32 * 100 < tiles_128x32.div_ceil(cu) * cu * 85;
+                    let prefs: &[GemmStrategy] = if m >= 512 && tail_cliff {
+                        &[
+                            GemmStrategy::AsmPersistSk128x64,
+                            GemmStrategy::Skinny128x32,
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if m >= 512 {
                         &[
                             GemmStrategy::Skinny128x32,
                             GemmStrategy::Db64x64,
@@ -1167,11 +1246,41 @@ pub(crate) fn lookup_curated_sku_strategy(
                         return Some(s);
                     }
                 }
+                if n > 64 && n <= 512 && m > 8192 && k >= 1024 {
+                    let cu = u64::from(key.cu_count.max(304));
+                    let t_256x128 =
+                        u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(128)));
+                    let t128 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(128)));
+                    let tail_cliff = t_256x128 > cu
+                        && t_256x128 * 100 < t_256x128.div_ceil(cu) * cu * 85
+                        && !(t128 > cu && t128 <= cu * 2);
+                    if tail_cliff {
+                        if let Some(s) = pick_first_supported(
+                            &[
+                                GemmStrategy::AsmPersistSk128x64,
+                                GemmStrategy::Asm256x128,
+                                GemmStrategy::Asm128x128,
+                                GemmStrategy::Tile128,
+                            ],
+                            m,
+                            n,
+                            batch,
+                            caps,
+                            include_tile64,
+                        ) {
+                            return Some(s);
+                        }
+                    }
+                }
             }
             // Underfilled non-square shapes (3584x512, 4096x256) prefer Db64x64 (2 WGs/CU,
             // validated 1.07x vs ROCm on 4096x256 f16 and 57.7 us vs 70.4 us on 3584x512 bf16)
             // ahead of AsmPersistSk128x64.
+            // Deep-K underfilled skinny-N shapes (e.g. M=173 down_proj/qkv/o_proj) spill into
+            // a partial Wave-2 at 64x64 and prefer AsmPersistSk128x64 ahead of Db64x64.
+            let cu_sk = u64::from(key.cu_count.max(304));
             let tiles_128x64 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)));
+            let tiles_64x64 = u64::from(m.div_ceil(64)).saturating_mul(u64::from(n.div_ceil(64)));
             if key.ta == 1
                 && key.tb == 0
                 && batch == 1
@@ -1180,9 +1289,24 @@ pub(crate) fn lookup_curated_sku_strategy(
                 && n >= 128
                 && k >= 1024
                 && ((n <= 512 && m <= 8192) || (m <= 512 && n <= 8192))
-                && tiles_128x64 < u64::from(key.cu_count.max(304))
+                && tiles_128x64 < cu_sk
             {
-                if let Some(s) = pick_first_supported(
+                let prefer_persist_sk = (128..=256).contains(&n)
+                    && (2048..=8192).contains(&m)
+                    && k >= 6144
+                    && tiles_64x64 > cu_sk
+                    && tiles_64x64 < cu_sk * 2;
+                let prefs: &[GemmStrategy] = if prefer_persist_sk {
+                    &[
+                        GemmStrategy::AsmPersistSk128x64,
+                        GemmStrategy::Db64x64,
+                        GemmStrategy::Asm64x64,
+                        GemmStrategy::Asm128x64,
+                        GemmStrategy::PersistStreamK,
+                        GemmStrategy::StreamK,
+                        GemmStrategy::Tile128,
+                    ]
+                } else {
                     &[
                         GemmStrategy::Db64x64,
                         GemmStrategy::AsmPersistSk128x64,
@@ -1191,13 +1315,9 @@ pub(crate) fn lookup_curated_sku_strategy(
                         GemmStrategy::PersistStreamK,
                         GemmStrategy::StreamK,
                         GemmStrategy::Tile128,
-                    ],
-                    m,
-                    n,
-                    batch,
-                    caps,
-                    include_tile64,
-                ) {
+                    ]
+                };
+                if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
                     return Some(s);
                 }
             }
@@ -1213,6 +1333,7 @@ pub(crate) fn lookup_curated_sku_strategy(
             {
                 return pick_first_supported(
                     &[
+                        GemmStrategy::Db128x128Fp8,
                         GemmStrategy::Asm64x64,
                         GemmStrategy::Asm128x64,
                         GemmStrategy::PersistStreamK,
@@ -1944,5 +2065,48 @@ mod tests {
             ),
             Some(GemmStrategy::Tile64)
         );
+    }
+
+    #[test]
+    fn gfx942_tail_cliff_shapes_prefer_persist_sk_without_moving_tuned_shapes() {
+        let caps = GemmKernelCaps {
+            has_asm_256x256: true,
+            has_asm_256: true,
+            has_asm_256x128: true,
+            has_asm_128: true,
+            has_asm_128x64: true,
+            has_asm_64x64: true,
+            has_sk_32x64: true,
+            has_sk_32x128: true,
+            has_sk_128x32: true,
+            has_sk_db_64x64: true,
+            has_asm_persist_sk_128x64: true,
+            has_256: true,
+            has_128: true,
+            has_persist_sk: true,
+            has_sk: true,
+            ..Default::default()
+        };
+        let pick = |m, n, k| {
+            let key = AutotuneKey {
+                isa_tag: "gfx942",
+                cu_count: 304,
+                prec_tag: 2,
+                ta: 1,
+                tb: 0,
+                m_bucket: canonical_m_bucket(m),
+                n,
+                k,
+            };
+            lookup_curated_sku_strategy(key, m, n, k, 1, caps, true)
+        };
+        assert_eq!(pick(39936, 16, 6656), Some(GemmStrategy::AsmPersistSk128x64));
+        assert_eq!(pick(39936, 173, 6656), Some(GemmStrategy::AsmPersistSk128x64));
+        assert_eq!(pick(6656, 173, 19968), Some(GemmStrategy::AsmPersistSk128x64));
+        // Untouched by curated table — fall through to `select_gemm_strategy` (Asm256x128 / Asm128x128).
+        assert_eq!(pick(18944, 512, 4096), None);
+        assert_eq!(pick(14336, 512, 4096), None);
+        assert_eq!(pick(4096, 256, 4096), Some(GemmStrategy::Db64x64));
+        assert_eq!(pick(3584, 512, 3584), Some(GemmStrategy::Db64x64));
     }
 }

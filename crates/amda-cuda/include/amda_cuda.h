@@ -12,6 +12,10 @@
 #define CUDART_VERSION 12080
 #endif
 
+#ifndef CUDART_CB
+#define CUDART_CB
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,6 +47,7 @@ typedef enum CUresult_enum {
     CUDA_ERROR_LAUNCH_FAILED = 719,
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
     CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
+    CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE = 910,
     CUDA_ERROR_UNKNOWN = 999
 } CUresult;
 
@@ -130,6 +135,9 @@ typedef CUdevice_attribute cudaDeviceAttr;
 #define cudaDevAttrComputeCapabilityMinor             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
 #define cudaDevAttrMaxThreadsPerMultiProcessor        CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor   CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
+#define cudaDevAttrCanUseHostPointerForRegisteredMem  CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
+#define cudaDevAttrCooperativeLaunch                  CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH
+#define cudaDevAttrCooperativeMultiDeviceLaunch       CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH
 
 typedef struct __attribute__((aligned(8))) cuFloatComplex_st {
     float x;
@@ -502,6 +510,14 @@ CUresult cuMemcpyPeerAsync(CUdeviceptr dstDevice, CUcontext dstContext, CUdevice
 
 #define cudaStreamDefault       0x00
 #define cudaStreamNonBlocking   0x01
+
+#define cudaDeviceScheduleAuto          0x00
+#define cudaDeviceScheduleSpin          0x01
+#define cudaDeviceScheduleYield         0x02
+#define cudaDeviceScheduleBlockingSync  0x04
+#define cudaDeviceScheduleMask          0x07
+#define cudaDeviceMapHost               0x08
+#define cudaDeviceLmemResizeToMax       0x10
 #define CU_STREAM_DEFAULT       ((CUstream)0x0)
 #define CU_STREAM_NON_BLOCKING  0x1
 #define cudaCpuDeviceId         ((int)-1)
@@ -523,6 +539,7 @@ typedef enum cudaError_enum {
     cudaErrorLaunchFailure = 719,
     cudaErrorStreamCaptureUnsupported = 900,
     cudaErrorStreamCaptureInvalidated = 901,
+    cudaErrorGraphExecUpdateFailure = 910,
     cudaErrorUnknown = 999
 } cudaError_t;
 
@@ -536,6 +553,13 @@ typedef enum cudaMemcpyKind_enum {
 
 typedef CUstream cudaStream_t;
 typedef CUevent cudaEvent_t;
+
+#ifndef cudaStreamLegacy
+#define cudaStreamLegacy ((cudaStream_t)0x1)
+#endif
+#ifndef cudaStreamPerThread
+#define cudaStreamPerThread ((cudaStream_t)0x2)
+#endif
 
 typedef struct cudaDeviceProp_st {
     char name[256];
@@ -824,6 +848,36 @@ struct cudaFuncAttributes {
     int reserved[16];
 };
 
+typedef enum cudaLaunchAttributeID {
+    cudaLaunchAttributeIgnore = 0,
+    cudaLaunchAttributeProgrammaticStreamSerialization = 3,
+    cudaLaunchAttributeClusterDimension = 4
+} cudaLaunchAttributeID;
+
+typedef union cudaLaunchAttributeValue {
+    int programmaticStreamSerializationAllowed;
+    struct {
+        unsigned int x;
+        unsigned int y;
+        unsigned int z;
+    } clusterDim;
+    char pad[64];
+} cudaLaunchAttributeValue;
+
+typedef struct cudaLaunchAttribute {
+    cudaLaunchAttributeID id;
+    cudaLaunchAttributeValue val;
+} cudaLaunchAttribute;
+
+typedef struct cudaLaunchConfig_t {
+    dim3 gridDim;
+    dim3 blockDim;
+    size_t dynamicSmemBytes;
+    cudaStream_t stream;
+    cudaLaunchAttribute *attrs;
+    unsigned int numAttrs;
+} cudaLaunchConfig_t;
+
 cudaError_t cudaLaunchKernel(
     const void *func,
     dim3 gridDim,
@@ -859,6 +913,39 @@ cudaError_t cudaGraphExecUpdate(
 );
 cudaError_t cudaGraphDestroy(cudaGraph_t graph);
 cudaError_t cudaGraphExecDestroy(cudaGraphExec_t graphExec);
+
+typedef enum cudaGraphNodeType {
+    cudaGraphNodeTypeKernel = 0,
+    cudaGraphNodeTypeMemcpy = 1,
+    cudaGraphNodeTypeMemset = 2,
+    cudaGraphNodeTypeHost = 3,
+    cudaGraphNodeTypeGraph = 4,
+    cudaGraphNodeTypeEmpty = 5,
+    cudaGraphNodeTypeWaitEvent = 6,
+    cudaGraphNodeTypeEventRecord = 7,
+    cudaGraphNodeTypeCount = 8
+} cudaGraphNodeType;
+
+typedef cudaLaunchAttributeID cudaKernelNodeAttrID;
+typedef cudaLaunchAttributeValue cudaKernelNodeAttrValue;
+typedef void (*cudaHostFn_t)(void *userData);
+
+cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *numNodes);
+cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType *pType);
+cudaError_t cudaGraphKernelNodeGetAttribute(
+    cudaGraphNode_t hNode,
+    cudaKernelNodeAttrID attr,
+    cudaKernelNodeAttrValue *value_out
+);
+cudaError_t cudaLaunchCooperativeKernel(
+    const void *func,
+    dim3 gridDim,
+    dim3 blockDim,
+    void **args,
+    size_t sharedMem,
+    cudaStream_t stream
+);
+cudaError_t cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *userData);
 
 CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int flags, int priority);
 CUresult cuStreamBeginCapture(CUstream hStream, CUstreamCaptureMode mode);
@@ -1143,6 +1230,84 @@ static inline cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t cou
 
 static inline cudaError_t cudaEventRecord(cudaEvent_t event) {
     return cudaEventRecord(event, static_cast<cudaStream_t>(0));
+}
+
+static inline cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event) {
+    return cudaStreamWaitEvent(stream, event, 0u);
+}
+
+static inline cudaError_t cudaGraphInstantiate(
+    cudaGraphExec_t *pGraphExec,
+    cudaGraph_t graph,
+    cudaGraphNode_t *pErrorNode,
+    char *pLogBuffer,
+    size_t bufferSize
+) {
+    if (pErrorNode) {
+        *pErrorNode = nullptr;
+    }
+    if (pLogBuffer && bufferSize > 0) {
+        pLogBuffer[0] = '\0';
+    }
+    return cudaGraphInstantiate(pGraphExec, graph, 0ull);
+}
+
+template <typename Kernel, typename... Args>
+static inline cudaError_t cudaLaunchKernelEx(
+    const cudaLaunchConfig_t *config,
+    Kernel kernel,
+    Args &&...args
+) {
+    if (!config) {
+        return cudaErrorInvalidValue;
+    }
+    void *arg_ptrs[sizeof...(Args) > 0 ? sizeof...(Args) : 1] = {
+        const_cast<void *>(reinterpret_cast<const void *>(&args))...
+    };
+    return cudaLaunchKernel(
+        reinterpret_cast<const void *>(kernel),
+        config->gridDim,
+        config->blockDim,
+        sizeof...(Args) > 0 ? arg_ptrs : nullptr,
+        config->dynamicSmemBytes,
+        config->stream
+    );
+}
+
+template <class T>
+static inline cudaError_t cudaFuncSetAttribute(T *entry, cudaFuncAttribute attr, int value) {
+    return cudaFuncSetAttribute(reinterpret_cast<const void *>(entry), attr, value);
+}
+
+template <class T>
+static inline cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr, T *entry) {
+    return cudaFuncGetAttributes(attr, reinterpret_cast<const void *>(entry));
+}
+
+template <class T>
+static inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    int *numBlocks,
+    T *func,
+    int blockSize,
+    size_t dynamicSMemSize
+) {
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        numBlocks, reinterpret_cast<const void *>(func), blockSize, dynamicSMemSize
+    );
+}
+
+template <class T>
+static inline cudaError_t cudaLaunchCooperativeKernel(
+    T *func,
+    dim3 gridDim,
+    dim3 blockDim,
+    void **args,
+    size_t sharedMem = 0,
+    cudaStream_t stream = 0
+) {
+    return cudaLaunchCooperativeKernel(
+        reinterpret_cast<const void *>(func), gridDim, blockDim, args, sharedMem, stream
+    );
 }
 #endif
 

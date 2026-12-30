@@ -68,6 +68,9 @@ using size_t = decltype(sizeof(0));
 #ifndef __managed__
 #define __managed__ __attribute__((managed))
 #endif
+#ifndef __align__
+#define __align__(n) __attribute__((aligned(n)))
+#endif
 #ifndef __launch_bounds__
 #if AMDA_ON_DEVICE && defined(__AMDGCN__)
 #define __AMDA_LB_1(maxT) __attribute__((amdgpu_flat_work_group_size(1, (maxT))))
@@ -295,6 +298,14 @@ struct __attribute__((aligned(2))) __half {
     __host__ __device__ constexpr __half(const __half_raw &hr) : __x(hr.x) {}
     __host__ __device__ __forceinline__ __half(float f) : __x(__amda_f32_to_f16_bits(f)) {}
     __host__ __device__ __forceinline__ __half(double d) : __x(__amda_f32_to_f16_bits((float)d)) {}
+    __host__ __device__ __forceinline__ __half(short v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(unsigned short v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(int v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(unsigned int v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(long v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(unsigned long v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(long long v) : __x(__amda_f32_to_f16_bits((float)v)) {}
+    __host__ __device__ __forceinline__ __half(unsigned long long v) : __x(__amda_f32_to_f16_bits((float)v)) {}
     __host__ __device__ __forceinline__ operator float() const {
         return __amda_f16_bits_to_f32(__x);
     }
@@ -329,6 +340,21 @@ typedef __half2 half2;
 
 __host__ __device__ __forceinline__ __half2 __halves2half2(__half a, __half b) {
     return __half2(a, b);
+}
+__host__ __device__ __forceinline__ __half2 __half2half2(__half a) {
+    return __half2(a, a);
+}
+__host__ __device__ __forceinline__ __half2 __highs2half2(__half2 a, __half2 b) {
+    return __half2(a.y, b.y);
+}
+__host__ __device__ __forceinline__ __half2 __lows2half2(__half2 a, __half2 b) {
+    return __half2(a.x, b.x);
+}
+__host__ __device__ __forceinline__ __half2 __hgt2_mask(__half2 a, __half2 b) {
+    return __half2(
+        __half_raw{(unsigned short)((__half2float(a.x) > __half2float(b.x)) ? 0xFFFFu : 0u)},
+        __half_raw{(unsigned short)((__half2float(a.y) > __half2float(b.y)) ? 0xFFFFu : 0u)}
+    );
 }
 __host__ __device__ __forceinline__ __half2 __float2half2_rn(float a) {
     __half h = __float2half(a);
@@ -425,6 +451,9 @@ __device__ __forceinline__ void __threadfence() {
 }
 __device__ __forceinline__ void __threadfence_block() {
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
+}
+__device__ __forceinline__ void __threadfence_system() {
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
 }
 
 /* Warp shuffles supporting width <= 64 natively on Wave64 CDNA and width <= 32 on Wave32 RDNA.
@@ -707,6 +736,7 @@ __device__ __forceinline__ void __syncwarp(unsigned int = 0xffffffffu) {
 }
 __device__ __forceinline__ void __threadfence() { __nvvm_membar_gl(); }
 __device__ __forceinline__ void __threadfence_block() { __nvvm_membar_cta(); }
+__device__ __forceinline__ void __threadfence_system() { __nvvm_membar_sys(); }
 
 __device__ __forceinline__ int __shfl_xor_sync(unsigned long long mask, int var, int lane_mask, int width = 32) {
     int ret;
@@ -978,15 +1008,115 @@ __device__ __forceinline__ unsigned int __byte_perm(unsigned int x, unsigned int
     }
     return r;
 }
+__device__ __forceinline__ unsigned int __umulhi(unsigned int a, unsigned int b) {
+    return (unsigned int)(((unsigned long long)a * (unsigned long long)b) >> 32);
+}
+__device__ __forceinline__ int __mulhi(int a, int b) {
+    return (int)(((long long)a * (long long)b) >> 32);
+}
 __device__ __forceinline__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b) {
     return (unsigned long long)(((__uint128_t)a * (__uint128_t)b) >> 64);
 }
 __device__ __forceinline__ long long __mul64hi(long long a, long long b) {
     return (long long)(((__int128_t)a * (__int128_t)b) >> 64);
 }
+__device__ __forceinline__ unsigned int __reduce_add_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(mask, val, d, 32);
+    return val;
+}
+__device__ __forceinline__ int __reduce_add_sync(unsigned int mask, int val) {
+    return (int)__reduce_add_sync(mask, (unsigned int)val);
+}
+__device__ __forceinline__ unsigned int __reduce_min_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) {
+        unsigned int o = __shfl_xor_sync(mask, val, d, 32);
+        val = (o < val) ? o : val;
+    }
+    return val;
+}
+__device__ __forceinline__ int __reduce_min_sync(unsigned int mask, int val) {
+    for (int d = 16; d > 0; d >>= 1) {
+        int o = __shfl_xor_sync(mask, val, d, 32);
+        val = (o < val) ? o : val;
+    }
+    return val;
+}
+__device__ __forceinline__ unsigned int __reduce_max_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) {
+        unsigned int o = __shfl_xor_sync(mask, val, d, 32);
+        val = (o > val) ? o : val;
+    }
+    return val;
+}
+__device__ __forceinline__ int __reduce_max_sync(unsigned int mask, int val) {
+    for (int d = 16; d > 0; d >>= 1) {
+        int o = __shfl_xor_sync(mask, val, d, 32);
+        val = (o > val) ? o : val;
+    }
+    return val;
+}
+__device__ __forceinline__ unsigned int __reduce_and_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) val &= __shfl_xor_sync(mask, val, d, 32);
+    return val;
+}
+__device__ __forceinline__ unsigned int __reduce_or_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) val |= __shfl_xor_sync(mask, val, d, 32);
+    return val;
+}
+__device__ __forceinline__ unsigned int __reduce_xor_sync(unsigned int mask, unsigned int val) {
+    for (int d = 16; d > 0; d >>= 1) val ^= __shfl_xor_sync(mask, val, d, 32);
+    return val;
+}
 __device__ __forceinline__ float __fdiv_rn(float a, float b) { return a / b; }
 __device__ __forceinline__ float __fdividef(float a, float b) { return a / b; }
 __device__ __forceinline__ float __fadd_rn(float a, float b) { return a + b; }
+__device__ __forceinline__ float __fsub_rn(float a, float b) { return a - b; }
+__device__ __forceinline__ int __isnanf(float x) { return (x != x) ? 1 : 0; }
+__device__ __forceinline__ int __mul24(int a, int b) { return a * b; }
+__device__ __forceinline__ unsigned int __umul24(unsigned int a, unsigned int b) { return a * b; }
+__device__ __forceinline__ unsigned int __funnelshift_r(unsigned int lo, unsigned int hi, unsigned int shift) {
+    unsigned int s = shift & 31u;
+    return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
+}
+__device__ __forceinline__ unsigned int __funnelshift_rc(unsigned int lo, unsigned int hi, unsigned int shift) {
+    unsigned int s = (shift >= 32u) ? 32u : shift;
+    return (s == 0u) ? lo : ((s == 32u) ? hi : ((lo >> s) | (hi << (32u - s))));
+}
+__device__ __forceinline__ unsigned int __funnelshift_l(unsigned int lo, unsigned int hi, unsigned int shift) {
+    unsigned int s = shift & 31u;
+    return (s == 0u) ? hi : ((hi << s) | (lo >> (32u - s)));
+}
+__device__ __forceinline__ unsigned int __funnelshift_lc(unsigned int lo, unsigned int hi, unsigned int shift) {
+    unsigned int s = (shift >= 32u) ? 32u : shift;
+    return (s == 0u) ? hi : ((s == 32u) ? lo : ((hi << s) | (lo >> (32u - s))));
+}
+__device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
+    unsigned int r = 0u;
+    for (int k = 0; k < 32; k += 8) {
+        if (((a >> k) & 0xFFu) != ((b >> k) & 0xFFu)) {
+            r |= (0xFFu << k);
+        }
+    }
+    return r;
+}
+__device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) {
+    unsigned int r = 0u;
+    for (int k = 0; k < 32; k += 8) {
+        unsigned int d = (((a >> k) & 0xFFu) - ((b >> k) & 0xFFu)) & 0xFFu;
+        r |= (d << k);
+    }
+    return r;
+}
+__device__ __forceinline__ unsigned int __vadd4(unsigned int a, unsigned int b) {
+    unsigned int r = 0u;
+    for (int k = 0; k < 32; k += 8) {
+        unsigned int d = (((a >> k) & 0xFFu) + ((b >> k) & 0xFFu)) & 0xFFu;
+        r |= (d << k);
+    }
+    return r;
+}
+__device__ __forceinline__ void cudaGridDependencySynchronize() {}
+__device__ __forceinline__ void cudaTriggerProgrammaticLaunchCompletion() {}
 __device__ __forceinline__ float __fmul_rn(float a, float b) { return a * b; }
 __device__ __forceinline__ float __fmaf_rn(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 __device__ __forceinline__ float __frcp_rn(float x) { return 1.0f / x; }
@@ -1348,10 +1478,54 @@ __device__ __forceinline__ double pow(double a, double b) {
 }
 __device__ __forceinline__ int min(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ unsigned int min(unsigned int a, unsigned int b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned int min(int a, unsigned int b) {
+    return (a < 0) ? (unsigned int)a : (((unsigned int)a < b) ? (unsigned int)a : b);
+}
+__device__ __forceinline__ unsigned int min(unsigned int a, int b) {
+    return (b < 0) ? (unsigned int)b : ((a < (unsigned int)b) ? a : (unsigned int)b);
+}
+__device__ __forceinline__ long min(long a, long b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned long min(unsigned long a, unsigned long b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned long min(long a, unsigned long b) {
+    return (a < 0) ? (unsigned long)a : (((unsigned long)a < b) ? (unsigned long)a : b);
+}
+__device__ __forceinline__ unsigned long min(unsigned long a, long b) {
+    return (b < 0) ? (unsigned long)b : ((a < (unsigned long)b) ? a : (unsigned long)b);
+}
+__device__ __forceinline__ long long min(long long a, long long b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned long long min(unsigned long long a, unsigned long long b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned long long min(long long a, unsigned long long b) {
+    return (a < 0) ? (unsigned long long)a : (((unsigned long long)a < b) ? (unsigned long long)a : b);
+}
+__device__ __forceinline__ unsigned long long min(unsigned long long a, long long b) {
+    return (b < 0) ? (unsigned long long)b : ((a < (unsigned long long)b) ? a : (unsigned long long)b);
+}
 __device__ __forceinline__ float min(float a, float b) { return __builtin_fminf(a, b); }
 __device__ __forceinline__ double min(double a, double b) { return __builtin_fmin(a, b); }
 __device__ __forceinline__ int max(int a, int b) { return a > b ? a : b; }
 __device__ __forceinline__ unsigned int max(unsigned int a, unsigned int b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned int max(int a, unsigned int b) {
+    return (a < 0) ? b : (((unsigned int)a > b) ? (unsigned int)a : b);
+}
+__device__ __forceinline__ unsigned int max(unsigned int a, int b) {
+    return (b < 0) ? a : ((a > (unsigned int)b) ? a : (unsigned int)b);
+}
+__device__ __forceinline__ long max(long a, long b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned long max(unsigned long a, unsigned long b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned long max(long a, unsigned long b) {
+    return (a < 0) ? b : (((unsigned long)a > b) ? (unsigned long)a : b);
+}
+__device__ __forceinline__ unsigned long max(unsigned long a, long b) {
+    return (b < 0) ? a : ((a > (unsigned long)b) ? a : (unsigned long)b);
+}
+__device__ __forceinline__ long long max(long long a, long long b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned long long max(unsigned long long a, unsigned long long b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned long long max(long long a, unsigned long long b) {
+    return (a < 0) ? b : (((unsigned long long)a > b) ? (unsigned long long)a : b);
+}
+__device__ __forceinline__ unsigned long long max(unsigned long long a, long long b) {
+    return (b < 0) ? a : ((a > (unsigned long long)b) ? a : (unsigned long long)b);
+}
 __device__ __forceinline__ float max(float a, float b) { return __builtin_fmaxf(a, b); }
 __device__ __forceinline__ double max(double a, double b) { return __builtin_fmax(a, b); }
 __device__ __forceinline__ float tanhf(float x) {
@@ -1553,6 +1727,18 @@ __device__ __forceinline__ unsigned int atomicAdd(unsigned int *address, unsigne
 __device__ __forceinline__ unsigned long long atomicAdd(unsigned long long *address, unsigned long long val) {
     return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
 }
+__device__ __forceinline__ long long atomicAdd(long long *address, long long val) {
+    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned long atomicAdd(unsigned long *address, unsigned long val) {
+    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ int atomicSub(int *address, int val) {
+    return __atomic_fetch_sub(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned int atomicSub(unsigned int *address, unsigned int val) {
+    return __atomic_fetch_sub(address, val, __ATOMIC_RELAXED);
+}
 __device__ __forceinline__ float atomicAdd(float *address, float val) {
 #if defined(__NVPTX__)
     float ret;
@@ -1607,6 +1793,102 @@ __device__ __forceinline__ unsigned long long atomicMax(unsigned long long *addr
     } while (assumed != old);
     return old;
 }
+__device__ __forceinline__ float atomicMax(float *address, float val) {
+    int *as_i = reinterpret_cast<int *>(address);
+    int old = *as_i, assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) >= val) break;
+        old = __sync_val_compare_and_swap(as_i, assumed, __float_as_int(val));
+    } while (assumed != old);
+    return __int_as_float(old);
+}
+__device__ __forceinline__ int atomicMin(int *address, int val) {
+    int old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed <= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ unsigned int atomicMin(unsigned int *address, unsigned int val) {
+    unsigned int old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed <= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ long long atomicMin(long long *address, long long val) {
+    long long old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed <= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ unsigned long long atomicMin(unsigned long long *address, unsigned long long val) {
+    unsigned long long old = *address, assumed;
+    do {
+        assumed = old;
+        if (assumed <= val) break;
+        old = __sync_val_compare_and_swap(address, assumed, val);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ float atomicMin(float *address, float val) {
+    int *as_i = reinterpret_cast<int *>(address);
+    int old = *as_i, assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) <= val) break;
+        old = __sync_val_compare_and_swap(as_i, assumed, __float_as_int(val));
+    } while (assumed != old);
+    return __int_as_float(old);
+}
+__device__ __forceinline__ int atomicOr(int *address, int val) {
+    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned int atomicOr(unsigned int *address, unsigned int val) {
+    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned long long atomicOr(unsigned long long *address, unsigned long long val) {
+    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ int atomicAnd(int *address, int val) {
+    return __atomic_fetch_and(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned int atomicAnd(unsigned int *address, unsigned int val) {
+    return __atomic_fetch_and(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned long long atomicAnd(unsigned long long *address, unsigned long long val) {
+    return __atomic_fetch_and(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ int atomicXor(int *address, int val) {
+    return __atomic_fetch_xor(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned int atomicXor(unsigned int *address, unsigned int val) {
+    return __atomic_fetch_xor(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned long long atomicXor(unsigned long long *address, unsigned long long val) {
+    return __atomic_fetch_xor(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ int atomicExch(int *address, int val) {
+    return __atomic_exchange_n(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned int atomicExch(unsigned int *address, unsigned int val) {
+    return __atomic_exchange_n(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ unsigned long long atomicExch(unsigned long long *address, unsigned long long val) {
+    return __atomic_exchange_n(address, val, __ATOMIC_RELAXED);
+}
+__device__ __forceinline__ float atomicExch(float *address, float val) {
+    int old = __atomic_exchange_n(reinterpret_cast<int *>(address), __float_as_int(val), __ATOMIC_RELAXED);
+    return __int_as_float(old);
+}
 __device__ __forceinline__ int atomicCAS(int *address, int compare, int val) {
     return __sync_val_compare_and_swap(address, compare, val);
 }
@@ -1615,6 +1897,24 @@ __device__ __forceinline__ unsigned int atomicCAS(unsigned int *address, unsigne
 }
 __device__ __forceinline__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val) {
     return __sync_val_compare_and_swap(address, compare, val);
+}
+__device__ __forceinline__ unsigned int atomicInc(unsigned int *address, unsigned int val) {
+    unsigned int old = *address, assumed;
+    do {
+        assumed = old;
+        unsigned int next = (assumed >= val) ? 0u : (assumed + 1u);
+        old = __sync_val_compare_and_swap(address, assumed, next);
+    } while (assumed != old);
+    return old;
+}
+__device__ __forceinline__ unsigned int atomicDec(unsigned int *address, unsigned int val) {
+    unsigned int old = *address, assumed;
+    do {
+        assumed = old;
+        unsigned int next = (assumed == 0u || assumed > val) ? val : (assumed - 1u);
+        old = __sync_val_compare_and_swap(address, assumed, next);
+    } while (assumed != old);
+    return old;
 }
 
 #elif defined(__CUDACC__) || defined(__HIP__)
@@ -1682,6 +1982,7 @@ __device__ void __syncthreads();
 __device__ void __syncwarp(unsigned int = 0xffffffffu);
 __device__ void __threadfence();
 __device__ void __threadfence_block();
+__device__ void __threadfence_system();
 __device__ int __float_as_int(float x);
 __device__ float __int_as_float(int x);
 __device__ unsigned int __float_as_uint(float x);
@@ -1690,10 +1991,30 @@ __device__ long long __double_as_longlong(double x);
 __device__ double __longlong_as_double(long long x);
 __device__ int min(int a, int b);
 __device__ unsigned int min(unsigned int a, unsigned int b);
+__device__ unsigned int min(int a, unsigned int b);
+__device__ unsigned int min(unsigned int a, int b);
+__device__ long min(long a, long b);
+__device__ unsigned long min(unsigned long a, unsigned long b);
+__device__ unsigned long min(long a, unsigned long b);
+__device__ unsigned long min(unsigned long a, long b);
+__device__ long long min(long long a, long long b);
+__device__ unsigned long long min(unsigned long long a, unsigned long long b);
+__device__ unsigned long long min(long long a, unsigned long long b);
+__device__ unsigned long long min(unsigned long long a, long long b);
 __device__ float min(float a, float b);
 __device__ double min(double a, double b);
 __device__ int max(int a, int b);
 __device__ unsigned int max(unsigned int a, unsigned int b);
+__device__ unsigned int max(int a, unsigned int b);
+__device__ unsigned int max(unsigned int a, int b);
+__device__ long max(long a, long b);
+__device__ unsigned long max(unsigned long a, unsigned long b);
+__device__ unsigned long max(long a, unsigned long b);
+__device__ unsigned long max(unsigned long a, long b);
+__device__ long long max(long long a, long long b);
+__device__ unsigned long long max(unsigned long long a, unsigned long long b);
+__device__ unsigned long long max(long long a, unsigned long long b);
+__device__ unsigned long long max(unsigned long long a, long long b);
 __device__ float max(float a, float b);
 __device__ double max(double a, double b);
 __device__ float __expf(float x);
@@ -1797,9 +2118,33 @@ __device__ unsigned long long __brevll(unsigned long long x);
 __device__ unsigned int __byte_perm(unsigned int x, unsigned int y, unsigned int s);
 __device__ int __popc(unsigned int x);
 __device__ int __popcll(unsigned long long x);
+__device__ unsigned int __umulhi(unsigned int a, unsigned int b);
+__device__ int __mulhi(int a, int b);
 __device__ unsigned long long __umul64hi(unsigned long long a, unsigned long long b);
 __device__ long long __mul64hi(long long a, long long b);
+__device__ unsigned int __reduce_add_sync(unsigned int mask, unsigned int val);
+__device__ int __reduce_add_sync(unsigned int mask, int val);
+__device__ unsigned int __reduce_min_sync(unsigned int mask, unsigned int val);
+__device__ int __reduce_min_sync(unsigned int mask, int val);
+__device__ unsigned int __reduce_max_sync(unsigned int mask, unsigned int val);
+__device__ int __reduce_max_sync(unsigned int mask, int val);
+__device__ unsigned int __reduce_and_sync(unsigned int mask, unsigned int val);
+__device__ unsigned int __reduce_or_sync(unsigned int mask, unsigned int val);
+__device__ unsigned int __reduce_xor_sync(unsigned int mask, unsigned int val);
 __device__ float __fadd_rn(float a, float b);
+__device__ float __fsub_rn(float a, float b);
+__device__ int __isnanf(float x);
+__device__ int __mul24(int a, int b);
+__device__ unsigned int __umul24(unsigned int a, unsigned int b);
+__device__ unsigned int __funnelshift_r(unsigned int lo, unsigned int hi, unsigned int shift);
+__device__ unsigned int __funnelshift_rc(unsigned int lo, unsigned int hi, unsigned int shift);
+__device__ unsigned int __funnelshift_l(unsigned int lo, unsigned int hi, unsigned int shift);
+__device__ unsigned int __funnelshift_lc(unsigned int lo, unsigned int hi, unsigned int shift);
+__device__ unsigned int __vcmpne4(unsigned int a, unsigned int b);
+__device__ unsigned int __vsub4(unsigned int a, unsigned int b);
+__device__ unsigned int __vadd4(unsigned int a, unsigned int b);
+__device__ void cudaGridDependencySynchronize();
+__device__ void cudaTriggerProgrammaticLaunchCompletion();
 __device__ float __fmul_rn(float a, float b);
 __device__ float __fmaf_rn(float a, float b, float c);
 __device__ float __frcp_rn(float x);
@@ -1822,6 +2167,43 @@ __device__ size_t __cvta_generic_to_global(const void *ptr);
 __device__ void *__cvta_global_to_generic(size_t ptr);
 __device__ void __nanosleep(unsigned int ns);
 __device__ void __trap();
+__device__ int atomicAdd(int *address, int val);
+__device__ unsigned int atomicAdd(unsigned int *address, unsigned int val);
+__device__ long long atomicAdd(long long *address, long long val);
+__device__ unsigned long atomicAdd(unsigned long *address, unsigned long val);
+__device__ unsigned long long atomicAdd(unsigned long long *address, unsigned long long val);
+__device__ float atomicAdd(float *address, float val);
+__device__ double atomicAdd(double *address, double val);
+__device__ int atomicSub(int *address, int val);
+__device__ unsigned int atomicSub(unsigned int *address, unsigned int val);
+__device__ int atomicMax(int *address, int val);
+__device__ unsigned int atomicMax(unsigned int *address, unsigned int val);
+__device__ long long atomicMax(long long *address, long long val);
+__device__ unsigned long long atomicMax(unsigned long long *address, unsigned long long val);
+__device__ float atomicMax(float *address, float val);
+__device__ int atomicMin(int *address, int val);
+__device__ unsigned int atomicMin(unsigned int *address, unsigned int val);
+__device__ long long atomicMin(long long *address, long long val);
+__device__ unsigned long long atomicMin(unsigned long long *address, unsigned long long val);
+__device__ float atomicMin(float *address, float val);
+__device__ int atomicOr(int *address, int val);
+__device__ unsigned int atomicOr(unsigned int *address, unsigned int val);
+__device__ unsigned long long atomicOr(unsigned long long *address, unsigned long long val);
+__device__ int atomicAnd(int *address, int val);
+__device__ unsigned int atomicAnd(unsigned int *address, unsigned int val);
+__device__ unsigned long long atomicAnd(unsigned long long *address, unsigned long long val);
+__device__ int atomicXor(int *address, int val);
+__device__ unsigned int atomicXor(unsigned int *address, unsigned int val);
+__device__ unsigned long long atomicXor(unsigned long long *address, unsigned long long val);
+__device__ int atomicExch(int *address, int val);
+__device__ unsigned int atomicExch(unsigned int *address, unsigned int val);
+__device__ unsigned long long atomicExch(unsigned long long *address, unsigned long long val);
+__device__ float atomicExch(float *address, float val);
+__device__ int atomicCAS(int *address, int compare, int val);
+__device__ unsigned int atomicCAS(unsigned int *address, unsigned int compare, unsigned int val);
+__device__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val);
+__device__ unsigned int atomicInc(unsigned int *address, unsigned int val);
+__device__ unsigned int atomicDec(unsigned int *address, unsigned int val);
 #ifdef __cplusplus
 extern "C" __device__ __attribute__((__noreturn__)) void __assert_fail(
     const char *, const char *, unsigned int, const char *

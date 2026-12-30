@@ -2171,7 +2171,7 @@ fn lower_kernel(
             ) {
                 uses_warp_ops = true;
             }
-            if inst.opcode == "ld" && inst.modifiers.iter().any(|m| m == "param") {
+            if inst.opcode == "ld" && inst.modifiers.iter().any(|m| is_param_modifier(m)) {
                 if let (Some(PtxOperand::Reg(dst)), Some(PtxOperand::Mem { base, .. })) =
                     (inst.operands.first(), inst.operands.get(1))
                 {
@@ -3064,7 +3064,7 @@ fn lower_instruction_body(
                 ));
             }
             let (base_name, offset) = expect_mem_operand(&inst.operands, 1, "ld src")?;
-            let is_param_space = inst.modifiers.iter().any(|m| m == "param");
+            let is_param_space = inst.modifiers.iter().any(|m| is_param_modifier(m));
             if is_param_space {
                 if let Some(&param_vreg) = local_in_params.get(base_name) {
                     if vec_len > 1 {
@@ -3433,7 +3433,7 @@ fn lower_instruction_body(
                 ));
             }
             let (base_name, offset) = expect_mem_operand(&inst.operands, 0, "st dst")?;
-            if inst.modifiers.iter().any(|m| m == "param") {
+            if inst.modifiers.iter().any(|m| is_param_modifier(m)) {
                 if let Some(param_vreg) = local_ret_params
                     .get(base_name)
                     .copied()
@@ -11427,6 +11427,10 @@ fn expect_mem_operand<'a>(
             "expected memory operand for {ctx}"
         ))),
     }
+}
+
+fn is_param_modifier(m: &str) -> bool {
+    matches!(m, "param" | "param::entry" | "param::func")
 }
 
 fn space_from_modifiers(mods: &[String]) -> Option<AddressSpace> {
@@ -20407,6 +20411,12 @@ impl<'a> LlvmEmitter<'a> {
                     self.out,
                     "  {res} = load volatile {lt}, {ptr_ty_str} {ptr_val}, align {align}"
                 );
+                if matches!(*space, AddressSpace::Global | AddressSpace::Generic) {
+                    // System-scope acquire in LLVM AMDGPU IR uses the default omitted syncscope
+                    // (matching `ATOMIC_SCOPE_SYSTEM => ""` above) so `llc` on LLVM 18-22 lowers
+                    // it cleanly to a coherent system acquire without rejecting `"system"`.
+                    let _ = writeln!(self.out, "  fence acquire");
+                }
                 self.store_reg(*dst, &res, *ty);
             }
             LlvmCustomOp::VolatileStore {
@@ -29358,5 +29368,27 @@ $L_KLOOP:
                 );
             }
         }
+    }
+
+    #[test]
+    fn lowers_ptx83_param_entry_and_func_modifiers() {
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry wrapped_broadcast_1(.param .u64 wrapped_broadcast_1_param_0, .param .u64 wrapped_broadcast_1_param_1) {
+    .reg .b64 %rd<4>;
+    .reg .b32 %r<2>;
+    ld.param::entry.u64 %rd1, [wrapped_broadcast_1_param_0];
+    ld.param::entry.u64 %rd2, [wrapped_broadcast_1_param_1];
+    ld.global.u32 %r1, [%rd1];
+    st.global.u32 [%rd2], %r1;
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse param::entry ptx");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower param::entry ptx");
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm).expect("validate param::entry LLVM IR");
     }
 }

@@ -233,6 +233,39 @@ struct __attribute__((aligned(4))) __nv_fp8x4_e4m3 { __nv_fp8x4_storage_t __x; }
 struct __attribute__((aligned(2))) __nv_fp8x2_e5m2 { __nv_fp8x2_storage_t __x; };
 struct __attribute__((aligned(4))) __nv_fp8x4_e5m2 { __nv_fp8x4_storage_t __x; };
 
+__host__ __device__ __forceinline__ __nv_bfloat16_raw __nv_cvt_e8m0_to_bf16raw(const uint8_t x) {
+    unsigned short bits;
+    if (x == 0u) {
+        bits = 0x0040u; /* 2^-127 BF16 subnormal */
+    } else if (x == 0xFFu) {
+        bits = 0x7FC0u; /* BF16 qNaN */
+    } else {
+        bits = (unsigned short)((unsigned short)x << 7u);
+    }
+    __nv_bfloat16_raw r;
+    r.x = bits;
+    return r;
+}
+
+__host__ __device__ __forceinline__ __nv_bfloat16_raw __nv_cvt_fp8_to_bf16raw(
+    const __nv_fp8_storage_t x,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    const float f = __amda_f16_bits_to_f32(__nv_cvt_fp8_to_halfraw(x, fp8_interpretation).x);
+    __nv_bfloat16_raw r;
+    r.x = __amda_f32_to_bf16_bits(f);
+    return r;
+}
+
+__host__ __device__ __forceinline__ __nv_bfloat162_raw __nv_cvt_fp8x2_to_bf162raw(
+    const __nv_fp8x2_storage_t x,
+    const __nv_fp8_interpretation_t fp8_interpretation
+) {
+    const __nv_bfloat16_raw lo = __nv_cvt_fp8_to_bf16raw((__nv_fp8_storage_t)(x & 0xFFu), fp8_interpretation);
+    const __nv_bfloat16_raw hi = __nv_cvt_fp8_to_bf16raw((__nv_fp8_storage_t)((x >> 8u) & 0xFFu), fp8_interpretation);
+    return __nv_bfloat162_raw{lo.x, hi.x};
+}
+
 #endif /* __cplusplus */
 
 #endif /* AMDA_STD_CUDA_FP8_H */

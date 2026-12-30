@@ -156,7 +156,17 @@ fn graph_profile_end(start: Option<f64>, ctx: &Context, name: &str, count: impl 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CaptureStreamKey {
+    Default(usize),
+    Stream(usize),
+}
+
 struct ActiveStreamCapture {
+    capture_id: u64,
+    ctx_id: usize,
+    origin: CaptureStreamKey,
+    forked_streams: Vec<CaptureStreamKey>,
     profile_start: Option<f64>,
     graph: ExecutionGraph,
     last_node: Option<usize>,
@@ -171,12 +181,13 @@ struct StoredStream {
     stream: Stream,
     #[allow(dead_code)]
     priority: c_int,
-    capture: Option<ActiveStreamCapture>,
+    capture: Option<u64>,
 }
 
 struct StoredEvent {
     ctx_id: usize,
-    event: Event,
+    event: Arc<Event>,
+    captured_in: Option<u64>,
 }
 
 struct StoredGraph {
@@ -214,7 +225,9 @@ struct GlobalState {
     events: HashMap<usize, StoredEvent>,
     graphs: HashMap<usize, StoredGraph>,
     graph_execs: HashMap<usize, StoredGraphExec>,
-    default_stream_captures: HashMap<usize, ActiveStreamCapture>,
+    next_capture_id: u64,
+    active_captures: HashMap<u64, ActiveStreamCapture>,
+    default_stream_captures: HashMap<usize, u64>,
     primary_contexts: HashMap<usize, usize>,
     primary_ctx_refcounts: HashMap<usize, usize>,
     device_limits: HashMap<(usize, c_int), usize>,
@@ -241,6 +254,8 @@ impl GlobalState {
             events: HashMap::new(),
             graphs: HashMap::new(),
             graph_execs: HashMap::new(),
+            next_capture_id: 1,
+            active_captures: HashMap::new(),
             default_stream_captures: HashMap::new(),
             primary_contexts: HashMap::new(),
             primary_ctx_refcounts: HashMap::new(),
@@ -259,6 +274,49 @@ impl GlobalState {
         let id = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1).max(0x1001);
         id
+    }
+
+    fn stream_capture_id(&self, ctx_id: usize, hStream: CUstream) -> Option<u64> {
+        if is_default_stream(hStream) {
+            self.default_stream_captures.get(&ctx_id).copied()
+        } else {
+            self.streams
+                .get(&(hStream as usize))
+                .and_then(|st| st.capture)
+        }
+    }
+
+    fn stream_capture(&self, ctx_id: usize, hStream: CUstream) -> Option<&ActiveStreamCapture> {
+        let cap_id = self.stream_capture_id(ctx_id, hStream)?;
+        self.active_captures.get(&cap_id)
+    }
+
+    fn stream_capture_mut(
+        &mut self,
+        ctx_id: usize,
+        hStream: CUstream,
+    ) -> Option<&mut ActiveStreamCapture> {
+        let cap_id = self.stream_capture_id(ctx_id, hStream)?;
+        self.active_captures.get_mut(&cap_id)
+    }
+
+    fn detach_capture_streams(&mut self, cap: &ActiveStreamCapture) {
+        for key in core::iter::once(cap.origin).chain(cap.forked_streams.iter().copied()) {
+            match key {
+                CaptureStreamKey::Default(cid) => {
+                    if self.default_stream_captures.get(&cid) == Some(&cap.capture_id) {
+                        self.default_stream_captures.remove(&cid);
+                    }
+                }
+                CaptureStreamKey::Stream(sid) => {
+                    if let Some(st) = self.streams.get_mut(&sid) {
+                        if st.capture == Some(cap.capture_id) {
+                            st.capture = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -414,14 +472,7 @@ fn graph_kernel(
 
 fn invalidate_active_capture(ctx_id: usize, hStream: CUstream) {
     let mut g = global().lock().expect("global lock");
-    let cap_opt = if is_default_stream(hStream) {
-        g.default_stream_captures.get_mut(&ctx_id)
-    } else {
-        g.streams
-            .get_mut(&(hStream as usize))
-            .and_then(|st| st.capture.as_mut())
-    };
-    if let Some(cap) = cap_opt {
+    if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
         cap.invalidated = true;
     }
 }
@@ -481,14 +532,9 @@ fn launch_kernel_with_packed_args(
             }
         };
         let mut g = global().lock().expect("global lock");
-        let cap = if is_default_stream(hStream) {
-            g.default_stream_captures.get_mut(&ctx_id)
-        } else {
-            g.streams
-                .get_mut(&(hStream as usize))
-                .and_then(|st| st.capture.as_mut())
-        }
-        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let cap = g
+            .stream_capture_mut(ctx_id, hStream)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
         if cap.invalidated {
             return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
         }
@@ -1612,6 +1658,32 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED => 0,
             CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => 0,
+            crate::types::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS
+            | crate::types::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING
+            | crate::types::CU_DEVICE_ATTRIBUTE_MEMPOOL_SUPPORTED_HANDLE_TYPES
+            | crate::types::CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH
+            | crate::types::CU_DEVICE_ATTRIBUTE_DEFERRED_MAPPING_CUDA_ARRAY_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_WAIT_VALUE_NOR
+            | crate::types::CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_IPC_EVENT_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_UNIFIED_FUNCTION_POINTERS
+            | crate::types::CU_DEVICE_ATTRIBUTE_NUMA_CONFIG
+            | crate::types::CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_MPS_ENABLED
+            | crate::types::CU_DEVICE_ATTRIBUTE_D3D12_CIG_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_MEM_DECOMPRESS_ALGORITHM_MASK
+            | crate::types::CU_DEVICE_ATTRIBUTE_MEM_DECOMPRESS_MAXIMUM_LENGTH
+            | crate::types::CU_DEVICE_ATTRIBUTE_VULKAN_CIG_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_GPU_PCI_DEVICE_ID
+            | crate::types::CU_DEVICE_ATTRIBUTE_GPU_PCI_SUBSYSTEM_ID
+            | crate::types::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+            | crate::types::CU_DEVICE_ATTRIBUTE_HOST_NUMA_MEMORY_POOLS_SUPPORTED => 0,
+            crate::types::CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS
+            | crate::types::CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT => 1,
+            crate::types::CU_DEVICE_ATTRIBUTE_NUMA_ID
+            | crate::types::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID => -1,
             _ => {
                 log_unrecognized_device_attrib_once(attrib, dev);
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
@@ -2097,19 +2169,10 @@ pub(crate) fn invalidate_device_captures(dev: usize) -> bool {
         .filter_map(|(&cid, ctx)| (ctx.device_index() == dev).then_some(cid))
         .collect();
     let mut invalidated_any = false;
-    for (&cid, cap) in g.default_stream_captures.iter_mut() {
-        if dev_ctx_ids.contains(&cid) || cap.mode == global_mode {
+    for cap in g.active_captures.values_mut() {
+        if dev_ctx_ids.contains(&cap.ctx_id) || cap.mode == global_mode {
             cap.invalidated = true;
             invalidated_any = true;
-        }
-    }
-    for st in g.streams.values_mut() {
-        let on_dev = dev_ctx_ids.contains(&st.ctx_id);
-        if let Some(cap) = st.capture.as_mut() {
-            if on_dev || cap.mode == global_mode {
-                cap.invalidated = true;
-                invalidated_any = true;
-            }
         }
     }
     invalidated_any
@@ -2125,22 +2188,10 @@ pub extern "C" fn cuCtxSynchronize() -> CUresult {
         {
             let mut g = global().lock().expect("global lock");
             let mut blocked = false;
-            if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
-                cap.invalidated = true;
-                blocked = true;
-            }
-            for (&cid, cap) in g.default_stream_captures.iter_mut() {
-                if cid != ctx_id && cap.mode == global_mode {
+            for cap in g.active_captures.values_mut() {
+                if cap.ctx_id == ctx_id || cap.mode == global_mode {
                     cap.invalidated = true;
                     blocked = true;
-                }
-            }
-            for st in g.streams.values_mut() {
-                if let Some(cap) = st.capture.as_mut() {
-                    if st.ctx_id == ctx_id || cap.mode == global_mode {
-                        cap.invalidated = true;
-                        blocked = true;
-                    }
                 }
             }
             if blocked {
@@ -2447,7 +2498,7 @@ pub extern "C" fn cuMemAllocAsync(
         let (ctx_id, ctx, is_capturing) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             let g = global().lock().expect("global lock");
-            let capturing = match g.default_stream_captures.get(&ctx_id) {
+            let capturing = match g.stream_capture(ctx_id, hStream) {
                 Some(cap) if cap.invalidated => {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
@@ -2461,32 +2512,26 @@ pub extern "C" fn cuMemAllocAsync(
                 .streams
                 .get(&(hStream as usize))
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let ctx_id = st.ctx_id;
             let ctx = g
                 .contexts
-                .get(&st.ctx_id)
+                .get(&ctx_id)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let capturing = match st.capture.as_ref() {
+            let capturing = match st.capture.and_then(|id| g.active_captures.get(&id)) {
                 Some(cap) if cap.invalidated => {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
                 Some(_) => true,
                 None => false,
             };
-            (st.ctx_id, ctx, capturing)
+            (ctx_id, ctx, capturing)
         };
 
         let ptr = ctx.alloc(bytesize).map_err(map_runtime_err)?;
         if is_capturing {
             let mut g = global().lock().expect("global lock");
-            let cap_opt = if is_default_stream(hStream) {
-                g.default_stream_captures.get_mut(&ctx_id)
-            } else {
-                g.streams
-                    .get_mut(&(hStream as usize))
-                    .and_then(|st| st.capture.as_mut())
-            };
-            match cap_opt {
+            match g.stream_capture_mut(ctx_id, hStream) {
                 Some(cap) if !cap.invalidated => {
                     cap.captured_allocs.push((ptr, bytesize));
                 }
@@ -2570,7 +2615,10 @@ pub extern "C" fn cuMemsetD8_v2(dstDevice: CUdeviceptr, uc: u8, N: usize) -> CUr
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let (_, ctx) = current_context()?;
-        ctx.memset_d8(dstDevice, uc, N).map_err(map_runtime_err)
+        let dst_gpu =
+            crate::runtime::resolve_pinned_host_attributes(Some(&ctx), dstDevice as usize)
+                .map_or(dstDevice, |(_, gpu_ptr)| gpu_ptr as CUdeviceptr);
+        ctx.memset_d8(dst_gpu, uc, N).map_err(map_runtime_err)
     })
 }
 
@@ -2584,7 +2632,10 @@ pub extern "C" fn cuMemsetD32_v2(dstDevice: CUdeviceptr, ui: c_uint, N: usize) -
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let (_, ctx) = current_context()?;
-        ctx.memset_d32(dstDevice, ui, N).map_err(map_runtime_err)
+        let dst_gpu =
+            crate::runtime::resolve_pinned_host_attributes(Some(&ctx), dstDevice as usize)
+                .map_or(dstDevice, |(_, gpu_ptr)| gpu_ptr as CUdeviceptr);
+        ctx.memset_d32(dst_gpu, ui, N).map_err(map_runtime_err)
     })
 }
 
@@ -2674,7 +2725,7 @@ where
     if is_default_stream(hStream) {
         let (ctx_id, ctx) = current_context()?;
         let mut g = global().lock().expect("global lock");
-        if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
+        if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
@@ -2698,17 +2749,15 @@ where
             .get(&ctx_id)
             .cloned()
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        if let Some(st) = g.streams.get_mut(&st_key) {
-            if let Some(cap) = st.capture.as_mut() {
-                if cap.invalidated {
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
-                }
-                if let Err(err) = record_fn(cap) {
-                    cap.invalidated = true;
-                    return Err(err);
-                }
-                return Ok(None);
+        if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
+            if cap.invalidated {
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
+            if let Err(err) = record_fn(cap) {
+                cap.invalidated = true;
+                return Err(err);
+            }
+            return Ok(None);
         }
         Ok(Some(ctx))
     }
@@ -2723,17 +2772,28 @@ pub extern "C" fn cuMemsetD8Async(
 ) -> CUresult {
     ffi_try(|| {
         flush_deferred_stream(hStream)?;
+        // Resolve pinned/registered host UVA pointers before taking `global()` lock inside capture.
+        let dst_gpu = if N > 0 && dstDevice != 0 {
+            current_context()
+                .ok()
+                .and_then(|(_, c)| {
+                    crate::runtime::resolve_pinned_host_attributes(Some(&c), dstDevice as usize)
+                })
+                .map_or(dstDevice, |(_, gpu_ptr)| gpu_ptr as CUdeviceptr)
+        } else {
+            dstDevice
+        };
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if N == 0 {
                 return Ok(());
             }
-            if dstDevice == 0 {
+            if dst_gpu == 0 {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
             let deps: Vec<usize> = cap.last_node.into_iter().collect();
             let node_idx = cap
                 .graph
-                .add_memset_d8_node(dstDevice, uc, N, &deps)
+                .add_memset_d8_node(dst_gpu, uc, N, &deps)
                 .map_err(map_runtime_err)?;
             cap.last_node = Some(node_idx);
             Ok(())
@@ -2744,7 +2804,7 @@ pub extern "C" fn cuMemsetD8Async(
         if N == 0 {
             return Ok(());
         }
-        if dstDevice == 0 {
+        if dst_gpu == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let stream = if is_default_stream(hStream) {
@@ -2753,7 +2813,7 @@ pub extern "C" fn cuMemsetD8Async(
             let g = global().lock().expect("global lock");
             g.streams.get(&(hStream as usize)).map(|st| st.stream)
         };
-        ctx.memset_d8_on_stream(dstDevice, uc, N, stream)
+        ctx.memset_d8_on_stream(dst_gpu, uc, N, stream)
             .map_err(map_runtime_err)
     })
 }
@@ -2770,17 +2830,28 @@ pub extern "C" fn cuMemsetD32Async(
         let _ = N
             .checked_mul(4)
             .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        // Resolve pinned/registered host UVA pointers before taking `global()` lock inside capture.
+        let dst_gpu = if N > 0 && dstDevice != 0 {
+            current_context()
+                .ok()
+                .and_then(|(_, c)| {
+                    crate::runtime::resolve_pinned_host_attributes(Some(&c), dstDevice as usize)
+                })
+                .map_or(dstDevice, |(_, gpu_ptr)| gpu_ptr as CUdeviceptr)
+        } else {
+            dstDevice
+        };
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if N == 0 {
                 return Ok(());
             }
-            if dstDevice == 0 {
+            if dst_gpu == 0 {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
             let deps: Vec<usize> = cap.last_node.into_iter().collect();
             let node_idx = cap
                 .graph
-                .add_memset_d32_node(dstDevice, ui, N, &deps)
+                .add_memset_d32_node(dst_gpu, ui, N, &deps)
                 .map_err(map_runtime_err)?;
             cap.last_node = Some(node_idx);
             Ok(())
@@ -2791,7 +2862,7 @@ pub extern "C" fn cuMemsetD32Async(
         if N == 0 {
             return Ok(());
         }
-        if dstDevice == 0 {
+        if dst_gpu == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let stream = if is_default_stream(hStream) {
@@ -2800,7 +2871,7 @@ pub extern "C" fn cuMemsetD32Async(
             let g = global().lock().expect("global lock");
             g.streams.get(&(hStream as usize)).map(|st| st.stream)
         };
-        ctx.memset_d32_on_stream(dstDevice, ui, N, stream)
+        ctx.memset_d32_on_stream(dst_gpu, ui, N, stream)
             .map_err(map_runtime_err)
     })
 }
@@ -2845,6 +2916,22 @@ pub extern "C" fn cuMemcpyHtoDAsync_v2(
             let g = global().lock().expect("global lock");
             g.streams.get(&(hStream as usize)).map(|st| st.stream)
         };
+        if let Some(src_gpu_va) =
+            crate::runtime::resolve_pinned_host_range(&ctx, srcHost as usize, ByteCount)
+        {
+            if ctx
+                .copy_htod_async_userptr(dstDevice, src_gpu_va, ByteCount, stream)
+                .map_err(map_runtime_err)?
+            {
+                return Ok(());
+            }
+        }
+        if ctx
+            .copy_htod_async_staged(dstDevice, src, stream)
+            .map_err(map_runtime_err)?
+        {
+            return Ok(());
+        }
         ctx.copy_htod_on_stream(dstDevice, src, stream)
             .map_err(map_runtime_err)
     })
@@ -2890,6 +2977,16 @@ pub extern "C" fn cuMemcpyDtoHAsync_v2(
             let g = global().lock().expect("global lock");
             g.streams.get(&(hStream as usize)).map(|st| st.stream)
         };
+        if let Some(dst_gpu_va) =
+            crate::runtime::resolve_pinned_host_range(&ctx, dstHost as usize, ByteCount)
+        {
+            if ctx
+                .copy_dtoh_async_userptr(dst_gpu_va, srcDevice, ByteCount, stream)
+                .map_err(map_runtime_err)?
+            {
+                return Ok(());
+            }
+        }
         ctx.copy_dtoh_on_stream(dst, srcDevice, stream)
             .map_err(map_runtime_err)
     })
@@ -4135,14 +4232,9 @@ pub extern "C" fn cuLaunchKernel(
                     }
                 };
             let mut g = global().lock().expect("global lock");
-            let cap = if is_default_stream(hStream) {
-                g.default_stream_captures.get_mut(&ctx_id)
-            } else {
-                g.streams
-                    .get_mut(&(hStream as usize))
-                    .and_then(|st| st.capture.as_mut())
-            }
-            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+            let cap = g
+                .stream_capture_mut(ctx_id, hStream)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
@@ -4247,32 +4339,63 @@ pub extern "C" fn cuStreamBeginCapture_v2(
         if mode_raw > crate::types::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED as c_uint {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let capture = ActiveStreamCapture {
-            profile_start: graph_profile_start(),
-            graph: ExecutionGraph::new(),
-            last_node: None,
-            mode: mode_raw,
-            invalidated: false,
-            captured_allocs: Vec::new(),
-            deferred_frees: HashSet::new(),
-        };
         if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let mut g = global().lock().expect("global lock");
             if g.default_stream_captures.contains_key(&ctx_id) {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            g.default_stream_captures.insert(ctx_id, capture);
+            let capture_id = g.next_capture_id;
+            g.next_capture_id = g.next_capture_id.wrapping_add(1).max(1);
+            let origin = CaptureStreamKey::Default(ctx_id);
+            let capture = ActiveStreamCapture {
+                capture_id,
+                ctx_id,
+                origin,
+                forked_streams: Vec::new(),
+                profile_start: graph_profile_start(),
+                graph: ExecutionGraph::new(),
+                last_node: None,
+                mode: mode_raw,
+                invalidated: false,
+                captured_allocs: Vec::new(),
+                deferred_frees: HashSet::new(),
+            };
+            g.active_captures.insert(capture_id, capture);
+            g.default_stream_captures.insert(ctx_id, capture_id);
         } else {
             let mut g = global().lock().expect("global lock");
-            let st = g
-                .streams
-                .get_mut(&(hStream as usize))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            if st.capture.is_some() {
-                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            let st_key = hStream as usize;
+            let ctx_id = {
+                let st = g
+                    .streams
+                    .get(&st_key)
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                if st.capture.is_some() {
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+                st.ctx_id
+            };
+            let capture_id = g.next_capture_id;
+            g.next_capture_id = g.next_capture_id.wrapping_add(1).max(1);
+            let origin = CaptureStreamKey::Stream(st_key);
+            let capture = ActiveStreamCapture {
+                capture_id,
+                ctx_id,
+                origin,
+                forked_streams: Vec::new(),
+                profile_start: graph_profile_start(),
+                graph: ExecutionGraph::new(),
+                last_node: None,
+                mode: mode_raw,
+                invalidated: false,
+                captured_allocs: Vec::new(),
+                deferred_frees: HashSet::new(),
+            };
+            g.active_captures.insert(capture_id, capture);
+            if let Some(st) = g.streams.get_mut(&st_key) {
+                st.capture = Some(capture_id);
             }
-            st.capture = Some(capture);
         }
         Ok(())
     })
@@ -4287,22 +4410,66 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
         flush_deferred_stream(hStream)?;
         let (ctx_id, ctx, mut cap) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
+            let stream_key = CaptureStreamKey::Default(ctx_id);
             let mut g = global().lock().expect("global lock");
-            let cap = g
+            let cap_id = g
                 .default_stream_captures
-                .remove(&ctx_id)
+                .get(&ctx_id)
+                .copied()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
-            (ctx_id, Some(ctx), cap)
+            match g.active_captures.get_mut(&cap_id) {
+                Some(c) if c.origin != stream_key => {
+                    c.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
+                Some(_) => {
+                    let cap = g
+                        .active_captures
+                        .remove(&cap_id)
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+                    g.detach_capture_streams(&cap);
+                    (ctx_id, Some(ctx), cap)
+                }
+                None => {
+                    g.default_stream_captures.remove(&ctx_id);
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+            }
         } else {
+            let st_key = hStream as usize;
+            let stream_key = CaptureStreamKey::Stream(st_key);
             let mut g = global().lock().expect("global lock");
-            let st = g
-                .streams
-                .get_mut(&(hStream as usize))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            let ctx_id = st.ctx_id;
-            let cap = st.capture.take().ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
-            let ctx = g.contexts.get(&ctx_id).cloned();
-            (ctx_id, ctx, cap)
+            let (ctx_id, cap_id) = {
+                let st = g
+                    .streams
+                    .get(&st_key)
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                (
+                    st.ctx_id,
+                    st.capture.ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?,
+                )
+            };
+            match g.active_captures.get_mut(&cap_id) {
+                Some(c) if c.origin != stream_key => {
+                    c.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
+                Some(_) => {
+                    let cap = g
+                        .active_captures
+                        .remove(&cap_id)
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+                    g.detach_capture_streams(&cap);
+                    let ctx = g.contexts.get(&ctx_id).cloned();
+                    (ctx_id, ctx, cap)
+                }
+                None => {
+                    if let Some(st) = g.streams.get_mut(&st_key) {
+                        st.capture = None;
+                    }
+                    return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                }
+            }
         };
         let _ = cap.mode;
         if cap.invalidated {
@@ -4373,7 +4540,7 @@ pub extern "C" fn cuStreamIsCapturing(
         let status = if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let g = global().lock().expect("global lock");
-            match g.default_stream_captures.get(&ctx_id) {
+            match g.stream_capture(ctx_id, hStream) {
                 None => crate::types::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
                 Some(cap) if cap.invalidated => {
                     crate::types::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_INVALIDATED
@@ -4386,7 +4553,7 @@ pub extern "C" fn cuStreamIsCapturing(
                 .streams
                 .get(&(hStream as usize))
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            match st.capture.as_ref() {
+            match st.capture.and_then(|id| g.active_captures.get(&id)) {
                 None => crate::types::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
                 Some(cap) if cap.invalidated => {
                     crate::types::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_INVALIDATED
@@ -4409,17 +4576,38 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
         }
         let _ = flush_deferred_stream(hStream);
         let id = hStream as usize;
-        let (mut stored, ctx) = {
+        let (stored, ctx, owned_cap) = {
             let mut g = global().lock().expect("global lock");
             let stored = g
                 .streams
                 .remove(&id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let owned_cap = if let Some(cap_id) = stored.capture {
+                let is_origin = g
+                    .active_captures
+                    .get(&cap_id)
+                    .is_some_and(|c| c.origin == CaptureStreamKey::Stream(id));
+                if is_origin {
+                    let cap = g.active_captures.remove(&cap_id);
+                    if let Some(ref c) = cap {
+                        g.detach_capture_streams(c);
+                    }
+                    cap
+                } else {
+                    if let Some(c) = g.active_captures.get_mut(&cap_id) {
+                        c.forked_streams
+                            .retain(|k| *k != CaptureStreamKey::Stream(id));
+                    }
+                    None
+                }
+            } else {
+                None
+            };
             let ctx = g.contexts.get(&stored.ctx_id).cloned();
-            (stored, ctx)
+            (stored, ctx, owned_cap)
         };
         if let Some(c) = ctx {
-            if let Some(mut cap) = stored.capture.take() {
+            if let Some(mut cap) = owned_cap {
                 for (ptr, _) in cap.captured_allocs.drain(..) {
                     let _ = c.free(ptr);
                 }
@@ -4438,7 +4626,7 @@ pub extern "C" fn cuStreamSynchronize(hStream: CUstream) -> CUresult {
             let (ctx_id, ctx) = current_context()?;
             {
                 let mut g = global().lock().expect("global lock");
-                if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
+                if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
                     cap.invalidated = true;
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
@@ -4447,16 +4635,19 @@ pub extern "C" fn cuStreamSynchronize(hStream: CUstream) -> CUresult {
         }
         let (ctx, stream) = {
             let mut g = global().lock().expect("global lock");
-            let st = g
-                .streams
-                .get_mut(&(hStream as usize))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            if let Some(cap) = st.capture.as_mut() {
-                cap.invalidated = true;
-                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            let (ctx_id, stream, cap_id) = {
+                let st = g
+                    .streams
+                    .get(&(hStream as usize))
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                (st.ctx_id, st.stream, st.capture)
+            };
+            if let Some(id) = cap_id {
+                if let Some(cap) = g.active_captures.get_mut(&id) {
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
             }
-            let ctx_id = st.ctx_id;
-            let stream = st.stream;
             let ctx = g
                 .contexts
                 .get(&ctx_id)
@@ -4488,62 +4679,88 @@ pub extern "C" fn cuStreamWaitEvent(
             None
         };
         let mut g = global().lock().expect("global lock");
-        let ev_ctx_id = g
-            .events
-            .get(&(hEvent as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
-            .ctx_id;
-        if let Some(cur_ctx_id) = default_ctx_id {
-            if let Some(cap) = g.default_stream_captures.get_mut(&cur_ctx_id) {
+        let (ev_ctx_id, raw_ev_cap_id) = {
+            let ev = g
+                .events
+                .get(&(hEvent as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            (ev.ctx_id, ev.captured_in)
+        };
+        let ev_cap_id = raw_ev_cap_id.filter(|id| g.active_captures.contains_key(id));
+        if raw_ev_cap_id.is_some() && ev_cap_id.is_none() {
+            if let Some(ev) = g.events.get_mut(&(hEvent as usize)) {
+                ev.captured_in = None;
+            }
+        }
+        let (target_key, target_ctx_id, target_stream, target_cap_id) =
+            if let Some(cur_ctx_id) = default_ctx_id {
+                (
+                    CaptureStreamKey::Default(cur_ctx_id),
+                    cur_ctx_id,
+                    None,
+                    g.default_stream_captures.get(&cur_ctx_id).copied(),
+                )
+            } else {
+                let st_key = hStream as usize;
+                let st = g
+                    .streams
+                    .get(&st_key)
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                (
+                    CaptureStreamKey::Stream(st_key),
+                    st.ctx_id,
+                    Some(st.stream),
+                    st.capture,
+                )
+            };
+        if let Some(t_id) = target_cap_id {
+            if let Some(cap) = g.active_captures.get_mut(&t_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
-                if ev_ctx_id != cur_ctx_id {
+                if ev_ctx_id != target_ctx_id || ev_cap_id.is_some_and(|e_id| e_id != t_id) {
                     cap.invalidated = true;
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
                 return Ok(());
             }
-            let ctx = g
-                .contexts
-                .get(&cur_ctx_id)
-                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let ev = g
-                .events
-                .get(&(hEvent as usize))
+        } else if let Some(e_id) = ev_cap_id {
+            let cap = g
+                .active_captures
+                .get_mut(&e_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            ctx.stream_wait_event(None, &ev.event)
-                .map_err(map_runtime_err)
-        } else {
-            let st_key = hStream as usize;
-            let (st_ctx_id, st_stream) = {
-                let st = g
-                    .streams
-                    .get_mut(&st_key)
-                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-                if let Some(cap) = st.capture.as_mut() {
-                    if cap.invalidated {
-                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
-                    }
-                    if ev_ctx_id != st.ctx_id {
-                        cap.invalidated = true;
-                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
-                    }
-                    return Ok(());
+            if cap.invalidated {
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+            }
+            if cap.ctx_id != target_ctx_id {
+                cap.invalidated = true;
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            }
+            if !cap.forked_streams.contains(&target_key) {
+                cap.forked_streams.push(target_key);
+            }
+            match target_key {
+                CaptureStreamKey::Default(cid) => {
+                    g.default_stream_captures.insert(cid, e_id);
                 }
-                (st.ctx_id, st.stream)
-            };
-            let ctx = g
-                .contexts
-                .get(&st_ctx_id)
-                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let ev = g
-                .events
-                .get(&(hEvent as usize))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            ctx.stream_wait_event(Some(st_stream), &ev.event)
-                .map_err(map_runtime_err)
+                CaptureStreamKey::Stream(sid) => {
+                    if let Some(st) = g.streams.get_mut(&sid) {
+                        st.capture = Some(e_id);
+                    }
+                }
+            }
+            return Ok(());
         }
+        let ctx = g
+            .contexts
+            .get(&target_ctx_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let ev = g
+            .events
+            .get(&(hEvent as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        ctx.stream_wait_event(target_stream, &ev.event)
+            .map_err(map_runtime_err)
     })
 }
 
@@ -4560,7 +4777,14 @@ pub extern "C" fn cuEventCreate(phEvent: *mut CUevent, flags: c_uint) -> CUresul
         let event = ctx.create_event(flags).map_err(map_runtime_err)?;
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
-        g.events.insert(id, StoredEvent { ctx_id, event });
+        g.events.insert(
+            id,
+            StoredEvent {
+                ctx_id,
+                event: Arc::new(event),
+                captured_in: None,
+            },
+        );
         unsafe {
             *phEvent = id as CUevent;
         }
@@ -4585,7 +4809,9 @@ pub extern "C" fn cuEventDestroy_v2(hEvent: CUevent) -> CUresult {
             (stored, ctx)
         };
         if let Some(c) = ctx {
-            c.destroy_event(stored.event).map_err(map_runtime_err)?;
+            if let Ok(ev) = Arc::try_unwrap(stored.event) {
+                c.destroy_event(ev).map_err(map_runtime_err)?;
+            }
         }
         Ok(())
     })
@@ -4598,7 +4824,7 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         flush_deferred_stream(hStream)?;
-        let g = global().lock().expect("global lock");
+        let mut g = global().lock().expect("global lock");
         let ev_ctx_id = g
             .events
             .get(&(hEvent as usize))
@@ -4606,36 +4832,48 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
             .ctx_id;
         let (target_ctx_id, stream) = if is_default_stream(hStream) {
             let active_ctx_id = current_ctx_id().unwrap_or(ev_ctx_id);
-            if let Some(cap) = g.default_stream_captures.get(&active_ctx_id) {
-                if cap.invalidated {
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+            if let Some(cap_id) = g.stream_capture_id(active_ctx_id, hStream) {
+                if let Some(cap) = g.active_captures.get(&cap_id) {
+                    if cap.invalidated {
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                    }
+                    let ev = g
+                        .events
+                        .get_mut(&(hEvent as usize))
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                    ev.captured_in = Some(cap_id);
+                    ev.event.record_captured_noop();
+                    return Ok(());
                 }
-                let ev = g
-                    .events
-                    .get(&(hEvent as usize))
-                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-                ev.event.record_captured_noop();
-                return Ok(());
             }
             (active_ctx_id, None)
         } else {
-            let st = g
-                .streams
-                .get(&(hStream as usize))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            if let Some(cap) = st.capture.as_ref() {
-                if cap.invalidated {
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
-                }
-                let ev = g
-                    .events
-                    .get(&(hEvent as usize))
+            let (st_ctx_id, st_stream, cap_id) = {
+                let st = g
+                    .streams
+                    .get(&(hStream as usize))
                     .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-                ev.event.record_captured_noop();
-                return Ok(());
+                (st.ctx_id, st.stream, st.capture)
+            };
+            if let Some(cap_id) = cap_id {
+                if let Some(cap) = g.active_captures.get(&cap_id) {
+                    if cap.invalidated {
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                    }
+                    let ev = g
+                        .events
+                        .get_mut(&(hEvent as usize))
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                    ev.captured_in = Some(cap_id);
+                    ev.event.record_captured_noop();
+                    return Ok(());
+                }
             }
-            (st.ctx_id, Some(st.stream))
+            (st_ctx_id, Some(st_stream))
         };
+        if let Some(ev) = g.events.get_mut(&(hEvent as usize)) {
+            ev.captured_in = None;
+        }
         let ctx = g
             .contexts
             .get(&target_ctx_id)
@@ -4654,16 +4892,19 @@ pub extern "C" fn cuEventSynchronize(hEvent: CUevent) -> CUresult {
         if hEvent.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
-        let g = global().lock().expect("global lock");
-        let ev = g
-            .events
-            .get(&(hEvent as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let ctx = g
-            .contexts
-            .get(&ev.ctx_id)
-            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        ctx.synchronize_event(&ev.event).map_err(map_runtime_err)
+        let (ctx, event) = {
+            let g = global().lock().expect("global lock");
+            let ev = g
+                .events
+                .get(&(hEvent as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let ctx = g
+                .contexts
+                .get(&ev.ctx_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (Arc::clone(ctx), Arc::clone(&ev.event))
+        };
+        ctx.synchronize_event(&event).map_err(map_runtime_err)
     })
 }
 
@@ -4673,16 +4914,19 @@ pub extern "C" fn cuEventQuery(hEvent: CUevent) -> CUresult {
         if hEvent.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
-        let g = global().lock().expect("global lock");
-        let ev = g
-            .events
-            .get(&(hEvent as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let ctx = g
-            .contexts
-            .get(&ev.ctx_id)
-            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        let ready = ctx.query_event(&ev.event).map_err(map_runtime_err)?;
+        let (ctx, event) = {
+            let g = global().lock().expect("global lock");
+            let ev = g
+                .events
+                .get(&(hEvent as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let ctx = g
+                .contexts
+                .get(&ev.ctx_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            (Arc::clone(ctx), Arc::clone(&ev.event))
+        };
+        let ready = ctx.query_event(&event).map_err(map_runtime_err)?;
         if ready {
             Ok(())
         } else {
@@ -4988,7 +5232,7 @@ pub extern "C" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> C
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
             let stream = if is_default_stream(hStream) {
-                if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
+                if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
                     if cap.invalidated {
                         return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                     }
@@ -4997,18 +5241,23 @@ pub extern "C" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> C
                 }
                 None
             } else {
-                let st = g
-                    .streams
-                    .get_mut(&(hStream as usize))
-                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-                if let Some(cap) = st.capture.as_mut() {
-                    if cap.invalidated {
-                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                let (st_stream, cap_id) = {
+                    let st = g
+                        .streams
+                        .get(&(hStream as usize))
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                    (st.stream, st.capture)
+                };
+                if let Some(cap_id) = cap_id {
+                    if let Some(cap) = g.active_captures.get_mut(&cap_id) {
+                        if cap.invalidated {
+                            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                        }
+                        cap.invalidated = true;
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                     }
-                    cap.invalidated = true;
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
-                Some(st.stream)
+                Some(st_stream)
             };
             (ctx, exec, stream)
         };
@@ -5224,20 +5473,23 @@ pub extern "C" fn cuStreamQuery(hStream: CUstream) -> CUresult {
         if is_default_stream(hStream) {
             let (ctx_id, _) = current_context()?;
             let mut g = global().lock().expect("global lock");
-            if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
+            if let Some(cap) = g.stream_capture_mut(ctx_id, hStream) {
                 cap.invalidated = true;
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
             }
             return Ok(());
         }
         let mut g = global().lock().expect("global lock");
-        let st = g
+        let cap_id = g
             .streams
-            .get_mut(&(hStream as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        if let Some(cap) = st.capture.as_mut() {
-            cap.invalidated = true;
-            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            .get(&(hStream as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+            .capture;
+        if let Some(cap_id) = cap_id {
+            if let Some(cap) = g.active_captures.get_mut(&cap_id) {
+                cap.invalidated = true;
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            }
         }
         Ok(())
     })
@@ -6302,7 +6554,7 @@ pub extern "C" fn cuMemcpyPeerAsync(
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
             let st = if is_default_stream(hStream) {
-                if let Some(cap) = g.default_stream_captures.get_mut(&dst_ctx_key) {
+                if let Some(cap) = g.stream_capture_mut(dst_ctx_key, hStream) {
                     if cap.invalidated {
                         return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                     }
@@ -6311,18 +6563,23 @@ pub extern "C" fn cuMemcpyPeerAsync(
                 }
                 None
             } else {
-                let st = g
-                    .streams
-                    .get_mut(&(hStream as usize))
-                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-                if let Some(cap) = st.capture.as_mut() {
-                    if cap.invalidated {
-                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                let (st_stream, cap_id) = {
+                    let st = g
+                        .streams
+                        .get(&(hStream as usize))
+                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                    (st.stream, st.capture)
+                };
+                if let Some(cap_id) = cap_id {
+                    if let Some(cap) = g.active_captures.get_mut(&cap_id) {
+                        if cap.invalidated {
+                            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                        }
+                        cap.invalidated = true;
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                     }
-                    cap.invalidated = true;
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
-                Some(st.stream)
+                Some(st_stream)
             };
             (rt, d_ctx, s_ctx, st)
         };
@@ -6829,7 +7086,14 @@ pub extern "C" fn cuIpcOpenEventHandle(
         let event = ctx.create_event(wire.flags).map_err(map_runtime_err)?;
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
-        g.events.insert(id, StoredEvent { ctx_id, event });
+        g.events.insert(
+            id,
+            StoredEvent {
+                ctx_id,
+                event: Arc::new(event),
+                captured_in: None,
+            },
+        );
         g.ipc_events.entry(wire.event_id).or_insert((ctx_id, id));
         unsafe {
             *phEvent = id as CUevent;
@@ -6857,10 +7121,10 @@ pub(crate) fn stream_capture_info_internal(
     if is_default_stream(hStream) {
         let (ctx_id, _) = current_context()?;
         let g = global().lock().expect("global lock");
-        return Ok(match g.default_stream_captures.get(&ctx_id) {
+        return Ok(match g.stream_capture(ctx_id, hStream) {
             None => (0, 0, None),
             Some(cap) if cap.invalidated => (2, 0, None),
-            Some(_) => (1, (ctx_id as u64).max(1), None),
+            Some(cap) => (1, cap.capture_id, None),
         });
     }
     let g = global().lock().expect("global lock");
@@ -6868,10 +7132,10 @@ pub(crate) fn stream_capture_info_internal(
         .streams
         .get(&(hStream as usize))
         .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-    Ok(match st.capture.as_ref() {
+    Ok(match st.capture.and_then(|id| g.active_captures.get(&id)) {
         None => (0, 0, None),
         Some(cap) if cap.invalidated => (2, 0, None),
-        Some(_) => (1, (hStream as u64).max(1), None),
+        Some(cap) => (1, cap.capture_id, None),
     })
 }
 
@@ -7223,6 +7487,24 @@ mod tests {
     }
 
     #[test]
+    fn device_get_attribute_supports_cuda12_attribs_117_to_142() {
+        assert_eq!(super::cuInit(0), CUresult::CUDA_SUCCESS);
+        for attrib in 117..=142 {
+            let mut val: c_int = 999;
+            assert_eq!(
+                super::cuDeviceGetAttribute(&mut val, attrib, 0),
+                CUresult::CUDA_SUCCESS,
+                "attrib {attrib} failed"
+            );
+            match attrib {
+                122 | 126 => assert_eq!(val, 1, "attrib {attrib}"),
+                131 | 134 => assert_eq!(val, -1, "attrib {attrib}"),
+                _ => assert_eq!(val, 0, "attrib {attrib}"),
+            }
+        }
+    }
+
+    #[test]
     fn format_cu_uuid_renders_canonical_hyphenated_hex() {
         assert_eq!(
             format_cu_uuid(&uuid_from_bytes(ISSUE_33_UUID_BYTES)),
@@ -7475,6 +7757,14 @@ mod tests {
         let mut dptr: CUdeviceptr = 0;
         assert_eq!(cuMemAllocManaged(&mut dptr, 4096, 1), CUresult::CUDA_SUCCESS);
         assert_ne!(dptr, 0);
+
+        let mut host_ptr: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cuMemHostAlloc(&mut host_ptr, 64, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(
+            cuMemsetD32Async(host_ptr as CUdeviceptr, 0, 2, core::ptr::null_mut()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuMemFreeHost(host_ptr), CUresult::CUDA_SUCCESS);
 
         let mut stream: CUstream = core::ptr::null_mut();
         assert_eq!(cuStreamCreate(&mut stream, 0), CUresult::CUDA_SUCCESS);
@@ -7872,6 +8162,117 @@ mod pci_identity_tests {
         );
         assert_eq!(cuGraphDestroy(graph), CUresult::CUDA_SUCCESS);
         assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn fork_join_multi_stream_graph_capture_propagates_id_and_records_aux_ops() {
+        use super::*;
+        use crate::types::{CUstreamCaptureMode, CUstreamCaptureStatus};
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ensure_initialized_and_context(0).expect("ctx");
+
+        let mut main_stream: CUstream = core::ptr::null_mut();
+        let mut aux_stream: CUstream = core::ptr::null_mut();
+        assert_eq!(cuStreamCreate(&mut main_stream, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamCreate(&mut aux_stream, 0), CUresult::CUDA_SUCCESS);
+        let mut start_ev: CUevent = core::ptr::null_mut();
+        let mut done_ev: CUevent = core::ptr::null_mut();
+        assert_eq!(cuEventCreate(&mut start_ev, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventCreate(&mut done_ev, 0), CUresult::CUDA_SUCCESS);
+
+        let mut buf: CUdeviceptr = 0;
+        assert_eq!(cuMemAlloc_v2(&mut buf, 64), CUresult::CUDA_SUCCESS);
+        let zeros = [0u8; 64];
+        assert_eq!(
+            cuMemcpyHtoD_v2(buf, zeros.as_ptr().cast(), 64),
+            CUresult::CUDA_SUCCESS
+        );
+
+        // Capture #1: fork from main -> aux, memset on aux, join aux -> main.
+        assert_eq!(
+            cuStreamBeginCapture_v2(
+                main_stream,
+                CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        let (main_st, main_id1, _) = stream_capture_info_internal(main_stream).unwrap();
+        assert_eq!(main_st, 1);
+        assert_eq!(cuEventRecord(start_ev, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(aux_stream, start_ev, 0), CUresult::CUDA_SUCCESS);
+
+        let (aux_st, aux_id1, _) = stream_capture_info_internal(aux_stream).unwrap();
+        assert_eq!(aux_st, 1);
+        assert_eq!(aux_id1, main_id1);
+
+        assert_eq!(
+            cuMemsetD8Async(buf, 0x5A, 64, aux_stream),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuEventRecord(done_ev, aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(main_stream, done_ev, 0), CUresult::CUDA_SUCCESS);
+
+        // Verify the memset was captured rather than executed eagerly.
+        let mut host = [0u8; 64];
+        assert_eq!(
+            cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), buf, 64),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(host.iter().all(|&b| b == 0));
+
+        let mut graph: CUgraph = core::ptr::null_mut();
+        assert_eq!(cuStreamEndCapture(main_stream, &mut graph), CUresult::CUDA_SUCCESS);
+        assert!(!graph.is_null());
+
+        let mut m_status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE;
+        let mut a_status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE;
+        assert_eq!(cuStreamIsCapturing(main_stream, &mut m_status), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamIsCapturing(aux_stream, &mut a_status), CUresult::CUDA_SUCCESS);
+        assert_eq!(m_status, CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE);
+        assert_eq!(a_status, CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE);
+
+        let mut exec: CUgraphExec = core::ptr::null_mut();
+        assert_eq!(
+            cuGraphInstantiateWithFlags(&mut exec, graph, 0),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuGraphLaunch(exec, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamSynchronize(main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(
+            cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), buf, 64),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(host.iter().all(|&b| b == 0x5A));
+
+        // Capture #2 reusing the same event & aux stream gets a distinct capture_id.
+        assert_eq!(
+            cuStreamBeginCapture_v2(
+                main_stream,
+                CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        let (main_st2, main_id2, _) = stream_capture_info_internal(main_stream).unwrap();
+        assert_eq!(main_st2, 1);
+        assert_ne!(main_id2, main_id1);
+        assert_eq!(cuEventRecord(start_ev, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(aux_stream, start_ev, 0), CUresult::CUDA_SUCCESS);
+        let (aux_st2, aux_id2, _) = stream_capture_info_internal(aux_stream).unwrap();
+        assert_eq!(aux_st2, 1);
+        assert_eq!(aux_id2, main_id2);
+        assert_eq!(cuEventRecord(done_ev, aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(main_stream, done_ev, 0), CUresult::CUDA_SUCCESS);
+        let mut graph2: CUgraph = core::ptr::null_mut();
+        assert_eq!(cuStreamEndCapture(main_stream, &mut graph2), CUresult::CUDA_SUCCESS);
+
+        assert_eq!(cuGraphExecDestroy(exec), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGraphDestroy(graph), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuGraphDestroy(graph2), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemFree_v2(buf), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventDestroy_v2(done_ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventDestroy_v2(start_ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamDestroy_v2(aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamDestroy_v2(main_stream), CUresult::CUDA_SUCCESS);
     }
 }
 

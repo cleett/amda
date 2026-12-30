@@ -26,6 +26,8 @@ use std::sync::Mutex;
 
 /// Total bytes reserved per context for asynchronous kernarg blocks.
 pub(crate) const KERNARG_RING_BYTES: usize = 4 << 20;
+/// Total bytes reserved per context for asynchronous pageable small HtoD staging (8 × 256 KiB).
+pub(crate) const HTOD_RING_BYTES: usize = 2 << 20;
 /// Number of independently fenced segments in the kernarg ring.
 pub(crate) const KERNARG_RING_SEGMENTS: usize = 8;
 /// Alignment of each kernarg block (HSA requires 16 bytes; 64 keeps blocks cache-line aligned).
@@ -42,8 +44,12 @@ pub(crate) const DTOD_MAX_BLOCKS: u64 = 4096;
 pub(crate) const DTOD_KERNEL_NAME: &str = "amda_dtod_v4_u32";
 /// Name of the internal grid-stride 32-bit copy kernel (used for 4B-aligned graph copies).
 pub(crate) const DTOD_U32_KERNEL_NAME: &str = "amda_dtod_u32";
+/// Name of the internal grid-stride byte copy kernel (used for unaligned/sub-4B copies).
+pub(crate) const DTOD_U8_KERNEL_NAME: &str = "amda_dtod_u8";
 /// Name of the internal grid-stride 32-bit fill kernel (used for graph MemsetD32 and 4B-aligned MemsetD8).
 pub(crate) const MEMSET_D32_KERNEL_NAME: &str = "amda_memset_d32";
+/// Name of the internal grid-stride byte fill kernel (used for unaligned/sub-4B MemsetD8).
+pub(crate) const MEMSET_D8_KERNEL_NAME: &str = "amda_memset_d8";
 
 /// Computes the workgroup count for `amda_memset_d32`.
 ///
@@ -250,6 +256,91 @@ $L_FILL_SCALAR:
     bra $L_FILL_SCALAR;
 
 $L_DONE_F:
+    ret;
+}
+"#;
+
+/// Separate internal PTX module for byte-granular async copy and memset kernels.
+///
+/// Kept out of [`DTOD_KERNEL_PTX`] because `IrType::U8` loads/stores route through Tier 1 (LLVM),
+/// preserving Tier 0's ~100 µs load time for the common 4B/16B internal module.
+pub(crate) const DTOD_BYTE_KERNEL_PTX: &str = r#"
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry amda_dtod_u8(
+    .param .u64 dst_ptr,
+    .param .u64 src_ptr,
+    .param .u64 n_bytes
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd1, [dst_ptr];
+    ld.param.u64 %rd2, [src_ptr];
+    ld.param.u64 %rd3, [n_bytes];
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+
+$L_COPY_B:
+    setp.ge.u64 %p1, %rd4, %rd3;
+    @%p1 bra $L_DONE_B;
+    add.u64 %rd8, %rd2, %rd4;
+    add.u64 %rd9, %rd1, %rd4;
+    ld.global.u8 %r5, [%rd8];
+    st.global.u8 [%rd9], %r5;
+    add.u64 %rd4, %rd4, %rd6;
+    bra $L_COPY_B;
+
+$L_DONE_B:
+    ret;
+}
+
+.visible .entry amda_memset_d8(
+    .param .u64 dst_ptr,
+    .param .u32 fill_val,
+    .param .u64 n_bytes
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd1, [dst_ptr];
+    ld.param.u32 %r5, [fill_val];
+    ld.param.u64 %rd3, [n_bytes];
+    cvta.to.global.u64 %rd1, %rd1;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+
+$L_FILL_B:
+    setp.ge.u64 %p1, %rd4, %rd3;
+    @%p1 bra $L_DONE_FB;
+    add.u64 %rd9, %rd1, %rd4;
+    st.global.u8 [%rd9], %r5;
+    add.u64 %rd4, %rd4, %rd6;
+    bra $L_FILL_B;
+
+$L_DONE_FB:
     ret;
 }
 "#;

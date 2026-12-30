@@ -1299,6 +1299,102 @@ pub extern "C" fn cublasLtMatmulAlgoConfigGetAttribute(
     CublasStatusT::CUBLAS_STATUS_SUCCESS
 }
 
+#[no_mangle]
+pub extern "C" fn cublasLtMatmulAlgoCapGetAttribute(
+    algo: *const CublasLtMatmulAlgoT,
+    attr: c_int,
+    buf: *mut c_void,
+    sizeInBytes: usize,
+    sizeWritten: *mut usize,
+) -> CublasStatusT {
+    if algo.is_null() {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    // Standard CUDA 12 `cublasLtMatmulAlgoCapAttributes_t`: attr 13 (NUMERICAL_IMPL_FLAGS) is u64.
+    if attr == 13 {
+        if !sizeWritten.is_null() {
+            unsafe {
+                *sizeWritten = 8;
+            }
+        }
+        if !buf.is_null() {
+            if sizeInBytes < 8 {
+                return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+            }
+            unsafe {
+                *(buf as *mut u64) = u64::MAX;
+            }
+        }
+        return CublasStatusT::CUBLAS_STATUS_SUCCESS;
+    }
+    let val: u32 = match attr {
+        0 => 1,      // SPLITK_SUPPORT
+        1 => 0xF,    // REDUCTION_SCHEME_MASK
+        2 => 1,      // CTA_SWIZZLING_SUPPORT
+        3 => 1,      // STRIDED_BATCH_SUPPORT
+        4 => 1,      // OUT_OF_PLACE_RESULT_SUPPORT
+        5 => 0,      // UPLO_SUPPORT
+        6 => 1,      // TILE_IDS
+        7 => 0,      // CUSTOM_OPTION_MAX
+        8 => 0,      // CUSTOM_MEMORY_ORDER
+        9 => 3,      // POINTER_MODE_MASK
+        10 => 0xFFFF, // EPILOGUE_MASK
+        11 => 0,     // STAGES_IDS
+        12 => 0,     // LD_NEGATIVE
+        14..=17 => 16, // MIN_ALIGNMENT_{A,B,C,D}_BYTES
+        _ => 0,
+    };
+    let write_bytes = if !buf.is_null() && sizeInBytes >= 8 { 8 } else { 4 };
+    if !sizeWritten.is_null() {
+        unsafe {
+            *sizeWritten = write_bytes;
+        }
+    }
+    if !buf.is_null() {
+        if sizeInBytes < 4 {
+            return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+        }
+        unsafe {
+            if write_bytes == 8 {
+                *(buf as *mut u64) = u64::from(val);
+            } else {
+                *(buf as *mut u32) = val;
+            }
+        }
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasLtMatmulAlgoGetIds(
+    lightHandle: CublasHandleT,
+    _computeType: c_int,
+    _scaleType: c_int,
+    _Atype: c_int,
+    _Btype: c_int,
+    _Ctype: c_int,
+    _Dtype: c_int,
+    requestedAlgoCount: c_int,
+    algoIdsArray: *mut c_int,
+    returnAlgoCount: *mut c_int,
+) -> CublasStatusT {
+    if lightHandle.is_null() || returnAlgoCount.is_null() || requestedAlgoCount < 0 {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if requestedAlgoCount == 0 || algoIdsArray.is_null() {
+        unsafe {
+            *returnAlgoCount = 0;
+        }
+        return CublasStatusT::CUBLAS_STATUS_SUCCESS;
+    }
+    unsafe {
+        *algoIdsArray = 1;
+        *returnAlgoCount = 1;
+    }
+    CublasStatusT::CUBLAS_STATUS_SUCCESS
+}
+
 // ============================================================================
 // Missing ATen Level-1/2/3 Real BLAS & Runtime Helpers
 // ============================================================================

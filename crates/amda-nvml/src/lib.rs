@@ -63,6 +63,7 @@ pub struct NvmlConfComputeSystemStateT {
 
 const NVML_P2P_STATUS_OK: c_int = 0;
 const NVML_P2P_STATUS_NOSUPPORT: c_int = 2;
+const NVML_BRAND_TESLA: c_uint = 2;
 const NVML_DEVICE_ARCH_PASCAL: c_uint = 4;
 const NVML_DEVICE_ARCH_VOLTA: c_uint = 5;
 const NVML_DEVICE_ARCH_TURING: c_uint = 6;
@@ -687,6 +688,25 @@ pub extern "C" fn nvmlDeviceGetName(
     nvml_try(|| {
         let (_, info) = get_runtime_and_device(device)?;
         write_cstr_buf(name, length as usize, &info.name)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetBrand(
+    device: NvmlDeviceT,
+    brand: *mut c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if brand.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let _ = get_runtime_and_device(device)?;
+        unsafe {
+            // Report data-center compute GPU (`NVML_BRAND_TESLA`), avoiding
+            // consumer/workstation Quadro/RTX FP32-acc workarounds in callers like llama.cpp.
+            *brand = NVML_BRAND_TESLA;
+        }
+        Ok(())
     })
 }
 
@@ -1406,6 +1426,17 @@ mod tests {
             NvmlReturnT::NVML_SUCCESS
         );
         assert_eq!(mem2.total, mem.total);
+
+        let mut brand: c_uint = 0;
+        assert_eq!(
+            nvmlDeviceGetBrand(dev, &mut brand),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(brand, NVML_BRAND_TESLA);
+        assert_eq!(
+            nvmlDeviceGetBrand(dev, core::ptr::null_mut()),
+            NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT
+        );
 
         let mut minor_num = 999;
         assert_eq!(

@@ -132,8 +132,72 @@ public:
     }
 };
 
+class grid_group : public thread_group {
+public:
+    __device__ __forceinline__ void sync() const {
+#if AMDA_ON_DEVICE
+        __syncthreads();
+#endif
+    }
+    __device__ __forceinline__ unsigned long long size() const {
+#if AMDA_ON_DEVICE
+        return (unsigned long long)(gridDim.x * blockDim.x) *
+               (unsigned long long)(gridDim.y * blockDim.y) *
+               (unsigned long long)(gridDim.z * blockDim.z);
+#else
+        return 1ull;
+#endif
+    }
+    __device__ __forceinline__ unsigned long long thread_rank() const {
+#if AMDA_ON_DEVICE
+        unsigned long long block_threads =
+            (unsigned long long)blockDim.x * blockDim.y * blockDim.z;
+        unsigned long long block_id =
+            (unsigned long long)(blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+        unsigned long long tid =
+            (unsigned long long)(threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
+        return block_id * block_threads + tid;
+#else
+        return 0ull;
+#endif
+    }
+    __device__ __forceinline__ unsigned long long num_threads() const { return size(); }
+    __device__ __forceinline__ unsigned long long block_rank() const {
+#if AMDA_ON_DEVICE
+        return (unsigned long long)(blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+#else
+        return 0ull;
+#endif
+    }
+    __device__ __forceinline__ unsigned long long num_blocks() const {
+#if AMDA_ON_DEVICE
+        return (unsigned long long)gridDim.x * gridDim.y * gridDim.z;
+#else
+        return 1ull;
+#endif
+    }
+    __device__ __forceinline__ dim3 dim_blocks() const {
+#if AMDA_ON_DEVICE
+        return dim3(gridDim.x, gridDim.y, gridDim.z);
+#else
+        return dim3(1, 1, 1);
+#endif
+    }
+    __device__ __forceinline__ dim3 block_index() const {
+#if AMDA_ON_DEVICE
+        return dim3(blockIdx.x, blockIdx.y, blockIdx.z);
+#else
+        return dim3(0, 0, 0);
+#endif
+    }
+};
+
 __device__ __forceinline__ thread_block this_thread_block() {
     return thread_block{};
+}
+
+__device__ __forceinline__ grid_group this_grid() {
+    return grid_group{};
 }
 
 template <unsigned int Size, typename ParentT>

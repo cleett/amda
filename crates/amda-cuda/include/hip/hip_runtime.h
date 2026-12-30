@@ -133,10 +133,6 @@ static inline hipError_t hipMemsetAsync(void *dst, int val, size_t size, hipStre
 
 #if AMDA_ON_DEVICE
 
-__device__ __forceinline__ void __threadfence_system() {
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-}
-
 __device__ __forceinline__ double __hiloint2double(int hi, int lo) {
     unsigned long long bits =
         ((unsigned long long)(unsigned int)hi << 32) | (unsigned long long)(unsigned int)lo;
@@ -174,139 +170,16 @@ extern "C++" __device__ __forceinline__ _Float16 __ocml_pown_f16(_Float16 x, int
 /* Note: `__hip_atomic_{load,store,exchange,fetch_add,compare_exchange_strong}` are native
    Clang builtins under `-x hip` and must NOT be redeclared here. */
 
-/* Additional integer & float atomics used by TileLang `tl_templates/hip/atomic.h` */
-__device__ __forceinline__ long long atomicAdd(long long *address, long long val) {
-    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned long atomicAdd(unsigned long *address, unsigned long val) {
-    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ float atomicMax(float *address, float val) {
-    int *as_i = reinterpret_cast<int *>(address);
-    int old = *as_i;
-    int assumed;
-    do {
-        assumed = old;
-        if (__int_as_float(assumed) >= val) {
-            break;
-        }
-        old = __sync_val_compare_and_swap(as_i, assumed, __float_as_int(val));
-    } while (assumed != old);
-    return __int_as_float(old);
-}
-__device__ __forceinline__ int atomicMin(int *address, int val) {
-    return __atomic_fetch_min(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned int atomicMin(unsigned int *address, unsigned int val) {
-    return __atomic_fetch_min(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ long long atomicMin(long long *address, long long val) {
-    long long old = *address;
-    long long assumed;
-    do {
-        assumed = old;
-        if (assumed <= val) {
-            break;
-        }
-        old = __sync_val_compare_and_swap(address, assumed, val);
-    } while (assumed != old);
-    return old;
-}
-__device__ __forceinline__ unsigned long long atomicMin(unsigned long long *address, unsigned long long val) {
-    unsigned long long old = *address;
-    unsigned long long assumed;
-    do {
-        assumed = old;
-        if (assumed <= val) {
-            break;
-        }
-        old = __sync_val_compare_and_swap(address, assumed, val);
-    } while (assumed != old);
-    return old;
-}
-__device__ __forceinline__ float atomicMin(float *address, float val) {
-    int *as_i = reinterpret_cast<int *>(address);
-    int old = *as_i;
-    int assumed;
-    do {
-        assumed = old;
-        if (__int_as_float(assumed) <= val) {
-            break;
-        }
-        old = __sync_val_compare_and_swap(as_i, assumed, __float_as_int(val));
-    } while (assumed != old);
-    return __int_as_float(old);
-}
-__device__ __forceinline__ int atomicOr(int *address, int val) {
-    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned int atomicOr(unsigned int *address, unsigned int val) {
-    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned long long atomicOr(unsigned long long *address, unsigned long long val) {
-    return __atomic_fetch_or(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ int atomicAnd(int *address, int val) {
-    return __atomic_fetch_and(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned int atomicAnd(unsigned int *address, unsigned int val) {
-    return __atomic_fetch_and(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ int atomicXor(int *address, int val) {
-    return __atomic_fetch_xor(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned int atomicXor(unsigned int *address, unsigned int val) {
-    return __atomic_fetch_xor(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ int atomicExch(int *address, int val) {
-    return __atomic_exchange_n(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ unsigned int atomicExch(unsigned int *address, unsigned int val) {
-    return __atomic_exchange_n(address, val, __ATOMIC_RELAXED);
-}
-__device__ __forceinline__ float atomicExch(float *address, float val) {
-    int old = __atomic_exchange_n(reinterpret_cast<int *>(address), __float_as_int(val), __ATOMIC_RELAXED);
-    return __int_as_float(old);
-}
+/* Device atomics (`atomicAdd`/`Sub`/`Max`/`Min`/`Or`/`And`/`Xor`/`Exch`/`CAS`/`Inc`/`Dec`)
+   are provided by `../amda_cuda_device.h`, included above. */
 
 #elif defined(__HIP__) || defined(__CUDACC__)
 /* Host-pass declarations so Clang `--offload-host-only` parses device template bodies cleanly. */
-__device__ void __threadfence_system();
 __device__ double __hiloint2double(int hi, int lo);
 __device__ int __double2hiint(double x);
 __device__ int __double2loint(double x);
 __device__ _Float16 __ocml_sqrt_f16(_Float16 x);
 __device__ _Float16 __ocml_pown_f16(_Float16 x, int n);
-__device__ int atomicAdd(int *address, int val);
-__device__ unsigned int atomicAdd(unsigned int *address, unsigned int val);
-__device__ long long atomicAdd(long long *address, long long val);
-__device__ unsigned long atomicAdd(unsigned long *address, unsigned long val);
-__device__ unsigned long long atomicAdd(unsigned long long *address, unsigned long long val);
-__device__ float atomicAdd(float *address, float val);
-__device__ double atomicAdd(double *address, double val);
-__device__ int atomicMax(int *address, int val);
-__device__ unsigned int atomicMax(unsigned int *address, unsigned int val);
-__device__ long long atomicMax(long long *address, long long val);
-__device__ unsigned long long atomicMax(unsigned long long *address, unsigned long long val);
-__device__ float atomicMax(float *address, float val);
-__device__ int atomicMin(int *address, int val);
-__device__ unsigned int atomicMin(unsigned int *address, unsigned int val);
-__device__ long long atomicMin(long long *address, long long val);
-__device__ unsigned long long atomicMin(unsigned long long *address, unsigned long long val);
-__device__ float atomicMin(float *address, float val);
-__device__ int atomicOr(int *address, int val);
-__device__ unsigned int atomicOr(unsigned int *address, unsigned int val);
-__device__ unsigned long long atomicOr(unsigned long long *address, unsigned long long val);
-__device__ int atomicAnd(int *address, int val);
-__device__ unsigned int atomicAnd(unsigned int *address, unsigned int val);
-__device__ int atomicXor(int *address, int val);
-__device__ unsigned int atomicXor(unsigned int *address, unsigned int val);
-__device__ int atomicExch(int *address, int val);
-__device__ unsigned int atomicExch(unsigned int *address, unsigned int val);
-__device__ float atomicExch(float *address, float val);
-__device__ int atomicCAS(int *address, int compare, int val);
-__device__ unsigned int atomicCAS(unsigned int *address, unsigned int compare, unsigned int val);
-__device__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val);
 #endif /* AMDA_ON_DEVICE */
 #endif /* __cplusplus */
 

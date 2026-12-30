@@ -7,9 +7,9 @@ use crate::graph::{
 };
 use crate::launch::{
     alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
-    DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, DTOD_U32_KERNEL_NAME,
-    KERNARG_RING_BYTES,
-    MEMSET_D32_KERNEL_NAME, memset_d32_blocks,
+    DTOD_BLOCK_THREADS, DTOD_BYTE_KERNEL_PTX, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS,
+    DTOD_U32_KERNEL_NAME, DTOD_U8_KERNEL_NAME, HTOD_RING_BYTES, KERNARG_RING_BYTES,
+    MEMSET_D32_KERNEL_NAME, MEMSET_D8_KERNEL_NAME, memset_d32_blocks,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{
@@ -274,6 +274,7 @@ impl Runtime {
             vmm: VmmRegistry::new(),
             default_queue,
             free_queues: Mutex::new(Vec::new()),
+            non_blocking_queues: Mutex::new(HashSet::new()),
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
             signal_pool: Arc::new(Mutex::new(initial_signals)),
             retired_signals: Mutex::new(Vec::new()),
@@ -290,6 +291,7 @@ impl Runtime {
             warp_packed_launches: AtomicU64::new(0),
             kernarg_ring: Mutex::new(initial_ring),
             internal_module: Mutex::new(None),
+            internal_byte_module: Mutex::new(None),
             mmvq_table: Mutex::new(None),
             force_mmvq_fastpath: AtomicBool::new(false),
             mmq_table: Mutex::new(None),
@@ -305,6 +307,7 @@ impl Runtime {
             userptr_mappings: Mutex::new(HashMap::new()),
             userptr_count: AtomicUsize::new(0),
             dtoh_staging: Mutex::new(None),
+            htod_ring: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
             needs_sys_acquire: AtomicBool::new(false),
             profile_ring: Mutex::new(VecDeque::new()),
@@ -394,8 +397,23 @@ unsafe fn free_isolated_host_pages(
 // SAFETY: Ownership of `host_ptr`/`layout` is guarded exclusively by `Context::dtoh_staging`.
 unsafe impl Send for DtohStagingBuf {}
 
+/// Coherent host-mapped ring buffer (native GTT BO or `USERPTR` fallback) for zero-sync small HtoD.
+struct HtodStagingRing {
+    host_ptr: *mut u8,
+    layout: Option<std::alloc::Layout>,
+    gpu_va: u64,
+    size: usize,
+    is_gtt_bo: bool,
+    ring: KernargRing,
+}
+
+// SAFETY: Ownership of `host_ptr`/`layout` and `ring` is guarded exclusively by `Context::htod_ring`.
+unsafe impl Send for HtodStagingRing {}
+
 const DTOH_COMPUTE_MIN_BYTES: usize = 64 * 1024;
 const DTOH_STAGING_BYTES: usize = 8 << 20;
+const HTOD_STAGED_MAX_BYTES: usize = 256 * 1024;
+const CU_STREAM_NON_BLOCKING: u32 = 0x01;
 const MAX_POOLED_QUEUES: usize = 8;
 
 /// Device-bound GPU execution context (analogous to `CUcontext`).
@@ -409,6 +427,8 @@ pub struct Context {
     default_queue: QueueId,
     /// Recycled non-default hardware queues kept alive across transient `create_stream`/`destroy_stream`.
     free_queues: Mutex<Vec<QueueId>>,
+    /// Queues created with `CU_STREAM_NON_BLOCKING` (`flags & 0x01 != 0`); skipped by implicit cross-stream flushes.
+    non_blocking_queues: Mutex<HashSet<QueueId>>,
     dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
     retired_signals: Mutex<Vec<RetiredSignal>>,
@@ -427,6 +447,8 @@ pub struct Context {
     kernarg_ring: Mutex<Option<KernargRing>>,
     /// Lazily compiled internal kernels (vectorized device-to-device copy).
     internal_module: Mutex<Option<Arc<LoadedModule>>>,
+    /// Lazily compiled internal byte-granular kernels (`amda_dtod_u8`, `amda_memset_d8`).
+    internal_byte_module: Mutex<Option<Arc<LoadedModule>>>,
     /// Lazily loaded native Wave64/Wave32 `ggml` `mmvq` + `qkv3` table (`Some(None)` if unavailable).
     mmvq_table: Mutex<Option<Option<Arc<MmvqNativeTable>>>>,
     /// Enables native `mmvq` interception on custom test backends without mutating process env vars.
@@ -455,6 +477,8 @@ pub struct Context {
     userptr_count: AtomicUsize,
     /// Persistent `1 MiB` coherent `USERPTR` staging buffer for compute-blit `DtoH`.
     dtoh_staging: Mutex<Option<DtohStagingBuf>>,
+    /// Lazily allocated coherent host ring backing zero-sync async small pageable `HtoD`.
+    htod_ring: Mutex<Option<HtodStagingRing>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
     /// Tracks whether host uploads or code changes require a System-scope AQL acquire fence.
@@ -606,6 +630,8 @@ macro_rules! cached_env_eq_1 {
 
 cached_env_eq_1!(disable_compute_htod_env, "AMDA_DISABLE_COMPUTE_HTOD");
 cached_env_eq_1!(disable_compute_dtoh_env, "AMDA_DISABLE_COMPUTE_DTOH");
+cached_env_eq_1!(disable_async_memcpy_env, "AMDA_DISABLE_ASYNC_MEMCPY");
+cached_env_eq_1!(disable_concurrent_streams_env, "AMDA_DISABLE_CONCURRENT_STREAMS");
 cached_env_eq_1!(force_compute_dtod_env, "AMDA_FORCE_COMPUTE_DTOD");
 cached_env_eq_1!(disable_compute_dtod_env, "AMDA_DISABLE_COMPUTE_DTOD");
 cached_env_eq_1!(force_compute_memset_env, "AMDA_FORCE_COMPUTE_MEMSET");
@@ -706,6 +732,66 @@ impl Context {
                 return Ok(true);
             }
             let others: Vec<QueueId> = dq.iter().copied().filter(|q| *q != keep).collect();
+            for q in &others {
+                dq.remove(q);
+            }
+            others
+        };
+        for (idx, qid) in pending.iter().copied().enumerate() {
+            if let Err(e) = (Stream {
+                queue_id: qid,
+                flags: 0,
+            })
+            .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))
+            {
+                let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+                for &rem in &pending[idx..] {
+                    dq.insert(rem);
+                }
+                return Err(e);
+            }
+            if self.is_gpu_profiling_active() {
+                self.drain_profile_ring_for_queue(qid);
+            }
+        }
+        Ok(keep_dirty)
+    }
+
+    /// Synchronizes only conflicting dirty queues for `target`.
+    /// `CU_STREAM_NON_BLOCKING` streams never implicitly flush or get flushed by other streams;
+    /// explicit ordering uses hardware `BarrierAndPacket`s via `stream_wait_event`.
+    /// Lock order: `non_blocking_queues` (dropped before) -> `dirty_queues`.
+    fn flush_conflicting_queues_for(&self, target: Stream) -> Result<bool, RuntimeError> {
+        if disable_concurrent_streams_env() {
+            return self.flush_dirty_queues_except(target.queue_id);
+        }
+        if (target.flags & CU_STREAM_NON_BLOCKING) != 0 {
+            return Ok(self
+                .dirty_queues
+                .lock()
+                .expect("dirty queues lock")
+                .contains(&target.queue_id));
+        }
+        let nb_queues = self
+            .non_blocking_queues
+            .lock()
+            .expect("non_blocking_queues lock")
+            .clone();
+        let keep_dirty: bool;
+        let pending: Vec<QueueId> = {
+            let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+            if dq.is_empty() {
+                return Ok(false);
+            }
+            keep_dirty = dq.contains(&target.queue_id);
+            let others: Vec<QueueId> = dq
+                .iter()
+                .copied()
+                .filter(|q| *q != target.queue_id && !nb_queues.contains(q))
+                .collect();
+            if others.is_empty() {
+                return Ok(keep_dirty);
+            }
             for q in &others {
                 dq.remove(q);
             }
@@ -972,7 +1058,10 @@ impl Context {
     // A peer can read the staged input as soon as the next collective starts.
     pub(crate) fn publish_ipc_copy(&self, name: &str, args: &[u8]) -> bool {
         self.device_info.isa == amda_elf::IsaTarget::Gfx1201
-            && matches!(name, DTOD_KERNEL_NAME | DTOD_U32_KERNEL_NAME)
+            && matches!(
+                name,
+                DTOD_KERNEL_NAME | DTOD_U32_KERNEL_NAME | DTOD_U8_KERNEL_NAME
+            )
             && args.first_chunk::<8>().is_some_and(|dst| {
                 self.memory.is_ipc_exported(u64::from_le_bytes(*dst))
             })
@@ -1215,10 +1304,12 @@ impl Context {
         self.flush_dirty_queues()?;
         let segments = self.vmm.unmap_returning_segments(va, size)?;
         for (seg_va, seg_size, handle, seg_offset) in segments {
-            let mut snapshot = vec![0u8; seg_size];
-            self.backend
-                .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
-            self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
+            if self.vmm.should_shadow_on_unmap(handle, seg_size) {
+                let mut snapshot = vec![0u8; seg_size];
+                self.backend
+                    .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
+                self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
+            }
         }
         if self.vmm.is_lazy_va(va) {
             self.release_lazy_backing(va, size)?;
@@ -1346,14 +1437,15 @@ impl Context {
             let mut staging_guard = self.dtoh_staging.lock().expect("dtoh staging lock");
             if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
                 used_compute = true;
-                let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
-                let _ = self.flush_dirty_queues_except(target_q)?;
+                let target_stream = stream.unwrap_or_else(|| self.default_stream());
+                let target_q = target_stream.queue_id;
+                let _ = self.flush_conflicting_queues_for(target_stream)?;
                 let bulk_total = src.len() & !15usize;
                 let mut offset = 0usize;
                 while offset < bulk_total {
                     let chunk = (bulk_total - offset).min(staging.size) & !15usize;
                     // SAFETY: `staging.host_ptr` and `src` are disjoint valid buffers; queue was
-                    // synchronized on previous iteration or `flush_dirty_queues_except`.
+                    // synchronized on previous iteration or `flush_conflicting_queues_for`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             src[offset..].as_ptr(),
@@ -1488,8 +1580,9 @@ impl Context {
             let mut staging_guard = self.dtoh_staging.lock().expect("dtoh staging lock");
             if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
                 used_compute = true;
-                let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
-                let _ = self.flush_dirty_queues_except(target_q)?;
+                let target_stream = stream.unwrap_or_else(|| self.default_stream());
+                let target_q = target_stream.queue_id;
+                let _ = self.flush_conflicting_queues_for(target_stream)?;
                 let bulk_total = dst.len() & !15usize;
                 let mut offset = 0usize;
                 while offset < bulk_total {
@@ -1562,12 +1655,312 @@ impl Context {
         if len == 0 || dst == src {
             return Ok(());
         }
+        if !disable_async_memcpy_env()
+            && !disable_compute_dtod_env()
+            && self.device_info.backend_name == "kfd"
+            && !self.sync_launch.load(Ordering::Relaxed)
+            && !profile_enabled()
+            && len >= 1
+            && dst.abs_diff(src) >= len as u64
+            && self.device_ptr_covered(dst, len)
+            && self.device_ptr_covered(src, len)
+            && (stream.is_some()
+                || len >= compute_dtod_min_bytes()
+                || force_compute_dtod_env()
+                || !self.dirty_queues.lock().expect("dirty queues lock").is_empty())
+        {
+            if Self::copy_needs_byte_kernel(dst, src, len) {
+                if let Ok(module) = self.internal_byte_module() {
+                    return self.launch_internal_copy_with_module(
+                        &module, dst, src, len, stream, false,
+                    );
+                }
+            } else {
+                return self.launch_internal_copy(dst, src, len, stream, false);
+            }
+        }
         if self.compute_dtod_eligible(dst, src, len) {
             return self.copy_dtod_compute(dst, src, len, stream);
         }
         self.flush_dirty_queues()?;
         self.backend.copy_dtod(self.device_index, dst, src, len)?;
         Ok(())
+    }
+
+    fn device_ptr_covered(&self, ptr: u64, len: usize) -> bool {
+        if len == 0 || ptr == 0 {
+            return false;
+        }
+        if let Some((base, size)) = self.memory.contains_ptr(ptr) {
+            return ptr - base + len as u64 <= size as u64;
+        }
+        self.vmm.contains_va(ptr) && self.vmm.contains_va(ptr + len as u64 - 1)
+    }
+
+    fn ensure_htod_ring<'a>(
+        &self,
+        guard: &'a mut Option<HtodStagingRing>,
+    ) -> Option<&'a mut HtodStagingRing> {
+        if guard.is_none() {
+            if let Ok(Some((gpu_va, host_ptr))) = self
+                .backend
+                .alloc_coherent_host_staging(self.device_index, HTOD_RING_BYTES)
+            {
+                *guard = Some(HtodStagingRing {
+                    host_ptr,
+                    layout: None,
+                    gpu_va,
+                    size: HTOD_RING_BYTES,
+                    is_gtt_bo: true,
+                    ring: KernargRing::new(gpu_va, HTOD_RING_BYTES),
+                });
+                return guard.as_mut();
+            }
+            // SAFETY: Dedicated isolated host pages prevent glibc heap churn from evicting USERPTR.
+            let (host_ptr, layout) = unsafe { alloc_isolated_host_pages(HTOD_RING_BYTES) }?;
+            match self
+                .backend
+                .register_userptr(self.device_index, host_ptr, HTOD_RING_BYTES)
+            {
+                Ok(gpu_va) => {
+                    *guard = Some(HtodStagingRing {
+                        host_ptr,
+                        layout,
+                        gpu_va,
+                        size: HTOD_RING_BYTES,
+                        is_gtt_bo: false,
+                        ring: KernargRing::new(gpu_va, HTOD_RING_BYTES),
+                    });
+                }
+                Err(_) => {
+                    // SAFETY: `host_ptr` was allocated by `alloc_isolated_host_pages`.
+                    unsafe { free_isolated_host_pages(host_ptr, HTOD_RING_BYTES, layout) };
+                    return None;
+                }
+            }
+        }
+        guard.as_mut()
+    }
+
+    fn copy_needs_byte_kernel(dst: u64, src: u64, len: usize) -> bool {
+        !len.is_multiple_of(4) || !dst.is_multiple_of(4) || !src.is_multiple_of(4)
+    }
+
+    fn launch_internal_copy_with_module(
+        &self,
+        module: &LoadedModule,
+        dst: u64,
+        src: u64,
+        len: usize,
+        stream: Option<Stream>,
+        force_sys_release: bool,
+    ) -> Result<(), RuntimeError> {
+        let (kernel, item_bytes) =
+            if dst.is_multiple_of(16) && src.is_multiple_of(16) && len.is_multiple_of(16) {
+                (DTOD_KERNEL_NAME, 16usize)
+            } else if dst.is_multiple_of(4) && src.is_multiple_of(4) && len.is_multiple_of(4) {
+                (DTOD_U32_KERNEL_NAME, 4usize)
+            } else {
+                (DTOD_U8_KERNEL_NAME, 1usize)
+            };
+        let func = module.kernels.get(kernel).ok_or_else(|| {
+            RuntimeError::InvalidArgument("internal DtoD kernel missing".to_owned())
+        })?;
+        let items = (len / item_bytes) as u64;
+        let blocks = items
+            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let dst_b = dst.to_le_bytes();
+        let src_b = src.to_le_bytes();
+        let n_b = items.to_le_bytes();
+        if !profile_enabled() && !self.sync_launch.load(Ordering::Relaxed) {
+            let target_stream = stream.unwrap_or_else(|| self.default_stream());
+            let mut ka_buf = [0u8; 64];
+            let ka_len = func.metadata.kernarg_segment_size as usize;
+            if ka_len <= ka_buf.len() {
+                pack_kernargs_into(&func.metadata, &[&dst_b, &src_b, &n_b], &mut ka_buf[..ka_len])?;
+                if !func.extra.hidden_args.is_empty() {
+                    crate::module::fill_hidden_kernargs(
+                        &func.extra,
+                        [blocks, 1, 1],
+                        [DTOD_BLOCK_THREADS, 1, 1],
+                        0,
+                        self.backend.aperture_bases(self.device_index),
+                        &mut ka_buf[..ka_len],
+                    );
+                }
+                let gpu_prof = self.is_gpu_profiling_active();
+                if self.launch_kernel_async(
+                    func,
+                    func.handle,
+                    &func.metadata,
+                    [blocks, 1, 1],
+                    [DTOD_BLOCK_THREADS, 1, 1],
+                    1,
+                    0,
+                    target_stream,
+                    &ka_buf[..ka_len],
+                    gpu_prof,
+                    force_sys_release,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
+        self.launch_kernel(
+            func,
+            [blocks, 1, 1],
+            [DTOD_BLOCK_THREADS, 1, 1],
+            0,
+            stream,
+            &[&dst_b, &src_b, &n_b],
+        )
+    }
+
+    fn launch_internal_copy(
+        &self,
+        dst: u64,
+        src: u64,
+        len: usize,
+        stream: Option<Stream>,
+        force_sys_release: bool,
+    ) -> Result<(), RuntimeError> {
+        let module = if Self::copy_needs_byte_kernel(dst, src, len) {
+            self.internal_byte_module()?
+        } else {
+            self.internal_module()?
+        };
+        self.launch_internal_copy_with_module(&module, dst, src, len, stream, force_sys_release)
+    }
+
+    /// Zero-sync async pinned `DtoH` via compute blit into a registered `USERPTR` host buffer.
+    /// Uses `FenceScope::System` release so host reads after stream/event sync observe fresh bytes.
+    pub fn copy_dtoh_async_userptr(
+        &self,
+        dst_userptr_va: u64,
+        src_dev: u64,
+        len: usize,
+        stream: Option<Stream>,
+    ) -> Result<bool, RuntimeError> {
+        if disable_async_memcpy_env()
+            || self.device_info.backend_name != "kfd"
+            || self.sync_launch.load(Ordering::Relaxed)
+            || profile_enabled()
+            || len == 0
+            || dst_userptr_va == 0
+            || dst_userptr_va.abs_diff(src_dev) < len as u64
+            || !self.device_ptr_covered(src_dev, len)
+        {
+            return Ok(false);
+        }
+        if Self::copy_needs_byte_kernel(dst_userptr_va, src_dev, len) {
+            let Ok(module) = self.internal_byte_module() else {
+                return Ok(false);
+            };
+            self.launch_internal_copy_with_module(
+                &module,
+                dst_userptr_va,
+                src_dev,
+                len,
+                stream,
+                true,
+            )?;
+        } else {
+            self.launch_internal_copy(dst_userptr_va, src_dev, len, stream, true)?;
+        }
+        Ok(true)
+    }
+
+    /// Zero-sync async pinned `HtoD` via compute blit from a registered `USERPTR` host buffer.
+    pub fn copy_htod_async_userptr(
+        &self,
+        dst_dev: u64,
+        src_userptr_va: u64,
+        len: usize,
+        stream: Option<Stream>,
+    ) -> Result<bool, RuntimeError> {
+        if disable_async_memcpy_env()
+            || self.device_info.backend_name != "kfd"
+            || self.sync_launch.load(Ordering::Relaxed)
+            || profile_enabled()
+            || len == 0
+            || src_userptr_va == 0
+            || src_userptr_va.abs_diff(dst_dev) < len as u64
+            || !self.device_ptr_covered(dst_dev, len)
+        {
+            return Ok(false);
+        }
+        let module = if Self::copy_needs_byte_kernel(dst_dev, src_userptr_va, len) {
+            let Ok(m) = self.internal_byte_module() else {
+                return Ok(false);
+            };
+            m
+        } else {
+            self.internal_module()?
+        };
+        std::sync::atomic::fence(Ordering::Release);
+        self.needs_sys_acquire.store(true, Ordering::Release);
+        self.launch_internal_copy_with_module(
+            &module,
+            dst_dev,
+            src_userptr_va,
+            len,
+            stream,
+            false,
+        )?;
+        Ok(true)
+    }
+
+    /// Zero-sync async pageable small `HtoD` staged into the context's coherent host ring.
+    /// Lock order is strictly `internal_module`/`internal_byte_module` (released first), then
+    /// `htod_ring` -> `kernarg_ring` -> `dirty_queues`.
+    pub fn copy_htod_async_staged(
+        &self,
+        dst_dev: u64,
+        src: &[u8],
+        stream: Option<Stream>,
+    ) -> Result<bool, RuntimeError> {
+        if disable_async_memcpy_env()
+            || self.device_info.backend_name != "kfd"
+            || self.sync_launch.load(Ordering::Relaxed)
+            || profile_enabled()
+            || src.is_empty()
+            || src.len() > HTOD_STAGED_MAX_BYTES
+            || !self.device_ptr_covered(dst_dev, src.len())
+        {
+            return Ok(false);
+        }
+        // Load internal copy module BEFORE acquiring `htod_ring` to keep lock ordering flat.
+        // `h.ring.reserve` always returns a 64B-aligned `slot_gpu_va`.
+        let module = if !src.len().is_multiple_of(4) || !dst_dev.is_multiple_of(4) {
+            let Ok(m) = self.internal_byte_module() else {
+                return Ok(false);
+            };
+            m
+        } else {
+            self.internal_module()?
+        };
+        let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
+        let mut guard = self.htod_ring.lock().expect("htod ring lock");
+        let Some(h) = self.ensure_htod_ring(&mut guard) else {
+            return Ok(false);
+        };
+        let Some((slot_gpu_va, _wrapped)) =
+            h.ring
+                .reserve(&*self.backend, &self.signal_pool, src.len(), target_q)?
+        else {
+            return Ok(false);
+        };
+        let off = (slot_gpu_va - h.gpu_va) as usize;
+        debug_assert!(off + src.len() <= h.size);
+        // SAFETY: `slot_gpu_va` is exclusively reserved by `h.ring.reserve` and disjoint from `src`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), h.host_ptr.add(off), src.len());
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.needs_sys_acquire.store(true, Ordering::Release);
+        self.launch_internal_copy_with_module(&module, dst_dev, slot_gpu_va, src.len(), stream, false)?;
+        Ok(true)
     }
 
     fn compute_dtod_eligible(&self, dst: u64, src: u64, len: usize) -> bool {
@@ -1582,13 +1975,7 @@ impl Context {
         if !dst.is_multiple_of(16) || !src.is_multiple_of(16) || dst.abs_diff(src) < len as u64 {
             return false;
         }
-        let covered = |ptr: u64| -> bool {
-            if let Some((base, size)) = self.memory.contains_ptr(ptr) {
-                return ptr - base + len as u64 <= size as u64;
-            }
-            self.vmm.contains_va(ptr) && self.vmm.contains_va(ptr + len as u64 - 1)
-        };
-        covered(dst) && covered(src)
+        self.device_ptr_covered(dst, len) && self.device_ptr_covered(src, len)
     }
 
     /// Copies `len` bytes with an internal grid-stride copy kernel.
@@ -1671,6 +2058,29 @@ impl Context {
         Ok(module)
     }
 
+    fn internal_byte_module(&self) -> Result<Arc<LoadedModule>, RuntimeError> {
+        let mut guard = self
+            .internal_byte_module
+            .lock()
+            .expect("internal byte module lock");
+        if let Some(m) = guard.as_ref() {
+            return Ok(Arc::clone(m));
+        }
+        if self.device_info.backend_name == "kfd" {
+            let _ = self.flush_dirty_queues();
+        }
+        let module = Arc::new(LoadedModule::load(
+            &*self.backend,
+            &self.compiler,
+            self.device_index,
+            self.device_info.isa,
+            DTOD_BYTE_KERNEL_PTX.as_bytes(),
+        )?);
+        self.needs_sys_acquire.store(true, Ordering::Release);
+        *guard = Some(Arc::clone(&module));
+        Ok(module)
+    }
+
     fn compute_memset_eligible(&self, dst: u64, byte_len: usize) -> bool {
         let forced = force_compute_memset_env();
         let disabled = disable_compute_memset_env();
@@ -1715,8 +2125,37 @@ impl Context {
         )
     }
 
+    fn memset_d8_compute(
+        &self,
+        module: &LoadedModule,
+        dst: u64,
+        value: u8,
+        count: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        let func = module.kernels.get(MEMSET_D8_KERNEL_NAME).ok_or_else(|| {
+            RuntimeError::InvalidArgument("internal memset_d8 kernel missing".to_owned())
+        })?;
+        let n_u64 = count as u64;
+        let blocks = n_u64
+            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let dst_b = dst.to_le_bytes();
+        let val_b = (value as u32).to_le_bytes();
+        let n_b = n_u64.to_le_bytes();
+        self.launch_kernel(
+            func,
+            [blocks, 1, 1],
+            [DTOD_BLOCK_THREADS, 1, 1],
+            0,
+            stream,
+            &[&dst_b, &val_b, &n_b],
+        )
+    }
+
     /// Fills `count` bytes starting at `dst` with `value` asynchronously on `stream` when
-    /// 4-byte aligned on KFD, or synchronously via HAL `copy_htod` fallback otherwise.
+    /// eligible on KFD (4B-aligned via `amda_memset_d32`, otherwise via `amda_memset_d8`), or
+    /// synchronously via HAL `copy_htod` fallback otherwise.
     pub fn memset_d8_on_stream(
         &self,
         dst: u64,
@@ -1737,6 +2176,15 @@ impl Context {
         if !small_sync_idle && self.compute_memset_eligible(dst, count) {
             let word = u32::from_le_bytes([value; 4]);
             return self.memset_d32_compute(dst, word, count / 4, stream);
+        } else if !small_sync_idle
+            && !disable_async_memcpy_env()
+            && !disable_compute_memset_env()
+            && self.device_info.backend_name == "kfd"
+            && self.device_ptr_covered(dst, count)
+        {
+            if let Ok(module) = self.internal_byte_module() {
+                return self.memset_d8_compute(&module, dst, value, count, stream);
+            }
         }
         self.flush_dirty_queues()?;
         let chunk_len = count.min(CONTEXT_MEMSET_CHUNK_BYTES);
@@ -1941,14 +2389,27 @@ impl Context {
 
     /// Creates a new stream backed by a pooled or freshly created AQL queue.
     pub fn create_stream(&self, flags: u32) -> Result<Stream, RuntimeError> {
-        if self.device_info.backend_name == "kfd" {
-            self.flush_dirty_queues()?;
-        }
         let recycled = self.free_queues.lock().expect("free_queues lock").pop();
         let queue_id = match recycled {
             Some(qid) => qid,
-            None => self.backend.create_queue(self.device_index, 4096)?,
+            None => {
+                if self.device_info.backend_name == "kfd" {
+                    self.flush_dirty_queues()?;
+                }
+                self.backend.create_queue(self.device_index, 4096)?
+            }
         };
+        {
+            let mut nb = self
+                .non_blocking_queues
+                .lock()
+                .expect("non_blocking_queues lock");
+            if (flags & CU_STREAM_NON_BLOCKING) != 0 {
+                nb.insert(queue_id);
+            } else {
+                nb.remove(&queue_id);
+            }
+        }
         Ok(Stream { queue_id, flags })
     }
 
@@ -1956,6 +2417,10 @@ impl Context {
     /// hardware queues to avoid KFD queue create/destroy thrashing on transient streams.
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
+        self.non_blocking_queues
+            .lock()
+            .expect("non_blocking_queues lock")
+            .remove(&stream.queue_id);
         if stream.queue_id != self.default_queue {
             // A recycled hardware queue must not inherit a split launch.
             self.direct_fixups.lock().expect("direct fixups lock").remove(&stream.queue_id);
@@ -3011,6 +3476,7 @@ impl Context {
                 target_stream,
                 kernarg_bytes,
                 gpu_prof,
+                false,
             )?
         {
             self.record_launch_and_maybe_promote(func, orig_block_dim, already_specialized)?;
@@ -3193,6 +3659,7 @@ impl Context {
         target_stream: Stream,
         kernarg_bytes: &[u8],
         gpu_prof: bool,
+        force_sys_release: bool,
     ) -> Result<bool, RuntimeError> {
         let workgroup_size = |v: u32, axis: &str| {
             u16::try_from(v).map_err(|_| {
@@ -3240,9 +3707,9 @@ impl Context {
             completion_signal: 0,
         };
 
-        // Preserve the old implicit cross-stream ordering: eager launches used to block, so work
-        // on another queue was always complete before a launch on this queue started.
-        let already_dirty = self.flush_dirty_queues_except(target_stream.queue_id)?;
+        // Preserve implicit cross-stream ordering for blocking streams while allowing
+        // `CU_STREAM_NON_BLOCKING` streams to run concurrently via explicit event waits.
+        let already_dirty = self.flush_conflicting_queues_for(target_stream)?;
 
         // When `AMDA_PROFILE=1`, drain retired entries and acquire a pooled signal *before*
         // locking `kernarg_ring` so lock ordering stays flat (`profile_ring` and `kernarg_ring`
@@ -3331,11 +3798,12 @@ impl Context {
         } else {
             FenceScope::Agent
         };
-        let release_scope = if force_sys || self.publish_ipc_copy(&func.name, kernarg_bytes) {
-            FenceScope::System
-        } else {
-            FenceScope::Agent
-        };
+        let release_scope =
+            if force_sys || force_sys_release || self.publish_ipc_copy(&func.name, kernarg_bytes) {
+                FenceScope::System
+            } else {
+                FenceScope::Agent
+            };
         pkt.header = encode_aql_header(
             AqlPacketType::KernelDispatch,
             true,
@@ -4054,6 +4522,19 @@ impl Drop for Context {
                 }
             }
         }
+        if let Ok(mut ibm) = self.internal_byte_module.lock() {
+            if let Some(m) = ibm.take() {
+                if let Ok(module) = Arc::try_unwrap(m) {
+                    let (_, lazy_objs) = module.drain_lazy_resources();
+                    for obj in lazy_objs {
+                        let _ = self.backend.unload_code_object(obj);
+                    }
+                    if module.code_object.0 != 0 {
+                        let _ = self.backend.unload_code_object(module.code_object);
+                    }
+                }
+            }
+        }
         if let Ok(mut mt) = self.mmvq_table.lock() {
             if let Some(Some(table)) = mt.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {
@@ -4096,6 +4577,18 @@ impl Drop for Context {
         }
         for va in self.vmm.drain_pool_backed_vas() {
             let _ = self.memory.free(&*self.backend, self.device_index, va);
+        }
+        if let Ok(mut hr) = self.htod_ring.lock() {
+            if let Some(mut h) = hr.take() {
+                h.ring.drain(&*self.backend, &self.signal_pool);
+                if h.is_gtt_bo {
+                    let _ = self.backend.free_vram(self.device_index, h.gpu_va);
+                } else {
+                    let _ = self.backend.unregister_userptr(self.device_index, h.gpu_va);
+                    // SAFETY: `h.host_ptr` was allocated with `alloc_isolated_host_pages` and just unregistered.
+                    unsafe { free_isolated_host_pages(h.host_ptr, h.size, h.layout) };
+                }
+            }
         }
         if let Ok(mut ds) = self.dtoh_staging.lock() {
             if let Some(staging) = ds.take() {
@@ -4627,5 +5120,58 @@ mod tests {
             *backend.barriers.lock().unwrap().last().unwrap(),
             (true, FenceScope::None, FenceScope::None)
         );
+    }
+
+    #[test]
+    fn non_blocking_streams_skip_implicit_cross_stream_flushes() {
+        let backend = Arc::new(MockBackend::with_isa(amda_elf::IsaTarget::Gfx942));
+        let rt = crate::Runtime::with_backend(backend);
+        let ctx = rt.create_context(0).unwrap();
+
+        let default_s = ctx.default_stream();
+        let nb_s = ctx.create_stream(CU_STREAM_NON_BLOCKING).unwrap();
+        let blk_s = ctx.create_stream(0).unwrap();
+
+        // Mark default stream dirty.
+        ctx.dirty_queues.lock().unwrap().insert(default_s.queue_id);
+
+        // Non-blocking stream must NOT flush default stream.
+        assert!(!ctx.flush_conflicting_queues_for(nb_s).unwrap());
+        assert!(ctx.dirty_queues.lock().unwrap().contains(&default_s.queue_id));
+
+        // Mark non-blocking stream dirty; default stream must NOT flush nb_s.
+        ctx.dirty_queues.lock().unwrap().insert(nb_s.queue_id);
+        assert!(ctx.flush_conflicting_queues_for(default_s).unwrap());
+        assert!(ctx.dirty_queues.lock().unwrap().contains(&nb_s.queue_id));
+        assert!(ctx.dirty_queues.lock().unwrap().contains(&default_s.queue_id));
+
+        // A second blocking stream (flags == 0) flushes default_s, while leaving nb_s dirty.
+        assert!(!ctx.flush_conflicting_queues_for(blk_s).unwrap());
+        {
+            let dq = ctx.dirty_queues.lock().unwrap();
+            assert!(!dq.contains(&default_s.queue_id));
+            assert!(dq.contains(&nb_s.queue_id));
+        }
+
+        ctx.destroy_stream(nb_s).unwrap();
+        ctx.destroy_stream(blk_s).unwrap();
+    }
+
+    #[test]
+    fn dtod_byte_kernel_ptx_parses_and_alignment_predicate_handles_edges() {
+        let ptx = amda_compiler::ptx::parse_ptx(DTOD_BYTE_KERNEL_PTX).expect("parse byte PTX");
+        let ir = amda_compiler::ir::lower_ptx_to_ir(&ptx, amda_elf::IsaTarget::Gfx942)
+            .expect("lower byte PTX to IR");
+        let names: Vec<&str> = ir.kernels.iter().map(|k| k.name.as_str()).collect();
+        assert!(names.contains(&DTOD_U8_KERNEL_NAME), "got {names:?}");
+        assert!(names.contains(&MEMSET_D8_KERNEL_NAME), "got {names:?}");
+
+        assert!(!Context::copy_needs_byte_kernel(0x1000, 0x2000, 16));
+        assert!(!Context::copy_needs_byte_kernel(0x1004, 0x2008, 4));
+        assert!(Context::copy_needs_byte_kernel(0x1000, 0x2000, 1));
+        assert!(Context::copy_needs_byte_kernel(0x1000, 0x2000, 3));
+        assert!(Context::copy_needs_byte_kernel(0x1001, 0x2000, 4));
+        assert!(Context::copy_needs_byte_kernel(0x1000, 0x2002, 4));
+        assert!(Context::copy_needs_byte_kernel(0x1000, 0x2000, 6));
     }
 }

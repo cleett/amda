@@ -14,9 +14,6 @@
 #ifdef __cplusplus
 typedef _Float16 __hip_fp16x2 __attribute__((ext_vector_type(2)));
 
-__host__ __device__ __forceinline__ __half2 __half2half2(__half a) {
-    return __half2(a, a);
-}
 __host__ __device__ __forceinline__ __half2 __float2half2_rn_hip(float a) {
     return __float2half2_rn(a);
 }

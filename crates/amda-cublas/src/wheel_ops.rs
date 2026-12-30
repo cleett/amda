@@ -2339,7 +2339,7 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         .shared .align 4 .b8 s_tk[640];
         .reg .pred %p<12>;
         .reg .b16 %h<2>;
-        .reg .f32 %f<12>;
+        .reg .f32 %f<16>;
         .reg .b32 %r<26>;
         .reg .b64 %rd<14>;
 
@@ -2368,6 +2368,393 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         add.u32 %r9, %r7, %r8;       // &s_val[tid]
         add.u32 %r10, %r9, 256;      // &s_idx[tid]
 
+        // Single-pass Wave64 register fast path for num_experts <= 256 (1 global load pass).
+        setp.le.u32 %p10, %r1, 256;
+        @!%p10 bra $L_TK_SLOW;
+
+        mov.f32 %f12, 0fFF800000;
+        mov.f32 %f13, 0fFF800000;
+        mov.f32 %f14, 0fFF800000;
+        mov.f32 %f15, 0fFF800000;
+        mov.u32 %r25, 0;             // 4-bit valid/unselected slot mask
+
+        // Load slot 0: idx = tid
+        setp.lt.u32 %p3, %r6, %r1;
+        @!%p3 bra $L_TKF_L1;
+        or.b32 %r25, %r25, 1;
+        cvt.u64.u32 %rd6, %r6;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TKF_L0_F16;
+        @%p2 bra $L_TKF_L0_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f12, [%rd7];
+        bra $L_TKF_L1;
+    $L_TKF_L0_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f12, %h0;
+        bra $L_TKF_L1;
+    $L_TKF_L0_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f12, %h0;
+
+    $L_TKF_L1:
+        add.u32 %r11, %r6, 64;
+        setp.lt.u32 %p3, %r11, %r1;
+        @!%p3 bra $L_TKF_L2;
+        or.b32 %r25, %r25, 2;
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TKF_L1_F16;
+        @%p2 bra $L_TKF_L1_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f13, [%rd7];
+        bra $L_TKF_L2;
+    $L_TKF_L1_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f13, %h0;
+        bra $L_TKF_L2;
+    $L_TKF_L1_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f13, %h0;
+
+    $L_TKF_L2:
+        add.u32 %r11, %r6, 128;
+        setp.lt.u32 %p3, %r11, %r1;
+        @!%p3 bra $L_TKF_L3;
+        or.b32 %r25, %r25, 4;
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TKF_L2_F16;
+        @%p2 bra $L_TKF_L2_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f14, [%rd7];
+        bra $L_TKF_L3;
+    $L_TKF_L2_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f14, %h0;
+        bra $L_TKF_L3;
+    $L_TKF_L2_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f14, %h0;
+
+    $L_TKF_L3:
+        add.u32 %r11, %r6, 192;
+        setp.lt.u32 %p3, %r11, %r1;
+        @!%p3 bra $L_TKF_MAX;
+        or.b32 %r25, %r25, 8;
+        cvt.u64.u32 %rd6, %r11;
+        add.u64 %rd6, %rd4, %rd6;
+        @%p1 bra $L_TKF_L3_F16;
+        @%p2 bra $L_TKF_L3_BF16;
+        shl.b64 %rd7, %rd6, 2;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f32 %f15, [%rd7];
+        bra $L_TKF_MAX;
+    $L_TKF_L3_F16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.f16 %h0, [%rd7];
+        cvt.f32.f16 %f15, %h0;
+        bra $L_TKF_MAX;
+    $L_TKF_L3_BF16:
+        shl.b64 %rd7, %rd6, 1;
+        add.u64 %rd7, %rd3, %rd7;
+        ld.global.bf16 %h0, [%rd7];
+        cvt.f32.bf16 %f15, %h0;
+
+    $L_TKF_MAX:
+        // Row max via 8x8 LDS reduction (2 barriers instead of 7).
+        max.f32 %f1, %f12, %f13;
+        max.f32 %f2, %f14, %f15;
+        max.f32 %f1, %f1, %f2;
+        st.shared.f32 [%r9], %f1;
+        bar.sync 0;
+
+        setp.lt.u32 %p3, %r6, 8;
+        @!%p3 bra $L_TKF_MAX_S2;
+        ld.shared.f32 %f1, [%r9];
+        ld.shared.f32 %f2, [%r9 + 32];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 64];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 96];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 128];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 160];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 192];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 224];
+        max.f32 %f1, %f1, %f2;
+        st.shared.f32 [%r9], %f1;
+    $L_TKF_MAX_S2:
+        bar.sync 0;
+        setp.eq.u32 %p3, %r6, 0;
+        @!%p3 bra $L_TKF_SUM;
+        ld.shared.f32 %f1, [%r7];
+        ld.shared.f32 %f2, [%r7 + 4];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 8];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 12];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 16];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 20];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 24];
+        max.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 28];
+        max.f32 %f1, %f1, %f2;
+        st.shared.f32 [%r7 + 512], %f1; // broadcast row_max
+
+    $L_TKF_SUM:
+        bar.sync 0;
+        ld.shared.f32 %f4, [%r7 + 512]; // row_max
+        mov.f32 %f1, 0f00000000;
+        and.b32 %r12, %r25, 1;
+        setp.ne.u32 %p3, %r12, 0;
+        @!%p3 bra $L_TKF_S1;
+        sub.f32 %f2, %f12, %f4;
+        mul.f32 %f2, %f2, 0f3FB8AA3B;
+        ex2.approx.f32 %f2, %f2;
+        add.f32 %f1, %f1, %f2;
+    $L_TKF_S1:
+        and.b32 %r12, %r25, 2;
+        setp.ne.u32 %p3, %r12, 0;
+        @!%p3 bra $L_TKF_S2;
+        sub.f32 %f2, %f13, %f4;
+        mul.f32 %f2, %f2, 0f3FB8AA3B;
+        ex2.approx.f32 %f2, %f2;
+        add.f32 %f1, %f1, %f2;
+    $L_TKF_S2:
+        and.b32 %r12, %r25, 4;
+        setp.ne.u32 %p3, %r12, 0;
+        @!%p3 bra $L_TKF_S3;
+        sub.f32 %f2, %f14, %f4;
+        mul.f32 %f2, %f2, 0f3FB8AA3B;
+        ex2.approx.f32 %f2, %f2;
+        add.f32 %f1, %f1, %f2;
+    $L_TKF_S3:
+        and.b32 %r12, %r25, 8;
+        setp.ne.u32 %p3, %r12, 0;
+        @!%p3 bra $L_TKF_SUM_R1;
+        sub.f32 %f2, %f15, %f4;
+        mul.f32 %f2, %f2, 0f3FB8AA3B;
+        ex2.approx.f32 %f2, %f2;
+        add.f32 %f1, %f1, %f2;
+
+    $L_TKF_SUM_R1:
+        st.shared.f32 [%r9], %f1;
+        bar.sync 0;
+        setp.lt.u32 %p3, %r6, 8;
+        @!%p3 bra $L_TKF_SUM_R2;
+        ld.shared.f32 %f1, [%r9];
+        ld.shared.f32 %f2, [%r9 + 32];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 64];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 96];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 128];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 160];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 192];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r9 + 224];
+        add.f32 %f1, %f1, %f2;
+        st.shared.f32 [%r9], %f1;
+    $L_TKF_SUM_R2:
+        bar.sync 0;
+        setp.eq.u32 %p3, %r6, 0;
+        @!%p3 bra $L_TKF_SEL_INIT;
+        ld.shared.f32 %f1, [%r7];
+        ld.shared.f32 %f2, [%r7 + 4];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 8];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 12];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 16];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 20];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 24];
+        add.f32 %f1, %f1, %f2;
+        ld.shared.f32 %f2, [%r7 + 28];
+        add.f32 %f1, %f1, %f2;
+        div.rn.f32 %f5, 0f3F800000, %f1;
+        st.shared.f32 [%r7 + 516], %f5; // broadcast inv_sum_exp
+
+    $L_TKF_SEL_INIT:
+        bar.sync 0;
+        ld.shared.f32 %f5, [%r7 + 516];
+        mov.f32 %f6, 0f00000000;         // topk_sum (thread 0)
+        mov.u32 %r14, 0;                 // k = 0..topk
+
+    $L_TKF_K_LOOP:
+        setp.ge.u32 %p3, %r14, %r2;
+        @%p3 bra $L_TK_RENORM;
+
+        // Local best across thread's 4 register slots in ascending index order.
+        mov.f32 %f1, 0fFF800000;
+        mov.u32 %r15, 4294967295;
+        and.b32 %r12, %r25, 1;
+        setp.ne.u32 %p4, %r12, 0;
+        @!%p4 bra $L_TKF_C1;
+        mov.f32 %f1, %f12;
+        mov.u32 %r15, %r6;
+    $L_TKF_C1:
+        and.b32 %r12, %r25, 2;
+        setp.ne.u32 %p4, %r12, 0;
+        @!%p4 bra $L_TKF_C2;
+        setp.eq.u32 %p5, %r15, 4294967295;
+        @%p5 bra $L_TKF_C1_TAKE;
+        setp.gt.f32 %p5, %f13, %f1;
+        @!%p5 bra $L_TKF_C2;
+    $L_TKF_C1_TAKE:
+        mov.f32 %f1, %f13;
+        add.u32 %r15, %r6, 64;
+    $L_TKF_C2:
+        and.b32 %r12, %r25, 4;
+        setp.ne.u32 %p4, %r12, 0;
+        @!%p4 bra $L_TKF_C3;
+        setp.eq.u32 %p5, %r15, 4294967295;
+        @%p5 bra $L_TKF_C2_TAKE;
+        setp.gt.f32 %p5, %f14, %f1;
+        @!%p5 bra $L_TKF_C3;
+    $L_TKF_C2_TAKE:
+        mov.f32 %f1, %f14;
+        add.u32 %r15, %r6, 128;
+    $L_TKF_C3:
+        and.b32 %r12, %r25, 8;
+        setp.ne.u32 %p4, %r12, 0;
+        @!%p4 bra $L_TKF_ARG_ST;
+        setp.eq.u32 %p5, %r15, 4294967295;
+        @%p5 bra $L_TKF_C3_TAKE;
+        setp.gt.f32 %p5, %f15, %f1;
+        @!%p5 bra $L_TKF_ARG_ST;
+    $L_TKF_C3_TAKE:
+        mov.f32 %f1, %f15;
+        add.u32 %r15, %r6, 192;
+
+    $L_TKF_ARG_ST:
+        st.shared.f32 [%r9], %f1;
+        st.shared.u32 [%r10], %r15;
+        bar.sync 0;
+
+        // 8x8 LDS argmax reduction with exact smallest-index tie breaking.
+        setp.lt.u32 %p4, %r6, 8;
+        @!%p4 bra $L_TKF_ARG_S2;
+        mov.u32 %r12, 1;
+    $L_TKF_AR1_LP:
+        setp.ge.u32 %p5, %r12, 8;
+        @%p5 bra $L_TKF_AR1_DONE;
+        shl.b32 %r13, %r12, 5;       // stride = s * 8 * 4 bytes
+        add.u32 %r16, %r9, %r13;
+        add.u32 %r17, %r10, %r13;
+        ld.shared.u32 %r18, [%r17];
+        setp.eq.u32 %p6, %r18, 4294967295;
+        @%p6 bra $L_TKF_AR1_NEXT;
+        ld.shared.f32 %f2, [%r16];
+        setp.eq.u32 %p7, %r15, 4294967295;
+        @%p7 bra $L_TKF_AR1_TAKE;
+        setp.gt.f32 %p7, %f2, %f1;
+        @%p7 bra $L_TKF_AR1_TAKE;
+        setp.eq.f32 %p7, %f2, %f1;
+        setp.lt.u32 %p8, %r18, %r15;
+        and.pred %p7, %p7, %p8;
+        @!%p7 bra $L_TKF_AR1_NEXT;
+    $L_TKF_AR1_TAKE:
+        mov.f32 %f1, %f2;
+        mov.u32 %r15, %r18;
+    $L_TKF_AR1_NEXT:
+        add.u32 %r12, %r12, 1;
+        bra $L_TKF_AR1_LP;
+    $L_TKF_AR1_DONE:
+        st.shared.f32 [%r9], %f1;
+        st.shared.u32 [%r10], %r15;
+
+    $L_TKF_ARG_S2:
+        bar.sync 0;
+        setp.eq.u32 %p4, %r6, 0;
+        @!%p4 bra $L_TKF_MARK;
+        mov.u32 %r12, 1;
+    $L_TKF_AR2_LP:
+        setp.ge.u32 %p5, %r12, 8;
+        @%p5 bra $L_TKF_AR2_WRITE;
+        shl.b32 %r13, %r12, 2;
+        add.u32 %r16, %r7, %r13;
+        add.u32 %r17, %r16, 256;
+        ld.shared.u32 %r18, [%r17];
+        setp.eq.u32 %p6, %r18, 4294967295;
+        @%p6 bra $L_TKF_AR2_NEXT;
+        ld.shared.f32 %f2, [%r16];
+        setp.eq.u32 %p7, %r15, 4294967295;
+        @%p7 bra $L_TKF_AR2_TAKE;
+        setp.gt.f32 %p7, %f2, %f1;
+        @%p7 bra $L_TKF_AR2_TAKE;
+        setp.eq.f32 %p7, %f2, %f1;
+        setp.lt.u32 %p8, %r18, %r15;
+        and.pred %p7, %p7, %p8;
+        @!%p7 bra $L_TKF_AR2_NEXT;
+    $L_TKF_AR2_TAKE:
+        mov.f32 %f1, %f2;
+        mov.u32 %r15, %r18;
+    $L_TKF_AR2_NEXT:
+        add.u32 %r12, %r12, 1;
+        bra $L_TKF_AR2_LP;
+
+    $L_TKF_AR2_WRITE:
+        st.shared.u32 [%r7 + 520], %r15; // broadcast winning expert index
+        sub.f32 %f7, %f1, %f4;
+        mul.f32 %f7, %f7, 0f3FB8AA3B;
+        ex2.approx.f32 %f7, %f7;
+        mul.f32 %f7, %f7, %f5;
+        add.f32 %f6, %f6, %f7;
+
+        cvt.u64.u32 %rd8, %r14;
+        add.u64 %rd8, %rd5, %rd8;
+        shl.b64 %rd8, %rd8, 2;
+        add.u64 %rd9, %rd2, %rd8;
+        st.global.u32 [%rd9], %r15;
+        add.u64 %rd10, %rd1, %rd8;
+        st.global.f32 [%rd10], %f7;
+
+    $L_TKF_MARK:
+        bar.sync 0;
+        ld.shared.u32 %r11, [%r7 + 520];
+        and.b32 %r12, %r11, 63;
+        setp.eq.u32 %p4, %r12, %r6;
+        setp.ne.u32 %p5, %r11, 4294967295;
+        and.pred %p4, %p4, %p5;
+        @!%p4 bra $L_TKF_K_NEXT;
+        shr.u32 %r12, %r11, 6;
+        shl.b32 %r13, 1, %r12;
+        not.b32 %r13, %r13;
+        and.b32 %r25, %r25, %r13;
+    $L_TKF_K_NEXT:
+        add.u32 %r14, %r14, 1;
+        bra $L_TKF_K_LOOP;
+
+    $L_TK_SLOW:
         setp.lt.u32 %p3, %r6, 32;
         @!%p3 bra $L_TK_CLR_DONE;
         add.u32 %r11, %r9, 512;
@@ -2843,10 +3230,10 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
     )
     {
         .shared .align 4 .b8 s_gq[512];
-        .reg .pred %p<10>;
+        .reg .pred %p<12>;
         .reg .b16 %h<2>;
         .reg .f32 %f<10>;
-        .reg .b32 %r<22>;
+        .reg .b32 %r<24>;
         .reg .b64 %rd<18>;
 
         ld.param.u64 %rd1, [out_fp8_ptr];
@@ -2879,8 +3266,13 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         mul.lo.u64 %rd13, %rd9, %rd6;
         add.u64 %rd13, %rd13, %rd11; // out_base
 
-        setp.eq.u32 %p1, %r3, 0;
-        setp.eq.u32 %p2, %r3, 1;
+        and.b32 %r21, %r3, 255;
+        and.b32 %r22, %r3, 256;
+        and.b32 %r23, %r3, 512;
+        setp.eq.u32 %p1, %r21, 0;
+        setp.eq.u32 %p2, %r21, 1;
+        setp.ne.u32 %p9, %r22, 0;
+        setp.ne.u32 %p10, %r23, 0;
 
         mov.f32 %f2, 0f00000000;
         mov.u32 %r8, %r5;
@@ -2948,8 +3340,11 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         @%p6 min.f32 %f3, %f3, %f4;
     $L_GQ_NO_UB:
         max.f32 %f3, %f3, %f1;
-        // scale = amax / 448.0
-        div.rn.f32 %f4, %f3, 0f43E00000;
+        // scale = amax / {448.0 (OCP E4M3FN), 240.0 (FNUZ), 224.0 (FNUZ-224)}
+        mov.f32 %f9, 0f43E00000;
+        @%p9 mov.f32 %f9, 0f43700000;
+        @%p10 mov.f32 %f9, 0f43600000;
+        div.rn.f32 %f4, %f3, %f9;
         mul.lo.u64 %rd16, %rd9, %rd7;
         mul.lo.u64 %rd17, %rd10, %rd8;
         add.u64 %rd16, %rd16, %rd17;
@@ -2996,6 +3391,7 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         shr.u32 %r15, %r14, 24;
         and.b32 %r15, %r15, 128;
         abs.f32 %f7, %f6;
+        @%p9 bra $L_GQ_ENC_FNUZ;
         setp.ge.f32 %p7, %f7, 0f43E00000;
         @%p7 mov.u32 %r16, 126;
         @%p7 bra $L_GQ_ENC_DONE;
@@ -3019,6 +3415,35 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         shl.b32 %r19, %r19, 3;
         or.b32 %r16, %r19, %r20;
         min.u32 %r16, %r16, 126;
+        bra $L_GQ_ENC_DONE;
+    $L_GQ_ENC_FNUZ:
+        setp.ge.f32 %p7, %f7, 0f43700000;
+        @%p7 mov.u32 %r16, 127;
+        @%p7 bra $L_GQ_ENC_FNUZ_DONE;
+        setp.lt.f32 %p8, %f7, 0f3C000000;
+        @!%p8 bra $L_GQ_ENC_FNUZ_NORM;
+        mul.f32 %f8, %f7, 0f44800000;
+        cvt.rni.u32.f32 %r16, %f8;
+        min.u32 %r16, %r16, 8;
+        bra $L_GQ_ENC_FNUZ_DONE;
+    $L_GQ_ENC_FNUZ_NORM:
+        mov.b32 %r17, %f7;
+        shr.u32 %r18, %r17, 20;
+        and.b32 %r18, %r18, 1;
+        add.u32 %r17, %r17, 524287;
+        add.u32 %r17, %r17, %r18;
+        shr.u32 %r19, %r17, 23;
+        and.b32 %r19, %r19, 255;
+        sub.u32 %r19, %r19, 119;
+        shr.u32 %r20, %r17, 20;
+        and.b32 %r20, %r20, 7;
+        shl.b32 %r19, %r19, 3;
+        or.b32 %r16, %r19, %r20;
+        min.u32 %r16, %r16, 127;
+    $L_GQ_ENC_FNUZ_DONE:
+        // float8_e4m3fnuz uses 0x80 as NaN, never -0.0; clear sign bit when magnitude == 0.
+        setp.eq.u32 %p11, %r16, 0;
+        @%p11 mov.u32 %r15, 0;
     $L_GQ_ENC_DONE:
         or.b32 %r16, %r15, %r16;
         add.u64 %rd17, %rd13, %rd14;
@@ -5368,6 +5793,7 @@ pub unsafe extern "C" fn amda_wheel_per_token_group_quant_fp8(
     stream: CudaStreamT,
 ) -> CublasStatusT {
     blas_try(|| {
+        let src_dt = dtype & 0xFF;
         if num_tokens < 0
             || hidden_size <= 0
             || group_size <= 0
@@ -5377,7 +5803,8 @@ pub unsafe extern "C" fn amda_wheel_per_token_group_quant_fp8(
             || scale_stride_grp < 0
             || !eps.is_finite()
             || eps < 0.0
-            || !valid_float_dtype(dtype)
+            || (dtype & !0x3FF) != 0
+            || !valid_float_dtype(src_dt)
         {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
