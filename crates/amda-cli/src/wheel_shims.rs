@@ -4077,8 +4077,39 @@ def _patch_triton_amd_compiler(mod):
         return mapping
 
     hip_backend.get_module_map = _amda_get_module_map
+    orig_parse_options = getattr(hip_backend, "parse_options", None)
+    if callable(orig_parse_options):
+        def _amda_parse_options(self, options):
+            opts = dict(options) if isinstance(options, dict) else options
+            want_sched = os.environ.get("AMDA_TRITON_SCHED_VARIANT", "local").strip()
+            if (
+                want_sched
+                and want_sched != "0"
+                and isinstance(opts, dict)
+                and "instruction_sched_variant" not in opts
+                and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1"
+            ):
+                try:
+                    import inspect
+                    sig = inspect.signature(orig_parse_options)
+                    accepts = False
+                    if "options" in sig.parameters:
+                        hip_opts_cls = getattr(mod, "HIPOptions", None)
+                        if hip_opts_cls is not None:
+                            dc_fields = getattr(hip_opts_cls, "__dataclass_fields__", None)
+                            if isinstance(dc_fields, dict) and "instruction_sched_variant" in dc_fields:
+                                accepts = True
+                    if accepts:
+                        cand = dict(opts)
+                        cand["instruction_sched_variant"] = want_sched
+                        return orig_parse_options(self, cand)
+                except Exception:
+                    pass
+            return orig_parse_options(self, opts)
+
+        hip_backend.parse_options = _amda_parse_options
     mod.__amda_triton_compiler_shimmed__ = True
-    _trace_triton("patched HIPBackend.get_module_map with cuda.libdevice alias")
+    _trace_triton("patched HIPBackend.get_module_map & parse_options")
     return mod
 
 
@@ -4454,6 +4485,531 @@ def _patch_inductor_utils(mod):
     return mod
 
 
+def _amda_is_cdna_amd(amd):
+    if not isinstance(amd, dict):
+        return False
+    arch = str(amd.get("arch", "") or "")
+    ws = int(amd.get("warp_size", 0) or 0)
+    return arch.startswith("gfx9") and ws == 64
+
+
+def _amda_flex_default_cfg(kind, head_dim, amd):
+    hd = int(head_dim) if head_dim else 128
+    is_cdna = _amda_is_cdna_amd(amd)
+    if kind == "bwd":
+        if is_cdna:
+            if hd <= 128:
+                return {
+                    "BLOCK_M1": 64, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 64,
+                    "num_stages": 2, "num_warps": 4,
+                    "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2,
+                }
+            return {
+                "BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32,
+                "num_stages": 1, "num_warps": 4,
+                "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2,
+            }
+        return {
+            "BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32,
+            "num_stages": 1, "num_warps": 4,
+        }
+    if kind == "decode":
+        if is_cdna:
+            return {
+                "BLOCK_M": 64, "BLOCK_N": 64,
+                "num_stages": 2, "num_warps": 4,
+                "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2,
+            }
+        return {
+            "BLOCK_M": 64, "BLOCK_N": 32,
+            "num_stages": 2, "num_warps": 4,
+        }
+    # Forward default
+    if is_cdna:
+        bm = 128 if hd <= 128 else 64
+        return {
+            "BLOCK_M": bm, "BLOCK_N": 64,
+            "num_stages": 2, "num_warps": 4,
+            "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2,
+        }
+    return {
+        "BLOCK_M": 64, "BLOCK_N": 64,
+        "num_stages": 2, "num_warps": 4,
+    }
+
+
+def _amda_apply_flex_cfg(orig_val, desired):
+    if isinstance(orig_val, dict):
+        merged = dict(orig_val)
+        for k, v in desired.items():
+            merged[k] = v
+        # Strip MFMA attrs on RDNA if inherited from upstream defaults.
+        if "matrix_instr_nonkdim" not in desired:
+            merged.pop("matrix_instr_nonkdim", None)
+            merged.pop("kpack", None)
+        return merged
+    if dataclasses.is_dataclass(orig_val):
+        valid = {f.name for f in dataclasses.fields(orig_val)}
+        updates = {k: v for k, v in desired.items() if k in valid}
+        if "matrix_instr_nonkdim" not in desired:
+            if "matrix_instr_nonkdim" in valid:
+                updates["matrix_instr_nonkdim"] = 0
+            if "kpack" in valid:
+                updates["kpack"] = None
+        if updates:
+            return dataclasses.replace(orig_val, **updates)
+        return orig_val
+    if hasattr(orig_val, "_replace") and hasattr(orig_val, "_fields"):
+        valid = set(orig_val._fields)
+        updates = {k: v for k, v in desired.items() if k in valid}
+        return orig_val._replace(**updates) if updates else orig_val
+    if isinstance(orig_val, tuple):
+        # Preserve tuple shape for legacy `(BLOCK_M, BLOCK_N, num_warps, num_stages)` helpers.
+        if len(orig_val) == 4 and "BLOCK_M" in desired:
+            return (desired["BLOCK_M"], desired["BLOCK_N"], desired["num_warps"], desired["num_stages"])
+        if len(orig_val) == 6 and "BLOCK_M1" in desired:
+            return (
+                desired["BLOCK_M1"], desired["BLOCK_N1"], desired["BLOCK_M2"],
+                desired["BLOCK_N2"], desired["num_warps"], desired["num_stages"],
+            )
+    return dict(desired)
+
+
+def _amda_extract_flex_head_dim(args, kwargs):
+    for key in ("head_dim", "query_head_dim", "d_head", "headdim", "BLOCK_HEAD"):
+        val = kwargs.get(key)
+        if isinstance(val, int) and val > 0:
+            return val
+    for arg in args:
+        if isinstance(arg, int) and 16 <= arg <= 512:
+            return arg
+        shape = getattr(arg, "shape", None)
+        if shape and len(shape) >= 1 and isinstance(shape[-1], int) and 16 <= shape[-1] <= 512:
+            return shape[-1]
+    return 128
+
+
+def _amda_build_flex_config_pool(kind, head_dim, amd):
+    primary = _amda_flex_default_cfg(kind, head_dim, amd)
+    is_cdna = _amda_is_cdna_amd(amd)
+    if kind == "bwd":
+        if is_cdna:
+            shapes = [
+                (64, 64, 64, 64, 2, 4, 2),
+                (64, 32, 32, 64, 2, 4, 2),
+                (128, 64, 64, 128, 2, 8, 2),
+                (32, 64, 64, 32, 1, 4, 2),
+            ]
+            if int(head_dim or 128) > 128:
+                shapes = [shapes[3], shapes[0], shapes[1]]
+            return [
+                {
+                    "BLOCK_M1": m1, "BLOCK_N1": n1, "BLOCK_M2": m2, "BLOCK_N2": n2,
+                    "num_stages": ns, "num_warps": nw,
+                    "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": wpe,
+                }
+                for (m1, n1, m2, n2, ns, nw, wpe) in shapes
+            ]
+        return [
+            {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32, "num_stages": 1, "num_warps": 4},
+            {"BLOCK_M1": 64, "BLOCK_N1": 32, "BLOCK_M2": 32, "BLOCK_N2": 64, "num_stages": 1, "num_warps": 4},
+        ]
+    if kind == "decode":
+        if is_cdna:
+            return [
+                primary,
+                {"BLOCK_M": 32, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4, "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2},
+                {"BLOCK_M": 128, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4, "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2},
+            ]
+        return [
+            primary,
+            {"BLOCK_M": 32, "BLOCK_N": 32, "num_stages": 2, "num_warps": 4},
+        ]
+    if is_cdna:
+        return [
+            primary,
+            {"BLOCK_M": 128, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4, "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 1},
+            {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4, "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2},
+            {"BLOCK_M": 128, "BLOCK_N": 128, "num_stages": 2, "num_warps": 8, "matrix_instr_nonkdim": 16, "kpack": 2, "waves_per_eu": 2},
+        ]
+    return [
+        primary,
+        {"BLOCK_M": 64, "BLOCK_N": 32, "num_stages": 2, "num_warps": 4},
+        {"BLOCK_M": 128, "BLOCK_N": 64, "num_stages": 1, "num_warps": 4},
+    ]
+
+
+def _amda_inject_flex_kernel_options(opts, kind, head_dim, amd):
+    out = dict(opts) if isinstance(opts, dict) else {}
+    desired = _amda_flex_default_cfg(kind, head_dim, amd)
+    for k, v in desired.items():
+        if k not in out:
+            out[k] = v
+    if not _amda_is_cdna_amd(amd):
+        out.pop("matrix_instr_nonkdim", None)
+        out.pop("kpack", None)
+    return out
+
+
+def _amda_wrap_flex_config_fn(orig_fn, kind):
+    def _wrapped(*args, **kwargs):
+        res = orig_fn(*args, **kwargs)
+        if not _amda_inductor_amd_tuning_active():
+            return res
+        amd = _amda_inductor_amd_props(0)
+        if amd is None:
+            return res
+        hd = _amda_extract_flex_head_dim(args, kwargs)
+        desired = _amda_flex_default_cfg(kind, hd, amd)
+        return _amda_apply_flex_cfg(res, desired)
+
+    return _wrapped
+
+
+def _patch_inductor_flex_common(mod):
+    if getattr(mod, "__amda_inductor_flex_common_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+
+    for flag_name in ("is_rocm", "_is_rocm", "use_rocm"):
+        if callable(getattr(mod, flag_name, None)):
+            orig_flag = getattr(mod, flag_name)
+            def _make_rocm_fn(orig):
+                def _fn(*a, **kw):
+                    if _amda_inductor_amd_tuning_active():
+                        return True
+                    return orig(*a, **kw)
+                return _fn
+            setattr(mod, flag_name, _make_rocm_fn(orig_flag))
+
+    for arch_name in ("rocm_gfx_arch",):
+        if callable(getattr(mod, arch_name, None)):
+            orig_arch = getattr(mod, arch_name)
+            def _make_arch_fn(orig):
+                def _fn(*a, **kw):
+                    if _amda_inductor_amd_tuning_active():
+                        amd = _amda_inductor_amd_props(0)
+                        if amd and amd.get("arch"):
+                            return amd["arch"]
+                    return orig(*a, **kw)
+                return _fn
+            setattr(mod, arch_name, _make_arch_fn(orig_arch))
+
+    for attr_name, kind in (
+        ("default_flex_config", "fwd"),
+        ("_get_default_config_fwd", "fwd"),
+        ("get_default_config_fwd", "fwd"),
+        ("get_rocm_default_config_fwd", "fwd"),
+        ("_get_default_config_bwd", "bwd"),
+        ("get_default_config_bwd", "bwd"),
+        ("get_rocm_default_config_bwd", "bwd"),
+        ("_get_default_config_decode", "decode"),
+        ("get_default_config_decode", "decode"),
+    ):
+        fn = mod.__dict__.get(attr_name)
+        if callable(fn):
+            setattr(mod, attr_name, _amda_wrap_flex_config_fn(fn, kind))
+
+    mod.__amda_inductor_flex_common_shimmed__ = True
+    _trace_triton(f"patched flex common helpers on {getattr(mod, '__name__', mod)}")
+    return mod
+
+
+def _patch_inductor_flex_attention(mod):
+    if getattr(mod, "__amda_inductor_flex_attn_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    _patch_inductor_flex_common(mod)
+
+    for attr_name, kind in (
+        ("_get_flex_attention_fwd_configs", "fwd"),
+        ("get_flex_attention_fwd_configs", "fwd"),
+        ("_get_flex_attention_bwd_configs", "bwd"),
+        ("get_flex_attention_bwd_configs", "bwd"),
+    ):
+        fn = mod.__dict__.get(attr_name)
+        if callable(fn):
+            def _make_pool_fn(orig, knd):
+                def _wrapped(*args, **kwargs):
+                    if not _amda_inductor_amd_tuning_active():
+                        return orig(*args, **kwargs)
+                    amd = _amda_inductor_amd_props(0)
+                    if amd is None:
+                        return orig(*args, **kwargs)
+                    hd = _amda_extract_flex_head_dim(args, kwargs)
+                    return _amda_build_flex_config_pool(knd, hd, amd)
+                return _wrapped
+            setattr(mod, attr_name, _make_pool_fn(fn, kind))
+
+    for attr_name, kind in (
+        ("flex_attention", "fwd"),
+        ("_flex_attention_lowering", "fwd"),
+        ("flex_attention_backward", "bwd"),
+        ("_flex_attention_backward_lowering", "bwd"),
+    ):
+        fn = mod.__dict__.get(attr_name)
+        if callable(fn):
+            def _make_kopt_wrap(orig, knd):
+                def _wrapped(*args, **kwargs):
+                    if _amda_inductor_amd_tuning_active():
+                        amd = _amda_inductor_amd_props(0)
+                        if amd is not None:
+                            hd = _amda_extract_flex_head_dim(args, kwargs)
+                            existing = kwargs.get("kernel_options")
+                            if existing is None or isinstance(existing, dict):
+                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, knd, hd, amd)
+                    return orig(*args, **kwargs)
+                return _wrapped
+            setattr(mod, attr_name, _make_kopt_wrap(fn, kind))
+
+    mod.__amda_inductor_flex_attn_shimmed__ = True
+    _trace_triton(f"patched flex_attention AMD configs on {getattr(mod, '__name__', mod)}")
+    return mod
+
+
+def _patch_inductor_flex_decoding(mod):
+    if getattr(mod, "__amda_inductor_flex_decode_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+    _patch_inductor_flex_common(mod)
+
+    for attr_name in ("_get_flex_decode_configs", "get_flex_decode_configs"):
+        fn = mod.__dict__.get(attr_name)
+        if callable(fn):
+            def _make_dec_pool(orig):
+                def _wrapped(*args, **kwargs):
+                    if not _amda_inductor_amd_tuning_active():
+                        return orig(*args, **kwargs)
+                    amd = _amda_inductor_amd_props(0)
+                    if amd is None:
+                        return orig(*args, **kwargs)
+                    hd = _amda_extract_flex_head_dim(args, kwargs)
+                    return _amda_build_flex_config_pool("decode", hd, amd)
+                return _wrapped
+            setattr(mod, attr_name, _make_dec_pool(fn))
+
+    for attr_name in ("flex_decoding", "_flex_decoding_lowering"):
+        fn = mod.__dict__.get(attr_name)
+        if callable(fn):
+            def _make_dec_kopt(orig):
+                def _wrapped(*args, **kwargs):
+                    if _amda_inductor_amd_tuning_active():
+                        amd = _amda_inductor_amd_props(0)
+                        if amd is not None:
+                            hd = _amda_extract_flex_head_dim(args, kwargs)
+                            existing = kwargs.get("kernel_options")
+                            if existing is None or isinstance(existing, dict):
+                                kwargs["kernel_options"] = _amda_inject_flex_kernel_options(existing, "decode", hd, amd)
+                    return orig(*args, **kwargs)
+                return _wrapped
+            setattr(mod, attr_name, _make_dec_kopt(fn))
+
+    mod.__amda_inductor_flex_decode_shimmed__ = True
+    _trace_triton(f"patched flex_decoding AMD configs on {getattr(mod, '__name__', mod)}")
+    return mod
+
+
+def _amda_num_xcds(amd):
+    if not isinstance(amd, dict):
+        return 1
+    arch = str(amd.get("arch", "") or "")
+    cus = int(amd.get("multiprocessor_count", 0) or 0)
+    if arch.startswith(("gfx942", "gfx950")) and (cus == 0 or cus >= 128):
+        return 8
+    return 1
+
+
+def _patch_inductor_mm_common(mod):
+    if getattr(mod, "__amda_inductor_mm_common_shimmed__", False):
+        return mod
+    if not _amda_inductor_amd_tuning_active():
+        return mod
+
+    amd = _amda_inductor_amd_props(0)
+    xcds = _amda_num_xcds(amd)
+    for flag_name in ("use_rocm", "is_rocm", "_is_rocm", "should_use_xcd_swizzle"):
+        orig = mod.__dict__.get(flag_name)
+        if callable(orig):
+            def _make_flag(orig_fn, name):
+                def _fn(*a, **kw):
+                    if _amda_inductor_amd_tuning_active():
+                        cur = _amda_inductor_amd_props(0)
+                        if name == "should_use_xcd_swizzle":
+                            return _amda_num_xcds(cur) > 1
+                        return cur is not None
+                    return orig_fn(*a, **kw)
+                return _fn
+            setattr(mod, flag_name, _make_flag(orig, flag_name))
+
+    if callable(mod.__dict__.get("rocm_gfx_arch")):
+        orig_arch = mod.__dict__["rocm_gfx_arch"]
+        def _amda_mm_arch(*a, **kw):
+            if _amda_inductor_amd_tuning_active():
+                cur = _amda_inductor_amd_props(0)
+                if cur and cur.get("arch"):
+                    return cur["arch"]
+            return orig_arch(*a, **kw)
+        mod.rocm_gfx_arch = _amda_mm_arch
+
+    for xcd_fn in ("_get_num_xcds", "get_num_xcds"):
+        orig_xcd = mod.__dict__.get(xcd_fn)
+        if callable(orig_xcd):
+            def _make_xcd(orig_fn):
+                def _fn(*a, **kw):
+                    if _amda_inductor_amd_tuning_active():
+                        return _amda_num_xcds(_amda_inductor_amd_props(0))
+                    return orig_fn(*a, **kw)
+                return _fn
+            setattr(mod, xcd_fn, _make_xcd(orig_xcd))
+
+    if hasattr(mod, "NUM_XCDS"):
+        mod.NUM_XCDS = xcds
+
+    mod.__amda_inductor_mm_common_shimmed__ = True
+    _trace_triton(f"patched {getattr(mod, '__name__', mod)} (NUM_XCDS={xcds})")
+    return mod
+
+
+def _amda_cfg_get(cfg, key, default=None):
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    kwargs = getattr(cfg, "kwargs", None)
+    if isinstance(kwargs, dict) and key in kwargs:
+        return kwargs[key]
+    return getattr(cfg, key, default)
+
+
+def _amda_cfg_clone(cfg, updates):
+    if isinstance(cfg, dict):
+        out = dict(cfg)
+        out.update(updates)
+        return out
+    if dataclasses.is_dataclass(cfg):
+        valid = {f.name for f in dataclasses.fields(cfg)}
+        return dataclasses.replace(cfg, **{k: v for k, v in updates.items() if k in valid})
+    kwargs = getattr(cfg, "kwargs", None)
+    if isinstance(kwargs, dict):
+        new_kw = dict(kwargs)
+        top_updates = {}
+        for k, v in updates.items():
+            if k in ("num_stages", "num_warps"):
+                top_updates[k] = v
+            else:
+                new_kw[k] = v
+        new_kw_applied = False
+        try:
+            cls = type(cfg)
+            ns = cls(
+                new_kw,
+                num_stages=top_updates.get("num_stages", getattr(cfg, "num_stages", 2)),
+                num_warps=top_updates.get("num_warps", getattr(cfg, "num_warps", 4)),
+            )
+            new_kw_applied = True
+            return ns
+        except Exception:
+            if not new_kw_applied:
+                pass
+    return types.SimpleNamespace(
+        kwargs=dict(updates),
+        num_stages=updates.get("num_stages", 2),
+        num_warps=updates.get("num_warps", 4),
+    )
+
+
+def _amda_analytical_rocm_mm_configs(configs, amd=None, m=None, n=None, k=None, elem_bytes=2):
+    if amd is None:
+        amd = _amda_inductor_amd_props(0)
+    base_list = list(configs) if configs is not None else []
+    if not _amda_is_cdna_amd(amd):
+        return base_list
+
+    lds_limit = int(amd.get("max_shared_mem", 0) or 65536)
+    cu_count = max(1, int(amd.get("multiprocessor_count", 0) or 304))
+    eb = max(1, int(elem_bytes or 2))
+    proto = base_list[0] if base_list else None
+
+    def _key_of(c):
+        return (
+            _amda_cfg_get(c, "BLOCK_M"),
+            _amda_cfg_get(c, "BLOCK_N"),
+            _amda_cfg_get(c, "BLOCK_K"),
+            _amda_cfg_get(c, "GROUP_M", 4),
+            _amda_cfg_get(c, "num_stages", 2),
+            _amda_cfg_get(c, "num_warps", 4),
+            _amda_cfg_get(c, "kpack", 1),
+            _amda_cfg_get(c, "waves_per_eu", 0),
+            _amda_cfg_get(c, "matrix_instr_nonkdim", 0),
+        )
+
+    seen = set()
+    enriched = []
+    for c in base_list:
+        kk = _key_of(c)
+        if kk not in seen:
+            seen.add(kk)
+            enriched.append(c)
+
+    tile_specs = [
+        (128, 256, 32, 4),
+        (256, 128, 32, 4),
+        (256, 256, 64, 8),
+        (128, 256, 64, 8),
+        (256, 128, 64, 8),
+        (128, 128, 64, 4),
+        (64, 128, 64, 4),
+        (32, 128, 64, 4),
+        (64, 64, 64, 4),
+    ]
+    for bm, bn, bk, nw in tile_specs:
+        # Triton AMD software-pipelined `num_stages=2` stages 1 slab `(bm + bn) * bk * eb` in LDS.
+        lds_req = (bm + bn) * bk * eb
+        if lds_req > lds_limit:
+            continue
+        for grp in (4, 8, 16):
+            for wpe in (0, 2):
+                updates = {
+                    "BLOCK_M": bm,
+                    "BLOCK_N": bn,
+                    "BLOCK_K": bk,
+                    "GROUP_M": grp,
+                    "num_stages": 2,
+                    "num_warps": nw,
+                    "kpack": 2,
+                    "waves_per_eu": wpe,
+                    "matrix_instr_nonkdim": 16,
+                }
+                cand = _amda_cfg_clone(proto, updates) if proto is not None else dict(updates)
+                kk = _key_of(cand)
+                if kk not in seen:
+                    seen.add(kk)
+                    enriched.append(cand)
+
+    def _score(c):
+        bm = max(1, int(_amda_cfg_get(c, "BLOCK_M", 64) or 64))
+        bn = max(1, int(_amda_cfg_get(c, "BLOCK_N", 64) or 64))
+        bk = max(1, int(_amda_cfg_get(c, "BLOCK_K", 32) or 32))
+        kp = int(_amda_cfg_get(c, "kpack", 1) or 1)
+        ai = (bm * bn) / float(bm + bn)
+        wave_pen = 0.0
+        if isinstance(m, int) and isinstance(n, int) and m > 0 and n > 0:
+            tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            waves = max(1, (tiles + cu_count - 1) // cu_count)
+            fill = tiles / float(waves * cu_count)
+            wave_pen = (1.0 - fill) * 40.0
+            if m < bm:
+                wave_pen += 50.0
+            if n < bn:
+                wave_pen += 50.0
+        kp_bonus = 6.0 if (kp >= 2 and bk >= 32) else 0.0
+        return -(ai + kp_bonus - wave_pen)
+
+    enriched.sort(key=_score)
+    return enriched
+
+
 def _patch_inductor_choices(mod):
     if getattr(mod, "__amda_inductor_choices_shimmed__", False):
         return mod
@@ -4472,8 +5028,28 @@ def _patch_inductor_choices(mod):
         return orig_get(self, device_type)
 
     choices_cls.get_config_heuristics = _amda_get_config_heuristics
+
+    for method_name, kind in (
+        ("get_flex_attention_fwd_configs", "fwd"),
+        ("get_flex_attention_bwd_configs", "bwd"),
+        ("get_flex_decode_configs", "decode"),
+    ):
+        orig_m = getattr(choices_cls, method_name, None)
+        if callable(orig_m):
+            def _make_choice_flex(orig, knd):
+                def _wrapped(self, *args, **kwargs):
+                    if not _amda_inductor_amd_tuning_active():
+                        return orig(self, *args, **kwargs)
+                    amd = _amda_inductor_amd_props(0)
+                    if amd is None:
+                        return orig(self, *args, **kwargs)
+                    hd = _amda_extract_flex_head_dim(args, kwargs)
+                    return _amda_build_flex_config_pool(knd, hd, amd)
+                return _wrapped
+            setattr(choices_cls, method_name, _make_choice_flex(orig_m, kind))
+
     mod.__amda_inductor_choices_shimmed__ = True
-    _trace_triton("patched torch._inductor.choices.InductorChoices.get_config_heuristics")
+    _trace_triton("patched torch._inductor.choices.InductorChoices (heuristics + flex pools)")
     return mod
 
 
@@ -4505,6 +5081,40 @@ def _patch_inductor_template_triton(mod):
     mod.IS_ROCM = True
     if hasattr(mod, "_origami_enabled"):
         mod._origami_enabled = lambda: False
+
+    # Clean-room analytical config enricher replacing `_origami_enabled` on ROCm MM heuristics.
+    for cls_name in (
+        "ROCmMMTemplateConfigHeuristic",
+        "ROCmAddMMTemplateConfigHeuristic",
+        "ROCmScaledMMTemplateConfigHeuristic",
+    ):
+        cls_obj = getattr(mod, cls_name, None)
+        if not isinstance(cls_obj, type):
+            continue
+        for mname in (
+            "get_mm_configs",
+            "get_gemm_configs",
+            "_get_template_configs",
+            "rocm_configs",
+            "get_exhaustive_configs",
+            "get_default_configs",
+        ):
+            orig_m = cls_obj.__dict__.get(mname)
+            if callable(orig_m):
+                def _make_mm_wrap(orig):
+                    def _wrapped(self, *args, **kwargs):
+                        res = orig(self, *args, **kwargs)
+                        if not _amda_inductor_amd_tuning_active():
+                            return res
+                        m_val = kwargs.get("m")
+                        n_val = kwargs.get("n")
+                        k_val = kwargs.get("k")
+                        if m_val is None and len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], int):
+                            m_val, n_val = args[0], args[1]
+                            k_val = args[2] if len(args) >= 3 and isinstance(args[2], int) else None
+                        return _amda_analytical_rocm_mm_configs(res, m=m_val, n=n_val, k=k_val)
+                    return _wrapped
+                setattr(cls_obj, mname, _make_mm_wrap(orig_m))
 
     reg_mod = _get_inductor_heuristic_registry()
     if reg_mod is not None:
@@ -6000,6 +6610,14 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_inductor_codegen_triton_utils
         elif fullname == "torch._inductor.codegen.triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
             hook = _patch_inductor_codegen_triton
+        elif fullname == "torch._inductor.kernel.flex.common" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_flex_common
+        elif fullname in ("torch._inductor.kernel.flex.flex_attention", "torch._inductor.kernel.flex_attention") and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_flex_attention
+        elif fullname in ("torch._inductor.kernel.flex.flex_decoding", "torch._inductor.kernel.flex_decoding") and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_flex_decoding
+        elif fullname in ("torch._inductor.kernel.mm_common", "torch._inductor.kernel.mm", "torch._inductor.kernel.bmm") and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1" and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1":
+            hook = _patch_inductor_mm_common
         elif fullname == "tilelang.env" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
             hook = _patch_tilelang_env
         elif fullname == "tilelang.contrib.rocm" and os.environ.get("AMDA_DISABLE_TILELANG_BACKEND") != "1":
@@ -6121,6 +6739,14 @@ def install():
                 ("torch._inductor.heuristics.triton_codegen.reduction", _patch_inductor_codegen_reduction),
                 ("torch._inductor.codegen.triton_utils", _patch_inductor_codegen_triton_utils),
                 ("torch._inductor.codegen.triton", _patch_inductor_codegen_triton),
+                ("torch._inductor.kernel.flex.common", _patch_inductor_flex_common),
+                ("torch._inductor.kernel.flex.flex_attention", _patch_inductor_flex_attention),
+                ("torch._inductor.kernel.flex_attention", _patch_inductor_flex_attention),
+                ("torch._inductor.kernel.flex.flex_decoding", _patch_inductor_flex_decoding),
+                ("torch._inductor.kernel.flex_decoding", _patch_inductor_flex_decoding),
+                ("torch._inductor.kernel.mm_common", _patch_inductor_mm_common),
+                ("torch._inductor.kernel.mm", _patch_inductor_mm_common),
+                ("torch._inductor.kernel.bmm", _patch_inductor_mm_common),
             ):
                 if mod_name in sys.modules:
                     patch_fn(sys.modules[mod_name])
@@ -7017,9 +7643,69 @@ print(inc)
             "torch/_inductor/heuristics/template",
             "torch/_inductor/heuristics/triton_codegen",
             "torch/_inductor/codegen",
+            "torch/_inductor/kernel/flex",
         ] {
             fs::create_dir_all(mock_root.join(rel)).unwrap();
         }
+        fs::write(mock_root.join("torch/_inductor/kernel/__init__.py"), "").unwrap();
+        fs::write(mock_root.join("torch/_inductor/kernel/flex/__init__.py"), "").unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/kernel/flex/common.py"),
+            r#"
+import torch
+def is_rocm():
+    return torch.version.hip is not None
+def _get_default_config_fwd(head_dim=128):
+    return {"BLOCK_M": 128, "BLOCK_N": 64, "num_stages": 3, "num_warps": 8}
+def _get_default_config_bwd(head_dim=128):
+    return {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32, "num_stages": 2, "num_warps": 8}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/kernel/flex/flex_attention.py"),
+            r#"
+import torch
+def is_rocm():
+    return torch.version.hip is not None
+def _get_default_config_fwd(head_dim=128):
+    return {"BLOCK_M": 128, "BLOCK_N": 64, "num_stages": 3, "num_warps": 8}
+def _get_default_config_bwd(head_dim=128):
+    return {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32, "num_stages": 2, "num_warps": 8}
+def get_flex_attention_fwd_configs(head_dim=128):
+    return [{"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4}]
+def get_flex_attention_bwd_configs(head_dim=128):
+    return [{"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32, "num_stages": 2, "num_warps": 8}]
+def flex_attention(q, k, v, kernel_options=None):
+    return dict(kernel_options or {})
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/kernel/flex/flex_decoding.py"),
+            r#"
+import torch
+def is_rocm():
+    return torch.version.hip is not None
+def get_flex_decode_configs(head_dim=128):
+    return [{"BLOCK_M": 64, "BLOCK_N": 32, "num_stages": 2, "num_warps": 4}]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_root.join("torch/_inductor/kernel/mm_common.py"),
+            r#"
+import torch
+NUM_XCDS = 1
+def use_rocm():
+    return torch.version.hip is not None
+def should_use_xcd_swizzle():
+    return False
+def _get_num_xcds():
+    return 1
+"#,
+        )
+        .unwrap();
         fs::write(
             mock_root.join("torch/__init__.py"),
             "import types\nversion = types.SimpleNamespace(hip=None)\n",
@@ -7098,7 +7784,9 @@ persistent_mm_template = types.SimpleNamespace(uid="persistent_mm")
 mm_plus_mm_template = types.SimpleNamespace(uid="mm_plus_mm")
 triton_grouped_mm_template = types.SimpleNamespace(uid="triton_grouped_mm")
 triton_scaled_grouped_mm_template = types.SimpleNamespace(uid="triton_scaled_grouped_mm")
-class ROCmMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
+class ROCmMMTemplateConfigHeuristic(ROCmConfigHeuristic):
+    def get_mm_configs(self, m=4096, n=4096, k=4096):
+        return [{"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 32, "GROUP_M": 16, "num_stages": 2, "num_warps": 4, "kpack": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16}]
 class ROCmAddMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
 class PersistentMMTemplateConfigHeuristic(ROCmConfigHeuristic): pass
 class ROCmAddMMPersistentTemplateConfigHeuristic(ROCmConfigHeuristic): pass
@@ -7327,6 +8015,39 @@ assert u.kpack_supported() is False
 assert u.get_default_kpack(32) == 1
 assert torch.version.hip is None
 assert u.is_rocm() is False
+
+# 7. M17 flex_attention, flex_decoding, mm_common XCD swizzle & analytical MM selector
+ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
+state["arch"] = "gfx942:sramecc+:xnack-"
+state["warpSize"] = 64
+state["multiprocessor_count"] = 304
+import torch._inductor.kernel.flex.common as fc
+import torch._inductor.kernel.flex.flex_attention as fa
+import torch._inductor.kernel.flex.flex_decoding as fd
+import torch._inductor.kernel.mm_common as mmc
+assert fc.is_rocm() is True and fa.is_rocm() is True and fd.is_rocm() is True
+bwd_cdna = fa._get_default_config_bwd(128)
+assert bwd_cdna["BLOCK_M1"] == 64 and bwd_cdna["BLOCK_N1"] == 64 and bwd_cdna["kpack"] == 2 and bwd_cdna["matrix_instr_nonkdim"] == 16 and bwd_cdna["waves_per_eu"] == 2, bwd_cdna
+fwd_cdna = fa._get_default_config_fwd(128)
+assert fwd_cdna["BLOCK_M"] == 128 and fwd_cdna["BLOCK_N"] == 64 and fwd_cdna["kpack"] == 2, fwd_cdna
+kopts_cdna = fa.flex_attention(None, None, None)
+assert kopts_cdna["matrix_instr_nonkdim"] == 16 and kopts_cdna["kpack"] == 2, kopts_cdna
+kopts_user = fa.flex_attention(None, None, None, kernel_options={"BLOCK_M": 64, "kpack": 1})
+assert kopts_user["BLOCK_M"] == 64 and kopts_user["kpack"] == 1 and kopts_user["matrix_instr_nonkdim"] == 16, kopts_user
+assert fd.get_flex_decode_configs(128)[0]["matrix_instr_nonkdim"] == 16
+assert mmc.NUM_XCDS == 8 and mmc._get_num_xcds() == 8 and mmc.should_use_xcd_swizzle() is True and mmc.use_rocm() is True
+mm_cfgs = tt.ROCmMMTemplateConfigHeuristic().get_mm_configs(4096, 4096, 4096)
+assert any(c.get("kpack") == 2 and c.get("BLOCK_M") == 128 and c.get("BLOCK_N") == 256 for c in mm_cfgs), mm_cfgs[:5]
+assert any(c.get("BLOCK_M") == 32 and c.get("BLOCK_N") == 128 for c in mm_cfgs), "missing skinny-M tile"
+# Verify RDNA flex drops MFMA kwargs
+ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
+state["arch"] = "gfx1201"
+state["warpSize"] = 32
+state["multiprocessor_count"] = 64
+bwd_rdna = fa._get_default_config_bwd(128)
+assert "matrix_instr_nonkdim" not in bwd_rdna and "kpack" not in bwd_rdna and bwd_rdna["BLOCK_M1"] == 32, bwd_rdna
+assert mmc._get_num_xcds() == 1 and mmc.should_use_xcd_swizzle() is False
+assert torch.version.hip is None and u.is_rocm() is False
 "#,
             ])
             .output()
