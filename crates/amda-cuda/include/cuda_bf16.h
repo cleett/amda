@@ -104,11 +104,20 @@ __host__ __device__ __forceinline__ float2 __bfloat1622float2(__nv_bfloat162 a) 
 __host__ __device__ __forceinline__ __nv_bfloat16 __hadd(__nv_bfloat16 a, __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) + __bfloat162float(b));
 }
+__host__ __device__ __forceinline__ __nv_bfloat16 __hadd_rn(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __hadd(a, b);
+}
 __host__ __device__ __forceinline__ __nv_bfloat16 __hsub(__nv_bfloat16 a, __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) - __bfloat162float(b));
 }
+__host__ __device__ __forceinline__ __nv_bfloat16 __hsub_rn(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __hsub(a, b);
+}
 __host__ __device__ __forceinline__ __nv_bfloat16 __hmul(__nv_bfloat16 a, __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) * __bfloat162float(b));
+}
+__host__ __device__ __forceinline__ __nv_bfloat16 __hmul_rn(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __hmul(a, b);
 }
 __host__ __device__ __forceinline__ __nv_bfloat16 __hdiv(__nv_bfloat16 a, __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) / __bfloat162float(b));
@@ -129,14 +138,37 @@ __host__ __device__ __forceinline__ __nv_bfloat16 __hmin(__nv_bfloat16 a, __nv_b
     return __float2bfloat16(__builtin_fminf(__bfloat162float(a), __bfloat162float(b)));
 }
 
+__host__ __device__ __forceinline__ bool __heq(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) == __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hne(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) != __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hlt(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) <  __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hle(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) <= __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hgt(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) >  __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hge(__nv_bfloat16 a, __nv_bfloat16 b) { return __bfloat162float(a) >= __bfloat162float(b); }
+__host__ __device__ __forceinline__ bool __hisnan(__nv_bfloat16 a) {
+    return ((a.__x & 0x7F80u) == 0x7F80u) && ((a.__x & 0x007Fu) != 0u);
+}
+__host__ __device__ __forceinline__ int __hisinf(__nv_bfloat16 a) {
+    if ((a.__x & 0x7FFFu) != 0x7F80u) return 0;
+    return (a.__x & 0x8000u) ? -1 : 1;
+}
+
 __host__ __device__ __forceinline__ __nv_bfloat162 __hadd2(__nv_bfloat162 a, __nv_bfloat162 b) {
     return __nv_bfloat162(__hadd(a.x, b.x), __hadd(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __nv_bfloat162 __hadd2_rn(__nv_bfloat162 a, __nv_bfloat162 b) {
+    return __hadd2(a, b);
 }
 __host__ __device__ __forceinline__ __nv_bfloat162 __hsub2(__nv_bfloat162 a, __nv_bfloat162 b) {
     return __nv_bfloat162(__hsub(a.x, b.x), __hsub(a.y, b.y));
 }
+__host__ __device__ __forceinline__ __nv_bfloat162 __hsub2_rn(__nv_bfloat162 a, __nv_bfloat162 b) {
+    return __hsub2(a, b);
+}
 __host__ __device__ __forceinline__ __nv_bfloat162 __hmul2(__nv_bfloat162 a, __nv_bfloat162 b) {
     return __nv_bfloat162(__hmul(a.x, b.x), __hmul(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __nv_bfloat162 __hmul2_rn(__nv_bfloat162 a, __nv_bfloat162 b) {
+    return __hmul2(a, b);
 }
 __host__ __device__ __forceinline__ __nv_bfloat162 __h2div(__nv_bfloat162 a, __nv_bfloat162 b) {
     return __nv_bfloat162(__hdiv(a.x, b.x), __hdiv(a.y, b.y));
@@ -144,6 +176,77 @@ __host__ __device__ __forceinline__ __nv_bfloat162 __h2div(__nv_bfloat162 a, __n
 __host__ __device__ __forceinline__ __nv_bfloat162 __hfma2(__nv_bfloat162 a, __nv_bfloat162 b, __nv_bfloat162 c) {
     return __nv_bfloat162(__hfma(a.x, b.x, c.x), __hfma(a.y, b.y, c.y));
 }
+__host__ __device__ __forceinline__ __nv_bfloat162 __hneg2(__nv_bfloat162 a) {
+    return __nv_bfloat162(__hneg(a.x), __hneg(a.y));
+}
+__host__ __device__ __forceinline__ __nv_bfloat162 __habs2(__nv_bfloat162 a) {
+    return __nv_bfloat162(__habs(a.x), __habs(a.y));
+}
+
+#if AMDA_ON_DEVICE
+__device__ __forceinline__ __nv_bfloat16 hrsqrt(__nv_bfloat16 x) { return __float2bfloat16(rsqrtf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hsqrt(__nv_bfloat16 x)  { return __float2bfloat16(sqrtf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hrcp(__nv_bfloat16 x)   { return __float2bfloat16(1.0f / __bfloat162float(x)); }
+__device__ __forceinline__ __nv_bfloat16 hexp(__nv_bfloat16 x)   { return __float2bfloat16(__expf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hexp2(__nv_bfloat16 x)  { return __float2bfloat16(exp2f(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hexp10(__nv_bfloat16 x) { return __float2bfloat16(exp2f(__bfloat162float(x) * 3.321928094887362f)); }
+__device__ __forceinline__ __nv_bfloat16 hlog(__nv_bfloat16 x)   { return __float2bfloat16(__logf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hlog2(__nv_bfloat16 x)  { return __float2bfloat16(__log2f(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hlog10(__nv_bfloat16 x) { return __float2bfloat16(log10f(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hsin(__nv_bfloat16 x)   { return __float2bfloat16(__sinf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hcos(__nv_bfloat16 x)   { return __float2bfloat16(__cosf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hceil(__nv_bfloat16 x)  { return __float2bfloat16(ceilf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hfloor(__nv_bfloat16 x) { return __float2bfloat16(floorf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 htrunc(__nv_bfloat16 x) { return __float2bfloat16(truncf(__bfloat162float(x))); }
+__device__ __forceinline__ __nv_bfloat16 hrint(__nv_bfloat16 x)  { return __float2bfloat16(rintf(__bfloat162float(x))); }
+
+__device__ __forceinline__ __nv_bfloat162 h2rsqrt(__nv_bfloat162 a) { return __nv_bfloat162(hrsqrt(a.x), hrsqrt(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2sqrt(__nv_bfloat162 a)  { return __nv_bfloat162(hsqrt(a.x), hsqrt(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2rcp(__nv_bfloat162 a)   { return __nv_bfloat162(hrcp(a.x), hrcp(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2exp(__nv_bfloat162 a)   { return __nv_bfloat162(hexp(a.x), hexp(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2exp2(__nv_bfloat162 a)  { return __nv_bfloat162(hexp2(a.x), hexp2(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2exp10(__nv_bfloat162 a) { return __nv_bfloat162(hexp10(a.x), hexp10(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2log(__nv_bfloat162 a)   { return __nv_bfloat162(hlog(a.x), hlog(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2log2(__nv_bfloat162 a)  { return __nv_bfloat162(hlog2(a.x), hlog2(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2log10(__nv_bfloat162 a) { return __nv_bfloat162(hlog10(a.x), hlog10(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2sin(__nv_bfloat162 a)   { return __nv_bfloat162(hsin(a.x), hsin(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2cos(__nv_bfloat162 a)   { return __nv_bfloat162(hcos(a.x), hcos(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2ceil(__nv_bfloat162 a)  { return __nv_bfloat162(hceil(a.x), hceil(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2floor(__nv_bfloat162 a) { return __nv_bfloat162(hfloor(a.x), hfloor(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2trunc(__nv_bfloat162 a) { return __nv_bfloat162(htrunc(a.x), htrunc(a.y)); }
+__device__ __forceinline__ __nv_bfloat162 h2rint(__nv_bfloat162 a)  { return __nv_bfloat162(hrint(a.x), hrint(a.y)); }
+#elif defined(__CUDACC__) || defined(__HIP__)
+__device__ __nv_bfloat16 hrsqrt(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hsqrt(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hrcp(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hexp(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hexp2(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hexp10(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hlog(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hlog2(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hlog10(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hsin(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hcos(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hceil(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hfloor(__nv_bfloat16 x);
+__device__ __nv_bfloat16 htrunc(__nv_bfloat16 x);
+__device__ __nv_bfloat16 hrint(__nv_bfloat16 x);
+__device__ __nv_bfloat162 h2rsqrt(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2sqrt(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2rcp(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2exp(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2exp2(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2exp10(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2log(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2log2(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2log10(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2sin(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2cos(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2ceil(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2floor(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2trunc(__nv_bfloat162 a);
+__device__ __nv_bfloat162 h2rint(__nv_bfloat162 a);
+#endif
 
 #ifndef __CUDA_NO_BFLOAT16_OPERATORS__
 __host__ __device__ __forceinline__ __nv_bfloat16 operator+(__nv_bfloat16 a, __nv_bfloat16 b) { return __hadd(a, b); }

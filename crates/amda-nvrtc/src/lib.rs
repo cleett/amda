@@ -618,6 +618,40 @@ fn compile_nvrtc_program(
     res
 }
 
+const NVRTC_SUPPORTED_ARCHS: &[c_int] = &[
+    50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 120,
+];
+
+#[no_mangle]
+pub extern "C" fn nvrtcGetNumSupportedArchs(numArchs: *mut c_int) -> NvrtcResult {
+    nvrtc_try(|| {
+        if numArchs.is_null() {
+            return Err(NvrtcResult::NVRTC_ERROR_INVALID_INPUT);
+        }
+        unsafe {
+            *numArchs = NVRTC_SUPPORTED_ARCHS.len() as c_int;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvrtcGetSupportedArchs(supportedArchs: *mut c_int) -> NvrtcResult {
+    nvrtc_try(|| {
+        if supportedArchs.is_null() {
+            return Err(NvrtcResult::NVRTC_ERROR_INVALID_INPUT);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                NVRTC_SUPPORTED_ARCHS.as_ptr(),
+                supportedArchs,
+                NVRTC_SUPPORTED_ARCHS.len(),
+            );
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn nvrtcVersion(major: *mut c_int, minor: *mut c_int) -> NvrtcResult {
     nvrtc_try(|| {
@@ -1015,6 +1049,30 @@ mod tests {
         let mut min = 0;
         assert_eq!(nvrtcVersion(&mut maj, &mut min), NvrtcResult::NVRTC_SUCCESS);
         assert_eq!((maj, min), (12, 8));
+
+        assert_eq!(
+            nvrtcGetNumSupportedArchs(core::ptr::null_mut()),
+            NvrtcResult::NVRTC_ERROR_INVALID_INPUT
+        );
+        assert_eq!(
+            nvrtcGetSupportedArchs(core::ptr::null_mut()),
+            NvrtcResult::NVRTC_ERROR_INVALID_INPUT
+        );
+        let mut num_archs = 0;
+        assert_eq!(
+            nvrtcGetNumSupportedArchs(&mut num_archs),
+            NvrtcResult::NVRTC_SUCCESS
+        );
+        assert_eq!(num_archs, 16);
+        let mut archs = vec![0; num_archs as usize];
+        assert_eq!(
+            nvrtcGetSupportedArchs(archs.as_mut_ptr()),
+            NvrtcResult::NVRTC_SUCCESS
+        );
+        assert!(archs.windows(2).all(|w| w[0] < w[1]));
+        for req in [80, 89, 90, 120] {
+            assert!(archs.contains(&req), "missing arch {req} in {archs:?}");
+        }
 
         let err_str = unsafe { CStr::from_ptr(nvrtcGetErrorString(NvrtcResult::NVRTC_SUCCESS)) };
         assert_eq!(err_str.to_str().unwrap(), "NVRTC_SUCCESS");

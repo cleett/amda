@@ -11,10 +11,12 @@ const NVRTC_EXPORTS: &[&str] = &[
     "nvrtcGetCUBINSize",
     "nvrtcGetErrorString",
     "nvrtcGetLoweredName",
+    "nvrtcGetNumSupportedArchs",
     "nvrtcGetPTX",
     "nvrtcGetPTXSize",
     "nvrtcGetProgramLog",
     "nvrtcGetProgramLogSize",
+    "nvrtcGetSupportedArchs",
     "nvrtcVersion",
 ];
 

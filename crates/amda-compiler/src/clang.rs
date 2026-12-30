@@ -812,7 +812,9 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
                 opts.device_link_only = true;
             }
             "-shared" | "--shared" => opts.output_kind = ClangOutputKind::SharedLib,
-            "--emit-fatbin" | "-fatbin" | "--fatbin" => opts.output_kind = ClangOutputKind::Fatbin,
+            "--emit-fatbin" | "-fatbin" | "--fatbin" | "-cubin" | "--cubin" => {
+                opts.output_kind = ClangOutputKind::Fatbin;
+            }
             "--emit-hsaco" | "--hsaco" => opts.output_kind = ClangOutputKind::Hsaco,
             "--emit-ptx" | "-ptx" | "--ptx" => opts.output_kind = ClangOutputKind::Ptx,
             "--mode" => {
@@ -1811,14 +1813,38 @@ pub fn compile_cu_to_fatbin(
                 targets.to_vec()
             };
             let mut hsacos = Vec::with_capacity(effective_targets.len());
+            let mut hip_fallback_err: Option<CompileError> = None;
             for &t in &effective_targets {
-                let hsaco = compile_cu_to_hsaco(cu_path, t, cxx_std, opt_level, extra_cflags)?;
-                if kernel_names.is_empty() {
-                    if let Ok(img) = parse_hsaco(&hsaco) {
-                        kernel_names = img.kernels.into_iter().map(|k| k.name).collect();
+                match compile_cu_to_hsaco(cu_path, t, cxx_std, opt_level, extra_cflags) {
+                    Ok(hsaco) => {
+                        if kernel_names.is_empty() {
+                            if let Ok(img) = parse_hsaco(&hsaco) {
+                                kernel_names = img.kernels.into_iter().map(|k| k.name).collect();
+                            }
+                        }
+                        hsacos.push((t, hsaco));
+                    }
+                    Err(e) if mode == ClangDeviceMode::Hybrid => {
+                        hip_fallback_err = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(hip_err) = hip_fallback_err {
+                match compile_cu_to_ptx(cu_path, cxx_std, opt_level, extra_cflags) {
+                    Ok(ptx) => {
+                        if let Ok(parsed) = crate::ptx::parse_ptx(&ptx) {
+                            kernel_names = parsed.kernels.into_iter().map(|k| k.name).collect();
+                        }
+                        return Ok((build_lz4_ptx_fatbin(&ptx), kernel_names));
+                    }
+                    Err(ptx_err) => {
+                        return Err(CompileError::LoweringError(format!(
+                            "{hip_err}\nPTX fallback also failed:\n{ptx_err}"
+                        )));
                     }
                 }
-                hsacos.push((t, hsaco));
             }
             let fallback_ptx = if mode == ClangDeviceMode::Hybrid {
                 match compile_cu_to_ptx(cu_path, cxx_std, opt_level, extra_cflags) {
@@ -3106,6 +3132,157 @@ extern "C" void m12_host_nvtx_entry(const float *src, __half *oh, __nv_bfloat16 
         };
         assert_eq!(sh_opts.output_kind, ClangOutputKind::SharedLib);
         assert!(sh_opts.hip_language);
+
+        let cubin_args: Vec<String> = vec![
+            "--cubin",
+            "-O3",
+            "-arch=sm_89",
+            "-std=c++20",
+            "-o",
+            "tvm_kernels.cubin",
+            "tvm_kernels.cu",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts: cubin_opts, .. } =
+            parse_nvcc_cli_args(&cubin_args).expect("parse nvcc --cubin")
+        else {
+            panic!("expected Build action");
+        };
+        assert_eq!(cubin_opts.output_kind, ClangOutputKind::Fatbin);
+        assert_eq!(cubin_opts.output, PathBuf::from("tvm_kernels.cubin"));
+    }
+
+    #[test]
+    fn clang_hip_launch_bounds_mfma_gemm_zero_spill_and_cuda_half_math() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_clang_cu_frontend() {
+            return;
+        }
+        let ws = ClangWorkspace::create().expect("workspace");
+        let hip_path = ws.root.join("tl_gemm_lb.cc");
+        let hsaco_path = ws.root.join("tl_gemm_lb.hsaco");
+        fs::write(
+            &hip_path,
+            r#"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+using half_t = _Float16;
+using float16x4 = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
+using float32x4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+
+extern "C" __global__ void __launch_bounds__(128) m16_tl_gemm_lb(
+    half_t* __restrict__ A, half_t* __restrict__ B, half_t* __restrict__ C
+) {
+  extern __shared__ __align__(1024) unsigned char buf_dyn_shmem[];
+  half_t* A_shared = (half_t*)(buf_dyn_shmem + 0);
+  half_t* B_shared = (half_t*)(buf_dyn_shmem + 16384);
+  float C_local[128];
+  #pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    float z = (i == 0) ? -HUGE_VALF : 0.0f;
+    *(float4*)(C_local + (i * 4)) = make_float4(z, z, z, z);
+  }
+  for (int ko = 0; ko < 16; ++ko) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      *(uint4*)(A_shared + (ko & 1) * 4096 + i * 1024 + threadIdx.x * 8) =
+          *(uint4*)(A + blockIdx.y * 128 * 512 + (i * 32 + (threadIdx.x >> 2)) * 512 + ko * 32 + (threadIdx.x & 3) * 8);
+      *(uint4*)(B_shared + (ko & 1) * 4096 + i * 1024 + threadIdx.x * 8) =
+          *(uint4*)(B + (ko * 32 + i * 8 + (threadIdx.x >> 4)) * 512 + blockIdx.x * 128 + (threadIdx.x & 15) * 8);
+    }
+    __syncthreads();
+    half_t A_local[16];
+    half_t B_local[32];
+    for (int ki = 0; ki < 2; ++ki) {
+      for (int i = 0; i < 4; ++i) {
+        *(uint2*)(A_local + (i * 4)) = *(uint2*)(A_shared + (ko & 1) * 4096 + ki * 2048 + i * 512 + threadIdx.x * 4);
+      }
+      for (int j = 0; j < 8; ++j) {
+        *(uint2*)(B_local + (j * 4)) = *(uint2*)(B_shared + (ko & 1) * 4096 + ki * 2048 + j * 256 + threadIdx.x * 4);
+      }
+      for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 8; ++j) {
+          *(((float32x4*)C_local) + ((i * 8) + j)) = __builtin_amdgcn_mfma_f32_16x16x16f16(
+              *(((float16x4*)B_local) + j),
+              *(((float16x4*)A_local) + i),
+              *(((float32x4*)C_local) + ((i * 8) + j)), 0, 0, 0);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  #pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    float4 v = *(float4*)(C_local + (i * 4));
+    C[(blockIdx.y * 128 + (i >> 2) * 16 + (threadIdx.x & 15)) * 512 + blockIdx.x * 128 + (i & 3) * 32 + (threadIdx.x >> 4) * 4] = (half_t)(v.x + v.y + v.z + v.w);
+  }
+}
+"#,
+        )
+        .unwrap();
+        let args: Vec<String> = vec![
+            "-x",
+            "hip",
+            "-O3",
+            "-c",
+            "--offload-arch=gfx942",
+            "--genco",
+            "-std=c++17",
+            "-o",
+            hsaco_path.to_str().unwrap(),
+            hip_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts, .. } =
+            parse_nvcc_cli_args(&args).expect("parse gemm lb cli")
+        else {
+            panic!("expected Build");
+        };
+        let summary = build_cu_target(&opts).expect("compile gemm lb HSACO");
+        let img = parse_hsaco(&fs::read(&summary.output_path).unwrap()).expect("parse HSACO");
+        let k = img
+            .kernels
+            .iter()
+            .find(|k| k.name == "m16_tl_gemm_lb")
+            .expect("gemm kernel present");
+        assert_eq!(
+            k.private_segment_fixed_size, 0,
+            "expected 0 B/lane scratch with __launch_bounds__(128) -> amdgpu_flat_work_group_size(1, 128)"
+        );
+
+        // Verify CUDA half/bf16 math & float device math headers compile cleanly under -x hip / -x cuda.
+        let cu_path = ws.root.join("cuda_math_smoke.cu");
+        fs::write(
+            &cu_path,
+            r#"
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+extern "C" __global__ void m16_cuda_math_smoke(__half *oh, __nv_bfloat16 *ob, float *of) {
+    __half h = __float2half(1.5f);
+    h = __hadd_rn(__hsub_rn(__hmul_rn(h, h), h), h);
+    h = hrsqrt(hsqrt(hrcp(hexp(hexp2(hexp10(hlog(hlog2(hlog10(hsin(hcos(hceil(hfloor(htrunc(hrint(h)))))))))))))));
+    __nv_bfloat16 b = __float2bfloat16(1.5f);
+    b = __hadd_rn(__hsub_rn(__hmul_rn(b, b), b), b);
+    b = hrsqrt(hsqrt(hrcp(hexp(hexp2(hexp10(hlog(hlog2(hlog10(hsin(hcos(hceil(hfloor(htrunc(hrint(b)))))))))))))));
+    float f = tanf(0.2f) + sinhf(0.2f) + coshf(0.2f) + atanf(0.2f) + atan2f(0.2f, 0.3f)
+            + erff(0.2f) + asinf(0.2f) + acosf(0.2f) + asinhf(0.2f) + acoshf(1.2f) + atanhf(0.2f)
+            + fmodf(1.5f, 0.4f) + hypotf(3.0f, 4.0f) + truncf(1.7f) + nearbyintf(1.7f);
+    if (signbit(f)) printf("neg %f\n", f);
+    oh[0] = h;
+    ob[0] = b;
+    of[0] = f;
+}
+"#,
+        )
+        .unwrap();
+        let _hsaco = compile_cu_to_hsaco(&cu_path, IsaTarget::Gfx942, "c++17", "O2", &[])
+            .expect("compile CUDA half/bf16/float math smoke to HSACO");
     }
 
     #[test]

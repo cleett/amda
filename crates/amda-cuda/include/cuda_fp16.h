@@ -38,11 +38,20 @@ __host__ __device__ __forceinline__ __half2 make_half2(__half a, __half b) { ret
 __host__ __device__ __forceinline__ __half __hadd(__half a, __half b) {
     return __float2half(__half2float(a) + __half2float(b));
 }
+__host__ __device__ __forceinline__ __half __hadd_rn(__half a, __half b) {
+    return __hadd(a, b);
+}
 __host__ __device__ __forceinline__ __half __hsub(__half a, __half b) {
     return __float2half(__half2float(a) - __half2float(b));
 }
+__host__ __device__ __forceinline__ __half __hsub_rn(__half a, __half b) {
+    return __hsub(a, b);
+}
 __host__ __device__ __forceinline__ __half __hmul(__half a, __half b) {
     return __float2half(__half2float(a) * __half2float(b));
+}
+__host__ __device__ __forceinline__ __half __hmul_rn(__half a, __half b) {
+    return __hmul(a, b);
 }
 __host__ __device__ __forceinline__ __half __hdiv(__half a, __half b) {
     return __float2half(__half2float(a) / __half2float(b));
@@ -80,11 +89,20 @@ __host__ __device__ __forceinline__ int __hisinf(__half a) {
 __host__ __device__ __forceinline__ __half2 __hadd2(__half2 a, __half2 b) {
     return __half2(__hadd(a.x, b.x), __hadd(a.y, b.y));
 }
+__host__ __device__ __forceinline__ __half2 __hadd2_rn(__half2 a, __half2 b) {
+    return __hadd2(a, b);
+}
 __host__ __device__ __forceinline__ __half2 __hsub2(__half2 a, __half2 b) {
     return __half2(__hsub(a.x, b.x), __hsub(a.y, b.y));
 }
+__host__ __device__ __forceinline__ __half2 __hsub2_rn(__half2 a, __half2 b) {
+    return __hsub2(a, b);
+}
 __host__ __device__ __forceinline__ __half2 __hmul2(__half2 a, __half2 b) {
     return __half2(__hmul(a.x, b.x), __hmul(a.y, b.y));
+}
+__host__ __device__ __forceinline__ __half2 __hmul2_rn(__half2 a, __half2 b) {
+    return __hmul2(a, b);
 }
 __host__ __device__ __forceinline__ __half2 __h2div(__half2 a, __half2 b) {
     return __half2(__hdiv(a.x, b.x), __hdiv(a.y, b.y));
@@ -98,6 +116,71 @@ __host__ __device__ __forceinline__ __half2 __hneg2(__half2 a) {
 __host__ __device__ __forceinline__ __half2 __habs2(__half2 a) {
     return __half2(__habs(a.x), __habs(a.y));
 }
+
+#if AMDA_ON_DEVICE
+__device__ __forceinline__ __half hrsqrt(__half x) { return __float2half(rsqrtf(__half2float(x))); }
+__device__ __forceinline__ __half hsqrt(__half x)  { return __float2half(sqrtf(__half2float(x))); }
+__device__ __forceinline__ __half hrcp(__half x)   { return __float2half(1.0f / __half2float(x)); }
+__device__ __forceinline__ __half hexp(__half x)   { return __float2half(__expf(__half2float(x))); }
+__device__ __forceinline__ __half hexp2(__half x)  { return __float2half(exp2f(__half2float(x))); }
+__device__ __forceinline__ __half hexp10(__half x) { return __float2half(exp2f(__half2float(x) * 3.321928094887362f)); }
+__device__ __forceinline__ __half hlog(__half x)   { return __float2half(__logf(__half2float(x))); }
+__device__ __forceinline__ __half hlog2(__half x)  { return __float2half(__log2f(__half2float(x))); }
+__device__ __forceinline__ __half hlog10(__half x) { return __float2half(log10f(__half2float(x))); }
+__device__ __forceinline__ __half hsin(__half x)   { return __float2half(__sinf(__half2float(x))); }
+__device__ __forceinline__ __half hcos(__half x)   { return __float2half(__cosf(__half2float(x))); }
+__device__ __forceinline__ __half hceil(__half x)  { return __float2half(ceilf(__half2float(x))); }
+__device__ __forceinline__ __half hfloor(__half x) { return __float2half(floorf(__half2float(x))); }
+__device__ __forceinline__ __half htrunc(__half x) { return __float2half(truncf(__half2float(x))); }
+__device__ __forceinline__ __half hrint(__half x)  { return __float2half(rintf(__half2float(x))); }
+
+__device__ __forceinline__ __half2 h2rsqrt(__half2 a) { return __half2(hrsqrt(a.x), hrsqrt(a.y)); }
+__device__ __forceinline__ __half2 h2sqrt(__half2 a)  { return __half2(hsqrt(a.x), hsqrt(a.y)); }
+__device__ __forceinline__ __half2 h2rcp(__half2 a)   { return __half2(hrcp(a.x), hrcp(a.y)); }
+__device__ __forceinline__ __half2 h2exp(__half2 a)   { return __half2(hexp(a.x), hexp(a.y)); }
+__device__ __forceinline__ __half2 h2exp2(__half2 a)  { return __half2(hexp2(a.x), hexp2(a.y)); }
+__device__ __forceinline__ __half2 h2exp10(__half2 a) { return __half2(hexp10(a.x), hexp10(a.y)); }
+__device__ __forceinline__ __half2 h2log(__half2 a)   { return __half2(hlog(a.x), hlog(a.y)); }
+__device__ __forceinline__ __half2 h2log2(__half2 a)  { return __half2(hlog2(a.x), hlog2(a.y)); }
+__device__ __forceinline__ __half2 h2log10(__half2 a) { return __half2(hlog10(a.x), hlog10(a.y)); }
+__device__ __forceinline__ __half2 h2sin(__half2 a)   { return __half2(hsin(a.x), hsin(a.y)); }
+__device__ __forceinline__ __half2 h2cos(__half2 a)   { return __half2(hcos(a.x), hcos(a.y)); }
+__device__ __forceinline__ __half2 h2ceil(__half2 a)  { return __half2(hceil(a.x), hceil(a.y)); }
+__device__ __forceinline__ __half2 h2floor(__half2 a) { return __half2(hfloor(a.x), hfloor(a.y)); }
+__device__ __forceinline__ __half2 h2trunc(__half2 a) { return __half2(htrunc(a.x), htrunc(a.y)); }
+__device__ __forceinline__ __half2 h2rint(__half2 a)  { return __half2(hrint(a.x), hrint(a.y)); }
+#elif defined(__CUDACC__) || defined(__HIP__)
+__device__ __half hrsqrt(__half x);
+__device__ __half hsqrt(__half x);
+__device__ __half hrcp(__half x);
+__device__ __half hexp(__half x);
+__device__ __half hexp2(__half x);
+__device__ __half hexp10(__half x);
+__device__ __half hlog(__half x);
+__device__ __half hlog2(__half x);
+__device__ __half hlog10(__half x);
+__device__ __half hsin(__half x);
+__device__ __half hcos(__half x);
+__device__ __half hceil(__half x);
+__device__ __half hfloor(__half x);
+__device__ __half htrunc(__half x);
+__device__ __half hrint(__half x);
+__device__ __half2 h2rsqrt(__half2 a);
+__device__ __half2 h2sqrt(__half2 a);
+__device__ __half2 h2rcp(__half2 a);
+__device__ __half2 h2exp(__half2 a);
+__device__ __half2 h2exp2(__half2 a);
+__device__ __half2 h2exp10(__half2 a);
+__device__ __half2 h2log(__half2 a);
+__device__ __half2 h2log2(__half2 a);
+__device__ __half2 h2log10(__half2 a);
+__device__ __half2 h2sin(__half2 a);
+__device__ __half2 h2cos(__half2 a);
+__device__ __half2 h2ceil(__half2 a);
+__device__ __half2 h2floor(__half2 a);
+__device__ __half2 h2trunc(__half2 a);
+__device__ __half2 h2rint(__half2 a);
+#endif
 
 #ifndef __CUDA_NO_HALF_OPERATORS__
 __host__ __device__ __forceinline__ __half operator+(__half a, __half b) { return __hadd(a, b); }

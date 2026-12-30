@@ -82,7 +82,7 @@ static constexpr hipDeviceAttribute_t hipDeviceAttributeMultiprocessorCount =
 #include <cstdint>
 #include <utility>
 
-#if defined(__has_builtin) && !__has_builtin(__builtin_amdgcn_wavefrontsize)
+#if AMDA_ON_DEVICE && defined(__has_builtin) && !__has_builtin(__builtin_amdgcn_wavefrontsize)
 #if defined(__AMDGCN_WAVEFRONT_SIZE__)
 __device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
     return __AMDGCN_WAVEFRONT_SIZE__;
@@ -94,15 +94,17 @@ __device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
 #endif
 #endif
 
-#if !AMDA_ON_DEVICE
 #include <cstdio>
 static inline const char *hipGetErrorName(hipError_t err) { return cudaGetErrorName(err); }
 static inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }
 static inline hipError_t hipGetLastError(void) { return cudaGetLastError(); }
 static inline hipError_t hipPeekAtLastError(void) { return cudaPeekAtLastError(); }
+static inline hipError_t hipGetDeviceCount(int *count) { return cudaGetDeviceCount(count); }
 static inline hipError_t hipGetDevice(int *dev) { return cudaGetDevice(dev); }
 static inline hipError_t hipSetDevice(int dev) { return cudaSetDevice(dev); }
 static inline hipError_t hipDeviceSynchronize(void) { return cudaDeviceSynchronize(); }
+static inline hipError_t hipStreamCreate(hipStream_t *s) { return cudaStreamCreate(s); }
+static inline hipError_t hipStreamDestroy(hipStream_t s) { return cudaStreamDestroy(s); }
 static inline hipError_t hipStreamSynchronize(hipStream_t s) { return cudaStreamSynchronize(s); }
 static inline hipError_t hipDeviceGetAttribute(int *val, hipDeviceAttribute_t attr, int dev) {
     return cudaDeviceGetAttribute(val, attr, dev);
@@ -124,17 +126,11 @@ static inline hipError_t hipMemset(void *dst, int val, size_t size) {
 static inline hipError_t hipMemsetAsync(void *dst, int val, size_t size, hipStream_t s) {
     return cudaMemsetAsync(dst, val, size, s);
 }
-#endif /* !AMDA_ON_DEVICE */
 
 #define hipLaunchKernelGGL(kernel, blocks, threads, smem, stream, ...) \
     kernel<<<(blocks), (threads), (smem), (stream)>>>(__VA_ARGS__)
 
 #if AMDA_ON_DEVICE
-
-template <typename... Args>
-__device__ __forceinline__ int printf(const char *, Args...) {
-    return 0;
-}
 
 __device__ __forceinline__ void __threadfence_system() {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -150,34 +146,6 @@ __device__ __forceinline__ int __double2hiint(double x) {
 }
 __device__ __forceinline__ int __double2loint(double x) {
     return (int)((unsigned long long)__double_as_longlong(x));
-}
-
-__device__ __forceinline__ bool signbit(float x) {
-    return (__float_as_uint(x) & 0x80000000u) != 0u;
-}
-__device__ __forceinline__ bool signbit(double x) {
-    return (((unsigned long long)__double_as_longlong(x)) & 0x8000000000000000ull) != 0ull;
-}
-__device__ __forceinline__ float truncf(float x) { return __builtin_truncf(x); }
-__device__ __forceinline__ double trunc(double x) { return __builtin_trunc(x); }
-__device__ __forceinline__ float fmodf(float x, float y) {
-    float q = __builtin_truncf(x / y);
-    return x - q * y;
-}
-__device__ __forceinline__ float __amda_sinh_cos_safe_exp(float x) {
-    float cx = x > 80.0f ? 80.0f : (x < -80.0f ? -80.0f : x);
-    return __expf(cx);
-}
-__device__ __forceinline__ float sinhf(float x) {
-    float e = __amda_sinh_cos_safe_exp(x);
-    return 0.5f * (e - 1.0f / e);
-}
-__device__ __forceinline__ float coshf(float x) {
-    float e = __amda_sinh_cos_safe_exp(x);
-    return 0.5f * (e + 1.0f / e);
-}
-__device__ __forceinline__ float tanf(float x) {
-    return __sinf(x) / __cosf(x);
 }
 
 /* Clean-room inline OCML math helpers referenced by TileLang `tl_templates/hip/common.h`. */
@@ -306,14 +274,6 @@ __device__ void __threadfence_system();
 __device__ double __hiloint2double(int hi, int lo);
 __device__ int __double2hiint(double x);
 __device__ int __double2loint(double x);
-__device__ bool signbit(float x);
-__device__ bool signbit(double x);
-__device__ float truncf(float x);
-__device__ double trunc(double x);
-__device__ float fmodf(float x, float y);
-__device__ float sinhf(float x);
-__device__ float coshf(float x);
-__device__ float tanf(float x);
 __device__ _Float16 __ocml_sqrt_f16(_Float16 x);
 __device__ _Float16 __ocml_pown_f16(_Float16 x, int n);
 __device__ int atomicAdd(int *address, int val);
@@ -346,33 +306,6 @@ __device__ float atomicExch(float *address, float val);
 __device__ int atomicCAS(int *address, int compare, int val);
 __device__ unsigned int atomicCAS(unsigned int *address, unsigned int compare, unsigned int val);
 __device__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val);
-__device__ int __float_as_int(float x);
-__device__ float __int_as_float(int x);
-__device__ unsigned int __float_as_uint(float x);
-__device__ float __uint_as_float(unsigned int x);
-__device__ long long __double_as_longlong(double x);
-__device__ double __longlong_as_double(long long x);
-__device__ float roundf(float x);
-__device__ double round(double x);
-__device__ float fabsf(float x);
-__device__ float fminf(float a, float b);
-__device__ float fmaxf(float a, float b);
-__device__ float sqrtf(float x);
-__device__ float rsqrtf(float x);
-__device__ float expf(float x);
-__device__ float exp2f(float x);
-__device__ float logf(float x);
-__device__ float log2f(float x);
-__device__ float sinf(float x);
-__device__ float cosf(float x);
-__device__ float tanhf(float x);
-__device__ float powf(float a, float b);
-__device__ float floorf(float x);
-__device__ float ceilf(float x);
-__device__ float rintf(float x);
-__device__ void __syncthreads();
-__device__ void __threadfence();
-__device__ void __threadfence_block();
 #endif /* AMDA_ON_DEVICE */
 #endif /* __cplusplus */
 

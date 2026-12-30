@@ -1351,7 +1351,8 @@ done:
 
 define internal double @__amda_ld_sin_poly(double %r) alwaysinline {
   %r2 = fmul double %r, %r
-  %p1 = call double @llvm.fma.f64(double 0x3DF5D4DFB4C4F99E, double %r2, double 0xBE5AE64567F544E4)
+  %p0 = call double @llvm.fma.f64(double 0xBD6AE7F3E733B81F, double %r2, double 0x3DE6124613A86D09)
+  %p1 = call double @llvm.fma.f64(double %p0, double %r2, double 0xBE5AE64567F544E4)
   %p2 = call double @llvm.fma.f64(double %p1, double %r2, double 0x3EC71DE3A556C734)
   %p3 = call double @llvm.fma.f64(double %p2, double %r2, double 0xBF2A01A01A01A01A)
   %p4 = call double @llvm.fma.f64(double %p3, double %r2, double 0x3F81111111111111)
@@ -1363,7 +1364,8 @@ define internal double @__amda_ld_sin_poly(double %r) alwaysinline {
 
 define internal double @__amda_ld_cos_poly(double %r) alwaysinline {
   %r2 = fmul double %r, %r
-  %p1 = call double @llvm.fma.f64(double 0xBDA8F9F637A6AC8E, double %r2, double 0x3E21EED8EFF8D898)
+  %p0 = call double @llvm.fma.f64(double 0x3D2AE7F3E733B81F, double %r2, double 0xBDA93974A8C07C9D)
+  %p1 = call double @llvm.fma.f64(double %p0, double %r2, double 0x3E21EED8EFF8D898)
   %p2 = call double @llvm.fma.f64(double %p1, double %r2, double 0xBE927E4FB7789F5C)
   %p3 = call double @llvm.fma.f64(double %p2, double %r2, double 0x3EFA01A01A01A01A)
   %p4 = call double @llvm.fma.f64(double %p3, double %r2, double 0xBF56C16C16C16C17)
@@ -1375,12 +1377,11 @@ define internal double @__amda_ld_cos_poly(double %r) alwaysinline {
 
 define internal double @__amda_ld_sin(double %x) {
 entry:
-  %qd = call double @llvm.rint.f64(double %x)
   %xs = fmul double %x, 0x3FE45F306DC9C883
   %q = call double @llvm.rint.f64(double %xs)
   %nq = fneg double %q
   %r1 = call double @llvm.fma.f64(double %nq, double 0x3FF921FB54442D18, double %x)
-  %r = call double @llvm.fma.f64(double %nq, double 0x3CD0B4611A626331, double %r1)
+  %r = call double @llvm.fma.f64(double %nq, double 0x3C91A62633145C07, double %r1)
   %qi = fptosi double %q to i64
   %m = and i64 %qi, 3
   switch i64 %m, label %q3 [
@@ -1410,7 +1411,7 @@ entry:
   %q = call double @llvm.rint.f64(double %xs)
   %nq = fneg double %q
   %r1 = call double @llvm.fma.f64(double %nq, double 0x3FF921FB54442D18, double %x)
-  %r = call double @llvm.fma.f64(double %nq, double 0x3CD0B4611A626331, double %r1)
+  %r = call double @llvm.fma.f64(double %nq, double 0x3C91A62633145C07, double %r1)
   %qi = fptosi double %q to i64
   %m = and i64 %qi, 3
   switch i64 %m, label %q3 [
@@ -1451,18 +1452,21 @@ comp:
   %k = fptosi double %kd to i32
   %nkd = fneg double %kd
   %r1 = call double @llvm.fma.f64(double %nkd, double 0x3FE62E42FEFA39EF, double %x)
-  %r = call double @llvm.fma.f64(double %nkd, double 0x3DBA39EF35793C76, double %r1)
-  %p1 = call double @llvm.fma.f64(double 0x3E21EED8EFF8D898, double %r, double 0x3E927E4FB7789F5C)
-  %p2 = call double @llvm.fma.f64(double %p1, double %r, double 0x3EFA01A01A01A01A)
-  %p3 = call double @llvm.fma.f64(double %p2, double %r, double 0x3F2A01A01A01A01A)
-  %p4 = call double @llvm.fma.f64(double %p3, double %r, double 0x3F56C16C16C16C17)
-  %p5 = call double @llvm.fma.f64(double %p4, double %r, double 0x3F81111111111111)
-  %p6 = call double @llvm.fma.f64(double %p5, double %r, double 0x3FA5555555555555)
-  %p7 = call double @llvm.fma.f64(double %p6, double %r, double 0x3FC5555555555555)
-  %p8 = call double @llvm.fma.f64(double %p7, double %r, double 0.5)
+  %r = call double @llvm.fma.f64(double %nkd, double 0x3C7ABC9E3B39803F, double %r1)
+  %p1 = call double @llvm.fma.f64(double 0x3DE6124613A86D09, double %r, double 0x3E21EED8EFF8D898)
+  %p2 = call double @llvm.fma.f64(double %p1, double %r, double 0x3E5AE64567F544E4)
+  %p3 = call double @llvm.fma.f64(double %p2, double %r, double 0x3E927E4FB7789F5C)
+  %p4 = call double @llvm.fma.f64(double %p3, double %r, double 0x3EC71DE3A556C734)
+  %p5 = call double @llvm.fma.f64(double %p4, double %r, double 0x3EFA01A01A01A01A)
+  %p6 = call double @llvm.fma.f64(double %p5, double %r, double 0x3F2A01A01A01A01A)
+  %p7 = call double @llvm.fma.f64(double %p6, double %r, double 0x3F56C16C16C16C17)
+  %p8 = call double @llvm.fma.f64(double %p7, double %r, double 0x3F81111111111111)
+  %p9 = call double @llvm.fma.f64(double %p8, double %r, double 0x3FA5555555555555)
+  %p10 = call double @llvm.fma.f64(double %p9, double %r, double 0x3FC5555555555555)
+  %p11 = call double @llvm.fma.f64(double %p10, double %r, double 0.5)
   %r2 = fmul double %r, %r
   %lin = fadd double 1.0, %r
-  %ex = call double @llvm.fma.f64(double %r2, double %p8, double %lin)
+  %ex = call double @llvm.fma.f64(double %r2, double %p11, double %lin)
   %out = call double @__amda_ld_ldexp(double %ex, i32 %k)
   ret double %out
 }
@@ -1514,7 +1518,8 @@ comp:
   %twot = fmul double 2.0, %t
   %ef = sitofp i64 %efin to double
   %tp = fmul double %twot, %p7
-  %out = call double @llvm.fma.f64(double %ef, double 0x3FE62E42FEFA39EF, double %tp)
+  %lo_term = call double @llvm.fma.f64(double %ef, double 0x3C7ABC9E3B39803F, double %tp)
+  %out = call double @llvm.fma.f64(double %ef, double 0x3FE62E42FEFA39EF, double %lo_term)
   ret double %out
 }
 

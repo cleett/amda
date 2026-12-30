@@ -5076,8 +5076,9 @@ def _register_amda_rocm_to_cuda_module_bridge():
     def _amda_rocm_module_create(code, fmt, fmap, source):
         fmt_str = str(fmt)
         mapped_fmt = "cubin" if fmt_str == "hsaco" else fmt
+        mapped_code = source if (fmt_str != "hsaco" and not code and source) else code
         _trace_tilelang(f"bridging ffi.Module.create.rocm (fmt={fmt_str}) -> cuda ({mapped_fmt})")
-        return cuda_create(code, mapped_fmt, fmap, source)
+        return cuda_create(mapped_code, mapped_fmt, fmap, source)
 
     def _amda_rocm_module_load_bytes(data):
         _trace_tilelang("bridging ffi.Module.load_from_bytes.{hsaco,hip} -> cuda")
@@ -7537,8 +7538,11 @@ rp.ROCMPassPipelineBody(fake_mod, {"kind": "hip"})
 assert seen_targets["host_k"] == "cuda", seen_targets
 assert seen_targets["dev_k"] == "hip", seen_targets
 
-# 3. TVM module bridge (rocm/hsaco -> cuda/cubin)
+# 3. TVM module bridge (rocm/hsaco -> cuda/cubin, and empty code + source -> source for cython)
 assert reg_funcs["ffi.Module.create.rocm"](b"\x7fELF", "hsaco", {}, {}) == ("CUDA_CREATE", "cubin", b"\x7fELF")
+assert reg_funcs["ffi.Module.create.rocm"]("", "ptx", {}, "__global__ void main_kernel() {}") == (
+    "CUDA_CREATE", "ptx", "__global__ void main_kernel() {}"
+)
 assert reg_funcs["ffi.Module.load_from_bytes.hsaco"](b"\x7fELF") == ("CUDA_LOAD", b"\x7fELF")
 
 # 4. SHA-256 disk cache hit skips second hipcc compile
