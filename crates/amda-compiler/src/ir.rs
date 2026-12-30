@@ -418,68 +418,103 @@ fn kernel_special_reg_flags(kernel: &IrKernel) -> KernelSpecialRegFlags {
 /// Returns `true` when a pure 1D `block=128` elementwise kernel on Wave64 can emit `__amda_tc2`
 /// (`128,128`) and `__amda_tc4` (`256,256`) `2×` thread-coarsened companion kernels.
 pub fn is_tc_coarsen_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
-    if target.native_wave_size() != 64
-        || crate::lds_spill::is_lds_spill_kernel(kernel)
-        || kernel.shared_bytes != 0
-        || !kernel.funcs.is_empty()
-        || kernel.reg_types.len() > 2048
-    {
+    fn trace_reject(kernel_name: &str, reason: impl std::fmt::Display) {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("AMDA_TRACE_TC_COARSEN").as_deref() == Ok("1")) {
+            eprintln!("[amda:tc-coarsen] reject {kernel_name}: {reason}");
+        }
+    }
+    if target.native_wave_size() != 64 {
+        return false;
+    }
+    if crate::lds_spill::is_lds_spill_kernel(kernel) {
+        trace_reject(&kernel.name, "lds_spill_kernel");
+        return false;
+    }
+    if kernel.shared_bytes != 0 {
+        trace_reject(&kernel.name, format_args!("shared_bytes={}", kernel.shared_bytes));
+        return false;
+    }
+    if !kernel.funcs.is_empty() {
+        trace_reject(&kernel.name, format_args!("funcs={}", kernel.funcs.len()));
+        return false;
+    }
+    if kernel.reg_types.len() > 4096 {
+        trace_reject(&kernel.name, format_args!("reg_types={}>4096", kernel.reg_types.len()));
         return false;
     }
     for inst in &kernel.insts {
-        match &inst.op {
-            IrOp::Barrier
-            | IrOp::MemBar
-            | IrOp::WarpShuffle { .. }
-            | IrOp::WarpVote { .. }
-            | IrOp::LdMatrix { .. }
-            | IrOp::MmaSync { .. }
-            | IrOp::Atomic { .. }
-            | IrOp::Call { .. }
-            | IrOp::CvtaToShared { .. } => return false,
+        let blocker = match &inst.op {
+            IrOp::Barrier => Some("Barrier"),
+            IrOp::MemBar => Some("MemBar"),
+            IrOp::WarpShuffle { .. } => Some("WarpShuffle"),
+            IrOp::WarpVote { .. } => Some("WarpVote"),
+            IrOp::LdMatrix { .. } => Some("LdMatrix"),
+            IrOp::MmaSync { .. } => Some("MmaSync"),
+            IrOp::Atomic { .. } => Some("Atomic"),
+            IrOp::Call { .. } => Some("Call"),
+            IrOp::CvtaToShared { .. } => Some("CvtaToShared"),
             IrOp::Load {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | IrOp::Store {
+            } => Some("Load(Shared)"),
+            IrOp::Store {
                 space: AddressSpace::Shared,
                 ..
-            } => return false,
-            _ => {}
+            } => Some("Store(Shared)"),
+            _ => None,
+        };
+        if let Some(op) = blocker {
+            trace_reject(&kernel.name, format_args!("op={op}"));
+            return false;
         }
     }
     for sp in &kernel.llvm_spans {
-        match &sp.op {
+        let blocker = match &sp.op {
             LlvmCustomOp::VecLoad {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::VecStore {
+            } => Some("VecLoad(Shared)"),
+            LlvmCustomOp::VecStore {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::VolatileLoad {
+            } => Some("VecStore(Shared)"),
+            LlvmCustomOp::VolatileLoad {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::VolatileStore {
+            } => Some("VolatileLoad(Shared)"),
+            LlvmCustomOp::VolatileStore {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::VolatileVecLoad {
+            } => Some("VolatileStore(Shared)"),
+            LlvmCustomOp::VolatileVecLoad {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::VolatileVecStore {
+            } => Some("VolatileVecLoad(Shared)"),
+            LlvmCustomOp::VolatileVecStore {
                 space: AddressSpace::Shared,
                 ..
-            }
-            | LlvmCustomOp::BarRed { .. } => return false,
-            _ => {}
+            } => Some("VolatileVecStore(Shared)"),
+            LlvmCustomOp::BarRed { .. } => Some("BarRed"),
+            _ => None,
+        };
+        if let Some(op) = blocker {
+            trace_reject(&kernel.name, format_args!("span={op}"));
+            return false;
         }
     }
     let flags = kernel_special_reg_flags(kernel);
-    !flags.uses_lane_id && flags.uses_tidx && flags.uses_ctaid_x
+    let ok = !flags.uses_lane_id && flags.uses_tidx && flags.uses_ctaid_x;
+    if !ok {
+        trace_reject(
+            &kernel.name,
+            format_args!(
+                "flags(lane_id={}, tidx={}, ctaid_x={})",
+                flags.uses_lane_id, flags.uses_tidx, flags.uses_ctaid_x
+            ),
+        );
+    }
+    ok
 }
 
 /// Returns `true` when specializing `kernel` for an observed `block_dim` can tighten launch bounds,
@@ -28981,13 +29016,13 @@ $L_END:
         let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower elem_bf16");
         assert!(is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx942));
         assert!(!is_tc_coarsen_eligible(&ir.kernels[0], IsaTarget::Gfx1100));
-        // Unrolled ATen elementwise kernels with 1500 virtual regs stay eligible up to 2048.
+        // Unrolled ATen elementwise kernels with 3000 virtual regs stay eligible up to 4096.
         let mut wide = ir.kernels[0].clone();
-        while wide.reg_types.len() < 1500 {
+        while wide.reg_types.len() < 3000 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));
-        while wide.reg_types.len() <= 2048 {
+        while wide.reg_types.len() <= 4096 {
             wide.reg_types.push(IrType::F32);
         }
         assert!(!is_tc_coarsen_eligible(&wide, IsaTarget::Gfx942));

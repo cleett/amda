@@ -43,6 +43,26 @@ pub const TUNE_TSV_COLUMNS_COMMENT: &str = "# isa\tcu\tdtype\tta\ttb\tm_bucket\t
 /// Maximum workgroup flat thread count permitted on AMDGPU hardware (`1024`).
 pub const MAX_WORKGROUP_THREADS: u32 = 1024;
 
+/// Default single-pass Split-K workspace capacity in bytes (`64 MiB`), matching `ASM_SPLITK_WS_BYTES`.
+pub const DEFAULT_SINGLE_PASS_SPLITK_WS_BYTES: usize = 64 * 1024 * 1024;
+
+/// Returns `true` when `sk` slices of `(n_tiles * bm * bn * 4)` bytes fit in the default `64 MiB`
+/// single-pass Split-K partial workspace.
+pub fn split_k_fits_single_pass_ws(n_tiles: u32, bm: u32, bn: u32, sk: u8) -> bool {
+    if sk <= 1 {
+        return true;
+    }
+    if n_tiles == 0 || n_tiles > 4096 {
+        return false;
+    }
+    (n_tiles as usize)
+        .checked_mul(bm as usize)
+        .and_then(|v| v.checked_mul(bn as usize))
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(sk as usize))
+        .is_some_and(|bytes| bytes > 0 && bytes <= DEFAULT_SINGLE_PASS_SPLITK_WS_BYTES)
+}
+
 /// Returns the architectural LDS capacity in bytes per CU for `isa`
 /// (`163_840` B = `160 KiB` on CDNA4 `gfx950`; `65_536` B = `64 KiB` on all other supported ISAs).
 pub const fn isa_lds_bytes_per_cu(isa: IsaTarget) -> u32 {
@@ -865,15 +885,23 @@ pub fn enumerate_candidate_tile_configs_with_stats(
     // 1. CDNA3 / CDNA4 `.s` assembly microkernel parameterizations across pipeline depths (1..=3),
     // padding, XCD spatial swizzling, and Split-K.
     let asm_shapes = [
-        (TileStrategyKind::Asm256x256, 256u32, 256u32, 64u32),
-        (TileStrategyKind::Asm256x224, 256, 224, 64),
-        (TileStrategyKind::Asm256x128, 256, 128, 64),
-        (TileStrategyKind::Asm128x128, 128, 128, 64),
-        (TileStrategyKind::Asm128x64, 128, 64, 64),
-        (TileStrategyKind::Asm64x64, 64, 64, 64),
+        (TileStrategyKind::Asm256x256, 256u32, 256u32),
+        (TileStrategyKind::Asm256x224, 256, 224),
+        (TileStrategyKind::Asm256x128, 256, 128),
+        (TileStrategyKind::Asm128x128, 128, 128),
+        (TileStrategyKind::Asm128x64, 128, 64),
+        (TileStrategyKind::Asm64x64, 64, 64),
     ];
     let asm_elem = dtype.lds_stage_elem_bytes(TileStrategyKind::Asm256x256);
-    for &(strat, bm, bn, bk) in &asm_shapes {
+    for &(strat, bm, bn) in &asm_shapes {
+        let bk = if dtype.is_fp8()
+            || (strat == TileStrategyKind::Asm64x64
+                && matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950))
+        {
+            128u32
+        } else {
+            64u32
+        };
         if (bm == 256 && bn >= 224 && (m < 512 || n < 512)) || k < bk {
             continue;
         }
@@ -898,24 +926,26 @@ pub fn enumerate_candidate_tile_configs_with_stats(
         }
         if n_tiles < cu_count.max(1) && k >= bk.saturating_mul(8) {
             let sk = (cu_count.max(1) / n_tiles).clamp(2, 8) as u8;
-            let stages = if lds_bytes_per_cu > 65_536 && strat != TileStrategyKind::Asm128x64 {
-                2
-            } else {
-                1
-            };
-            raw_candidates.push(TileConfig::new(
-                strat,
-                bm,
-                bn,
-                bk,
-                4,
-                2,
-                active_wave,
-                stages,
-                0,
-                TileGridPolicy::SplitK(sk),
-                asm_elem,
-            ));
+            if split_k_fits_single_pass_ws(n_tiles, bm, bn, sk) {
+                let stages = if lds_bytes_per_cu > 65_536 && strat != TileStrategyKind::Asm128x64 {
+                    2
+                } else {
+                    1
+                };
+                raw_candidates.push(TileConfig::new(
+                    strat,
+                    bm,
+                    bn,
+                    bk,
+                    4,
+                    2,
+                    active_wave,
+                    stages,
+                    0,
+                    TileGridPolicy::SplitK(sk),
+                    asm_elem,
+                ));
+            }
         }
     }
 
@@ -953,36 +983,40 @@ pub fn enumerate_candidate_tile_configs_with_stats(
             ));
             if t64 < cu && k >= 256 {
                 for sk in [2u8, 4, 8] {
-                    raw_candidates.push(TileConfig::new(
-                        TileStrategyKind::Skinny32x64,
-                        32,
-                        64,
-                        64,
-                        1,
-                        4,
-                        cdna_wave,
-                        2,
-                        0,
-                        TileGridPolicy::SplitK(sk),
-                        2,
-                    ));
+                    if split_k_fits_single_pass_ws(t64, 32, 64, sk) {
+                        raw_candidates.push(TileConfig::new(
+                            TileStrategyKind::Skinny32x64,
+                            32,
+                            64,
+                            64,
+                            1,
+                            4,
+                            cdna_wave,
+                            2,
+                            0,
+                            TileGridPolicy::SplitK(sk),
+                            2,
+                        ));
+                    }
                 }
             }
             if t128 < cu && k >= 256 {
                 for sk in [2u8, 4, 8] {
-                    raw_candidates.push(TileConfig::new(
-                        TileStrategyKind::Skinny32x128,
-                        32,
-                        128,
-                        64,
-                        1,
-                        4,
-                        cdna_wave,
-                        2,
-                        0,
-                        TileGridPolicy::SplitK(sk),
-                        2,
-                    ));
+                    if split_k_fits_single_pass_ws(t128, 32, 128, sk) {
+                        raw_candidates.push(TileConfig::new(
+                            TileStrategyKind::Skinny32x128,
+                            32,
+                            128,
+                            64,
+                            1,
+                            4,
+                            cdna_wave,
+                            2,
+                            0,
+                            TileGridPolicy::SplitK(sk),
+                            2,
+                        ));
+                    }
                 }
             }
         }
@@ -1003,19 +1037,21 @@ pub fn enumerate_candidate_tile_configs_with_stats(
             ));
             if t < cu && k >= 256 {
                 for sk in [2u8, 4, 8] {
-                    raw_candidates.push(TileConfig::new(
-                        TileStrategyKind::Skinny128x32,
-                        128,
-                        32,
-                        64,
-                        4,
-                        1,
-                        cdna_wave,
-                        2,
-                        0,
-                        TileGridPolicy::SplitK(sk),
-                        2,
-                    ));
+                    if split_k_fits_single_pass_ws(t, 128, 32, sk) {
+                        raw_candidates.push(TileConfig::new(
+                            TileStrategyKind::Skinny128x32,
+                            128,
+                            32,
+                            64,
+                            4,
+                            1,
+                            cdna_wave,
+                            2,
+                            0,
+                            TileGridPolicy::SplitK(sk),
+                            2,
+                        ));
+                    }
                 }
             }
         }
@@ -1036,19 +1072,21 @@ pub fn enumerate_candidate_tile_configs_with_stats(
             ));
             if t < cu && k >= 256 {
                 for sk in [2u8, 4] {
-                    raw_candidates.push(TileConfig::new(
-                        TileStrategyKind::Db64x64,
-                        64,
-                        64,
-                        64,
-                        2,
-                        2,
-                        cdna_wave,
-                        2,
-                        0,
-                        TileGridPolicy::SplitK(sk),
-                        2,
-                    ));
+                    if split_k_fits_single_pass_ws(t, 64, 64, sk) {
+                        raw_candidates.push(TileConfig::new(
+                            TileStrategyKind::Db64x64,
+                            64,
+                            64,
+                            64,
+                            2,
+                            2,
+                            cdna_wave,
+                            2,
+                            0,
+                            TileGridPolicy::SplitK(sk),
+                            2,
+                        ));
+                    }
                 }
             }
         }
@@ -1399,14 +1437,8 @@ pub fn estimate_tile_config_latency_ns(
     } else {
         u64::from(wgs_per_cu_lds)
     };
-    let concurrent_slots = cu.saturating_mul(wgs_per_cu).max(1);
-    let grid_waves = if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
-        1
-    } else {
-        total_wgs.div_ceil(concurrent_slots).max(1)
-    };
-
-    // Effective padded compute work accounting for wave quantization across CUs.
+    // Effective padded compute work accounting for wave quantization across CUs
+    // without penalizing 1-wave kernels when `wgs_per_cu >= 2`.
     let k_padded = u64::from(k.div_ceil(cfg.bk).max(1)).saturating_mul(u64::from(cfg.bk));
     let quantized_tile_ops = if cfg.strategy == TileStrategyKind::AsmPersistSk128x64 {
         base_tiles
@@ -1415,8 +1447,9 @@ pub fn estimate_tile_config_latency_ns(
             .saturating_mul(k_padded)
             .saturating_mul(2)
     } else {
-        grid_waves
-            .saturating_mul(concurrent_slots)
+        total_wgs
+            .div_ceil(cu)
+            .saturating_mul(cu)
             .saturating_mul(u64::from(cfg.bm))
             .saturating_mul(u64::from(cfg.bn))
             .saturating_mul(k_padded.div_ceil(split_k))
@@ -1458,15 +1491,15 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Db128x96 => 895,
         TileStrategyKind::Db128x128Fp8 => 920,
         TileStrategyKind::Cdna4Pp256x256 => 955,
-        TileStrategyKind::Tile256 => 820,
-        TileStrategyKind::PersistStreamK => 790,
-        TileStrategyKind::Skinny128x64 => 775,
-        TileStrategyKind::Skinny64x64 => 720,
-        TileStrategyKind::StreamK => 760,
-        TileStrategyKind::Tile128Db => 865,
-        TileStrategyKind::Tile128 => 780,
-        TileStrategyKind::Tile64 => 560,
-        TileStrategyKind::CustomTileSpec => 620,
+        TileStrategyKind::Tile256 => 640,
+        TileStrategyKind::PersistStreamK => 610,
+        TileStrategyKind::Skinny128x64 => 600,
+        TileStrategyKind::Skinny64x64 => 560,
+        TileStrategyKind::StreamK => 590,
+        TileStrategyKind::Tile128Db => 760,
+        TileStrategyKind::Tile128 => 620,
+        TileStrategyKind::Tile64 => 480,
+        TileStrategyKind::CustomTileSpec => 520,
     };
     // Software pipelining bonus on deep-LDS configs; penalize 2-barrier single-buffered schedules.
     if cfg.lds_stages == 1 {
@@ -1478,6 +1511,9 @@ pub fn estimate_tile_config_latency_ns(
     }
     if matches!(cfg.grid_policy, TileGridPolicy::XcdRemap(_)) {
         eff_permille += 20;
+    }
+    if wgs_per_cu >= 2 && total_wgs > cu {
+        eff_permille += 15;
     }
     // Penalize severe tile boundary waste when M or N is much smaller than BM or BN.
     if m < cfg.bm {
@@ -1808,6 +1844,9 @@ pub fn tile_config_neighbors(
         && k >= cfg.bk.saturating_mul(4)
     {
         for sk in [1u8, 2, 4, 8] {
+            if sk > 1 && !split_k_fits_single_pass_ws(n_tiles, cfg.bm, cfg.bn, sk) {
+                continue;
+            }
             let gp = if sk == 1 {
                 if matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950)
                     && cu_count >= 64
@@ -1894,8 +1933,12 @@ where
     };
 
     let seed_count = search_cfg.beam_width.min(ranked.len());
-    let seeds = ranked.into_iter().take(seed_count).collect();
-    beam.extend(eval_batch(seeds, &mut visited, &mut evals_used, &mut best));
+    for cfg in ranked {
+        if beam.len() >= seed_count || evals_used >= search_cfg.max_evals {
+            break;
+        }
+        beam.extend(eval_batch(vec![cfg], &mut visited, &mut evals_used, &mut best));
+    }
     beam.sort_by_key(|&(_, ns)| ns);
     beam.truncate(search_cfg.beam_width);
 
@@ -2360,5 +2403,118 @@ mod tests {
         assert_eq!(res.best_config.grid_policy, TileGridPolicy::SplitK(4));
         assert_eq!(res.best_median_ns, 12_000);
         assert!(res.evals_used <= 6);
+    }
+
+    #[test]
+    fn fp8_4096_uses_bk128_prunes_oversized_splitk_and_seeds_asm_256x256() {
+        let cands = enumerate_feasible_tile_configs(
+            IsaTarget::Gfx942,
+            304,
+            65_536,
+            TuneDtype::Fp8E4m3,
+            4096,
+            4096,
+            4096,
+        );
+        let asm256 = cands
+            .iter()
+            .find(|c| {
+                c.strategy == TileStrategyKind::Asm256x256
+                    && c.grid_policy == TileGridPolicy::XcdRemap(8)
+            })
+            .expect("expected Asm256x256 XcdRemap(8) candidate for gfx942 e4m3 4096^3");
+        assert_eq!(asm256.bk, 128);
+        assert_eq!(asm256.required_lds_bytes(), 65_536);
+
+        for c in &cands {
+            if matches!(
+                c.strategy,
+                TileStrategyKind::Asm256x256
+                    | TileStrategyKind::Asm128x128
+                    | TileStrategyKind::Db128x128Fp8
+            ) {
+                assert!(
+                    !matches!(c.grid_policy, TileGridPolicy::SplitK(sk) if sk > 1),
+                    "unexpected oversized SplitK candidate: {c:?}"
+                );
+                for nb in tile_config_neighbors(c, IsaTarget::Gfx942, 304, 65_536, 4096, 4096, 4096)
+                {
+                    assert!(
+                        !matches!(nb.grid_policy, TileGridPolicy::SplitK(sk) if sk > 1),
+                        "unexpected oversized SplitK neighbor: {nb:?}"
+                    );
+                }
+            }
+        }
+
+        let mut seen = Vec::new();
+        let res = beam_search_tile_configs(
+            &cands,
+            IsaTarget::Gfx942,
+            304,
+            65_536,
+            TuneDtype::Fp8E4m3,
+            4096,
+            4096,
+            4096,
+            BeamSearchConfig {
+                beam_width: 4,
+                max_depth: 0,
+                max_evals: 4,
+            },
+            |cfg| {
+                seen.push(*cfg);
+                Some(200_000)
+            },
+        )
+        .expect("beam search should return winner");
+        assert_eq!(res.evals_used, 4);
+        assert!(
+            seen.iter().any(|c| {
+                c.strategy == TileStrategyKind::Asm256x256
+                    && c.grid_policy == TileGridPolicy::XcdRemap(8)
+            }),
+            "expected Asm256x256 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn beam_search_backfills_seeds_when_top_ranked_fail() {
+        let cands = enumerate_feasible_tile_configs(
+            IsaTarget::Gfx942,
+            304,
+            65_536,
+            TuneDtype::F16,
+            4096,
+            4096,
+            4096,
+        );
+        let mut evaluated = 0usize;
+        let res = beam_search_tile_configs(
+            &cands,
+            IsaTarget::Gfx942,
+            304,
+            65_536,
+            TuneDtype::F16,
+            4096,
+            4096,
+            4096,
+            BeamSearchConfig {
+                beam_width: 2,
+                max_depth: 0,
+                max_evals: 6,
+            },
+            |_| {
+                evaluated += 1;
+                if evaluated <= 2 {
+                    None
+                } else {
+                    Some(100_000 + evaluated as u64)
+                }
+            },
+        )
+        .expect("beam search should backfill past failed seeds");
+        assert_eq!(evaluated, 4);
+        assert_eq!(res.best_median_ns, 100_003);
     }
 }

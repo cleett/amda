@@ -3836,10 +3836,63 @@ fn select_q4_0_tile_and_splitk(
     (mode, sk)
 }
 
+fn online_split_k_fits_ws(
+    strat: GemmStrategy,
+    m: u32,
+    n: u32,
+    k: u32,
+    prec_tag: u8,
+    sk: u8,
+) -> bool {
+    if sk <= 1 {
+        return true;
+    }
+    let Some((bm, bn)) = (match strat {
+        GemmStrategy::Asm256x256 | GemmStrategy::Cdna4Pp256x256 => Some((256u32, 256u32)),
+        GemmStrategy::Asm256x224 => Some((256, 224)),
+        GemmStrategy::Asm256x128 => Some((256, 128)),
+        GemmStrategy::Asm128x128 | GemmStrategy::Db128x128Fp8 => Some((128, 128)),
+        GemmStrategy::Asm128x64 => Some((128, 64)),
+        GemmStrategy::Asm64x64 | GemmStrategy::Db64x64 => Some((64, 64)),
+        GemmStrategy::Skinny32x64 => Some((32, 64)),
+        GemmStrategy::Skinny32x128 => Some((32, 128)),
+        GemmStrategy::Skinny128x32 => Some((128, 32)),
+        GemmStrategy::Db128x112 => Some((128, 112)),
+        GemmStrategy::Db256x160 => Some((256, 160)),
+        GemmStrategy::Db128x96 => Some((128, 96)),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let bk = if strat == GemmStrategy::Db128x128Fp8
+        || (prec_tag & 0x0F) >= 3
+        || strat == GemmStrategy::Asm64x64
+    {
+        128u32
+    } else if strat == GemmStrategy::Db128x96 {
+        32u32
+    } else {
+        64u32
+    };
+    let n_tiles = m.div_ceil(bm).saturating_mul(n.div_ceil(bn)).max(1);
+    if n_tiles > PERSIST_SK_MAX_TILES || k < bk.saturating_mul(4).saturating_mul(u32::from(sk)) {
+        return false;
+    }
+    (n_tiles as usize)
+        .checked_mul(bm as usize)
+        .and_then(|v| v.checked_mul(bn as usize))
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(sk as usize))
+        .is_some_and(|b| b > 0 && b <= ASM_SPLITK_WS_BYTES)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure_or_cached_gemm_strategy<F>(
     handle_id: usize,
     c_bytes: usize,
+    m: u32,
+    n: u32,
+    k: u32,
     key: AutotuneKey,
     default_choice: tune_table::TunedGemmChoice,
     candidates: &[GemmStrategy],
@@ -3982,7 +4035,23 @@ where
         for &(parent, _) in &beam {
             if parent.strategy.supports_split_k_override() {
                 for sk in [1u8, 2, 4, 8] {
-                    let nb = tune_table::TunedGemmChoice::with_split_k(parent.strategy, sk);
+                    let nb = if sk == 1 {
+                        tune_table::TunedGemmChoice {
+                            strategy: parent.strategy,
+                            split_k_override: Some(1),
+                        }
+                    } else if online_split_k_fits_ws(
+                        parent.strategy,
+                        m,
+                        n,
+                        k,
+                        key.prec_tag,
+                        sk,
+                    ) {
+                        tune_table::TunedGemmChoice::with_split_k(parent.strategy, sk)
+                    } else {
+                        continue;
+                    };
                     if !visited.contains(&nb) && !frontier.contains(&nb) {
                         frontier.push(nb);
                     }
@@ -5641,6 +5710,9 @@ fn dispatch_gemm(
         measure_or_cached_gemm_strategy(
             ctx.handle_id,
             c_bytes,
+            m as u32,
+            n as u32,
+            k as u32,
             at_key,
             default_choice,
             &cands,
@@ -9391,6 +9463,9 @@ fn dispatch_gemm_lt(
         measure_or_cached_gemm_strategy(
             handle as usize,
             c_bytes,
+            m_imm,
+            n_imm,
+            k_imm,
             lt_at_key,
             default_choice,
             &cands,
@@ -17855,6 +17930,25 @@ pub(crate) mod tests {
             cublasDestroy_v2(handle),
             CublasStatusT::CUBLAS_STATUS_SUCCESS
         );
+    }
+
+    #[test]
+    fn online_split_k_fits_ws_enforces_workspace_and_k_bounds() {
+        for sk in [2u8, 4, 8] {
+            assert!(
+                !online_split_k_fits_ws(GemmStrategy::Asm256x256, 4096, 4096, 4096, 3, sk),
+                "Asm256x256 FP8 4096^3 sk={sk} must exceed 64 MiB"
+            );
+            assert!(
+                !online_split_k_fits_ws(GemmStrategy::Db128x128Fp8, 4096, 4096, 4096, 3, sk),
+                "Db128x128Fp8 FP8 4096^3 sk={sk} must exceed 64 MiB"
+            );
+        }
+        assert!(online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 2));
+        assert!(!online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 4));
+        assert!(!online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 8));
+        assert!(online_split_k_fits_ws(GemmStrategy::Skinny32x64, 32, 4096, 4096, 2, 4));
+        assert!(online_split_k_fits_ws(GemmStrategy::Asm256x256, 4096, 4096, 4096, 3, 1));
     }
 }
 

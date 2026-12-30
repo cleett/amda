@@ -3272,6 +3272,7 @@ fn launch_live_tune_candidate(
     m: u32,
     n: u32,
     k: u32,
+    native_output: bool,
 ) -> Result<(), String> {
     let sym = cfg
         .kernel_symbol_for_dtype(dtype)
@@ -3347,7 +3348,17 @@ fn launch_live_tune_candidate(
         };
         let zero_u64 = 0u64.to_le_bytes();
         let zero_u32 = 0u32.to_le_bytes();
-        let one_u32 = 1u32.to_le_bytes();
+        let out_kind: u32 = if !native_output {
+            1
+        } else {
+            match dtype {
+                TuneDtype::F16 => 0,
+                TuneDtype::Bf16 => 2,
+                d if d.is_fp8() => 2,
+                _ => 1,
+            }
+        };
+        let out_kind_b = out_kind.to_le_bytes();
         let da_b = d_a.to_le_bytes();
         let db_b = d_b.to_le_bytes();
         let dc_b = d_c.to_le_bytes();
@@ -3373,7 +3384,7 @@ fn launch_live_tune_candidate(
             None,
             &[
                 &da_b, &db_b, &dc_b, &wsp_b, &zero_u64, &zero_u64, &m_b, &n_b, &k_b, &ldab_b,
-                &ldbb_b, &ldc_b, &alpha_b, &one_u32, &sk_b, &zero_u32, &sab_b, &sbb_b, &sc_b,
+                &ldbb_b, &ldc_b, &alpha_b, &out_kind_b, &sk_b, &zero_u32, &sab_b, &sbb_b, &sc_b,
                 &wsf_b,
             ],
         )
@@ -3397,10 +3408,21 @@ fn launch_live_tune_candidate(
     let tb_b = 0u32.to_le_bytes();
     let alpha_b = 1.0f32.to_le_bytes();
     let beta_b = 0.0f32.to_le_bytes();
-    let out_f32_b = 1u32.to_le_bytes();
     let zero_u64 = 0u64.to_le_bytes();
     let zero_u32 = 0u32.to_le_bytes();
     let is_lt = dtype.is_fp8();
+    let out_kind_tile: u32 = if !native_output {
+        1
+    } else if is_lt {
+        if dtype == TuneDtype::F16 {
+            0
+        } else {
+            2
+        }
+    } else {
+        0
+    };
+    let out_f32_b = out_kind_tile.to_le_bytes();
 
     let (grid, block, use_streamk_ws, pass2_split_k) =
         tune_launch_geometry(cfg.strategy, m, n, k, cu_count, is_lt)?;
@@ -3999,6 +4021,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                             m,
                             n,
                             k,
+                            false,
                         )
                         .is_err()
                         {
@@ -4030,6 +4053,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                                 m,
                                 n,
                                 k,
+                                true,
                             )
                             .is_err()
                             {
@@ -4058,6 +4082,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
                                     m,
                                     n,
                                     k,
+                                    true,
                                 )
                                 .is_err()
                                 || ctx.record_event(&ev1, None).is_err()
