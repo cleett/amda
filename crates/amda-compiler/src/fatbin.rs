@@ -9,6 +9,8 @@ use amda_elf::IsaTarget;
 pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 /// Magic number for an NVIDIA `__fatBinC_Wrapper_t` header (`0x466243B1`).
 pub const FATBIN_WRAPPER_MAGIC: u32 = 0x4662_43B1;
+/// Magic number for a Clang/HIP `__hip_fatbin_wrapper` header (`0x48495046`, `"HIPF"`).
+pub const HIP_FATBIN_WRAPPER_MAGIC: u32 = 0x4849_5046;
 
 const FATBIN_KIND_PTX: u16 = 1;
 const FATBIN_KIND_ELF: u16 = 2;
@@ -71,7 +73,7 @@ pub fn inspect_module_bytes_for_target(
                 cuda_arch_override(),
             );
         }
-        if magic == FATBIN_WRAPPER_MAGIC {
+        if magic == FATBIN_WRAPPER_MAGIC || magic == HIP_FATBIN_WRAPPER_MAGIC {
             if let Some(pos) = find_fatbin_magic(data) {
                 return extract_module_from_fatbin(
                     &data[pos..],
@@ -284,7 +286,7 @@ fn emit_lz4_ext_len(mut rem: usize, out: &mut Vec<u8>) {
 pub fn unpack_fatbin(data: &[u8]) -> Result<String, CompileError> {
     if data.len() >= 4 {
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if magic == FATBIN_WRAPPER_MAGIC {
+        if magic == FATBIN_WRAPPER_MAGIC || magic == HIP_FATBIN_WRAPPER_MAGIC {
             let pos = find_fatbin_magic(data).ok_or_else(|| {
                 CompileError::InvalidFatbin(
                     "fatbin wrapper does not contain an inline fatbin container".to_owned(),

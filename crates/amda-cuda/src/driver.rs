@@ -63,7 +63,7 @@ use crate::types::{
     CU_POINTER_ATTRIBUTE_HOST_POINTER, CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
 };
 use amda_compiler::error::CompileError;
-use amda_compiler::fatbin::{FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC};
+use amda_compiler::fatbin::{FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC, HIP_FATBIN_WRAPPER_MAGIC};
 use amda_compiler::lds_spill::LDS_SPILL_MAX_SHARED_BYTES;
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{parse_cuda_arch_override, DeviceInfo, HalError};
@@ -1229,8 +1229,9 @@ pub(crate) unsafe fn read_module_image_bytes<'a>(image: *const c_void) -> Result
         }
     }
 
-    // 0. `__fatBinC_Wrapper_t` (`0x466243B1`) wrapper pointing at `0xBA55ED50`
-    if u32::from_le_bytes(first4) == FATBIN_WRAPPER_MAGIC {
+    // 0. `__fatBinC_Wrapper_t` (`0x466243B1`) or `__hip_fatbin_wrapper` (`0x48495046`) wrapper
+    let first4_u32 = u32::from_le_bytes(first4);
+    if first4_u32 == FATBIN_WRAPPER_MAGIC || first4_u32 == HIP_FATBIN_WRAPPER_MAGIC {
         let wrapper_data_ptr = *((ptr as usize + 8) as *const *const c_void);
         if wrapper_data_ptr.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_IMAGE);

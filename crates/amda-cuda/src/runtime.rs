@@ -42,7 +42,7 @@ use crate::types::{
     CudaMemsetParams, CudaPointerAttributes, CudaStreamCaptureMode, CudaStreamCaptureStatus,
     CudaStreamT, Dim3, FatBinCWrapper,
 };
-use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
+use amda_compiler::fatbin::{FATBIN_WRAPPER_MAGIC, HIP_FATBIN_WRAPPER_MAGIC};
 use amda_runtime::{trace_enabled, trace_log, Context};
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -2582,7 +2582,10 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
             }
         }
 
-        let (image_bytes, source_ptr) = if !reached_nul && u32::from_le_bytes(first4) == FATBIN_WRAPPER_MAGIC {
+        let first4_u32 = u32::from_le_bytes(first4);
+        let (image_bytes, source_ptr) = if !reached_nul
+            && (first4_u32 == FATBIN_WRAPPER_MAGIC || first4_u32 == HIP_FATBIN_WRAPPER_MAGIC)
+        {
             let wrapper = &*(fatCubin as *const FatBinCWrapper);
             if wrapper.data.is_null() {
                 return core::ptr::null_mut();
@@ -5510,6 +5513,30 @@ mod tests {
         assert_eq!(crate::runtime::cudaStreamDestroy(stream), CudaErrorT::CudaSuccess);
         assert_eq!(cudaFree(u_ptr), CudaErrorT::CudaSuccess);
         let _ = cudaGetLastError();
+    }
+
+    #[test]
+    fn register_fat_binary_accepts_hip_fatbin_wrapper_magic() {
+        let ptx = b".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry hip_wrap_k() { ret; }\n\0";
+        let fb = amda_compiler::build_uncompressed_ptx_fatbin(
+            core::str::from_utf8(&ptx[..ptx.len() - 1]).unwrap(),
+        );
+        let mut wrapper = [0u8; 24];
+        wrapper[0..4].copy_from_slice(&HIP_FATBIN_WRAPPER_MAGIC.to_le_bytes());
+        wrapper[4..8].copy_from_slice(&1u32.to_le_bytes());
+        wrapper[8..16].copy_from_slice(&(fb.as_ptr() as u64).to_le_bytes());
+
+        let handle = __cudaRegisterFatBinary(wrapper.as_mut_ptr() as *mut c_void);
+        assert!(
+            !handle.is_null(),
+            "__cudaRegisterFatBinary must accept HIP_FATBIN_WRAPPER_MAGIC (0x48495046)"
+        );
+        let read_back = unsafe {
+            crate::driver::read_module_image_bytes(wrapper.as_ptr() as *const c_void)
+                .expect("read_module_image_bytes must accept HIP_FATBIN_WRAPPER_MAGIC")
+        };
+        assert_eq!(read_back, fb.as_slice());
+        __cudaUnregisterFatBinary(handle);
     }
 }
 

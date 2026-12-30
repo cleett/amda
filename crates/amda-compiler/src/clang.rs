@@ -451,6 +451,30 @@ pub const CLEAN_ROOM_CUDA_HEADERS: &[(&str, &str)] = &[
         "curand_kernel.h",
         include_str!("../../amda-cuda/include/curand_kernel.h"),
     ),
+    (
+        "hip/hip_runtime.h",
+        include_str!("../../amda-cuda/include/hip/hip_runtime.h"),
+    ),
+    (
+        "hip/hip_fp16.h",
+        include_str!("../../amda-cuda/include/hip/hip_fp16.h"),
+    ),
+    (
+        "hip/hip_bf16.h",
+        include_str!("../../amda-cuda/include/hip/hip_bf16.h"),
+    ),
+    (
+        "hip/amd_detail/amd_warp_functions.h",
+        include_str!("../../amda-cuda/include/hip/amd_detail/amd_warp_functions.h"),
+    ),
+    (
+        "hip/amd_detail/amd_hip_fp8.h",
+        include_str!("../../amda-cuda/include/hip/amd_detail/amd_hip_fp8.h"),
+    ),
+    (
+        "rocwmma/rocwmma.hpp",
+        include_str!("../../amda-cuda/include/rocwmma/rocwmma.hpp"),
+    ),
     ("nccl.h", "#pragma once\n#include \"amda_nccl.h\"\n"),
     ("nvml.h", "#pragma once\n#include \"amda_nvml.h\"\n"),
 ];
@@ -538,8 +562,10 @@ pub struct ClangBuildOptions {
     pub link_cublas: bool,
     pub link_nccl: bool,
     pub verbose: bool,
-    /// Forces source inputs to compile as CUDA `.cu` (set by `-x cu` / `--language cu`).
+    /// Forces source inputs to compile as CUDA `.cu` (set by `-x cu` / `--language cu` / `-x hip`).
     pub force_cuda_language: bool,
+    /// Uses Clang `-x hip --offload-host-only` for the host pass and links a hidden HIP->CUDA bridge.
+    pub hip_language: bool,
     /// Indicates an `nvcc -dlink` separate device-link step producing a relocatable `.o`.
     pub device_link_only: bool,
 }
@@ -560,6 +586,7 @@ impl Default for ClangBuildOptions {
             link_nccl: false,
             verbose: false,
             force_cuda_language: false,
+            hip_language: false,
             device_link_only: false,
         }
     }
@@ -618,7 +645,8 @@ pub fn split_nvcc_comma_options(raw: &str) -> Vec<String> {
 fn parse_cc_targets_csv(csv: &str) -> Result<Vec<IsaTarget>, String> {
     let mut out = Vec::new();
     for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let isa = IsaTarget::from_str(item).map_err(|e| e.to_string())?;
+        let base = item.split(':').next().unwrap_or(item).trim();
+        let isa = IsaTarget::from_str(base).map_err(|e| e.to_string())?;
         if !out.contains(&isa) {
             out.push(isa);
         }
@@ -732,6 +760,7 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
     let mut opts = ClangBuildOptions::default();
     let mut explicit_output = false;
     let mut explicit_targets = false;
+    let mut genco = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -746,7 +775,16 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
                 opts.output = PathBuf::from(&a["--output-file=".len()..]);
                 explicit_output = true;
             }
-            "-c" | "--compile" => opts.output_kind = ClangOutputKind::ObjectFile,
+            "-c" | "--compile" => {
+                if !genco {
+                    opts.output_kind = ClangOutputKind::ObjectFile;
+                }
+            }
+            "--genco" | "--offload-device-only" | "--cuda-device-only" => {
+                genco = true;
+                opts.output_kind = ClangOutputKind::Hsaco;
+                opts.mode = ClangDeviceMode::Amdgpu;
+            }
             "-dc" | "--device-c" => {
                 opts.output_kind = ClangOutputKind::ObjectFile;
                 if !opts.extra_cflags.iter().any(|f| f == "-fgpu-rdc") {
@@ -911,14 +949,38 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
                 let lang = args.get(i).ok_or_else(|| format!("missing language after {a}"))?;
                 if matches!(lang.as_str(), "cu" | "cuda") {
                     opts.force_cuda_language = true;
+                } else if lang.as_str() == "hip" {
+                    opts.force_cuda_language = true;
+                    opts.hip_language = true;
                 }
             }
             _ if a.starts_with("--language=") => {
                 let (_, lang) = a.split_once('=').unwrap_or(("", ""));
                 if matches!(lang, "cu" | "cuda") {
                     opts.force_cuda_language = true;
+                } else if lang == "hip" {
+                    opts.force_cuda_language = true;
+                    opts.hip_language = true;
                 }
             }
+            "-mllvm" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after -mllvm")?;
+                opts.extra_cflags.push("-mllvm".to_owned());
+                opts.extra_cflags.push(v.clone());
+            }
+            _ if a.starts_with("-mllvm=") => {
+                opts.extra_cflags.push("-mllvm".to_owned());
+                opts.extra_cflags.push(a["-mllvm=".len()..].to_owned());
+            }
+            "--rocm-path" | "--rocm-device-lib-path" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err(format!("missing value after {a}"));
+                }
+            }
+            _ if a.starts_with("--rocm-path=") || a.starts_with("--rocm-device-lib-path=") => {}
+            "--save-temps" => {}
             "-rdc" | "--relocatable-device-code" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| format!("missing bool after {a}"))?;
@@ -1107,6 +1169,61 @@ struct ClangWorkspace {
     include_dir: PathBuf,
 }
 
+const HIP_HOST_BRIDGE_C: &str = r#"
+#include <stddef.h>
+typedef struct { unsigned int x, y, z; } amda_dim3_t;
+
+extern void **__cudaRegisterFatBinary(void *fatCubin);
+extern void __cudaUnregisterFatBinary(void **handle);
+extern void __cudaRegisterFunction(
+    void **handle, const char *hostFun, char *deviceFun, const char *deviceName,
+    int thread_limit, void *tid, void *bid, void *bDim, void *gDim, int *wSize
+);
+extern void __cudaRegisterVar(
+    void **handle, char *hostVar, char *deviceAddress, const char *deviceName,
+    int ext, size_t size, int constant, int global
+);
+extern unsigned int __cudaPushCallConfiguration(amda_dim3_t grid, amda_dim3_t block, size_t shmem, void *stream);
+extern int __cudaPopCallConfiguration(amda_dim3_t *grid, amda_dim3_t *block, size_t *shmem, void **stream);
+extern int cudaLaunchKernel(const void *func, amda_dim3_t grid, amda_dim3_t block, void **args, size_t shmem, void *stream);
+
+__attribute__((visibility("hidden")))
+void **__hipRegisterFatBinary(void *fatCubin) {
+    return __cudaRegisterFatBinary(fatCubin);
+}
+__attribute__((visibility("hidden")))
+void __hipUnregisterFatBinary(void **handle) {
+    __cudaUnregisterFatBinary(handle);
+}
+__attribute__((visibility("hidden")))
+int __hipRegisterFunction(
+    void **handle, const char *hostFun, char *deviceFun, const char *deviceName,
+    int thread_limit, void *tid, void *bid, void *bDim, void *gDim, int *wSize
+) {
+    __cudaRegisterFunction(handle, hostFun, deviceFun, deviceName, thread_limit, tid, bid, bDim, gDim, wSize);
+    return 0;
+}
+__attribute__((visibility("hidden")))
+void __hipRegisterVar(
+    void **handle, char *hostVar, char *deviceAddress, const char *deviceName,
+    int ext, size_t size, int constant, int global
+) {
+    __cudaRegisterVar(handle, hostVar, deviceAddress, deviceName, ext, size, constant, global);
+}
+__attribute__((visibility("hidden")))
+unsigned int __hipPushCallConfiguration(amda_dim3_t grid, amda_dim3_t block, size_t shmem, void *stream) {
+    return __cudaPushCallConfiguration(grid, block, shmem, stream);
+}
+__attribute__((visibility("hidden")))
+int __hipPopCallConfiguration(amda_dim3_t *grid, amda_dim3_t *block, size_t *shmem, void **stream) {
+    return __cudaPopCallConfiguration(grid, block, shmem, stream);
+}
+__attribute__((visibility("hidden")))
+int hipLaunchKernel(const void *func, amda_dim3_t grid, amda_dim3_t block, void **args, size_t shmem, void *stream) {
+    return cudaLaunchKernel(func, grid, block, args, shmem, stream);
+}
+"#;
+
 const GLIBCXX_FLOAT128_GUARD_HEADER: &str = r#"#pragma once
 #if defined(__has_include_next)
 #if __has_include_next(<bits/c++config.h>)
@@ -1168,7 +1285,7 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
         }
         if matches!(
             f.as_str(),
-            "-I" | "-isystem" | "-iquote" | "-D" | "-U" | "-include"
+            "-I" | "-isystem" | "-iquote" | "-D" | "-U" | "-include" | "-mllvm"
         ) {
             out.push(f.clone());
             if let Some(val) = extra_cflags.get(i + 1) {
@@ -1182,6 +1299,7 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
             || f.starts_with("-D")
             || f.starts_with("-U")
             || (f.starts_with("-W") && !f.starts_with("-Wl,"))
+            || f.starts_with("-R")
             || f == "-w"
             || (f.starts_with("-f")
                 && !f.starts_with("-fsanitize")
@@ -1325,6 +1443,26 @@ fn compile_cu_to_amdgpu_obj(
     }
 
     let mcpu_flag = format!("-mcpu={}", opts.target.as_str());
+    let mut step2_extra = Vec::new();
+    let mut emit_resource_remarks = false;
+    let mut idx = 0usize;
+    while idx < dev_flags.len() {
+        let f = &dev_flags[idx];
+        if f == "-mllvm" {
+            step2_extra.push(f.clone());
+            if let Some(v) = dev_flags.get(idx + 1) {
+                step2_extra.push(v.clone());
+                idx += 2;
+                continue;
+            }
+        } else if f.starts_with("-R") {
+            if f.starts_with("-Rpass-analysis") {
+                emit_resource_remarks = true;
+            }
+            step2_extra.push(f.clone());
+        }
+        idx += 1;
+    }
     let obj_res = Command::new(clang)
         .args([
             "-target",
@@ -1335,6 +1473,7 @@ fn compile_cu_to_amdgpu_obj(
             "-nogpulib",
             "-c",
         ])
+        .args(&step2_extra)
         .arg(&ll_out)
         .arg("-o")
         .arg(obj_out)
@@ -1349,6 +1488,9 @@ fn compile_cu_to_amdgpu_obj(
             obj_res.status,
             String::from_utf8_lossy(&obj_res.stderr)
         )));
+    }
+    if emit_resource_remarks && !obj_res.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&obj_res.stderr));
     }
     Ok(())
 }
@@ -1890,24 +2032,46 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
             };
 
             let mut host_cmd = Command::new(&clang);
-            host_cmd
-                .args([
-                    "-x",
-                    "cuda",
-                    &std_flag,
-                    "-nocudainc",
-                    "-nocudalib",
-                    "--cuda-host-only",
-                    "-Xclang",
-                    "-target-sdk-version=12.3",
-                    "-Xclang",
-                    "-fcuda-include-gpubinary",
-                    "-Xclang",
-                ])
-                .arg(&fb_path)
-                .args(["-include", "amda_cuda_device.h", "-isystem"])
-                .arg(&ws.include_dir)
-                .arg(&opt_flag);
+            if opts.hip_language {
+                let first_target = opts.targets.first().copied().unwrap_or(IsaTarget::Gfx942);
+                let arch_flag = format!("--offload-arch={}", first_target.as_str());
+                host_cmd
+                    .args([
+                        "-x",
+                        "hip",
+                        &std_flag,
+                        "-nogpuinc",
+                        "-nogpulib",
+                        "--offload-host-only",
+                        &arch_flag,
+                        "-Xclang",
+                        "-fcuda-include-gpubinary",
+                        "-Xclang",
+                    ])
+                    .arg(&fb_path)
+                    .args(["-include", "amda_cuda_device.h", "-isystem"])
+                    .arg(&ws.include_dir)
+                    .arg(&opt_flag);
+            } else {
+                host_cmd
+                    .args([
+                        "-x",
+                        "cuda",
+                        &std_flag,
+                        "-nocudainc",
+                        "-nocudalib",
+                        "--cuda-host-only",
+                        "-Xclang",
+                        "-target-sdk-version=12.3",
+                        "-Xclang",
+                        "-fcuda-include-gpubinary",
+                        "-Xclang",
+                    ])
+                    .arg(&fb_path)
+                    .args(["-include", "amda_cuda_device.h", "-isystem"])
+                    .arg(&ws.include_dir)
+                    .arg(&opt_flag);
+            }
             if opts.output_kind == ClangOutputKind::SharedLib {
                 host_cmd.arg("-fPIC");
             }
@@ -2092,6 +2256,38 @@ pub fn build_cu_target(opts: &ClangBuildOptions) -> Result<ClangBuildSummary, Co
                 }
             }
         }
+    }
+
+    // For `-x hip` shared libraries and executables (e.g. TileLang `cython` backend), attach a
+    // hidden-visibility bridge forwarding Clang's `__hip*` registration/launch calls directly to
+    // `libamda_cuda.so`'s `__cuda*` entry points so zero `libamdhip64.so` is ever mapped.
+    if opts.hip_language {
+        let bridge_c = ws.root.join("amda_hip_host_bridge.c");
+        let bridge_o = ws.root.join("amda_hip_host_bridge.o");
+        fs::write(&bridge_c, HIP_HOST_BRIDGE_C)
+            .map_err(|e| CompileError::CacheIo(format!("write HIP host bridge: {e}")))?;
+        let mut bcmd = Command::new(&clang);
+        bcmd.args(["-x", "c", "-O2", "-fvisibility=hidden"]);
+        if opts.output_kind == ClangOutputKind::SharedLib {
+            bcmd.arg("-fPIC");
+        }
+        let bout = bcmd
+            .arg("-c")
+            .arg(&bridge_c)
+            .arg("-o")
+            .arg(&bridge_o)
+            .output()
+            .map_err(|e| {
+                CompileError::LoweringError(format!("failed to compile HIP host bridge: {e}"))
+            })?;
+        if !bout.status.success() {
+            return Err(CompileError::LoweringError(format!(
+                "HIP host bridge compile failed ({}):\n{}",
+                bout.status,
+                String::from_utf8_lossy(&bout.stderr)
+            )));
+        }
+        compiled_objs.push(bridge_o);
     }
 
     // Link host executable or shared library against AMDA's CUDA (+ optional cuBLAS / NCCL) runtime.
@@ -2814,5 +3010,170 @@ extern "C" void m12_host_nvtx_entry(const float *src, __half *oh, __nv_bfloat16 
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_nvcc_cli_supports_tilelang_hipcc_genco_and_shared() {
+        let genco_args: Vec<String> = vec![
+            "-x",
+            "hip",
+            "-O3",
+            "-c",
+            "-gline-tables-only",
+            "--offload-arch=gfx942:sramecc+:xnack-",
+            "--genco",
+            "-std=c++17",
+            "-mllvm",
+            "-amdgpu-early-inline-all=true",
+            "-Rpass-analysis=kernel-resource-usage",
+            "-o",
+            "kernel.hsaco",
+            "kernel.cc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts, explicit_targets } =
+            parse_nvcc_cli_args(&genco_args).expect("parse hipcc --genco")
+        else {
+            panic!("expected Build action");
+        };
+        assert!(explicit_targets);
+        assert_eq!(opts.output_kind, ClangOutputKind::Hsaco);
+        assert_eq!(opts.mode, ClangDeviceMode::Amdgpu);
+        assert_eq!(opts.targets, vec![IsaTarget::Gfx942]);
+        assert!(opts.hip_language);
+        assert!(opts.force_cuda_language);
+        assert!(opts.extra_cflags.iter().any(|f| f == "-mllvm"));
+        assert!(opts
+            .extra_cflags
+            .iter()
+            .any(|f| f == "-Rpass-analysis=kernel-resource-usage"));
+
+        // Ensure `--genco` before `-c` also remains sticky.
+        let reversed: Vec<String> = vec!["--genco", "-c", "--offload-arch=gfx942", "k.cc"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let NvccCliAction::Build { opts: rev_opts, .. } =
+            parse_nvcc_cli_args(&reversed).expect("parse reversed --genco -c")
+        else {
+            panic!("expected Build action");
+        };
+        assert_eq!(rev_opts.output_kind, ClangOutputKind::Hsaco);
+        assert_eq!(rev_opts.mode, ClangDeviceMode::Amdgpu);
+
+        let shared_args: Vec<String> = vec![
+            "-x",
+            "hip",
+            "-std=c++17",
+            "-fPIC",
+            "--offload-arch=gfx942",
+            "--shared",
+            "--save-temps",
+            "wrap.cpp",
+            "-o",
+            "wrap.so",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts: sh_opts, .. } =
+            parse_nvcc_cli_args(&shared_args).expect("parse hipcc --shared")
+        else {
+            panic!("expected Build action");
+        };
+        assert_eq!(sh_opts.output_kind, ClangOutputKind::SharedLib);
+        assert!(sh_opts.hip_language);
+    }
+
+    #[test]
+    fn clang_hip_headers_compile_tilelang_mfma_fp8_warp_and_ocml_to_cov5_hsaco() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        let tc = LlvmToolchain::discover();
+        if !tc.has_clang_cu_frontend() {
+            return;
+        }
+        let ws = ClangWorkspace::create().expect("workspace");
+        let hip_path = ws.root.join("tl_smoke.cc");
+        let hsaco_path = ws.root.join("tl_smoke.hsaco");
+        fs::write(
+            &hip_path,
+            r#"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+#include <hip/amd_detail/amd_warp_functions.h>
+#include <hip/amd_detail/amd_hip_fp8.h>
+#include <rocwmma/rocwmma.hpp>
+
+using float16x4 = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
+using float32x4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+
+extern "C" __global__ void m16_hip_header_smoke(
+    const _Float16 *a,
+    const _Float16 *b,
+    const hip_bfloat16 *bf_in,
+    float *out,
+    int *atomic_out,
+    unsigned char *fp8_out
+) {
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = __lane_id();
+    _Float16 s = __ocml_pown_f16(__ocml_sqrt_f16(a[tid]), 2);
+    float16x4 va = {s, a[tid], a[tid], a[tid]};
+    float16x4 vb = {b[tid], b[tid], b[tid], b[tid]};
+    float32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    acc = __builtin_amdgcn_mfma_f32_16x16x16f16(va, vb, acc, 0, 0, 0);
+    float reduced = __shfl_down(acc[0], 1u, 64);
+    reduced = __shfl_up(reduced, 1u, 64);
+    reduced = __shfl_xor(reduced, 2, 64);
+    reduced = __shfl(reduced, 0, 64);
+    float bfv = static_cast<float>(bf_in[tid]);
+    __hip_fp8_e4m3_fnuz f8_e4(bfv + reduced);
+    __hip_fp8_e5m2_fnuz f8_e5(bfv);
+    fp8_out[tid] = f8_e4.__x ^ f8_e5.__x;
+    if (lane == 0u) {
+        int cur = __hip_atomic_load(atomic_out, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(atomic_out, cur + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        atomicAdd(atomic_out, 1);
+    }
+    out[tid] = reduced + static_cast<float>(f8_e4);
+}
+"#,
+        )
+        .unwrap();
+
+        let args: Vec<String> = vec![
+            "-x",
+            "hip",
+            "-O3",
+            "-c",
+            "--offload-arch=gfx942",
+            "--genco",
+            "-std=c++17",
+            "-Rpass-analysis=kernel-resource-usage",
+            "-o",
+            hsaco_path.to_str().unwrap(),
+            hip_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let NvccCliAction::Build { opts, .. } =
+            parse_nvcc_cli_args(&args).expect("parse smoke cli")
+        else {
+            panic!("expected Build");
+        };
+        let summary = build_cu_target(&opts).expect("compile HIP smoke to HSACO");
+        let hsaco = fs::read(&summary.output_path).expect("read smoke HSACO");
+        let img = parse_hsaco(&hsaco).expect("parse emitted COv5 HSACO");
+        assert_eq!(img.isa, IsaTarget::Gfx942);
+        let k = img
+            .kernels
+            .iter()
+            .find(|k| k.name == "m16_hip_header_smoke")
+            .expect("kernel present in HSACO");
+        assert_eq!(k.private_segment_fixed_size, 0, "expected zero scratch spill");
     }
 }

@@ -155,7 +155,7 @@ done
 )
 
 # Public & drop-in C/C++ headers
-mkdir -p "${CORE_STAGE}/include/cooperative_groups" "${CORE_STAGE}/include/nvtx3"
+mkdir -p "${CORE_STAGE}/include/cooperative_groups" "${CORE_STAGE}/include/nvtx3" "${CORE_STAGE}/include/hip/amd_detail" "${CORE_STAGE}/include/rocwmma"
 for hdr in \
     amda_cuda.h \
     amda_cuda_device.h \
@@ -176,7 +176,13 @@ for hdr in \
     nvtx3/nvToolsExt.h \
     cublas_v2.h \
     cublasLt.h \
-    curand_kernel.h; do
+    curand_kernel.h \
+    hip/hip_runtime.h \
+    hip/hip_fp16.h \
+    hip/hip_bf16.h \
+    hip/amd_detail/amd_warp_functions.h \
+    hip/amd_detail/amd_hip_fp8.h \
+    rocwmma/rocwmma.hpp; do
     cp "${REPO_ROOT}/crates/amda-cuda/include/${hdr}" "${CORE_STAGE}/include/${hdr}"
 done
 cp "${REPO_ROOT}/crates/amda-cublas/include/amda_cublas.h" "${CORE_STAGE}/include/amda_cublas.h"
