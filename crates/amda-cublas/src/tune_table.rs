@@ -251,6 +251,8 @@ pub(crate) const fn strategy_to_tag(strat: GemmStrategy) -> &'static str {
         GemmStrategy::Db256x160 => "db_256x160",
         GemmStrategy::Db128x96 => "db_128x96",
         GemmStrategy::Db128x128Fp8 => "sk_db_128x128_fp8",
+        GemmStrategy::Swar256x256Fp8 => "sk_256x256_fp8",
+        GemmStrategy::Swar256x224Fp8 => "sk_256x224_fp8",
         GemmStrategy::Cdna4Pp256x256 => "cdna4_pp_256x256",
         GemmStrategy::Tile256 => "tile256",
         GemmStrategy::PersistStreamK => "persist_sk",
@@ -279,6 +281,8 @@ pub(crate) fn strategy_from_tag(raw: &str) -> Option<GemmStrategy> {
         "db_256x160" | "Db256x160" => Some(GemmStrategy::Db256x160),
         "db_128x96" | "Db128x96" => Some(GemmStrategy::Db128x96),
         "sk_db_128x128_fp8" | "Db128x128Fp8" => Some(GemmStrategy::Db128x128Fp8),
+        "sk_256x256_fp8" | "Swar256x256Fp8" => Some(GemmStrategy::Swar256x256Fp8),
+        "sk_256x224_fp8" | "Swar256x224Fp8" => Some(GemmStrategy::Swar256x224Fp8),
         "cdna4_pp_256x256" | "Cdna4Pp256x256" => Some(GemmStrategy::Cdna4Pp256x256),
         "tile256" | "Tile256" => Some(GemmStrategy::Tile256),
         "persist_sk" | "PersistStreamK" => Some(GemmStrategy::PersistStreamK),
@@ -377,6 +381,8 @@ fn canonical_strategy_geometry(
         GemmStrategy::Db256x160 => (256, 160, 64, 4, 2, wave, 1, 0, xcd_grid(256, 160)),
         GemmStrategy::Db128x96 => (128, 96, 32, 4, 2, wave, 2, 0, xcd_grid(128, 96)),
         GemmStrategy::Db128x128Fp8 => (128, 128, 128, 4, 2, wave, 2, 0, xcd_grid(128, 128)),
+        GemmStrategy::Swar256x256Fp8 => (256, 256, 128, 2, 4, wave, 1, 0, xcd_grid(256, 256)),
+        GemmStrategy::Swar256x224Fp8 => (256, 224, 128, 2, 4, wave, 1, 0, xcd_grid(256, 224)),
         GemmStrategy::Cdna4Pp256x256 => (256, 256, 64, 4, 2, wave, 2, 0, xcd_grid(256, 256)),
         GemmStrategy::Tile256 => (256, 224, 64, 8, 1, wave, 1, 0, "data_parallel"),
         GemmStrategy::PersistStreamK => (128, 64, 32, 2, 2, wave, 2, 0, "persist_sk"),
@@ -821,6 +827,8 @@ pub(crate) fn strategy_supported_for_call(
         GemmStrategy::Db256x160 => caps.has_db_256x160 && batch.max(1) == 1,
         GemmStrategy::Db128x96 => caps.has_db_128x96 && batch.max(1) == 1,
         GemmStrategy::Db128x128Fp8 => caps.has_sk_db_128x128_fp8,
+        GemmStrategy::Swar256x256Fp8 => caps.has_sk_256x256_fp8 && m >= 1024 && n >= 1024,
+        GemmStrategy::Swar256x224Fp8 => caps.has_sk_256x224_fp8 && m >= 1024 && n >= 1024,
         GemmStrategy::Cdna4Pp256x256 => caps.has_cdna4_pp_256x256 && m >= 512 && n >= 512,
         GemmStrategy::Tile256 => caps.has_256 && m >= TILE256_M && n >= TILE256_N,
         GemmStrategy::PersistStreamK => {
@@ -986,23 +994,28 @@ pub(crate) fn lookup_curated_sku_strategy(
         }
         "gfx942" => {
             // CDNA3 MI300X / MI325X (304 CUs, 64 KiB LDS/CU):
+            // Large FP8 GEMMs (>= 3072x3072) prefer 256x224 3-inst interleaved-SWAR (exact 16x19=304 WGs on 4096^3).
+            if m >= 3072 && n >= 3072 && key.prec_tag >= 3 {
+                return pick_first_supported(
+                    &[
+                        GemmStrategy::Swar256x224Fp8,
+                        GemmStrategy::Asm256x224,
+                        GemmStrategy::Swar256x256Fp8,
+                        GemmStrategy::Asm256x256,
+                        GemmStrategy::Db128x128Fp8,
+                        GemmStrategy::Asm128x128,
+                        GemmStrategy::Tile256,
+                        GemmStrategy::Tile128,
+                    ],
+                    m,
+                    n,
+                    batch,
+                    caps,
+                    include_tile64,
+                );
+            }
             // 4096x4096 -> 16x19 = 304 WGs = exact 1.00 wave across all 304 CUs with Asm256x224.
             if m == 4096 && n == 4096 {
-                if key.prec_tag >= 3 {
-                    return pick_first_supported(
-                        &[
-                            GemmStrategy::Asm256x256,
-                            GemmStrategy::Asm128x128,
-                            GemmStrategy::Tile256,
-                            GemmStrategy::Tile128,
-                        ],
-                        m,
-                        n,
-                        batch,
-                        caps,
-                        include_tile64,
-                    );
-                }
                 return pick_first_supported(
                     &[
                         GemmStrategy::Asm256x224,

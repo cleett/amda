@@ -115,6 +115,25 @@ fn mfma_igemm_fn(name: &'static std::ffi::CStr) -> Option<usize> {
     mock::mfma_fn(name)
 }
 
+#[cfg(not(test))]
+fn nchw_fast_conv_fn(name: &'static std::ffi::CStr) -> Option<usize> {
+    device::conv_nchw_fast_fn(name)
+}
+
+#[cfg(test)]
+fn nchw_fast_conv_fn(name: &'static std::ffi::CStr) -> Option<usize> {
+    mock::mfma_fn(name)
+}
+
+fn nchw_igemm_kernel_name(ty: usize, tile_n: usize) -> &'static std::ffi::CStr {
+    match (ty, tile_n) {
+        (9, 32) => c"amda_conv_nchw_igemm_bf16_128x32",
+        (9, _) => c"amda_conv_nchw_igemm_bf16_64x64",
+        (_, 32) => c"amda_conv_nchw_igemm_f16_128x32",
+        _ => c"amda_conv_nchw_igemm_f16_64x64",
+    }
+}
+
 fn mfma_kernel_name(ty: usize, tile_m: usize) -> &'static std::ffi::CStr {
     match (ty, tile_m) {
         (0, _) => c"amda_conv_igemm_f32_mfma",
@@ -135,6 +154,8 @@ const NHWC_SCRATCH_BYTES_HIGH_CU: usize = 96 * 1024 * 1024;
 enum FastConv {
     None,
     MfmaIgemm { last: bool, tile_m: usize, func: usize },
+    NchwDirect3x3SplitC { func: usize },
+    NchwMfmaIgemm { tile_m: usize, tile_n: usize, func: usize },
     NhwcIgemm,
     NchwDirect3x3,
 }
@@ -260,21 +281,63 @@ impl Plan {
         } else {
             None
         };
-        let mfma_choice = mfma_layout.and_then(|last| {
-            let want_128 = x.ty != 0
-                && kg > 32
-                && total_m >= 128
-                && total_m.div_ceil(128) * kg.div_ceil(64) * groups >= 64;
-            let primary = if want_128 { 128 } else { 64 };
-            mfma_igemm_fn(mfma_kernel_name(x.ty, primary))
-                .map(|func| (last, primary, func))
-                .or_else(|| {
-                    (primary != 64)
-                        .then(|| mfma_igemm_fn(mfma_kernel_name(x.ty, 64)).map(|f| (last, 64, f)))
-                        .flatten()
-                })
-        });
-        let fast = if let Some((last, tile_m, func)) = mfma_choice {
+        let nchw_dense = x.dense(false) && w.dense(false) && y.dense(false);
+        let nchw_splitc_3x3 = if is_2d
+            && allow_d3x3
+            && allow_mfma
+            && nchw_dense
+            && x.ty == 0
+            && w.dim[3] == 3
+            && w.dim[4] == 3
+            && stride == [1, 1, 1]
+            && dilation == [1, 1, 1]
+            && pad == [0, 1, 1]
+            && post == [0, 1, 1]
+            && y.dim[3] == x.dim[3]
+            && y.dim[4] == x.dim[4]
+            && kg <= 8
+            && cg >= 16
+        {
+            nchw_fast_conv_fn(c"amda_conv_nchw_direct_3x3_splitc_f32")
+        } else {
+            None
+        };
+        let nchw_mfma_choice = if nchw_splitc_3x3.is_none()
+            && mfma_layout == Some(false)
+            && matches!(x.ty, 2 | 9)
+        {
+            let (tm, tn) = if kg <= 32 { (128, 32) } else { (64, 64) };
+            nchw_fast_conv_fn(nchw_igemm_kernel_name(x.ty, tn)).map(|func| (tm, tn, func))
+        } else {
+            None
+        };
+        let mfma_choice = if nchw_splitc_3x3.is_none() && nchw_mfma_choice.is_none() {
+            mfma_layout.and_then(|last| {
+                let want_128 = x.ty != 0
+                    && kg > 32
+                    && total_m >= 128
+                    && total_m.div_ceil(128) * kg.div_ceil(64) * groups >= 64;
+                let primary = if want_128 { 128 } else { 64 };
+                mfma_igemm_fn(mfma_kernel_name(x.ty, primary))
+                    .map(|func| (last, primary, func))
+                    .or_else(|| {
+                        (primary != 64)
+                            .then(|| mfma_igemm_fn(mfma_kernel_name(x.ty, 64)).map(|f| (last, 64, f)))
+                            .flatten()
+                    })
+            })
+        } else {
+            None
+        };
+        let fast = if let Some(func) = nchw_splitc_3x3 {
+            FastConv::NchwDirect3x3SplitC { func }
+        } else if let Some((tile_m, tile_n, func)) = nchw_mfma_choice {
+            FastConv::NchwMfmaIgemm {
+                tile_m,
+                tile_n,
+                func,
+            }
+        } else if let Some((last, tile_m, func)) = mfma_choice {
             FastConv::MfmaIgemm { last, tile_m, func }
         } else if is_2d
             && allow_igemm
@@ -480,6 +543,127 @@ impl Plan {
                 ];
                 launch_mfma_igemm(
                     mfma_kernel_name(x.ty, tile_m),
+                    func,
+                    stream,
+                    grid,
+                    [256, 1, 1],
+                    &mut ptrs,
+                    &mut scalars,
+                )
+            }
+            FastConv::NchwDirect3x3SplitC { func } => {
+                let (n, c_tot, k_tot, g) = (x.dim[0], x.dim[1], w.dim[0], self.groups);
+                let (cg, kg) = (c_tot / g, k_tot / g);
+                let (h, w_in) = (x.dim[3], x.dim[4]);
+                let wtiles = w_in.div_ceil(8);
+                let (m_g, s_g) = magic_div_u32(g);
+                let (m_wt, s_wt) = magic_div_u32(wtiles);
+                let bias_ty = self.bias.as_ref().map_or(0, |b| b.ty);
+                let flags = ((self.relu as u32) << 1)
+                    | (((bias_ty == 0) as u32) << 2)
+                    | (((bias_ty == 9) as u32) << 3);
+                let bias_str = self.bias.as_ref().map_or(0, |b| b.s[1]) as u32;
+                let mut ptrs = [xp, wp, yp, zp, bp];
+                let mut scalars = [
+                    n as u32,
+                    cg as u32,
+                    kg as u32,
+                    h as u32,
+                    w_in as u32,
+                    3,
+                    3,
+                    h as u32,
+                    w_in as u32,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    flags,
+                    self.scale.to_bits(),
+                    bias_str,
+                    m_g,
+                    s_g,
+                    0,
+                    0,
+                    m_wt,
+                    s_wt,
+                    0,
+                    0,
+                    g as u32,
+                ];
+                let grid = [
+                    (h.div_ceil(8) * wtiles) as u32,
+                    kg.div_ceil(4) as u32,
+                    (n * g) as u32,
+                ];
+                launch_mfma_igemm(
+                    c"amda_conv_nchw_direct_3x3_splitc_f32",
+                    func,
+                    stream,
+                    grid,
+                    [256, 1, 1],
+                    &mut ptrs,
+                    &mut scalars,
+                )
+            }
+            FastConv::NchwMfmaIgemm {
+                tile_m,
+                tile_n,
+                func,
+            } => {
+                let (n, c_tot, k_tot, g) = (x.dim[0], x.dim[1], w.dim[0], self.groups);
+                let (cg, kg) = (c_tot / g, k_tot / g);
+                let (h, w_in) = (x.dim[3], x.dim[4]);
+                let (r, s) = (w.dim[3], w.dim[4]);
+                let (oh, ow) = (y.dim[3], y.dim[4]);
+                let (m_sp, s_sp) = magic_div_u32(oh * ow);
+                let (m_ow, s_ow) = magic_div_u32(ow);
+                let (m_c, s_c) = magic_div_u32(r * s);
+                let (m_s, s_s) = magic_div_u32(s);
+                let bias_ty = self.bias.as_ref().map_or(0, |b| b.ty);
+                let flags = ((self.relu as u32) << 1)
+                    | (((bias_ty == 0) as u32) << 2)
+                    | (((bias_ty == 9) as u32) << 3);
+                let bias_str = self.bias.as_ref().map_or(0, |b| b.s[1]) as u32;
+                let mut ptrs = [xp, wp, yp, zp, bp];
+                let mut scalars = [
+                    n as u32,
+                    cg as u32,
+                    kg as u32,
+                    h as u32,
+                    w_in as u32,
+                    r as u32,
+                    s as u32,
+                    oh as u32,
+                    ow as u32,
+                    self.stride[1] as u32,
+                    self.stride[2] as u32,
+                    self.dilation[1] as u32,
+                    self.dilation[2] as u32,
+                    self.pad[1] as u32,
+                    self.pad[2] as u32,
+                    flags,
+                    self.scale.to_bits(),
+                    bias_str,
+                    m_sp,
+                    s_sp,
+                    m_ow,
+                    s_ow,
+                    m_c,
+                    s_c,
+                    m_s,
+                    s_s,
+                    g as u32,
+                ];
+                let grid = [
+                    (n * oh * ow).div_ceil(tile_m) as u32,
+                    kg.div_ceil(tile_n) as u32,
+                    g as u32,
+                ];
+                launch_mfma_igemm(
+                    nchw_igemm_kernel_name(x.ty, tile_n),
                     func,
                     stream,
                     grid,

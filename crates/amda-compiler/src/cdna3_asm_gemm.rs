@@ -467,6 +467,24 @@ pub(crate) fn emit_fp8_swar_reg(out: &mut String, vr: u32, swar_vt0: u32) {
     );
 }
 
+/// 3-instruction CDNA3 OCP-to-FNUZ `-0.0` (`0x80 -> 0x00`) SWAR sanitizer (25% fewer VALU ops
+/// than [`emit_fp8_swar_reg`]). Requires `s53 = 0x7f7f7f7f` and two scratch VGPRs `t0`, `t1`.
+pub(crate) fn emit_fp8_swar_reg_3inst(out: &mut String, vr: u32, t0: u32, t1: u32) {
+    let _ = write!(
+        out,
+        "  v_and_b32_e32 v{t0}, s53, v{vr}\n\
+         \x20 v_add_u32_e32 v{t1}, s53, v{t0}\n\
+         \x20 v_and_or_b32 v{vr}, v{t1}, v{vr}, v{t0}\n"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterleaveOpt {
+    None,
+    Fp8Swar3,
+    NnTransposePair2,
+}
+
 fn emit_single_kernel(
     out: &mut String,
     kid: usize,
@@ -479,6 +497,81 @@ fn emit_single_kernel(
     } else {
         cdna3_asm_gemm_kernel_name(shape, dtype)
     };
+    emit_single_kernel_with_opts(out, kid, &name, shape, dtype, is_nn, InterleaveOpt::None);
+}
+
+/// Emits a `256×256` OCP-to-FNUZ FP8 TN CDNA3 kernel with 3-inst SWAR interleaved across
+/// `pair 2` MFMAs (for `A` chunks after `vmcnt(4)`) and `pair 3` `mf0` MFMAs (for `B` chunks).
+pub(crate) fn emit_cdna3_fp8_256x256_interleaved_swar_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(dtype.is_fp8(), "interleaved FP8 SWAR kernel requires FP8 dtype");
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x256,
+        dtype,
+        false,
+        InterleaveOpt::Fp8Swar3,
+    );
+}
+
+/// Emits a `256×224` OCP-to-FNUZ FP8 TN CDNA3 kernel (304 CUs = 16×19 exact 1-wave fill on
+/// `4096³`) with 3-inst SWAR interleaved across `pair 0` (56 MFMAs) and `mf0` (28 MFMAs).
+pub(crate) fn emit_cdna3_fp8_256x224_interleaved_swar_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(dtype.is_fp8(), "interleaved FP8 SWAR kernel requires FP8 dtype");
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x224,
+        dtype,
+        false,
+        InterleaveOpt::Fp8Swar3,
+    );
+}
+
+/// Emits a `256×256` NN (`ta=0, tb=0`) CDNA3 `f16`/`bf16` kernel with precomputed LDS write
+/// addresses and `v_perm_b32` transposed inside `pair 2` MFMAs (zero VALU ops in `mf0`).
+pub(crate) fn emit_cdna3_bf16_256x256_nn_interleaved_kernel(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    dtype: AsmGemmDtype,
+) {
+    assert!(
+        matches!(dtype, AsmGemmDtype::F16 | AsmGemmDtype::Bf16),
+        "interleaved NN kernel requires f16 or bf16"
+    );
+    emit_single_kernel_with_opts(
+        out,
+        kid,
+        name,
+        AsmGemmShape::Tile256x256,
+        dtype,
+        true,
+        InterleaveOpt::NnTransposePair2,
+    );
+}
+
+fn emit_single_kernel_with_opts(
+    out: &mut String,
+    kid: usize,
+    name: &str,
+    shape: AsmGemmShape,
+    dtype: AsmGemmDtype,
+    is_nn: bool,
+    interleave_opt: InterleaveOpt,
+) {
     let lpfx = format!(".Lk{kid}");
     let bm = shape.bm();
     let bn = shape.bn();
@@ -502,7 +595,14 @@ fn emit_single_kernel(
     let wave_m_shift = shape.wave_m().trailing_zeros();
     let acc_per_slot = shape.acc_per_slot();
     let acc_regs = shape.acc_regs();
-    let accum_off = shape.accum_offset_for(is_nn);
+    let nn_interleaved = interleave_opt == InterleaveOpt::NnTransposePair2;
+    let interleave_fp8_swar = interleave_opt == InterleaveOpt::Fp8Swar3;
+    let accum_off = if nn_interleaved {
+        assert_eq!(shape, AsmGemmShape::Tile256x256);
+        124
+    } else {
+        shape.accum_offset_for(is_nn)
+    };
     let total_vregs = accum_off + acc_regs;
     let sb_off = bm * bk_bytes;
     let is_32 = shape.is_32x32();
@@ -514,16 +614,27 @@ fn emit_single_kernel(
     let rd_lds_a_base = gld_b_voff_base + b_chunks;
     let rd_lds_b_base = rd_lds_a_base + k_pairs;
     let swar_vt0 = rd_lds_b_base + k_pairs;
+    let swar_vt1 = swar_vt0 + 1;
     let ds_a_base = swar_vt0;
     let ds_a_kxor = swar_vt0 + 1;
 
     let gld0_base = (if is_nn { ds_a_kxor + 1 } else { swar_vt0 + 1 }).next_multiple_of(4);
+    if interleave_fp8_swar {
+        assert!(swar_vt1 < gld0_base, "{name}: swar_vt1={swar_vt1} overlaps gld0_base={gld0_base}");
+    }
     let gld_slot_regs = total_gld * 4;
     let op_base = gld0_base + shape.gld_slots() * gld_slot_regs;
     let pair_a_regs = m_sub * 4;
     let pair_b_regs = n_sub * 4;
     let pair_stride = pair_a_regs + pair_b_regs;
-    assert!(op_base + 2 * pair_stride <= accum_off);
+    let nn_buf = op_base + 2 * pair_stride;
+    let nn_addr = nn_buf + 16;
+    if nn_interleaved {
+        assert_eq!(nn_buf, 100);
+        assert!(nn_addr + 8 <= accum_off);
+    } else {
+        assert!(op_base + 2 * pair_stride <= accum_off);
+    }
     assert!(accum_off.is_multiple_of(4) && accum_off >= 64 && total_vregs <= 256);
 
     let _ = writeln!(
@@ -838,6 +949,17 @@ fn emit_single_kernel(
              \x20 v_mov_b32_e32 v{t6}, s62\n",
             bk_shift + 3,
         );
+        if nn_interleaved {
+            for r in 0..8u32 {
+                let va = nn_addr + r;
+                let _ = write!(
+                    out,
+                    "  v_xor_b32_e32 v{va}, {r}, v{ds_a_kxor}\n\
+                     \x20 v_lshlrev_b32_e32 v{va}, 4, v{va}\n\
+                     \x20 v_or_b32_e32 v{va}, v{ds_a_base}, v{va}\n"
+                );
+            }
+        }
         for c in 0..a_chunks {
             let vdst = gld_a_voff_base + c;
             if c == 0 {
@@ -1161,11 +1283,51 @@ fn emit_single_kernel(
         out.push_str("  s_waitcnt vmcnt(0)\n");
         if do_san {
             for r in 0..gld_slot_regs {
-                emit_fp8_swar_reg(out, gld0_base + r, swar_vt0);
+                if interleave_fp8_swar {
+                    emit_fp8_swar_reg_3inst(out, gld0_base + r, swar_vt0, swar_vt1);
+                } else {
+                    emit_fp8_swar_reg(out, gld0_base + r, swar_vt0);
+                }
             }
         }
-        for op in dsw_slot_ops(0, 0, false) {
-            out.push_str(&op);
+        if nn_interleaved {
+            for c in 0..b_chunks {
+                let vsrc = gld0_base + a_chunks * 4 + c * 4;
+                let off = sb_off + c * step_rows * bk_bytes;
+                let _ = writeln!(out, "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}", vsrc + 3);
+            }
+            for p in 0..4u32 {
+                let g0 = gld0_base + p;
+                let g1 = gld0_base + 4 + p;
+                let g2 = gld0_base + 8 + p;
+                let g3 = gld0_base + 12 + p;
+                let d0 = nn_buf + p * 4;
+                let r0 = p * 2;
+                let r1 = r0 + 1;
+                let _ = write!(
+                    out,
+                    "  v_perm_b32 v{d0}, v{g1}, v{g0}, s86\n\
+                     \x20 v_perm_b32 v{}, v{g3}, v{g2}, s86\n\
+                     \x20 v_perm_b32 v{}, v{g1}, v{g0}, s87\n\
+                     \x20 v_perm_b32 v{}, v{g3}, v{g2}, s87\n\
+                     \x20 ds_write_b64 v{}, v[{d0}:{}] offset:{}\n\
+                     \x20 ds_write_b64 v{}, v[{}:{}] offset:{}\n",
+                    d0 + 1,
+                    d0 + 2,
+                    d0 + 3,
+                    nn_addr + r0,
+                    d0 + 1,
+                    r0 * bk_bytes,
+                    nn_addr + r1,
+                    d0 + 2,
+                    d0 + 3,
+                    r1 * bk_bytes,
+                );
+            }
+        } else {
+            for op in dsw_slot_ops(0, 0, false) {
+                out.push_str(&op);
+            }
         }
         out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n");
         for op in dsr_stage_ops(0, 0, 0) {
@@ -1178,6 +1340,70 @@ fn emit_single_kernel(
         );
 
         let emit_dsw_and_mf1 = |out: &mut String, last_cur: u32, tail_ops: &[String]| {
+            if nn_interleaved && k_pairs == 4 && a_chunks == 4 && b_chunks == 4 {
+                out.push_str(
+                    "  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_waitcnt vmcnt(0)\n  s_setprio 1\n",
+                );
+                let mf0 = mfma_half_ops(last_cur, 0);
+                let mut dsw = Vec::with_capacity((b_chunks + 8) as usize);
+                for c in 0..b_chunks {
+                    let vsrc = gld0_base + a_chunks * 4 + c * 4;
+                    let off = sb_off + c * step_rows * bk_bytes;
+                    dsw.push(format!(
+                        "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}\n",
+                        vsrc + 3
+                    ));
+                }
+                for p in 0..4u32 {
+                    let d0 = nn_buf + p * 4;
+                    let r0 = p * 2;
+                    let r1 = r0 + 1;
+                    dsw.push(format!(
+                        "  ds_write_b64 v{}, v[{d0}:{}] offset:{}\n",
+                        nn_addr + r0,
+                        d0 + 1,
+                        r0 * bk_bytes
+                    ));
+                    dsw.push(format!(
+                        "  ds_write_b64 v{}, v[{}:{}] offset:{}\n",
+                        nn_addr + r1,
+                        d0 + 2,
+                        d0 + 3,
+                        r1 * bk_bytes
+                    ));
+                }
+                interleave_ops(out, &mf0, &dsw);
+                out.push_str("  s_setprio 0\n  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
+                let mf1 = mfma_half_ops(last_cur, 1);
+                interleave_ops(out, &mf1, tail_ops);
+                out.push_str("  s_setprio 0\n");
+                return;
+            }
+            if interleave_fp8_swar && do_san && a_chunks == 4 && b_chunks == 4 {
+                out.push_str(
+                    "  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_waitcnt vmcnt(0)\n  s_setprio 1\n",
+                );
+                let mf0 = mfma_half_ops(last_cur, 0);
+                // First 4 ops: raw A ds_write_b128 (already sanitized in pair 0/2).
+                // Next 4 ops: 3-inst sanitize B chunk + ds_write_b128 interleaved with mf0.
+                let mut dsw = dsw_slot_ops(0, 0, false).into_iter().take(a_chunks as usize).collect::<Vec<_>>();
+                for c in 0..b_chunks {
+                    let vsrc = gld0_base + a_chunks * 4 + c * 4;
+                    let off = sb_off + c * step_rows * bk_bytes;
+                    let mut blk = String::new();
+                    for r in 0..4u32 {
+                        emit_fp8_swar_reg_3inst(&mut blk, vsrc + r, swar_vt0, swar_vt1);
+                    }
+                    let _ = writeln!(blk, "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}", vsrc + 3);
+                    dsw.push(blk);
+                }
+                interleave_ops(out, &mf0, &dsw);
+                out.push_str("  s_setprio 0\n  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
+                let mf1 = mfma_half_ops(last_cur, 1);
+                interleave_ops(out, &mf1, tail_ops);
+                out.push_str("  s_setprio 0\n");
+                return;
+            }
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_waitcnt vmcnt(0)\n");
             if do_san {
                 for r in 0..gld_slot_regs {
@@ -1215,12 +1441,52 @@ fn emit_single_kernel(
             for pair in 1..(k_pairs - 1) {
                 let cur = pair & 1;
                 let nxt = cur ^ 1;
-                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                let mut mf = mfma_half_ops(cur, 0);
-                mf.extend(mfma_half_ops(cur, 1));
-                let rds = dsr_stage_ops(pair + 1, nxt, 0);
-                interleave_ops(out, &mf, &rds);
-                out.push_str("  s_setprio 0\n");
+                if nn_interleaved && pair == k_pairs - 2 && a_chunks == 4 && b_chunks == 4 {
+                    // Transpose all 4 A chunks into v[nn_buf..nn_buf+16] inside pair 2 MFMAs.
+                    out.push_str("  s_waitcnt vmcnt(4) lgkmcnt(0)\n  s_setprio 1\n");
+                    let mut mf = mfma_half_ops(cur, 0);
+                    mf.extend(mfma_half_ops(cur, 1));
+                    let mut comb = dsr_stage_ops(pair + 1, nxt, 0);
+                    for p in 0..4u32 {
+                        let g0 = gld0_base + p;
+                        let g1 = gld0_base + 4 + p;
+                        let g2 = gld0_base + 8 + p;
+                        let g3 = gld0_base + 12 + p;
+                        let d0 = nn_buf + p * 4;
+                        comb.push(format!(
+                            "  v_perm_b32 v{d0}, v{g1}, v{g0}, s86\n\
+                             \x20 v_perm_b32 v{}, v{g3}, v{g2}, s86\n\
+                             \x20 v_perm_b32 v{}, v{g1}, v{g0}, s87\n\
+                             \x20 v_perm_b32 v{}, v{g3}, v{g2}, s87\n",
+                            d0 + 1,
+                            d0 + 2,
+                            d0 + 3
+                        ));
+                    }
+                    interleave_ops(out, &mf, &comb);
+                    out.push_str("  s_setprio 0\n");
+                } else if interleave_fp8_swar && do_san && pair == k_pairs - 2 && a_chunks == 4 && b_chunks == 4 {
+                    // First 4 buffer_load_dwordx4 instructions (A chunks) have returned once vmcnt(4) clears.
+                    out.push_str("  s_waitcnt vmcnt(4) lgkmcnt(0)\n  s_setprio 1\n");
+                    let mut mf = mfma_half_ops(cur, 0);
+                    mf.extend(mfma_half_ops(cur, 1));
+                    let mut comb = dsr_stage_ops(pair + 1, nxt, 0);
+                    for r in (0..(a_chunks * 4)).step_by(2) {
+                        let mut blk = String::new();
+                        emit_fp8_swar_reg_3inst(&mut blk, gld0_base + r, swar_vt0, swar_vt1);
+                        emit_fp8_swar_reg_3inst(&mut blk, gld0_base + r + 1, swar_vt0, swar_vt1);
+                        comb.push(blk);
+                    }
+                    interleave_ops(out, &mf, &comb);
+                    out.push_str("  s_setprio 0\n");
+                } else {
+                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                    let mut mf = mfma_half_ops(cur, 0);
+                    mf.extend(mfma_half_ops(cur, 1));
+                    let rds = dsr_stage_ops(pair + 1, nxt, 0);
+                    interleave_ops(out, &mf, &rds);
+                    out.push_str("  s_setprio 0\n");
+                }
             }
             let last_cur = (k_pairs - 1) & 1;
             let r0 = dsr_stage_ops(0, 0, 0);
@@ -1251,12 +1517,28 @@ fn emit_single_kernel(
                 for pair in 0..(k_pairs - 1) {
                     let cur = pair & 1;
                     let nxt = cur ^ 1;
-                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                    let mut mf = mfma_half_ops(cur, 0);
-                    mf.extend(mfma_half_ops(cur, 1));
-                    let rds = dsr_stage_ops(pair + 1, nxt, 0);
-                    interleave_ops(out, &mf, &rds);
-                    out.push_str("  s_setprio 0\n");
+                    if interleave_fp8_swar && do_san && pair == 0 && a_chunks == 4 && b_chunks == 4 {
+                        // k_pairs == 2 (256x224 FP8): 8 loads in flight (4 A then 4 B).
+                        // Sanitize all 16 A regs across pair 0's 56 MFMAs once vmcnt(4) clears.
+                        out.push_str("  s_waitcnt vmcnt(4) lgkmcnt(0)\n  s_setprio 1\n");
+                        let mut mf = mfma_half_ops(cur, 0);
+                        mf.extend(mfma_half_ops(cur, 1));
+                        let mut comb = dsr_stage_ops(pair + 1, nxt, 0);
+                        for r in 0..(a_chunks * 4) {
+                            let mut blk = String::new();
+                            emit_fp8_swar_reg_3inst(&mut blk, gld0_base + r, swar_vt0, swar_vt1);
+                            comb.push(blk);
+                        }
+                        interleave_ops(out, &mf, &comb);
+                        out.push_str("  s_setprio 0\n");
+                    } else {
+                        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                        let mut mf = mfma_half_ops(cur, 0);
+                        mf.extend(mfma_half_ops(cur, 1));
+                        let rds = dsr_stage_ops(pair + 1, nxt, 0);
+                        interleave_ops(out, &mf, &rds);
+                        out.push_str("  s_setprio 0\n");
+                    }
                 }
                 let last_cur = (k_pairs - 1) & 1;
                 let r0 = dsr_stage_ops(0, 0, 0);
@@ -1915,6 +2197,26 @@ mod tests {
         compile_llvm_ir_and_asm_to_hsaco, disassemble_hsaco_with_objdump, LlvmToolchain,
     };
     use amda_elf::IsaTarget;
+
+    #[test]
+    fn fp8_swar_3inst_is_bit_exact_on_all_256_bytes() {
+        const MASK: u32 = 0x7f7f_7f7f;
+        for b in 0u32..=255 {
+            for shift in [0, 8, 16, 24] {
+                let vr = b << shift;
+                let t0 = MASK & vr;
+                let t1 = MASK.wrapping_add(t0);
+                let out = (t1 & vr) | t0;
+                let exp = if b == 0x80 { 0 } else { vr };
+                assert_eq!(out, exp, "byte=0x{b:02x} shift={shift}");
+            }
+        }
+        let mut s = String::new();
+        emit_fp8_swar_reg_3inst(&mut s, 20, 14, 15);
+        assert!(s.contains("v_and_b32_e32 v14, s53, v20"));
+        assert!(s.contains("v_add_u32_e32 v15, s53, v14"));
+        assert!(s.contains("v_and_or_b32 v20, v15, v20, v14"));
+    }
 
     #[test]
     fn cdna3_asm_gemm_module_assembles_and_disassembles_zero_spill() {

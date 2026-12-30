@@ -4081,7 +4081,14 @@ def _patch_triton_amd_compiler(mod):
     if callable(orig_parse_options):
         def _amda_parse_options(self, options):
             opts = dict(options) if isinstance(options, dict) else options
-            want_sched = os.environ.get("AMDA_TRITON_SCHED_VARIANT", "local").strip()
+            want_sched = os.environ.get("AMDA_TRITON_SCHED_VARIANT", "").strip()
+            if (
+                not want_sched
+                and isinstance(opts, dict)
+                and opts.get("num_stages") == 1
+                and os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") != "1"
+            ):
+                want_sched = "local"
             if (
                 want_sched
                 and want_sched != "0"
@@ -4365,6 +4372,22 @@ def _amda_inductor_amd_props(device=0):
         return None
 
 
+def _amda_xcc_count(amd):
+    if not isinstance(amd, dict):
+        return None
+    arch = str(amd.get("arch", "") or "")
+    cu = int(amd.get("multiprocessor_count", 0) or 0)
+    if arch.startswith(("gfx94", "gfx95")):
+        if cu >= 192:
+            return 8
+        if cu >= 64:
+            return 4
+        return 1
+    if arch.startswith(("gfx10", "gfx11", "gfx12")):
+        return 1
+    return None
+
+
 def _patch_inductor_runtime_hints(mod):
     if getattr(mod, "__amda_inductor_hints_shimmed__", False):
         return mod
@@ -4386,17 +4409,22 @@ def _patch_inductor_runtime_hints(mod):
         if _amda_inductor_amd_tuning_active() and getattr(props, "type", None) == "cuda":
             amd = _amda_inductor_amd_props(device)
             if amd is not None:
+                xcc = _amda_xcc_count(amd)
                 if dataclasses.is_dataclass(props):
-                    return dataclasses.replace(
-                        props, type="hip", cc=amd["arch"], warp_size=amd["warp_size"]
-                    )
+                    kw = {"type": "hip", "cc": amd["arch"], "warp_size": amd["warp_size"]}
+                    if xcc is not None and "xcc_count" in getattr(props, "__dataclass_fields__", {}):
+                        kw["xcc_count"] = xcc
+                    return dataclasses.replace(props, **kw)
                 if hasattr(props, "_replace"):
-                    return props._replace(
-                        type="hip", cc=amd["arch"], warp_size=amd["warp_size"]
-                    )
+                    kw = {"type": "hip", "cc": amd["arch"], "warp_size": amd["warp_size"]}
+                    if xcc is not None and "xcc_count" in getattr(props, "_fields", ()):
+                        kw["xcc_count"] = xcc
+                    return props._replace(**kw)
                 props.type = "hip"
                 props.cc = amd["arch"]
                 props.warp_size = amd["warp_size"]
+                if xcc is not None and hasattr(props, "xcc_count"):
+                    props.xcc_count = xcc
         return props
 
     def _amda_create(cls, device):
@@ -5054,30 +5082,33 @@ def _amda_analytical_rocm_mm_configs(configs, amd=None, m=None, n=None, k=None, 
         lds_req = (bm + bn) * bk * eb
         if lds_req > lds_limit:
             continue
+        kpack_vals = (1, 2) if bk <= 32 else (2, 1)
         for grp in (4, 8, 16):
             for wpe in (0, 2):
-                updates = {
-                    "BLOCK_M": bm,
-                    "BLOCK_N": bn,
-                    "BLOCK_K": bk,
-                    "GROUP_M": grp,
-                    "num_stages": 2,
-                    "num_warps": nw,
-                    "kpack": 2,
-                    "waves_per_eu": wpe,
-                    "matrix_instr_nonkdim": 16,
-                }
-                cand = _amda_cfg_clone(proto, updates) if proto is not None else dict(updates)
-                kk = _key_of(cand)
-                if kk not in seen:
-                    seen.add(kk)
-                    enriched.append(cand)
+                for kp in kpack_vals:
+                    updates = {
+                        "BLOCK_M": bm,
+                        "BLOCK_N": bn,
+                        "BLOCK_K": bk,
+                        "GROUP_M": grp,
+                        "num_stages": 2,
+                        "num_warps": nw,
+                        "kpack": kp,
+                        "waves_per_eu": wpe,
+                        "matrix_instr_nonkdim": 16,
+                    }
+                    cand = _amda_cfg_clone(proto, updates) if proto is not None else dict(updates)
+                    kk = _key_of(cand)
+                    if kk not in seen:
+                        seen.add(kk)
+                        enriched.append(cand)
 
     def _score(c):
         bm = max(1, int(_amda_cfg_get(c, "BLOCK_M", 64) or 64))
         bn = max(1, int(_amda_cfg_get(c, "BLOCK_N", 64) or 64))
         bk = max(1, int(_amda_cfg_get(c, "BLOCK_K", 32) or 32))
         kp = int(_amda_cfg_get(c, "kpack", 1) or 1)
+        wpe = int(_amda_cfg_get(c, "waves_per_eu", 0) or 0)
         ai = (bm * bn) / float(bm + bn)
         wave_pen = 0.0
         if isinstance(m, int) and isinstance(n, int) and m > 0 and n > 0:
@@ -5089,8 +5120,14 @@ def _amda_analytical_rocm_mm_configs(configs, amd=None, m=None, n=None, k=None, 
                 wave_pen += 50.0
             if n < bn:
                 wave_pen += 50.0
-        kp_bonus = 6.0 if (kp >= 2 and bk >= 32) else 0.0
-        return -(ai + kp_bonus - wave_pen)
+        kp_bonus = 4.0 if (bk == 32 and kp == 1) else (4.0 if (bk >= 64 and kp >= 2) else 0.0)
+        wpe_bonus = 0.0
+        if bk == 32 and kp == 1 and wpe == 2 and (bm, bn) in ((128, 256), (256, 128)):
+            wpe_bonus = 55.0
+            grp = int(_amda_cfg_get(c, "GROUP_M", 0) or 0)
+            if grp in (16, 4):
+                wpe_bonus += 10.0
+        return -(ai + kp_bonus + wpe_bonus - wave_pen)
 
     enriched.sort(key=_score)
     return enriched
@@ -8122,8 +8159,49 @@ assert kopts_user["BLOCK_M"] == 64 and kopts_user["kpack"] == 1 and kopts_user["
 assert fd.get_flex_decode_configs(128)[0]["matrix_instr_nonkdim"] == 16
 assert mmc.NUM_XCDS == 8 and mmc._get_num_xcds() == 8 and mmc.should_use_xcd_swizzle() is True and mmc.use_rocm() is True
 mm_cfgs = tt.ROCmMMTemplateConfigHeuristic().get_mm_configs(4096, 4096, 4096)
+assert any(
+    c.get("BLOCK_M") == 128
+    and c.get("BLOCK_N") == 256
+    and c.get("BLOCK_K") == 32
+    and c.get("GROUP_M") == 16
+    and c.get("kpack") == 1
+    and c.get("waves_per_eu") == 2
+    for c in mm_cfgs[:10]
+), mm_cfgs[:10]
 assert any(c.get("kpack") == 2 and c.get("BLOCK_M") == 128 and c.get("BLOCK_N") == 256 for c in mm_cfgs), mm_cfgs[:5]
 assert any(c.get("BLOCK_M") == 32 and c.get("BLOCK_N") == 128 for c in mm_cfgs), "missing skinny-M tile"
+# Verify xcc_count propagation (CDNA 304 CUs -> 8, RDNA 64 CUs -> 1) and default sched unset
+assert ws._amda_xcc_count({"arch": "gfx942", "multiprocessor_count": 304}) == 8
+assert ws._amda_xcc_count({"arch": "gfx942", "multiprocessor_count": 128}) == 4
+assert ws._amda_xcc_count({"arch": "gfx1201", "multiprocessor_count": 64}) == 1
+_DpXcc = namedtuple("_DpXcc", ["type", "cc", "warp_size", "xcc_count"])
+_FakeH = types.SimpleNamespace(DeviceProperties=type("DP", (), {"create": classmethod(lambda cls, d: _DpXcc("cuda", 90, 32, None))}))
+ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
+state["arch"] = "gfx942"
+state["warpSize"] = 64
+state["multiprocessor_count"] = 304
+ws._patch_inductor_runtime_hints(_FakeH)
+_dp_xcc = _FakeH.DeviceProperties.create(_Dev("cuda", 0))
+assert (_dp_xcc.type, _dp_xcc.cc, _dp_xcc.warp_size, _dp_xcc.xcc_count) == ("hip", "gfx942", 64, 8), _dp_xcc
+import dataclasses, os
+os.environ.pop("AMDA_TRITON_SCHED_VARIANT", None)
+_seen_opts = []
+class _FakeHipBackend:
+    def get_module_map(self):
+        return {"triton.language.extra.libdevice": "libdev"}
+    def parse_options(self, options):
+        _seen_opts.append(dict(options))
+        return options
+_fake_hip_mod = types.SimpleNamespace(HIPBackend=_FakeHipBackend, HIPOptions=dataclasses.make_dataclass("HIPOptions", [("instruction_sched_variant", str, "")]))
+ws._patch_triton_amd_compiler(_fake_hip_mod)
+_FakeHipBackend().parse_options({"num_warps": 4, "num_stages": 2})
+assert "instruction_sched_variant" not in _seen_opts[-1], _seen_opts[-1]
+_FakeHipBackend().parse_options({"num_warps": 4, "num_stages": 1})
+assert _seen_opts[-1].get("instruction_sched_variant") == "local", _seen_opts[-1]
+os.environ["AMDA_TRITON_SCHED_VARIANT"] = "local"
+_FakeHipBackend().parse_options({"num_warps": 4, "num_stages": 2})
+assert _seen_opts[-1].get("instruction_sched_variant") == "local", _seen_opts[-1]
+os.environ.pop("AMDA_TRITON_SCHED_VARIANT", None)
 # Verify RDNA flex drops MFMA kwargs
 ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
 state["arch"] = "gfx1201"

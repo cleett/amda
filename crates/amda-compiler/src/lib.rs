@@ -15,6 +15,7 @@ pub mod cdna_skinny_sk;
 pub mod rdna4_asm_gemm;
 pub mod clang;
 pub mod conv_igemm;
+pub mod conv_nchw_fast;
 pub mod deflate;
 pub mod error;
 pub mod f32_mfma;
@@ -100,7 +101,8 @@ pub use cdna3_bf16_db::{
 pub use cdna_skinny_sk::{
     cdna4_pp_256x256_kernel_name, cdna_skinny_sk_kernel_metadata_list,
     db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, is_cdna_skinny_sk_module_request,
-    persist_sk_128x64_kernel_name, skinny_db_kernel_name, SkinnyDbShape,
+    nn_256x256_kernel_name, persist_sk_128x64_kernel_name, skinny_db_kernel_name,
+    swar_256x224_fp8_kernel_name, swar_256x256_fp8_kernel_name, SkinnyDbShape,
     CDNA_SKINNY_SK_CACHE_TAG, CDNA_SKINNY_SK_GFX942_KERNEL_COUNT,
     CDNA_SKINNY_SK_GFX950_KERNEL_COUNT, CDNA_SKINNY_SK_MODULE_SENTINEL, DB_128X128_FP8_DTYPES,
     SKINNY_DB_VARIANTS,
@@ -121,6 +123,12 @@ pub use conv_igemm::{
     CONV_IGEMM_BF16_MFMA, CONV_IGEMM_BF16_MFMA_128X64, CONV_IGEMM_BLOCK_THREADS,
     CONV_IGEMM_F16_MFMA, CONV_IGEMM_F16_MFMA_128X64, CONV_IGEMM_F32_MFMA,
     CONV_IGEMM_KERNARG_BYTES, CONV_IGEMM_KERNEL_COUNT, CONV_IGEMM_MODULE_SENTINEL,
+};
+pub use conv_nchw_fast::{
+    conv_nchw_fast_module_kernel_metadata_list, emit_conv_nchw_fast_module_llvm_ir,
+    is_conv_nchw_fast_module_request, CONV_NCHW_DIRECT_3X3_SPLITC_F32, CONV_NCHW_FAST_CACHE_TAG,
+    CONV_NCHW_FAST_KERNEL_COUNT, CONV_NCHW_FAST_MODULE_SENTINEL, CONV_NCHW_IGEMM_BF16_128X32,
+    CONV_NCHW_IGEMM_BF16_64X64, CONV_NCHW_IGEMM_F16_128X32, CONV_NCHW_IGEMM_F16_64X64,
 };
 pub use softmax_w64::{
     emit_softmax_w64_llvm_ir, is_softmax_w64_module_request, softmax_w64_kernel_metadata_list,
@@ -1365,6 +1373,9 @@ impl Compiler {
         if is_conv_igemm_module_request(data) {
             return self.compile_conv_igemm_module(target);
         }
+        if is_conv_nchw_fast_module_request(data) {
+            return self.compile_conv_nchw_fast_module(target);
+        }
         if is_softmax_w64_module_request(data) {
             return self.compile_softmax_w64_module(target);
         }
@@ -2382,6 +2393,88 @@ impl Compiler {
                     ir: empty_ir(),
                     cache_hit: false,
                 })
+            },
+        )
+    }
+
+    /// Compiles the standalone lazily-cached NCHW-fast CDNA3/CDNA4 conv module
+    /// (`; AMDA_CONV_NCHW_FAST_MODULE v1`, `+0 B` `core_builtin.amda-aot`).
+    pub fn compile_conv_nchw_fast_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if !conv_igemm_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "NCHW-fast conv module requires CDNA3/CDNA4 (target {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            CONV_NCHW_FAST_CACHE_TAG,
+        );
+        self.compile_builtin_module_single_flight(
+            key,
+            target,
+            |img| img.kernels.len() == CONV_NCHW_FAST_KERNEL_COUNT,
+            || {
+                if !crate::cache::tier1_has_external_llvm() {
+                    return Err(CompileError::LoweringError(
+                        "NCHW-fast conv module requires external LLVM (llc + ld.lld)".to_owned(),
+                    ));
+                }
+                let mut last_err = None;
+                for bf16 in [Bf16OperandAbi::I16, Bf16OperandAbi::Bfloat] {
+                    let Some(llvm) = emit_conv_nchw_fast_module_llvm_ir(target, bf16) else {
+                        continue;
+                    };
+                    let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let mut metas = conv_nchw_fast_module_kernel_metadata_list();
+                    let descriptors =
+                        patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+                    let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
+                        .unwrap_or(llvm_hsaco);
+                    let text_len = parse_hsaco(&hsaco)
+                        .ok()
+                        .and_then(|img| {
+                            img.sections
+                                .iter()
+                                .find(|s| s.name == ".text")
+                                .map(|s| s.data.len())
+                        })
+                        .unwrap_or(0);
+                    let regalloc = synthesize_regalloc_from_descriptors(
+                        target,
+                        &descriptors,
+                        text_len,
+                        &empty_ir(),
+                        Some(&metas),
+                    );
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: Some(llvm),
+                        native_asm: None,
+                        regalloc,
+                        ir: empty_ir(),
+                        cache_hit: false,
+                    });
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    CompileError::LoweringError(
+                        "failed to emit NCHW-fast conv module IR".to_owned(),
+                    )
+                }))
             },
         )
     }

@@ -746,17 +746,23 @@ mod conv_gemm_tests {
                         tr.conv_launches += 1;
                         unsafe { run_scalar_conv(args) };
                     }
-                    b"amda_conv_igemm_f32_mfma" => {
+                    b"amda_conv_igemm_f32_mfma" | b"amda_conv_nchw_direct_3x3_splitc_f32" => {
                         tr.mfma_launches += 1;
                         tr.mfma_names.push(name.to_str().unwrap());
                         unsafe { run_mfma_igemm(0, args) };
                     }
-                    b"amda_conv_igemm_f16_mfma" | b"amda_conv_igemm_f16_mfma_128x64" => {
+                    b"amda_conv_igemm_f16_mfma"
+                    | b"amda_conv_igemm_f16_mfma_128x64"
+                    | b"amda_conv_nchw_igemm_f16_128x32"
+                    | b"amda_conv_nchw_igemm_f16_64x64" => {
                         tr.mfma_launches += 1;
                         tr.mfma_names.push(name.to_str().unwrap());
                         unsafe { run_mfma_igemm(2, args) };
                     }
-                    b"amda_conv_igemm_bf16_mfma" | b"amda_conv_igemm_bf16_mfma_128x64" => {
+                    b"amda_conv_igemm_bf16_mfma"
+                    | b"amda_conv_igemm_bf16_mfma_128x64"
+                    | b"amda_conv_nchw_igemm_bf16_128x32"
+                    | b"amda_conv_nchw_igemm_bf16_64x64" => {
                         tr.mfma_launches += 1;
                         tr.mfma_names.push(name.to_str().unwrap());
                         unsafe { run_mfma_igemm(9, args) };
@@ -1735,7 +1741,33 @@ mod conv_gemm_tests {
             );
             assert_eq!(tr.mfma_launches, 1);
             assert_eq!(tr.direct3x3_launches, 0);
+            if ty == 2 {
+                assert_eq!(tr.mfma_names, vec!["amda_conv_nchw_igemm_f16_128x32"]);
+            }
         }
+
+        // i197_128to4_3x3_nchw_f32 (downscaled H=W=8) -> zero-workspace Split-C direct conv
+        let tr = execute_mfma(
+            &ConvSpec {
+                ty: 0,
+                last: false,
+                x_dims: &[1, 128, 8, 8],
+                w_dims: &[4, 128, 3, 3],
+                y_dims: &[1, 4, 8, 8],
+                stride: [1, 1],
+                pad: [1, 1],
+                has_z: false,
+                z_scale: 1.0,
+                bias_ty: None,
+                bias_stride: 1,
+                relu: false,
+            },
+            1,
+            true,
+            "i197_128to4_3x3_nchw_f32",
+        );
+        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.mfma_names, vec!["amda_conv_nchw_direct_3x3_splitc_f32"]);
 
         // conv3x3_grp4_nchw_f16 -> MFMA iGEMM
         let tr = execute_mfma(
@@ -1876,12 +1908,13 @@ mod conv_gemm_tests {
                 relu: false,
             },
             1,
-            false,
-            "i197_128to4_3x3_nchw_f32_high_cu_gemm",
+            true,
+            "i197_128to4_3x3_nchw_f32_high_cu_splitc",
         );
-        assert_eq!(tr.mfma_launches, 0);
+        assert_eq!(tr.mfma_launches, 1);
+        assert_eq!(tr.mfma_names, vec!["amda_conv_nchw_direct_3x3_splitc_f32"]);
         assert_eq!(tr.direct3x3_launches, 0);
-        assert!(tr.gemm_calls >= 1);
+        assert_eq!(tr.gemm_calls, 0);
 
         // Small-r thin-K f32 (`r = 27 < 64`) stays on zero-workspace conv_nchw_direct_3x3_kg4_f32
         // even on high-CU GPUs (and on <128-CU GPUs like RX 6800 XT all w.dim[0] < 16 stay direct).

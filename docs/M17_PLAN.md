@@ -58,3 +58,16 @@ Full tables live in [`gfx942-20261230-3c023e7.md`](hardware_reports/gfx942-20261
 - **T2 (`scaled_mm_fp8_8192`/`4096` & `4096×14336` NN `bf16`)**: Route `8192³` FP8 to `Asm256x256` (`tune_table.rs`/`lib.rs`), interleave 32-op FP8 SWAR inside `mf0` (`cdna3_asm_gemm.rs`), explore `BK=64B` DB `256×256` FP8, and hoist/pre-transpose `4096×14336` NN `bf16` (`0.883×`).
 - **T3 (`lora256 → >=1.00×`)**: 4× unrolled `amda_dtod_v4_u32` (`4.9 ms` in `lora256`) + `__amda_wg256` (zero reg doubling) for `> 2048`-reg elementwise kernels.
 - **T4 (`cuDNN` `i197_128to4_3x3_nchw_f32` `0.626×` & `i197_256g8_3x3_nchw_f16` `0.587×`)**: 256-thread Split-C zero-workspace NCHW `3×3` `K<=8` `f32` direct conv + spatial-coalesced NCHW A-tile loader for grouped `f16` MFMA iGEMM.
+
+---
+
+## 5. M17.2 Closure Summary (`feat/m17-2-perf-closure`, Run 2 on `635426859`)
+
+All four M17.2 tracks landed at **`+0 B` AOT (`11,704,439 B`)**, `M17_2_TAR_BYTES = 17,486,058 B`, `BAD_LDD = 0`, `bad_maps = 0`, `DMESG_DELTA = 0`, zero `/opt/rocm`, and full numerical parity (`cos = 1.0` on BF16/F16/F32, `cos = 0.999287` / `neg0_nans = 0` on FP8):
+
+- **T1 (`wheel_shims.rs`)**: `flex_attention_bf16` FWD **`1.872×` WIN** (`0.8093 vs 1.5149 ms`), FWD+BWD **`0.925×`** (`2.7942 vs 2.5847 ms`), `max_autotune_conv2d_bf16` **`1.125×` WIN** (`0.2044 vs 0.2300 ms`), `max_autotune_mm_triton_4096` `0.888×` (up from `0.858×` Run 1), `xcc_count=8` propagated.
+- **T2 (`cdna3_asm_gemm.rs`, `cdna_skinny_sk.rs`, `tile_tuner.rs`, `tune_table.rs`, `amda-cublas/src/lib.rs`)**: 3-inst OCP-to-FNUZ `-0.0` SWAR + standalone `amda_sk_256x224_swar_*` and `amda_sk_256x256_nn_{f16,bf16}` (`24` zero-spill kernels). `4096×14336×4096` NN bf16 improved `0.880× → 0.906×` (`801.04 vs 725.98 µs`); `scaled_mm_fp8_4096` improved `0.782× → 0.824×` (`199.68 µs`, probe `sk_256x256_fp8` `195.56 µs` = `702.80 TF/s`); `scaled_mm_fp8_8192` improved `0.802× → 0.827×` (`1,143.00 µs`, probe `sk_256x224_fp8` `1,139.84 µs` = `964.62 TF/s`). All 8 skinny `32/64` GEMMs win (`1.086–1.241×`), `4096×256` wins (`1.074–1.079×`), `4096³ f16` wins (`1.056×`).
+- **T3 (`launch.rs`, `amdgpu_isa.rs`)**: 4× unrolled `amda_dtod_v4_u32` lifted `lora256` to **`0.979×`** (`286,827.2 vs 292,963.2 tok/s`), while `lora128` (**`1.008×`**), `compile_sft` (**`1.036×`**, `0` breaks), `liger_sft` (**`1.133×`**), and `qlora` (`0.279×` peak VRAM) all stayed green.
+- **T4 (`conv_nchw_fast.rs`, `cudnn/{device,conv,tests}.rs`)**: **5/5 `G5` cuDNN benchmarks now beat Stock ROCm 10.2 MIOpen** — `i197_128to4_3x3_nchw_f32` **`1.008×` WIN** (`56.48 vs 56.93 µs`, up from `0.626×`), `i197_256g8_3x3_nchw_f16` **`1.036×` WIN** (`58.96 vs 61.10 µs`, up from `0.587×`), `i197_3to64_7x7_nhwc_f32` **`1.791×` WIN**, `i197_3to64_7x7_nhwc_f16` **`1.869×` WIN**, and `conv3x3_fused_add_relu_f16` **`1.113×` WIN**.
+
+Full numbers live in [`gfx942-20261230-3c023e7.md`](hardware_reports/gfx942-20261230-3c023e7.md) Section 9.

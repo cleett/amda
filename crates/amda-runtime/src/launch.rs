@@ -76,8 +76,8 @@ pub(crate) const DTOD_KERNEL_PTX: &str = r#"
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<10>;
-    .reg .b64 %rd<12>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<22>;
 
     ld.param.u64 %rd1, [dst_ptr];
     ld.param.u64 %rd2, [src_ptr];
@@ -93,6 +93,36 @@ pub(crate) const DTOD_KERNEL_PTX: &str = r#"
     cvt.u64.u32 %rd5, %r3;
     add.u64 %rd4, %rd4, %rd5;
     mul.wide.u32 %rd6, %r4, %r2;
+    shl.b64 %rd10, %rd6, 1;
+    add.u64 %rd10, %rd10, %rd6;
+    shl.b64 %rd11, %rd6, 2;
+    shl.b64 %rd12, %rd6, 4;
+    setp.le.u64 %p1, %rd3, %rd10;
+    @%p1 bra $L_COPY;
+    sub.u64 %rd13, %rd3, %rd10;
+
+$L_COPY4:
+    setp.ge.u64 %p1, %rd4, %rd13;
+    @%p1 bra $L_COPY;
+    shl.b64 %rd7, %rd4, 4;
+    add.u64 %rd14, %rd2, %rd7;
+    add.u64 %rd15, %rd14, %rd12;
+    add.u64 %rd16, %rd15, %rd12;
+    add.u64 %rd17, %rd16, %rd12;
+    ld.global.v4.u32 {%r5, %r6, %r7, %r8}, [%rd14];
+    ld.global.v4.u32 {%r9, %r10, %r11, %r12}, [%rd15];
+    ld.global.v4.u32 {%r13, %r14, %r15, %r16}, [%rd16];
+    ld.global.v4.u32 {%r17, %r18, %r19, %r20}, [%rd17];
+    add.u64 %rd18, %rd1, %rd7;
+    add.u64 %rd19, %rd18, %rd12;
+    add.u64 %rd20, %rd19, %rd12;
+    add.u64 %rd21, %rd20, %rd12;
+    st.global.v4.u32 [%rd18], {%r5, %r6, %r7, %r8};
+    st.global.v4.u32 [%rd19], {%r9, %r10, %r11, %r12};
+    st.global.v4.u32 [%rd20], {%r13, %r14, %r15, %r16};
+    st.global.v4.u32 [%rd21], {%r17, %r18, %r19, %r20};
+    add.u64 %rd4, %rd4, %rd11;
+    bra $L_COPY4;
 
 $L_COPY:
     setp.ge.u64 %p1, %rd4, %rd3;

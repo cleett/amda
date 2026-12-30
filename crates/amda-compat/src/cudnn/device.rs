@@ -157,6 +157,46 @@ pub fn launch_grid(
 /// Cached CDNA3/4 native MFMA implicit GEMM module sentinel (handled by `amda-compiler`).
 #[cfg_attr(test, allow(dead_code))]
 const CONV_IGEMM_MODULE_SENTINEL: &[u8] = b"; AMDA_CONV_IGEMM_MODULE v2\0";
+/// Standalone lazily-cached NCHW-fast conv module sentinel (`+0 B` `core_builtin.amda-aot`).
+#[cfg_attr(test, allow(dead_code))]
+const CONV_NCHW_FAST_MODULE_SENTINEL: &[u8] = b"; AMDA_CONV_NCHW_FAST_MODULE v2\0";
+
+/// Returns the cached `CUfunction` handle for `name` from the standalone NCHW-fast conv module
+/// on the current context, or `None` if unsupported, disabled, or running on a non-CDNA3/4 GPU.
+#[cfg_attr(test, allow(dead_code))]
+pub fn conv_nchw_fast_fn(name: &'static CStr) -> Option<usize> {
+    if std::env::var("AMDA_CUDNN_NCHW_FAST").as_deref() == Ok("0")
+        || std::env::var("AMDA_CUDNN_MFMA_IGEMM").as_deref() == Ok("0")
+    {
+        return None;
+    }
+    type Cache = Mutex<HashMap<usize, Option<(usize, HashMap<&'static CStr, usize>)>>>;
+    static NCHW_FAST_MODS: LazyLock<Cache> = LazyLock::new(Default::default);
+    let (ctx, Driver { load, get, .. }) = context().ok()?;
+    let mut cache = NCHW_FAST_MODS.lock().unwrap();
+    let entry = cache.entry(ctx).or_insert_with(|| {
+        let mut module = 0usize;
+        let rc = unsafe { load(&mut module, CONV_NCHW_FAST_MODULE_SENTINEL.as_ptr()) };
+        if rc == 0 && module != 0 {
+            Some((module, HashMap::new()))
+        } else {
+            None
+        }
+    });
+    let (module, fns) = entry.as_mut()?;
+    if let Some(&f) = fns.get(name) {
+        return (f != 0).then_some(f);
+    }
+    let mut f = 0usize;
+    let rc = unsafe { get(&mut f, *module, name.as_ptr()) };
+    if rc == 0 && f != 0 {
+        fns.insert(name, f);
+        Some(f)
+    } else {
+        fns.insert(name, 0);
+        None
+    }
+}
 
 /// Returns the cached `CUfunction` handle for `name` from the native CDNA3/4 MFMA implicit GEMM
 /// module on the current context, or `None` if unsupported, disabled via `AMDA_CUDNN_MFMA_IGEMM=0`,

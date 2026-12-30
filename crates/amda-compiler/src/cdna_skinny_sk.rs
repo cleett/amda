@@ -22,8 +22,10 @@
 //!     - `amda_sk_cdna4_pp_256x256_{f16,bf16}` (`240` VGPRs)
 
 use crate::cdna3_asm_gemm::{
-    amda_asm_gemm_kernel_args, emit_fp8_swar_reg, emit_vgpr_udiv_rem, interleave_ops,
-    AsmGemmDtype, AMDA_ASM_GEMM_KERNARG_BYTES,
+    amda_asm_gemm_kernel_args, emit_cdna3_bf16_256x256_nn_interleaved_kernel,
+    emit_cdna3_fp8_256x224_interleaved_swar_kernel, emit_cdna3_fp8_256x256_interleaved_swar_kernel,
+    emit_fp8_swar_reg, emit_vgpr_udiv_rem, interleave_ops, AsmGemmDtype,
+    AMDA_ASM_GEMM_KERNARG_BYTES,
 };
 use crate::error::CompileError;
 use amda_elf::{IsaTarget, KernelMetadata};
@@ -32,9 +34,9 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone skinny/Stream-K module.
 pub const CDNA_SKINNY_SK_MODULE_SENTINEL: &str = "; AMDA_CDNA_SKINNY_SK_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v1";
+pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v3";
 /// Number of kernels exported on CDNA3 (`gfx942`).
-pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 14;
+pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 24;
 /// Number of kernels exported on CDNA4 (`gfx950`).
 pub const CDNA_SKINNY_SK_GFX950_KERNEL_COUNT: usize = 2;
 
@@ -168,6 +170,21 @@ pub fn db_128x128_fp8_kernel_name(dtype: AsmGemmDtype) -> String {
     format!("amda_sk_db_128x128_{}", dtype.suffix())
 }
 
+/// Returns the canonical symbol name for a Family E `256x256` interleaved-SWAR FP8 kernel.
+pub fn swar_256x256_fp8_kernel_name(dtype: AsmGemmDtype) -> String {
+    format!("amda_sk_256x256_swar_{}", dtype.suffix())
+}
+
+/// Returns the canonical symbol name for a Family F `256x224` interleaved-SWAR FP8 kernel.
+pub fn swar_256x224_fp8_kernel_name(dtype: AsmGemmDtype) -> String {
+    format!("amda_sk_256x224_swar_{}", dtype.suffix())
+}
+
+/// Returns the canonical symbol name for a Family G `256x256` pair-2-transposed NN kernel.
+pub fn nn_256x256_kernel_name(dtype: AsmGemmDtype) -> String {
+    format!("amda_sk_256x256_nn_{}", dtype.suffix())
+}
+
 /// Returns the canonical symbol name for a Family D CDNA4 ping-pong `256x256` kernel.
 pub fn cdna4_pp_256x256_kernel_name(dtype: AsmGemmDtype) -> String {
     format!("amda_sk_cdna4_pp_256x256_{}", dtype.suffix())
@@ -214,6 +231,25 @@ pub fn cdna_skinny_sk_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetad
                     65_536,
                     512,
                 );
+            }
+            for &dtype in &DB_128X128_FP8_DTYPES {
+                push_meta(
+                    &mut out,
+                    swar_256x256_fp8_kernel_name(dtype),
+                    65_536,
+                    512,
+                );
+            }
+            for &dtype in &DB_128X128_FP8_DTYPES {
+                push_meta(
+                    &mut out,
+                    swar_256x224_fp8_kernel_name(dtype),
+                    65_536,
+                    512,
+                );
+            }
+            for dtype in [AsmGemmDtype::F16, AsmGemmDtype::Bf16] {
+                push_meta(&mut out, nn_256x256_kernel_name(dtype), 65_536, 512);
             }
         }
         IsaTarget::Gfx950 => {
@@ -269,6 +305,30 @@ pub fn emit_cdna_skinny_sk_module(target: IsaTarget) -> Result<String, CompileEr
                     92,
                 );
                 kid += 1;
+            }
+            for (idx, &dtype) in DB_128X128_FP8_DTYPES.iter().enumerate() {
+                emit_cdna3_fp8_256x256_interleaved_swar_kernel(
+                    &mut out,
+                    200 + idx,
+                    &swar_256x256_fp8_kernel_name(dtype),
+                    dtype,
+                );
+            }
+            for (idx, &dtype) in DB_128X128_FP8_DTYPES.iter().enumerate() {
+                emit_cdna3_fp8_256x224_interleaved_swar_kernel(
+                    &mut out,
+                    220 + idx,
+                    &swar_256x224_fp8_kernel_name(dtype),
+                    dtype,
+                );
+            }
+            for (idx, dtype) in [AsmGemmDtype::F16, AsmGemmDtype::Bf16].into_iter().enumerate() {
+                emit_cdna3_bf16_256x256_nn_interleaved_kernel(
+                    &mut out,
+                    240 + idx,
+                    &nn_256x256_kernel_name(dtype),
+                    dtype,
+                );
             }
         }
         IsaTarget::Gfx950 => {

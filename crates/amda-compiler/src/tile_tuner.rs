@@ -130,6 +130,8 @@ pub enum TileStrategyKind {
     Db256x160,
     Db128x96,
     Db128x128Fp8,
+    Swar256x256Fp8,
+    Swar256x224Fp8,
     Cdna4Pp256x256,
     Tile256,
     PersistStreamK,
@@ -160,6 +162,8 @@ impl TileStrategyKind {
         Self::Db256x160,
         Self::Db128x96,
         Self::Db128x128Fp8,
+        Self::Swar256x256Fp8,
+        Self::Swar256x224Fp8,
         Self::Cdna4Pp256x256,
         Self::Tile256,
         Self::PersistStreamK,
@@ -190,6 +194,8 @@ impl TileStrategyKind {
             Self::Db256x160 => "db_256x160",
             Self::Db128x96 => "db_128x96",
             Self::Db128x128Fp8 => "sk_db_128x128_fp8",
+            Self::Swar256x256Fp8 => "sk_256x256_fp8",
+            Self::Swar256x224Fp8 => "sk_256x224_fp8",
             Self::Cdna4Pp256x256 => "cdna4_pp_256x256",
             Self::Tile256 => "tile256",
             Self::PersistStreamK => "persist_sk",
@@ -221,6 +227,8 @@ impl TileStrategyKind {
             "db_256x160" | "Db256x160" => Some(Self::Db256x160),
             "db_128x96" | "Db128x96" => Some(Self::Db128x96),
             "sk_db_128x128_fp8" | "Db128x128Fp8" => Some(Self::Db128x128Fp8),
+            "sk_256x256_fp8" | "Swar256x256Fp8" => Some(Self::Swar256x256Fp8),
+            "sk_256x224_fp8" | "Swar256x224Fp8" => Some(Self::Swar256x224Fp8),
             "cdna4_pp_256x256" | "Cdna4Pp256x256" => Some(Self::Cdna4Pp256x256),
             "tile256" | "Tile256" => Some(Self::Tile256),
             "persist_sk" | "PersistStreamK" => Some(Self::PersistStreamK),
@@ -254,6 +262,8 @@ impl TileStrategyKind {
                 | Self::Db256x160
                 | Self::Db128x96
                 | Self::Db128x128Fp8
+                | Self::Swar256x256Fp8
+                | Self::Swar256x224Fp8
                 | Self::Cdna4Pp256x256
         )
     }
@@ -615,6 +625,12 @@ impl TileConfig {
             TileStrategyKind::Db128x128Fp8 if dtype.is_fp8() => {
                 Some(format!("amda_sk_db_128x128_{}", dtype.as_str()))
             }
+            TileStrategyKind::Swar256x256Fp8 if dtype.is_fp8() => {
+                Some(format!("amda_sk_256x256_swar_{}", dtype.as_str()))
+            }
+            TileStrategyKind::Swar256x224Fp8 if dtype.is_fp8() => {
+                Some(format!("amda_sk_256x224_swar_{}", dtype.as_str()))
+            }
             TileStrategyKind::Cdna4Pp256x256
                 if matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16) =>
             {
@@ -810,7 +826,9 @@ pub fn is_tile_config_feasible(
     if cfg.strategy.is_asm() {
         let isa_ok = match cfg.strategy {
             TileStrategyKind::Cdna4Pp256x256 => isa == IsaTarget::Gfx950 && cfg.elem_bytes == 2,
-            TileStrategyKind::Db128x128Fp8 => isa == IsaTarget::Gfx942 && cfg.elem_bytes == 1,
+            TileStrategyKind::Db128x128Fp8
+            | TileStrategyKind::Swar256x256Fp8
+            | TileStrategyKind::Swar256x224Fp8 => isa == IsaTarget::Gfx942 && cfg.elem_bytes == 1,
             TileStrategyKind::Skinny32x64
             | TileStrategyKind::Skinny32x128
             | TileStrategyKind::Skinny128x32
@@ -831,6 +849,8 @@ pub fn is_tile_config_feasible(
                     | TileStrategyKind::Asm256x224
                     | TileStrategyKind::Asm128x128
                     | TileStrategyKind::Db128x128Fp8
+                    | TileStrategyKind::Swar256x256Fp8
+                    | TileStrategyKind::Swar256x224Fp8
             )
         {
             return Err(TilePruneReason::AsmFp8ShapeUnsupported(cfg.strategy));
@@ -1149,6 +1169,34 @@ pub fn enumerate_candidate_tile_configs_with_stats(
             TileGridPolicy::XcdRemap(8),
             1,
         ));
+        if m >= 1024 && n >= 1024 {
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Swar256x256Fp8,
+                256,
+                256,
+                128,
+                2,
+                4,
+                cdna_wave,
+                1,
+                0,
+                TileGridPolicy::XcdRemap(8),
+                1,
+            ));
+            raw_candidates.push(TileConfig::new(
+                TileStrategyKind::Swar256x224Fp8,
+                256,
+                224,
+                128,
+                2,
+                4,
+                cdna_wave,
+                1,
+                0,
+                TileGridPolicy::XcdRemap(8),
+                1,
+            ));
+        }
     }
     if isa == IsaTarget::Gfx950
         && matches!(dtype, TuneDtype::F16 | TuneDtype::Bf16)
@@ -1490,6 +1538,8 @@ pub fn estimate_tile_config_latency_ns(
         TileStrategyKind::Db256x160 => 915,
         TileStrategyKind::Db128x96 => 895,
         TileStrategyKind::Db128x128Fp8 => 920,
+        TileStrategyKind::Swar256x256Fp8 => 940,
+        TileStrategyKind::Swar256x224Fp8 => 950,
         TileStrategyKind::Cdna4Pp256x256 => 955,
         TileStrategyKind::Tile256 => 640,
         TileStrategyKind::PersistStreamK => 610,
@@ -2432,6 +2482,8 @@ mod tests {
                 TileStrategyKind::Asm256x256
                     | TileStrategyKind::Asm128x128
                     | TileStrategyKind::Db128x128Fp8
+                    | TileStrategyKind::Swar256x256Fp8
+                    | TileStrategyKind::Swar256x224Fp8
             ) {
                 assert!(
                     !matches!(c.grid_policy, TileGridPolicy::SplitK(sk) if sk > 1),
@@ -2471,10 +2523,19 @@ mod tests {
         assert_eq!(res.evals_used, 4);
         assert!(
             seen.iter().any(|c| {
-                c.strategy == TileStrategyKind::Asm256x256
+                matches!(
+                    c.strategy,
+                    TileStrategyKind::Swar256x256Fp8 | TileStrategyKind::Asm256x256
+                ) && c.grid_policy == TileGridPolicy::XcdRemap(8)
+            }),
+            "expected Swar256x256Fp8 or Asm256x256 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|c| {
+                c.strategy == TileStrategyKind::Swar256x224Fp8
                     && c.grid_policy == TileGridPolicy::XcdRemap(8)
             }),
-            "expected Asm256x256 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
+            "expected Swar256x224Fp8 XcdRemap(8) in top-4 initial seeds, got: {seen:?}"
         );
     }
 

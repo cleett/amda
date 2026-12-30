@@ -799,6 +799,9 @@ struct FastKernels {
     sk_db_64x64: [usize; 2],
     sk_persist_128x64: [usize; 2],
     sk_db_128x128_fp8: [usize; 4],
+    sk_256x256_fp8: [usize; 4],
+    sk_256x224_fp8: [usize; 4],
+    sk_256x256_nn: [usize; 2],
     cdna4_pp_256x256: [usize; 2],
 }
 
@@ -811,6 +814,9 @@ struct LoadedCdnaSkinnySkKernels {
     k64x64: [usize; 2],
     persist_128x64: [usize; 2],
     db_128x128_fp8: [usize; 4],
+    swar_256x256_fp8: [usize; 4],
+    swar_256x224_fp8: [usize; 4],
+    nn_256x256: [usize; 2],
     cdna4_pp_256x256: [usize; 2],
 }
 
@@ -846,7 +852,7 @@ const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
 const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
-const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v1\0";
+const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v3\0";
 const MAX_TUNE_C_TMP_BYTES: usize = 128 * 1024 * 1024;
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
@@ -939,6 +945,8 @@ enum GemmStrategy {
     Db256x160,
     Db128x96,
     Db128x128Fp8,
+    Swar256x256Fp8,
+    Swar256x224Fp8,
     Cdna4Pp256x256,
     Tile256,
     PersistStreamK,
@@ -980,6 +988,8 @@ impl GemmStrategy {
                 | Self::Db256x160
                 | Self::Db128x96
                 | Self::Db128x128Fp8
+                | Self::Swar256x256Fp8
+                | Self::Swar256x224Fp8
                 | Self::Cdna4Pp256x256
         )
     }
@@ -1007,6 +1017,8 @@ struct GemmKernelCaps {
     has_db_256x160: bool,
     has_db_128x96: bool,
     has_sk_db_128x128_fp8: bool,
+    has_sk_256x256_fp8: bool,
+    has_sk_256x224_fp8: bool,
     has_cdna4_pp_256x256: bool,
     has_256: bool,
     has_persist_sk: bool,
@@ -1053,6 +1065,12 @@ fn collect_gemm_candidates(
     }
     if caps.has_sk_db_128x128_fp8 {
         cands.push(GemmStrategy::Db128x128Fp8);
+    }
+    if caps.has_sk_256x256_fp8 && m >= 1024 && n >= 1024 {
+        cands.push(GemmStrategy::Swar256x256Fp8);
+    }
+    if caps.has_sk_256x224_fp8 && m >= 1024 && n >= 1024 {
+        cands.push(GemmStrategy::Swar256x224Fp8);
     }
     if caps.has_cdna4_pp_256x256 && m >= 512 && n >= 512 {
         cands.push(GemmStrategy::Cdna4Pp256x256);
@@ -1506,7 +1524,15 @@ fn resolve_asm_launch(
         }
     }
     let h = if is_nn {
-        fast.asm_nn_handles[shape as usize][dt as usize]
+        if arch == AsmArch::Cdna3
+            && shape == AsmShapeIdx::S256x256
+            && matches!(dt, AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)
+            && fast.sk_256x256_nn[dt as usize] != 0
+        {
+            fast.sk_256x256_nn[dt as usize]
+        } else {
+            fast.asm_nn_handles[shape as usize][dt as usize]
+        }
     } else {
         fast.asm_handles[shape as usize][dt as usize]
     };
@@ -1864,6 +1890,15 @@ fn select_gemm_strategy(
         if let Ok(force) = std::env::var("AMDA_CUBLAS_ASM_SHAPE") {
             match force.as_str() {
                 "256x256" if caps.has_asm_256x256 => return GemmStrategy::Asm256x256,
+                "sk_256x256_fp8" if caps.has_sk_256x256_fp8 && m >= 1024 && n >= 1024 => {
+                    return GemmStrategy::Swar256x256Fp8
+                }
+                "sk_256x224_fp8" if caps.has_sk_256x224_fp8 && m >= 1024 && n >= 1024 => {
+                    return GemmStrategy::Swar256x224Fp8
+                }
+                "sk_db_128x128_fp8" if caps.has_sk_db_128x128_fp8 => {
+                    return GemmStrategy::Db128x128Fp8
+                }
                 "256x224" if caps.has_asm_256 => return GemmStrategy::Asm256x224,
                 "256x128" if caps.has_asm_256x128 => return GemmStrategy::Asm256x128,
                 "128x128" if caps.has_asm_128 => return GemmStrategy::Asm128x128,
@@ -1979,6 +2014,12 @@ fn select_gemm_strategy(
             && n.is_multiple_of(256)
         {
             return GemmStrategy::Asm256x256;
+        }
+        if caps.has_sk_256x224_fp8 && m >= 3072 && n >= 3072 {
+            return GemmStrategy::Swar256x224Fp8;
+        }
+        if caps.has_sk_256x256_fp8 && m >= 3072 && n >= 3072 {
+            return GemmStrategy::Swar256x256Fp8;
         }
         if caps.has_asm_256 && m >= 3072 && n >= 3072 {
             return GemmStrategy::Asm256x224;
@@ -2467,6 +2508,9 @@ impl FastKernels {
                     sk_db_64x64: skk.k64x64,
                     sk_persist_128x64: skk.persist_128x64,
                     sk_db_128x128_fp8: skk.db_128x128_fp8,
+                    sk_256x256_fp8: skk.swar_256x256_fp8,
+                    sk_256x224_fp8: skk.swar_256x224_fp8,
+                    sk_256x256_nn: skk.nn_256x256,
                     cdna4_pp_256x256: skk.cdna4_pp_256x256,
                 }
             }
@@ -2786,6 +2830,22 @@ impl FastKernels {
                 get(c"amda_sk_db_128x128_e4m3_e5m2"),
                 get(c"amda_sk_db_128x128_e5m2_e4m3"),
                 get(c"amda_sk_db_128x128_e5m2_e5m2"),
+            ],
+            swar_256x256_fp8: [
+                get(c"amda_sk_256x256_swar_e4m3_e4m3"),
+                get(c"amda_sk_256x256_swar_e4m3_e5m2"),
+                get(c"amda_sk_256x256_swar_e5m2_e4m3"),
+                get(c"amda_sk_256x256_swar_e5m2_e5m2"),
+            ],
+            swar_256x224_fp8: [
+                get(c"amda_sk_256x224_swar_e4m3_e4m3"),
+                get(c"amda_sk_256x224_swar_e4m3_e5m2"),
+                get(c"amda_sk_256x224_swar_e5m2_e4m3"),
+                get(c"amda_sk_256x224_swar_e5m2_e5m2"),
+            ],
+            nn_256x256: [
+                get(c"amda_sk_256x256_nn_f16"),
+                get(c"amda_sk_256x256_nn_bf16"),
             ],
             cdna4_pp_256x256: [
                 get(c"amda_sk_cdna4_pp_256x256_f16"),
@@ -3848,8 +3908,10 @@ fn online_split_k_fits_ws(
         return true;
     }
     let Some((bm, bn)) = (match strat {
-        GemmStrategy::Asm256x256 | GemmStrategy::Cdna4Pp256x256 => Some((256u32, 256u32)),
-        GemmStrategy::Asm256x224 => Some((256, 224)),
+        GemmStrategy::Asm256x256
+        | GemmStrategy::Swar256x256Fp8
+        | GemmStrategy::Cdna4Pp256x256 => Some((256u32, 256u32)),
+        GemmStrategy::Asm256x224 | GemmStrategy::Swar256x224Fp8 => Some((256, 224)),
         GemmStrategy::Asm256x128 => Some((256, 128)),
         GemmStrategy::Asm128x128 | GemmStrategy::Db128x128Fp8 => Some((128, 128)),
         GemmStrategy::Asm128x64 => Some((128, 64)),
@@ -5674,6 +5736,8 @@ fn dispatch_gemm(
         has_db_256x160,
         has_db_128x96,
         has_sk_db_128x128_fp8: false,
+        has_sk_256x256_fp8: false,
+        has_sk_256x224_fp8: false,
         has_cdna4_pp_256x256,
         has_256: fn256 != 0,
         has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
@@ -9057,6 +9121,14 @@ fn dispatch_gemm_lt(
     let has_sk_db_128x128_fp8 = allow_asm && is_fp8 && ta == 1 && tb == 0 && base_lt_tn_align_ok
         && k >= 128 && k.is_multiple_of(128)
         && fp8_lt_idx.is_some_and(|fi| kernels.fast.sk_db_128x128_fp8[fi] != 0);
+    let has_sk_256x256_fp8 = allow_asm && is_fp8 && ta == 1 && tb == 0 && base_lt_tn_align_ok
+        && k >= 128 && k.is_multiple_of(128)
+        && has_asm_256x256
+        && fp8_lt_idx.is_some_and(|fi| kernels.fast.sk_256x256_fp8[fi] != 0);
+    let has_sk_256x224_fp8 = allow_asm && is_fp8 && ta == 1 && tb == 0 && base_lt_tn_align_ok
+        && k >= 128 && k.is_multiple_of(128)
+        && has_asm_256
+        && fp8_lt_idx.is_some_and(|fi| kernels.fast.sk_256x224_fp8[fi] != 0);
     let has_cdna4_pp_256x256 = is_tn_lt_f16_bf16 && has_asm_256x256
         && di_lt_opt.is_some_and(|di| kernels.fast.cdna4_pp_256x256[di] != 0);
     let has_any_asm = has_asm_256x256
@@ -9071,6 +9143,8 @@ fn dispatch_gemm_lt(
         || has_sk_db_64x64
         || has_asm_persist_sk_128x64
         || has_sk_db_128x128_fp8
+        || has_sk_256x256_fp8
+        || has_sk_256x224_fp8
         || has_cdna4_pp_256x256;
     let cu_count = kernels.cu_count;
     let sk_ws = if (fn_sk != 0 || fn_ps != 0 || has_any_asm) && args.batch_count == 1 {
@@ -9101,6 +9175,8 @@ fn dispatch_gemm_lt(
         has_db_256x160,
         has_db_128x96,
         has_sk_db_128x128_fp8,
+        has_sk_256x256_fp8,
+        has_sk_256x224_fp8,
         has_cdna4_pp_256x256,
         has_256: fn256 != 0,
         has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
@@ -9201,6 +9277,14 @@ fn dispatch_gemm_lt(
                 fp8_lt_idx.map(|fi| (AsmShapeIdx::S128x128, kernels.fast.sk_db_128x128_fp8[fi], Some(128), Some(1), Some(512), Some(128), Some(128)))
                     .filter(|_| dt.is_fp8())
             }),
+            GemmStrategy::Swar256x256Fp8 => dt_opt.and_then(|dt| {
+                fp8_lt_idx.map(|fi| (AsmShapeIdx::S256x256, kernels.fast.sk_256x256_fp8[fi], Some(128), Some(1), Some(512), Some(256), Some(256)))
+                    .filter(|_| dt.is_fp8())
+            }),
+            GemmStrategy::Swar256x224Fp8 => dt_opt.and_then(|dt| {
+                fp8_lt_idx.map(|fi| (AsmShapeIdx::S256x224, kernels.fast.sk_256x224_fp8[fi], Some(128), Some(1), Some(512), Some(256), Some(224)))
+                    .filter(|_| dt.is_fp8())
+            }),
             GemmStrategy::Cdna4Pp256x256 => dt_opt.map(|dt| {
                 (AsmShapeIdx::S256x256, kernels.fast.cdna4_pp_256x256[dt as usize], Some(128), Some(1), Some(512), Some(256), Some(256))
             }),
@@ -9278,6 +9362,8 @@ fn dispatch_gemm_lt(
             | GemmStrategy::Db256x160
             | GemmStrategy::Db128x96
             | GemmStrategy::Db128x128Fp8
+            | GemmStrategy::Swar256x256Fp8
+            | GemmStrategy::Swar256x224Fp8
             | GemmStrategy::Cdna4Pp256x256 => {
                 return Err(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR);
             }
@@ -17943,12 +18029,22 @@ pub(crate) mod tests {
                 !online_split_k_fits_ws(GemmStrategy::Db128x128Fp8, 4096, 4096, 4096, 3, sk),
                 "Db128x128Fp8 FP8 4096^3 sk={sk} must exceed 64 MiB"
             );
+            assert!(
+                !online_split_k_fits_ws(GemmStrategy::Swar256x256Fp8, 4096, 4096, 4096, 3, sk),
+                "Swar256x256Fp8 FP8 4096^3 sk={sk} must exceed 64 MiB"
+            );
+            assert!(
+                !online_split_k_fits_ws(GemmStrategy::Swar256x224Fp8, 4096, 4096, 4096, 3, sk),
+                "Swar256x224Fp8 FP8 4096^3 sk={sk} must exceed 64 MiB"
+            );
         }
         assert!(online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 2));
         assert!(!online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 4));
         assert!(!online_split_k_fits_ws(GemmStrategy::Db128x112, 2048, 2048, 2048, 2, 8));
         assert!(online_split_k_fits_ws(GemmStrategy::Skinny32x64, 32, 4096, 4096, 2, 4));
         assert!(online_split_k_fits_ws(GemmStrategy::Asm256x256, 4096, 4096, 4096, 3, 1));
+        assert!(online_split_k_fits_ws(GemmStrategy::Swar256x256Fp8, 4096, 4096, 4096, 3, 1));
+        assert!(online_split_k_fits_ws(GemmStrategy::Swar256x224Fp8, 4096, 4096, 4096, 3, 1));
     }
 }
 
