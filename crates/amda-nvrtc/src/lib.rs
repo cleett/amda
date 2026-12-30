@@ -1,6 +1,10 @@
-//! Clean-room drop-in NVRTC (`libnvrtc.so.{12,13}`) backed by AMDA's Clang CUDA frontend.
+//! Clean-room drop-in NVRTC (`libnvrtc.so.{12,13}`) & `libnvvm.so.4` backed by AMDA's Clang CUDA
+//! frontend and pure-Rust NVVM-IR compiler.
 
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
+
+pub mod nvvm;
+pub use nvvm::*;
 
 use amda_compiler::cache::{
     acquire_single_flight_lock, is_plausible_elf64_hsaco, sha256, write_bytes_atomic,
@@ -349,7 +353,7 @@ fn resolve_nvrtc_hsaco_target_from(
         .unwrap_or(IsaTarget::Gfx942)
 }
 
-fn resolve_nvrtc_hsaco_target() -> IsaTarget {
+pub(crate) fn resolve_nvrtc_hsaco_target() -> IsaTarget {
     let env_target = env::var("AMDA_TARGET").ok();
     let force_arch = env::var("AMDA_FORCE_GFX_ARCH").ok();
     resolve_nvrtc_hsaco_target_from(

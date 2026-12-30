@@ -84,18 +84,6 @@ pub extern "C" fn cusolverDnSetStream(_handle: *mut c_void, _stream: *mut c_void
 }
 
 #[no_mangle]
-pub extern "C" fn nvJitLinkVersion(major: *mut c_int, minor: *mut c_int) -> c_int {
-    if major.is_null() || minor.is_null() {
-        return 1;
-    }
-    unsafe {
-        *major = 12;
-        *minor = 8;
-    }
-    0
-}
-
-#[no_mangle]
 pub extern "C" fn nvshmem_init() {}
 
 #[no_mangle]
@@ -491,22 +479,9 @@ compat_status_stubs!(
     cuptiUnsubscribe,
 );
 
-// nvJitLink, cuFile, & NVSHMEM ELF closure
+// cuFile & NVSHMEM ELF closure (nvJitLink is implemented in `src/nvjitlink.rs`).
 compat_status_stubs!(
-    7; // NVJITLINK_ERROR_UNSUPPORTED_OPERATION / non-zero clean status
-    nvJitLinkCreate,
-    nvJitLinkDestroy,
-    nvJitLinkAddData,
-    nvJitLinkAddFile,
-    nvJitLinkComplete,
-    nvJitLinkGetLinkedCubinSize,
-    nvJitLinkGetLinkedCubin,
-    nvJitLinkGetLinkedPtxSize,
-    nvJitLinkGetLinkedPtx,
-    nvJitLinkGetErrorLogSize,
-    nvJitLinkGetErrorLog,
-    nvJitLinkGetInfoLogSize,
-    nvJitLinkGetInfoLog,
+    7; // non-zero clean status
     cuFileBufDeregister,
     cuFileBufRegister,
     cuFileHandleDeregister,

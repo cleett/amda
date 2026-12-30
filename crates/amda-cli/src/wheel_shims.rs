@@ -524,6 +524,24 @@ AMDA_VER\n\
             ],
         ),
         (
+            "libnvvm.so.4",
+            &[
+                "libnvvm.so.4",
+                "libnvvm.so",
+                "libamda_nvrtc.so",
+                "libamda_nvrtc.dylib",
+            ],
+        ),
+        (
+            "libnvvm.so",
+            &[
+                "libnvvm.so.4",
+                "libnvvm.so",
+                "libamda_nvrtc.so",
+                "libamda_nvrtc.dylib",
+            ],
+        ),
+        (
             "libnccl.so",
             &["libnccl.so.2", "libamda_nccl.so", "libamda_nccl.dylib"],
         ),
@@ -575,6 +593,34 @@ AMDA_VER\n\
         replace_symlink(Path::new("../libcuda.so"), &stubs_dir.join("libcuda.so"))?;
     }
     replace_symlink(Path::new("lib64"), &cuda_home.join("lib"))?;
+
+    // Provision `<venv>/amda_cuda_home/nvvm/{lib64/libnvvm.so{.4,},libdevice/libdevice.10.bc}`
+    // so both `numba.cuda` and `numba-cuda` initialize cleanly with zero NVIDIA toolkit installed.
+    let nvvm_lib64 = cuda_home.join("nvvm").join("lib64");
+    let nvvm_libdev = cuda_home.join("nvvm").join("libdevice");
+    fs::create_dir_all(&nvvm_lib64)
+        .map_err(|e| format!("create {}: {e}", nvvm_lib64.display()))?;
+    fs::create_dir_all(&nvvm_libdev)
+        .map_err(|e| format!("create {}: {e}", nvvm_libdev.display()))?;
+    if let Some(nvvm_target) = resolve_first_existing(
+        &resolved_amda_lib,
+        &[
+            "libnvvm.so.4",
+            "libnvvm.so",
+            "libamda_nvrtc.so",
+            "libamda_nvrtc.dylib",
+        ],
+    ) {
+        replace_symlink(&nvvm_target, &nvvm_lib64.join("libnvvm.so.4"))?;
+        replace_symlink(&nvvm_target, &nvvm_lib64.join("libnvvm.so"))?;
+        libs_linked += 2;
+    }
+    const CLEAN_ROOM_LIBDEVICE_STUB_BC: &[u8] = &[
+        b'B', b'C', 0xC0, 0xDE, 0x35, 0x14, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x62, 0x0C, 0x30,
+        0x24, 0x4D, 0x56, 0x95, 0x04, 0x19, 0x45, 0x00, 0x00,
+    ];
+    fs::write(nvvm_libdev.join("libdevice.10.bc"), CLEAN_ROOM_LIBDEVICE_STUB_BC)
+        .map_err(|e| format!("write libdevice.10.bc stub: {e}"))?;
 
     write_text_atomic(
         &cuda_home.join("version.json"),
@@ -5783,6 +5829,10 @@ mod tests {
         assert!(ch.join("include/hip/amd_detail/amd_hip_fp8.h").is_file());
         assert!(ch.join("include/rocwmma/rocwmma.hpp").is_file());
         assert!(ch.join("lib64").is_dir());
+        assert!(ch.join("nvvm/libdevice/libdevice.10.bc").is_file());
+        assert!(fs::symlink_metadata(ch.join("nvvm/lib64/libnvvm.so.4")).is_ok()
+            || fs::symlink_metadata(ch.join("lib64/libnvvm.so.4")).is_ok()
+            || !amda_lib.join("libamda_nvrtc.so").is_file());
         assert!(fs::symlink_metadata(ch.join("lib")).is_ok());
         assert!(fs::symlink_metadata(ch.join("lib64/libcudart.so")).is_ok());
         assert!(fs::symlink_metadata(ch.join("lib64/libcublas.so")).is_ok());

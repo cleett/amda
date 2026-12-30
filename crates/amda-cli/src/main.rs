@@ -2447,6 +2447,8 @@ fn map_nvidia_soname_to_amda(file_name: &str) -> Option<&'static str> {
         Some("libnvrtc.so.13")
     } else if file_name.starts_with("libnvrtc.so") {
         Some("libnvrtc.so.12")
+    } else if file_name.starts_with("libnvvm.so") {
+        Some("libnvvm.so.4")
     } else if file_name.starts_with("libcurand.so") {
         Some("libcurand.so.10")
     } else if file_name.starts_with("libcudnn") && file_name.contains(".so") {
@@ -2532,7 +2534,7 @@ fn collect_lib_subdirs_recursive(root: &std::path::Path, depth: usize, out: &mut
     if !root.is_dir() || depth == 0 {
         return;
     }
-    if root.file_name().and_then(|s| s.to_str()) == Some("lib") {
+    if matches!(root.file_name().and_then(|s| s.to_str()), Some("lib" | "lib64")) {
         out.push(root.to_path_buf());
     }
     if let Ok(entries) = fs::read_dir(root) {
@@ -2552,7 +2554,7 @@ fn overlay_nvidia_wheels_in_dir(
 ) -> Result<(usize, usize), String> {
     let mut lib_dirs = Vec::new();
     for top in ["nvidia", "cuda", "cuda_bindings", "nvshmem"] {
-        collect_lib_subdirs_recursive(&site_packages_dir.join(top), 4, &mut lib_dirs);
+        collect_lib_subdirs_recursive(&site_packages_dir.join(top), 5, &mut lib_dirs);
     }
     if let Ok(entries) = fs::read_dir(site_packages_dir) {
         for ent in entries.filter_map(Result::ok) {
@@ -2561,7 +2563,7 @@ fn overlay_nvidia_wheels_in_dir(
             if (s.starts_with("nvidia_") || s.starts_with("cuda_") || s.starts_with("nvshmem"))
                 && ent.path().is_dir()
             {
-                collect_lib_subdirs_recursive(&ent.path(), 4, &mut lib_dirs);
+                collect_lib_subdirs_recursive(&ent.path(), 5, &mut lib_dirs);
             }
         }
     }

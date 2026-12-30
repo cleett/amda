@@ -594,6 +594,8 @@ pub fn is_cuda_ecosystem_symbol(sym: &str) -> bool {
         || sym.starts_with("curand")
         || sym.starts_with("nccl")
         || sym.starts_with("nvrtc")
+        || sym.starts_with("nvvm")
+        || sym.starts_with("nvJitLink")
         || sym.starts_with("nvml")
         || sym.starts_with("nvtx")
 }
@@ -2371,6 +2373,9 @@ mod tests {
             "curandCreateGenerator",
             "ncclAllReduce",
             "nvrtcCompileProgram",
+            "nvvmCreateProgram",
+            "nvvmCompileProgram",
+            "nvJitLinkVersion",
             "nvmlInit_v2",
             "nvtxRangePushA",
             "cuMemPrefetchAsync",
@@ -2426,6 +2431,9 @@ mod tests {
             "curandCreateGenerator",
             "ncclAllReduce",
             "nvrtcCompileProgram",
+            "nvvmCreateProgram",
+            "nvvmCompileProgram",
+            "nvJitLinkVersion",
             "nvmlInit_v2",
             "nvtxRangePushA",
             "amdaWheelFlashAttnBwd",

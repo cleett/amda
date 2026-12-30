@@ -57,6 +57,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/cudnn.rs");
     println!("cargo:rerun-if-changed=src/cudnn");
     println!("cargo:rerun-if-changed=src/stubs.rs");
+    println!("cargo:rerun-if-changed=src/nvjitlink.rs");
     println!("cargo:rerun-if-changed=src/cufft/mod.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
@@ -68,6 +69,7 @@ fn main() {
         let curand_src = fs::read_to_string(manifest_dir.join("src/curand.rs")).unwrap();
         let cudnn_src = fs::read_to_string(manifest_dir.join("src/cudnn.rs")).unwrap();
         let stubs_src = fs::read_to_string(manifest_dir.join("src/stubs.rs")).unwrap();
+        let nvjitlink_src = fs::read_to_string(manifest_dir.join("src/nvjitlink.rs")).unwrap();
 
         let mut all_syms = Vec::new();
         let fft = fs::read_to_string(manifest_dir.join("src/cufft/mod.rs")).unwrap();
@@ -81,6 +83,7 @@ fn main() {
             all_syms.extend(collect_exports(&src, None));
         }
         all_syms.extend(collect_exports(&stubs_src, Some("compat_status_stubs")));
+        all_syms.extend(collect_exports(&nvjitlink_src, None));
         all_syms.sort();
         all_syms.dedup();
 

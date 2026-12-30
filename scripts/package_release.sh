@@ -101,6 +101,8 @@ done
         ln -sf libamda_nvrtc.dylib libnvrtc.dylib
         ln -sf libamda_nvrtc.dylib libnvrtc.12.dylib
         ln -sf libamda_nvrtc.dylib libnvrtc.13.dylib
+        ln -sf libamda_nvrtc.dylib libnvvm.dylib
+        ln -sf libamda_nvrtc.dylib libnvvm.4.dylib
         ln -sf libamda_compat.dylib libcurand.dylib
         ln -sf libamda_compat.dylib libcudnn.dylib
         ln -sf libamda_compat.dylib libcusparse.dylib
@@ -136,6 +138,8 @@ done
         ln -sf libamda_nvrtc.so libnvrtc.so.13
         ln -sf libnvrtc.so.12 libnvrtc.so
         ln -sf libamda_nvrtc.so libnvrtc-builtins.so
+        ln -sf libamda_nvrtc.so libnvvm.so.4
+        ln -sf libnvvm.so.4 libnvvm.so
         for soname in \
             libcurand.so libcurand.so.10 \
             libcudnn.so libcudnn.so.9 \

@@ -119,11 +119,13 @@ pub(crate) unsafe fn resolve_dyn_symbol<T: Copy>(_name: &core::ffi::CStr) -> Opt
 pub mod cudnn;
 pub mod cufft;
 pub mod curand;
+pub mod nvjitlink;
 pub mod stubs;
 
 pub use cudnn::*;
 pub use cufft::*;
 pub use curand::*;
+pub use nvjitlink::*;
 pub use stubs::*;
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -205,7 +207,7 @@ mod tests {
 
         let mut maj = 0 as c_int;
         let mut min = 0 as c_int;
-        assert_eq!(stubs::nvJitLinkVersion(&mut maj, &mut min), 0);
+        assert_eq!(nvjitlink::nvJitLinkVersion(&mut maj, &mut min), 0);
         assert!(maj >= 12);
 
         let mut nv_maj = 0 as c_int;

@@ -27,6 +27,7 @@ pub mod lds_spill;
 pub mod llvm_toolchain;
 pub mod mmq;
 pub mod nccl_xgmi;
+pub mod nvvm_ir;
 pub mod ptx;
 pub mod q4_gemv;
 pub mod softmax_w64;

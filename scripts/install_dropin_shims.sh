@@ -80,6 +80,8 @@ if [[ "${UNAME_S}" == "Darwin" ]]; then
         link_shim "${NVRTC_LIB}" "libnvrtc.12.dylib"
         link_shim "${NVRTC_LIB}" "libnvrtc.13.dylib"
         link_shim "${NVRTC_LIB}" "libnvrtc-builtins.dylib"
+        link_shim "${NVRTC_LIB}" "libnvvm.dylib"
+        link_shim "${NVRTC_LIB}" "libnvvm.4.dylib"
     fi
     if [[ -f "${COMPAT_LIB}" ]]; then
         link_shim "${COMPAT_LIB}" "libamda_compat.dylib"
@@ -153,6 +155,8 @@ else
         link_shim "${NVRTC_LIB}" "libnvrtc.so.12"
         link_shim "${NVRTC_LIB}" "libnvrtc.so.13"
         link_shim "${NVRTC_LIB}" "libnvrtc-builtins.so"
+        link_shim "${NVRTC_LIB}" "libnvvm.so"
+        link_shim "${NVRTC_LIB}" "libnvvm.so.4"
     fi
     if [[ -f "${COMPAT_LIB}" ]]; then
         link_shim "${COMPAT_LIB}" "libamda_compat.so"
