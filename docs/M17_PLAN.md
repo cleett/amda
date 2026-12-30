@@ -44,9 +44,17 @@ Full tables live in [`gfx942-20261230-3c023e7.md`](hardware_reports/gfx942-20261
 
 ---
 
-## 4. Residual Follow-Up Items
+## 4. M17.1 Resolved & Remaining M17.2 Targets
 
-- **`sk_db_128x128_fp8` e2e vs raw**: `amda tune` timed `sk_db_128x128_fp8 xcd_remap:8` at `166.96 µs` (`823 TF/s`), while `g3_amda_beam` (`torch._scaled_mm` `bf16` output) measured `311.08 µs`; default `Asm256x256` (`215.0 µs`) stays the curated route for `4096³` FP8 until the `amda-cublas` `bf16` epilogue / launch path discrepancy is isolated.
-- **`4096x256 bf16` vs `f16` gap**: `Db64x64` hits `41.36 µs` on `f16` (`1.086×` ROCm) vs `61.80 µs` on `bf16` despite identical `31.0–31.6 µs` raw times in `amda tune`.
-- **Small training headroom**: `lora128` (`0.944×` Run 3 / `0.949×` Run 2) sits ~`0.1–0.6%` below the `0.95×` threshold in `m13_train_bench.py`, and `unrolled_elementwise_kernel` (`22528x1x1`, `8192x1x1` — `2.53 ms` in `lora256`) remains un-coarsened.
-- **`cuDNN` `i197_128to4_3x3_nchw_f32` (`0.626×`) & `i197_256g8_3x3_nchw_f16` (`0.587×`)**: recovered from PR `#311` regressions, still below MIOpen parity.
+### Resolved in M17.1 (`a2d24e6`, Run 2)
+
+- **`2 MiB` / `64 KiB` GPUVM Huge-Page VA Alignment**: `preferred_vram_va_align` in `crates/amda-hal/src/kfd.rs` eliminated non-2 MiB tensor misalignment (`*_mod2m=0x0`), driving `lora128` **`1.008×` WIN**, `compile_sft` **`1.032×` WIN**, `liger_sft` **`1.133×` WIN**, `lora256` **`0.968×`**, `4096×256 bf16/f16` **`1.041× / 1.077×` WIN**, `2048³ f16` **`0.999×`**, `4096³ bf16/f16` **`0.980× / 1.059×`**, and all 8 skinny 32/64 GEMMs **`1.11–1.30×` WIN**.
+- **`amda tune` & Online `AMDA_AUTOTUNE=1` Calibration**: SplitMix64 PRNG inputs (`PATTERN` vs `randn` proved to cause a `23%` boost-clock delta), FP8 `bk=128`, `64 MiB` WS pruning, native output timing, explicit `split_k=1` + WS guard (`ONLINE_AUTOTUNE_PASS rows=6 elapsed_sec=2.97`), zero bogus `split_k` on `4096³`.
+- **`__amda_tc4` SSA Cap**: Reverted `4096 → 2048` (keeping `AMDA_TRACE_TC_COARSEN=1`) after Run 1 proved `tc4` regressed `unrolled_elementwise_kernel` (`reg_types=2435`).
+
+### Remaining M17.2 Targets
+
+- **T1 (`max_autotune` & TileLang)**: Remove forced `instruction_sched_variant="local"` default in `wheel_shims.rs`, populate `xcc_count` in `DeviceProperties.create`, fast-path `cuGraphLaunch`, and diff TileLang `f16` HSACO / `clang` flags vs ROCm.
+- **T2 (`scaled_mm_fp8_8192`/`4096` & `4096×14336` NN `bf16`)**: Route `8192³` FP8 to `Asm256x256` (`tune_table.rs`/`lib.rs`), interleave 32-op FP8 SWAR inside `mf0` (`cdna3_asm_gemm.rs`), explore `BK=64B` DB `256×256` FP8, and hoist/pre-transpose `4096×14336` NN `bf16` (`0.883×`).
+- **T3 (`lora256 → >=1.00×`)**: 4× unrolled `amda_dtod_v4_u32` (`4.9 ms` in `lora256`) + `__amda_wg256` (zero reg doubling) for `> 2048`-reg elementwise kernels.
+- **T4 (`cuDNN` `i197_128to4_3x3_nchw_f32` `0.626×` & `i197_256g8_3x3_nchw_f16` `0.587×`)**: 256-thread Split-C zero-workspace NCHW `3×3` `K<=8` `f32` direct conv + spatial-coalesced NCHW A-tile loader for grouped `f16` MFMA iGEMM.
