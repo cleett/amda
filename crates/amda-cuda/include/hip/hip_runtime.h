@@ -82,14 +82,15 @@ static constexpr hipDeviceAttribute_t hipDeviceAttributeMultiprocessorCount =
 #include <cstdint>
 #include <utility>
 
-#if AMDA_ON_DEVICE && defined(__has_builtin) && !__has_builtin(__builtin_amdgcn_wavefrontsize)
+#if (defined(__clang_major__) && __clang_major__ < 19) || \
+    (AMDA_ON_DEVICE && defined(__has_builtin) && !__has_builtin(__builtin_amdgcn_wavefrontsize))
 #if defined(__AMDGCN_WAVEFRONT_SIZE__)
-__device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
+__device__ __forceinline__ constexpr int __builtin_amdgcn_wavefrontsize(void) {
     return __AMDGCN_WAVEFRONT_SIZE__;
 }
 #else
-__device__ __host__ __forceinline__ int __builtin_amdgcn_wavefrontsize(void) {
-    return 64;
+__device__ __forceinline__ constexpr int __builtin_amdgcn_wavefrontsize(void) {
+    return warpSize;
 }
 #endif
 #endif

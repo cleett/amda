@@ -3355,9 +3355,12 @@ extern "C" __global__ void m16_force_cuda_smoke(
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 static char error_buf[1024];
+__device__ __forceinline__ int tl_wave_sz() {
+    return __builtin_amdgcn_wavefrontsize();
+}
 extern "C" __global__ void __launch_bounds__(256) main_kernel(const _Float16* A, _Float16* C) {
     int i = blockIdx.x * 256 + threadIdx.x;
-    C[i] = A[i];
+    if (tl_wave_sz() > 0) C[i] = A[i];
 }
 extern "C" int init() {
     error_buf[0] = '\0';
