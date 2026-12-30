@@ -770,3 +770,19 @@ Full-clock live `/dev/kfd` verification of PRs [`#298`](https://github.com/cleet
 | Numba-CUDA `tiled_gemm_1024` (built-in / `numba-cuda 0.30.4`) | **`0.2984` / `0.2237 ms`** | `11.1707` / `10.4739 ms` (`FORCE_PTX`) | **`37.4×` / `46.8×` faster** (`10/10` + `10/10` COv5 HSACO) |
 | Numba-CUDA `vecadd_16m` (built-in / `numba-cuda 0.30.4`) | `0.2833` (`710.7`) / `0.0702 ms` (`2,866.5 GB/s`) | `0.6403` (`314.4`) / `0.0591 ms` (`3,404.1 GB/s`) | `max_err=0.0`, `asm_has_ptx_header=true` |
 | Numba-CUDA `math_libdevice_f32_f64` (both stacks) | `fp32=1.91e-6`, `fp64=1.48e-12` | — | Pure-IR zero-`libm` libdevice (`cov5=10`, `inl_ptx=1` auto-fallback) |
+
+### 29. M17 Performance-Closure Batch (`G1`–`G7`) on live `1× MI300X` (`3c023e7`, Run 3)
+
+Full-clock live `/dev/kfd` verification of PRs [`#310`](https://github.com/cleett/amda/pull/310)–[`#314`](https://github.com/cleett/amda/pull/314) (`+0 B` `core_builtin.amda-aot` at `11,704,439 B`, `M17_TAR_BYTES=17,427,557 B` `16.62 MiB`, `M17_BAD_LDD=0`, `bad_maps=0`, `M17_DMESG_DELTA=0`, `ROCM_SANITY_GEMM_TFLOPS=568.51`, droplet `635388531`, `696s`, `$0.3847`, `hip=None`, `is_rocm=False`). Full 19-shape GEMM + 24-record `amda tune` beam tables and Run 1 → Run 3 deltas: [`gfx942-20261230-3c023e7.md`](hardware_reports/gfx942-20261230-3c023e7.md).
+
+| Workload (`3c023e7`, Run 3 vs Stock ROCm 10.2) | AMDA | Stock ROCm 10.2 | Ratio / Notes |
+| --- | ---: | ---: | --- |
+| `flex_attention_bf16` fwd / fwdbwd (`B4×H16×S2048×D128`) | **`0.8112` (`84.7 TF/s`) / `2.7988 ms` (`85.9 TF/s`)** | `1.5265` / `2.5921 ms` | **`1.882×` WIN** / **`0.926×`** (`out/dq/dk/dv cos=1.0`) |
+| `max_autotune_conv2d_bf16` (`32×128×64×64`, `3×3 p1`) | **`0.2078 ms` (`186.0 TF/s`)** | `0.2321 ms` (`166.6 TF/s`) | **`1.117×` WIN** (`cos=1.0`) |
+| `max_autotune_mm` `4096³` `TRITON` / `DEFAULT` (e2e) | `0.3686` / `0.3427 ms` | `0.3219` / `0.3104 ms` | `0.873×` / `0.906×` (Run 2 raw `mm` `1.009×`, Triton `0.941×`) |
+| Skinny 32/64 GEMMs (8 shapes, beam) | **`21.60–26.20 µs`** | `23.73–27.90 µs` | **`1.04×–1.14×` WIN** (`cos=1.0`) |
+| `4096×256` `f16` / `2048³` `bf16` / `4096³` `f16` TN | **`41.36`** / `56.52` / **`254.24 µs`** | `44.90` / `52.28` / `264.80 µs` | **`1.086×` WIN** / `0.925×` / **`1.042×` WIN** (`cos=1.0`) |
+| `scaled_mm_fp8_4096` (def) / `scaled_mm_fp8_8192` (beam) | `215.00` / `1,149.16 µs` (`957 TF/s`) | `159.64` / `960.55 µs` | `0.743×` / `0.836×` (`bf16_cos=0.999287`) |
+| `liger_sft` / `compile_sft` / `lora128` / `lora256` | **`235.4k`** / **`255.3k`** / `146.5k` / `265.9k tok/s` | `218.0k` / `259.8k` / `155.3k` / `292.2k` | **`1.080×` WIN** / **`0.983×`** / `0.944×` / `0.910×` (`cos>=0.999987`) |
+| `cuDNN` `3to64` `f32`/`f16`, `fused_add_relu_f16` | **`41.84` / `39.12` / `48.88 µs`** | `71.96` / `70.24` / `51.80 µs` | **`1.720×` / `1.795×` / `1.060×` WIN** (`i197_128to4` `0.626×`, `256g8` `0.587×`) |
+| TileLang `0.1.16` `tl_fa_f16` / `gemm_bf16` / `gemm_f16` | **`1.8019`** / `0.4126` / `0.4791 ms` | `2.6492` / `0.3826` / `0.4230 ms` | **`1.470×` WIN** / `0.927×` / `0.883×` (`bad_maps=0`) |

@@ -121,6 +121,18 @@ PRs [`#298`](https://github.com/cleett/amda/pull/298)–[`#308`](https://github.
 
 ---
 
+## 2e. M17 Performance-Closure Batch (`1× MI300X`, `3c023e7` Run 3 vs Stock ROCm 10.2)
+
+PRs [`#310`](https://github.com/cleett/amda/pull/310)–[`#314`](https://github.com/cleett/amda/pull/314) (`+0 B` `core_builtin.amda-aot` at `11,704,439 B`, `M17_TAR_BYTES=17,427,557 B` `16.62 MiB`, `M17_BAD_LDD=0`, `bad_maps=0`, `M17_DMESG_DELTA=0`, `ROCM_SANITY_GEMM_TFLOPS=568.51`, `hip=None`, `is_rocm=False`). Full tables and Run 1 → Run 3 progression: [`gfx942-20261230-3c023e7.md`](hardware_reports/gfx942-20261230-3c023e7.md) and [`M17_PLAN.md`](M17_PLAN.md).
+
+- **`G1` FlexAttention BF16 (`flex_hooked=true`, `out/dq/dk/dv cos=1.0`):** FWD **`0.8112 ms` (`84.71 TF/s`, `1.882×` WIN** vs ROCm `1.5265 ms`), FWD+BWD **`2.7988 ms` (`85.93 TF/s`, `0.926×`** vs ROCm `2.5921 ms`, up from `0.27×`).
+- **`G2` Inductor `max_autotune` (`cos=1.0`):** `conv2d_bf16` **`0.2078 ms` (`186.02 TF/s`, `1.117×` WIN** vs ROCm `0.2321 ms`); `mm_default_4096` `0.3427 ms` (`0.906×`; Run 2 raw `mm` `0.2205 vs 0.2225 ms` = **`1.009×`**); `mm_triton_4096` `0.3686 ms` (`0.873×`; Run 2 raw Triton `0.2457 vs 0.2312 ms` = `0.941×`).
+- **`G3`/`G7` `.s` Skinny/Stream-K GEMMs & Beam Search (`cos=1.0` all 17 f16/bf16):** all 8 skinny 32/64 shapes beat ROCm on beam (**`1.04×–1.14×`**), `4096×256` f16 **`41.36 µs` (`1.086×` WIN)**, `4096³` f16 **`254.24 µs` (`1.042×` WIN)**, `2048³` bf16 **`56.52 µs` (`0.925×`)**, `3584×512` bf16/f16 `0.907× / 0.882×`, `scaled_mm_fp8_4096` default `215.00 µs` (`0.743×`, `bf16_cos=0.999287`), `scaled_mm_fp8_8192` beam `1,149.16 µs` (`957 TF/s`, `0.836×`).
+- **`G4` Fine-Tuning (`grad_cos>=0.999987`, `0` breaks, `8192×1×1` `__amda_tc4`):** `liger_sft` **`235.4k tok/s` (`1.080×` WIN)**, `compile_sft` **`255.3k tok/s` (`0.983×`)**, `lora128` `146.5k` (`0.944×`; Run 2 `0.949×`), `lora256` `265.9k` (`0.910×`; Run 2 `0.913×`), `qlora` `0.279×` peak VRAM.
+- **`G5` `cuDNN` & `G6` TileLang:** `3to64 f32/f16` **`1.720× / 1.795×`**, `conv3x3_fused_add_relu_f16` **`1.060×`**, `i197_128to4` `89.40 µs` (`0.626×`), `i197_256g8` `103.76 µs` (`0.587×`); TileLang `3/3 PASS` (`tl_fa` **`1.470×`**, `tl_gemm_bf16` `0.927×` [Run 2 `0.964×`], `tl_gemm_f16` `0.883×`).
+
+---
+
 ## 3. `cuDNN` vs `MIOpen` (`1× MI300X` & `gfx1030` `#197` Verification)
 
 ### `1× MI300X` (`634255585`, PR `#203` / `ecda250`; `ratio = MIOpen_us / AMDA_us`)
@@ -216,4 +228,4 @@ Bare-metal Hot Aisle `ENC1-CLS01-SVR14` (`1.536 TiB` HBM3, `56` directed xGMI li
 | **CDNA4 `MI355X` (`gfx950`) multi-shape sweep** | PR [`#207`](https://github.com/cleett/amda/pull/207) (`v27` AOT + `#192` `LGKM_CNT` fix) hardware-verified and merged; baseline was `0.82×` FP16/BF16, `0.96×` FP8. | [`#25`](https://github.com/cleett/amda/issues/25) |
 | **RDNA4 `R9700` (`gfx1201`) multi-shape sweep** | PR [`#210`](https://github.com/cleett/amda/pull/210) (Wave32 `.s` WMMA GEMMs + 4 `@hibagus` R9700 fixes + `v28` AOT) merged; awaiting full multi-shape community re-sweep. | [`#44`](https://github.com/cleett/amda/issues/44) |
 | **`8× MI300X` `vLLM 0.36` V1 `TP=8` & M13 `DDP`/`FSDP2`/`QLoRA`** | Cross-process `amda-nccl` DMA-BUF rendezvous (`M10c`) and `8×` training suite are code-complete; awaiting `8× MI300X` cloud availability. | [`#26`](https://github.com/cleett/amda/issues/26), [`M10_PLAN.md`](M10_PLAN.md) |
-| **M13/M14 eager LoRA & M15b FlexAttention bwd** | M14 Battle-Hardened Ranking (`#277`–`#281`) flipped `bf16_softmax_2048x2048` to a **`2.15×` WIN** (`7.49 vs 16.07 µs`), M15 (`#283`–`#286`) closed Triton FA2/GEMM parity (**`0.95×–1.03×` / `0.90×–1.00×` ROCm 10.2**), and M15b (`#291`–`#293`) lifted Inductor FlexAttention BF16 **`10.8×` fwd / `11.3×` fwdbwd** over cold untuned (`compile_sft` **`1.0008×`**, `liger_sft` **`1.1023×`**). Residual gaps: FlexAttention bwd (`9.80 ms` vs ROCm `2.61 ms`, `origami` disabled), `max_autotune` `4096³` `mm` (`0.87×–0.88×`), and eager LoRA (`lora256` `0.9053×`, `lora128` `0.9645×`). | [`4907896`](hardware_reports/gfx942-20261229-4907896.md), [`0c76e1c`](hardware_reports/gfx942-20261229-0c76e1c.md) |
+| **M13/M14 eager LoRA & M17 FlexAttention/MM closure** | **M17 (`#310`–`#314`, `3c023e7`) closed FlexAttention**: FWD **`0.811 ms` (`1.882×` WIN)**, FWD+BWD **`2.799 ms` (`0.926×`, up from `0.27×`)**, `max_autotune_conv2d` **`1.117×` WIN**, `8/8` skinny 32/64 GEMMs **`1.04×–1.14×`**, `4096×256` f16 **`1.086×`**, `liger_sft` **`1.080×`**, `compile_sft` **`0.983×`**. Residual: `max_autotune` `4096³` `mm` e2e (`0.87×–0.91×`; raw `mm` `1.009×` in Run 2), `lora128` (`0.944×` / `0.949×`), `lora256` (`0.910×` / `0.913×`), `scaled_mm_fp8_4096` (`215.0 µs` default; `sk_db_128x128_fp8` `167.0 µs` raw vs `311.1 µs` e2e), and `4096×256` `bf16` (`61.8 µs` vs `41.4 µs` `f16`). | [`3c023e7`](hardware_reports/gfx942-20261230-3c023e7.md), [`M17_PLAN.md`](M17_PLAN.md) |
