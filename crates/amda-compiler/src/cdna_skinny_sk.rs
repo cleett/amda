@@ -35,9 +35,9 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone skinny/Stream-K module.
 pub const CDNA_SKINNY_SK_MODULE_SENTINEL: &str = "; AMDA_CDNA_SKINNY_SK_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v8";
+pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v9";
 /// Number of kernels exported on CDNA3 (`gfx942`).
-pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 42;
+pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 46;
 /// Number of kernels exported on CDNA4 (`gfx950`).
 pub const CDNA_SKINNY_SK_GFX950_KERNEL_COUNT: usize = 2;
 
@@ -53,6 +53,8 @@ pub fn is_cdna_skinny_sk_module_request(data: &[u8]) -> bool {
 /// Family A 4-wave DB skinny/small shapes on `gfx942`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkinnyDbShape {
+    Tile32x16,
+    Tile64x16,
     Tile32x64,
     Tile32x128,
     Tile128x32,
@@ -62,6 +64,8 @@ pub enum SkinnyDbShape {
 impl SkinnyDbShape {
     pub const fn tag(self) -> &'static str {
         match self {
+            Self::Tile32x16 => "32x16",
+            Self::Tile64x16 => "64x16",
             Self::Tile32x64 => "32x64",
             Self::Tile32x128 => "32x128",
             Self::Tile128x32 => "128x32",
@@ -71,14 +75,15 @@ impl SkinnyDbShape {
 
     pub const fn bm(self) -> u32 {
         match self {
-            Self::Tile32x64 | Self::Tile32x128 => 32,
+            Self::Tile32x16 | Self::Tile32x64 | Self::Tile32x128 => 32,
+            Self::Tile64x16 | Self::Tile64x64 => 64,
             Self::Tile128x32 => 128,
-            Self::Tile64x64 => 64,
         }
     }
 
     pub const fn bn(self) -> u32 {
         match self {
+            Self::Tile32x16 | Self::Tile64x16 => 16,
             Self::Tile32x64 | Self::Tile64x64 => 64,
             Self::Tile32x128 => 128,
             Self::Tile128x32 => 32,
@@ -89,20 +94,20 @@ impl SkinnyDbShape {
         match self {
             Self::Tile32x64 | Self::Tile32x128 => 1,
             Self::Tile128x32 => 4,
-            Self::Tile64x64 => 2,
+            Self::Tile32x16 | Self::Tile64x16 | Self::Tile64x64 => 2,
         }
     }
 
     pub const fn wave_n(self) -> u32 {
         match self {
             Self::Tile32x64 | Self::Tile32x128 => 4,
-            Self::Tile128x32 => 1,
+            Self::Tile32x16 | Self::Tile64x16 | Self::Tile128x32 => 1,
             Self::Tile64x64 => 2,
         }
     }
 
     pub const fn threads(self) -> u32 {
-        256
+        self.wave_m() * self.wave_n() * 64
     }
 
     pub const fn bk_bytes(self) -> u32 {
@@ -119,14 +124,15 @@ impl SkinnyDbShape {
 
     pub const fn accum_offset(self) -> u32 {
         match self {
-            Self::Tile32x64 | Self::Tile64x64 => 80,
+            Self::Tile32x16 | Self::Tile64x16 | Self::Tile32x64 | Self::Tile64x64 => 80,
             Self::Tile32x128 | Self::Tile128x32 => 84,
         }
     }
 
     pub const fn acc_regs(self) -> u32 {
         match self {
-            Self::Tile32x64 => 8,
+            Self::Tile32x16 => 4,
+            Self::Tile64x16 | Self::Tile32x64 => 8,
             Self::Tile32x128 | Self::Tile128x32 | Self::Tile64x64 => 16,
         }
     }
@@ -136,8 +142,12 @@ impl SkinnyDbShape {
     }
 }
 
-/// Canonical `(shape, dtype)` list for Family A (`8` kernels).
-pub const SKINNY_DB_VARIANTS: [(SkinnyDbShape, AsmGemmDtype); 8] = [
+/// Canonical `(shape, dtype)` list for Family A (`12` kernels).
+pub const SKINNY_DB_VARIANTS: [(SkinnyDbShape, AsmGemmDtype); 12] = [
+    (SkinnyDbShape::Tile32x16, AsmGemmDtype::F16),
+    (SkinnyDbShape::Tile32x16, AsmGemmDtype::Bf16),
+    (SkinnyDbShape::Tile64x16, AsmGemmDtype::F16),
+    (SkinnyDbShape::Tile64x16, AsmGemmDtype::Bf16),
     (SkinnyDbShape::Tile32x64, AsmGemmDtype::F16),
     (SkinnyDbShape::Tile32x64, AsmGemmDtype::Bf16),
     (SkinnyDbShape::Tile32x128, AsmGemmDtype::F16),
@@ -547,7 +557,7 @@ fn emit_wtm32_store_modes(
 ) {
     let wtm = bm / wave_m;
     let wtn = bn / wave_n;
-    debug_assert_eq!(wtm, 32);
+    debug_assert!(wtm == 32 || wtm == 16);
     let wave_m_mask = wave_m - 1;
     let wave_m_shift = wave_m.trailing_zeros();
     let m_sub = wtm / 16;
@@ -608,14 +618,33 @@ fn emit_wtm32_store_modes(
                  \x20 v_add_u32_e32 v19, v19, v21\n\
                  \x20 v_lshlrev_b32_e32 v21, 3, v4\n\
                  \x20 v_add_u32_e32 v19, v19, v21\n\
-                 \x20 v_mul_lo_u32 v20, s72, v1\n\
-                 \x20 v_lshrrev_b32_e32 v21, 2, v2\n\
-                 \x20 v_mul_lo_u32 v22, s73, v21\n\
-                 \x20 v_add_u32_e32 v20, v20, v22\n\
-                 \x20 v_and_b32_e32 v22, 3, v2\n\
-                 \x20 v_lshlrev_b32_e32 v23, 4, v22\n\
-                 \x20 v_add_u32_e32 v20, v20, v23\n\
-                 \x20 v_and_b32_e32 v26, {wave_m_mask}, v1\n\
+                 \x20 v_mul_lo_u32 v20, s72, v1\n"
+            );
+            if wtm == 16 {
+                let _ = write!(
+                    out,
+                    "  v_lshrrev_b32_e32 v21, 1, v2\n\
+                     \x20 v_and_b32_e32 v21, 15, v21\n\
+                     \x20 v_mul_lo_u32 v22, s73, v21\n\
+                     \x20 v_add_u32_e32 v20, v20, v22\n\
+                     \x20 v_and_b32_e32 v22, 1, v2\n\
+                     \x20 v_lshlrev_b32_e32 v23, 4, v22\n\
+                     \x20 v_add_u32_e32 v20, v20, v23\n"
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "  v_lshrrev_b32_e32 v21, 2, v2\n\
+                     \x20 v_mul_lo_u32 v22, s73, v21\n\
+                     \x20 v_add_u32_e32 v20, v20, v22\n\
+                     \x20 v_and_b32_e32 v22, 3, v2\n\
+                     \x20 v_lshlrev_b32_e32 v23, 4, v22\n\
+                     \x20 v_add_u32_e32 v20, v20, v23\n"
+                );
+            }
+            let _ = write!(
+                out,
+                "  v_and_b32_e32 v26, {wave_m_mask}, v1\n\
                  \x20 s_mov_b32 s72, {wtm}\n\
                  \x20 v_mul_lo_u32 v26, s72, v26\n\
                  \x20 v_add_u32_e32 v26, s45, v26\n\
@@ -666,15 +695,29 @@ fn emit_wtm32_store_modes(
                     let ds_off = mi * 16 * 2;
                     let _ = writeln!(out, "  ds_write_b64 v19, v[36:37] offset:{ds_off}");
                 }
-                out.push_str(
-                    "  s_waitcnt lgkmcnt(0)\n\
-                     \x20 ds_read_b128 v[32:35], v20 offset:0\n\
-                     \x20 s_waitcnt lgkmcnt(0)\n\
-                     \x20 v_cmp_lt_u32_e64 s[78:79], v18, s29\n\
-                     \x20 s_and_saveexec_b64 s[80:81], s[78:79]\n\
-                     \x20 global_store_dwordx4 v[24:25], v[32:35], off\n\
-                     \x20 s_mov_b64 exec, s[48:49]\n",
-                );
+                if wtm == 16 {
+                    out.push_str(
+                        "  s_waitcnt lgkmcnt(0)\n\
+                         \x20 ds_read_b128 v[32:35], v20 offset:0\n\
+                         \x20 s_waitcnt lgkmcnt(0)\n\
+                         \x20 v_cmp_lt_u32_e64 s[78:79], v18, s29\n\
+                         \x20 v_cmp_lt_u32_e64 s[50:51], v2, 32\n\
+                         \x20 s_and_b64 s[78:79], s[78:79], s[50:51]\n\
+                         \x20 s_and_saveexec_b64 s[80:81], s[78:79]\n\
+                         \x20 global_store_dwordx4 v[24:25], v[32:35], off\n\
+                         \x20 s_mov_b64 exec, s[48:49]\n",
+                    );
+                } else {
+                    out.push_str(
+                        "  s_waitcnt lgkmcnt(0)\n\
+                         \x20 ds_read_b128 v[32:35], v20 offset:0\n\
+                         \x20 s_waitcnt lgkmcnt(0)\n\
+                         \x20 v_cmp_lt_u32_e64 s[78:79], v18, s29\n\
+                         \x20 s_and_saveexec_b64 s[80:81], s[78:79]\n\
+                         \x20 global_store_dwordx4 v[24:25], v[32:35], off\n\
+                         \x20 s_mov_b64 exec, s[48:49]\n",
+                    );
+                }
                 if ni + 1 < n_sub {
                     out.push_str(
                         "  v_add_u32_e32 v18, 16, v18\n\
@@ -801,6 +844,7 @@ fn emit_db_pgr3_kloop_kp2(
     n_sub: u32,
     dtype: AsmGemmDtype,
     do_san: bool,
+    nt_a: bool,
     swar_vt0: u32,
     epi_lbl: &str,
 ) {
@@ -809,6 +853,7 @@ fn emit_db_pgr3_kloop_kp2(
     let pair_b_regs = n_sub * 4;
     let pair_stride = pair_a_regs + pair_b_regs;
     let mfma_mnem = mfma_16x16_mnem(dtype);
+    let a_nt = if nt_a { " nt" } else { "" };
 
     let gld_ops = |gslot: u32| -> Vec<String> {
         let gbase = gld0_base + gslot * gld_slot_regs;
@@ -816,7 +861,7 @@ fn emit_db_pgr3_kloop_kp2(
         for c in 0..a_chunks {
             let vdst = gbase + c * 4;
             ops.push(format!(
-                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], s55 offen\n",
+                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], s55 offen{a_nt}\n",
                 vdst + 3,
                 gld_a_voff_base + c
             ));
@@ -1638,6 +1683,7 @@ fn emit_family_ac_db_kernel(
     );
 
     let epi_lbl = format!("{lpfx}_epi");
+    let nt_a = bn == 16;
     if dtype.is_fp8() {
         let _ = write!(
             out,
@@ -1665,6 +1711,7 @@ fn emit_family_ac_db_kernel(
             n_sub,
             dtype,
             true,
+            nt_a,
             swar_vt0,
             &epi_lbl,
         );
@@ -1690,6 +1737,7 @@ fn emit_family_ac_db_kernel(
             n_sub,
             dtype,
             false,
+            nt_a,
             swar_vt0,
             &epi_lbl,
         );
@@ -1715,6 +1763,7 @@ fn emit_family_ac_db_kernel(
             n_sub,
             dtype,
             false,
+            nt_a,
             swar_vt0,
             &epi_lbl,
         );
@@ -1900,6 +1949,7 @@ fn emit_persist_sk_128x64_kernel(out: &mut String, kid: usize, dtype: AsmGemmDty
         m_sub,
         n_sub,
         dtype,
+        false,
         false,
         0,
         &epi_lbl,
@@ -3697,6 +3747,10 @@ mod tests {
             }
         }
         let asm942 = emit_cdna_skinny_sk_module(IsaTarget::Gfx942).unwrap();
+        assert!(asm942.contains("amda_sk_gemm_32x16_f16"));
+        assert!(asm942.contains("amda_sk_gemm_32x16_bf16"));
+        assert!(asm942.contains("amda_sk_gemm_64x16_f16"));
+        assert!(asm942.contains("amda_sk_gemm_64x16_bf16"));
         assert!(asm942.contains("amda_sk_gemm_32x64_bf16"));
         assert!(asm942.contains("amda_sk_gemm_32x128_bf16"));
         assert!(asm942.contains("amda_sk_gemm_128x32_bf16"));

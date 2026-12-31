@@ -793,6 +793,8 @@ struct FastKernels {
     asm_db_128x96_nn: [usize; 2],
     /// Standalone lazily-JIT-compiled CDNA3/CDNA4 skinny/Stream-K/DB-FP8/PP `.s` module.
     cdna_skinny_sk_module: usize,
+    sk_32x16: [usize; 2],
+    sk_64x16: [usize; 2],
     sk_32x64: [usize; 2],
     sk_32x128: [usize; 2],
     sk_128x32: [usize; 2],
@@ -816,6 +818,8 @@ struct FastKernels {
 #[derive(Clone, Copy, Default)]
 struct LoadedCdnaSkinnySkKernels {
     module: usize,
+    k32x16: [usize; 2],
+    k64x16: [usize; 2],
     k32x64: [usize; 2],
     k32x128: [usize; 2],
     k128x32: [usize; 2],
@@ -868,7 +872,7 @@ const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
 const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
-const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v8\0";
+const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v9\0";
 const MAX_TUNE_C_TMP_BYTES: usize = 128 * 1024 * 1024;
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
@@ -954,6 +958,8 @@ enum GemmStrategy {
     Asm128x128,
     Asm128x64,
     Asm64x64,
+    Skinny32x16,
+    Skinny64x16,
     Skinny32x64,
     Skinny32x128,
     Skinny128x32,
@@ -998,6 +1004,8 @@ impl GemmStrategy {
                 | Self::Asm128x128
                 | Self::Asm128x64
                 | Self::Asm64x64
+                | Self::Skinny32x16
+                | Self::Skinny64x16
                 | Self::Skinny32x64
                 | Self::Skinny32x128
                 | Self::Skinny128x32
@@ -1029,6 +1037,8 @@ struct GemmKernelCaps {
     has_asm_128: bool,
     has_asm_128x64: bool,
     has_asm_64x64: bool,
+    has_sk_32x16: bool,
+    has_sk_64x16: bool,
     has_sk_32x64: bool,
     has_sk_32x128: bool,
     has_sk_128x32: bool,
@@ -1060,7 +1070,13 @@ fn collect_gemm_candidates(
     include_tile64: bool,
 ) -> Vec<GemmStrategy> {
     let tiles_128x64 = m.div_ceil(SKINNY_128X64_M).saturating_mul(n.div_ceil(SKINNY_128X64_N));
-    let mut cands = Vec::with_capacity(23);
+    let mut cands = Vec::with_capacity(25);
+    if caps.has_sk_32x16 && n <= 64 {
+        cands.push(GemmStrategy::Skinny32x16);
+    }
+    if caps.has_sk_64x16 && n <= 64 {
+        cands.push(GemmStrategy::Skinny64x16);
+    }
     if caps.has_sk_32x64 && m <= 128 {
         cands.push(GemmStrategy::Skinny32x64);
     }
@@ -1408,11 +1424,13 @@ fn compute_asm_split_k_with_overrides(
         .max(1)
         .saturating_mul(wgs_per_cu_override.unwrap_or_else(|| shape.wgs_per_cu(arch)));
     let work = u64::from(m).saturating_mul(u64::from(n)).saturating_mul(u64::from(k));
-    if (work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2) || n_tiles >= (slots * 2) / 3 {
+    if (bn_override != Some(16) && work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2)
+        || n_tiles >= (slots * 2) / 3
+    {
         return (n_tiles, 1, use_sp);
     }
     let mut sk = (slots / n_tiles).clamp(1, max_sk);
-    if matches!(shape, AsmShapeIdx::S64x64) && n_tiles >= cu_count / 2 {
+    if bn_override != Some(16) && matches!(shape, AsmShapeIdx::S64x64) && n_tiles >= cu_count / 2 {
         sk = sk.min(2);
     }
     let iters = k_iters.div_ceil(sk);
@@ -2220,6 +2238,8 @@ fn select_gemm_strategy(
                 "256x128" if caps.has_asm_256x128 => return GemmStrategy::Asm256x128,
                 "128x128" if caps.has_asm_128 => return GemmStrategy::Asm128x128,
                 "128x64" if caps.has_asm_128x64 => return GemmStrategy::Asm128x64,
+                "sk_32x16" if caps.has_sk_32x16 => return GemmStrategy::Skinny32x16,
+                "sk_64x16" if caps.has_sk_64x16 => return GemmStrategy::Skinny64x16,
                 "64x64" if caps.has_asm_64x64 => return GemmStrategy::Asm64x64,
                 _ => {}
             }
@@ -2839,6 +2859,8 @@ impl FastKernels {
                     asm_db_128x96: dbk.k128x96,
                     asm_db_128x96_nn: dbk.k128x96_nn,
                     cdna_skinny_sk_module: skk.module,
+                    sk_32x16: skk.k32x16,
+                    sk_64x16: skk.k64x16,
                     sk_32x64: skk.k32x64,
                     sk_32x128: skk.k32x128,
                     sk_128x32: skk.k128x32,
@@ -3162,6 +3184,8 @@ impl FastKernels {
         };
         LoadedCdnaSkinnySkKernels {
             module: module as usize,
+            k32x16: [get(c"amda_sk_gemm_32x16_f16"), get(c"amda_sk_gemm_32x16_bf16")],
+            k64x16: [get(c"amda_sk_gemm_64x16_f16"), get(c"amda_sk_gemm_64x16_bf16")],
             k32x64: [get(c"amda_sk_gemm_32x64_f16"), get(c"amda_sk_gemm_32x64_bf16")],
             k32x128: [get(c"amda_sk_gemm_32x128_f16"), get(c"amda_sk_gemm_32x128_bf16")],
             k128x32: [get(c"amda_sk_gemm_128x32_f16"), get(c"amda_sk_gemm_128x32_bf16")],
@@ -4365,6 +4389,8 @@ fn online_split_k_fits_ws(
         GemmStrategy::Asm128x128 | GemmStrategy::Db128x128Fp8 => Some((128, 128)),
         GemmStrategy::Asm128x64 => Some((128, 64)),
         GemmStrategy::Asm64x64 | GemmStrategy::Db64x64 => Some((64, 64)),
+        GemmStrategy::Skinny32x16 => Some((32, 16)),
+        GemmStrategy::Skinny64x16 => Some((64, 16)),
         GemmStrategy::Skinny32x64 => Some((32, 64)),
         GemmStrategy::Skinny32x128 => Some((32, 128)),
         GemmStrategy::Skinny128x32 => Some((128, 32)),
@@ -5352,6 +5378,12 @@ fn dispatch_gemm(
             );
         }
         if let Some((shape, fn_handle, bk_ov, wgs_ov, thr_ov, bm_ov, bn_ov)) = match strat {
+            GemmStrategy::Skinny32x16 => asm_prec.map(|(dt, _)| {
+                (AsmShapeIdx::S64x64, fast.sk_32x16[dt as usize], Some(128), Some(5), Some(128), Some(32), Some(16))
+            }),
+            GemmStrategy::Skinny64x16 => asm_prec.map(|(dt, _)| {
+                (AsmShapeIdx::S64x64, fast.sk_64x16[dt as usize], Some(128), Some(3), Some(128), Some(64), Some(16))
+            }),
             GemmStrategy::Skinny32x64 => asm_prec.map(|(dt, _)| {
                 (AsmShapeIdx::S64x64, fast.sk_32x64[dt as usize], Some(128), Some(2), Some(256), Some(32), Some(64))
             }),
@@ -6247,6 +6279,10 @@ fn dispatch_gemm(
         AsmDtypeIdx::Bf16 => Some(1usize),
         _ => None,
     });
+    let has_sk_32x16 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
+        && di_opt.is_some_and(|di| fast.sk_32x16[di] != 0);
+    let has_sk_64x16 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
+        && di_opt.is_some_and(|di| fast.sk_64x16[di] != 0);
     let has_sk_32x64 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
         && di_opt.is_some_and(|di| fast.sk_32x64[di] != 0);
     let has_sk_32x128 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
@@ -6286,6 +6322,8 @@ fn dispatch_gemm(
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64
+        || has_sk_32x16
+        || has_sk_64x16
         || has_sk_32x64
         || has_sk_32x128
         || has_sk_128x32
@@ -6313,6 +6351,8 @@ fn dispatch_gemm(
         has_asm_128,
         has_asm_128x64,
         has_asm_64x64,
+        has_sk_32x16,
+        has_sk_64x16,
         has_sk_32x64,
         has_sk_32x128,
         has_sk_128x32,
@@ -9784,6 +9824,10 @@ fn dispatch_gemm_lt(
             flags,
             args.batch_count as u32,
         );
+    let has_sk_32x16 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
+        && di_lt_opt.is_some_and(|di| kernels.fast.sk_32x16[di] != 0);
+    let has_sk_64x16 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
+        && di_lt_opt.is_some_and(|di| kernels.fast.sk_64x16[di] != 0);
     let has_sk_32x64 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
         && di_lt_opt.is_some_and(|di| kernels.fast.sk_32x64[di] != 0);
     let has_sk_32x128 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
@@ -9841,6 +9885,8 @@ fn dispatch_gemm_lt(
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64
+        || has_sk_32x16
+        || has_sk_64x16
         || has_sk_32x64
         || has_sk_32x128
         || has_sk_128x32
@@ -9870,6 +9916,8 @@ fn dispatch_gemm_lt(
         has_asm_128,
         has_asm_128x64,
         has_asm_64x64,
+        has_sk_32x16,
+        has_sk_64x16,
         has_sk_32x64,
         has_sk_32x128,
         has_sk_128x32,
@@ -9992,6 +10040,12 @@ fn dispatch_gemm_lt(
             );
         }
         if let Some((shape, fn_handle, bk_ov, wgs_ov, thr_ov, bm_ov, bn_ov)) = match strat {
+            GemmStrategy::Skinny32x16 => dt_opt.map(|dt| {
+                (AsmShapeIdx::S64x64, kernels.fast.sk_32x16[dt as usize], Some(128), Some(5), Some(128), Some(32), Some(16))
+            }),
+            GemmStrategy::Skinny64x16 => dt_opt.map(|dt| {
+                (AsmShapeIdx::S64x64, kernels.fast.sk_64x16[dt as usize], Some(128), Some(3), Some(128), Some(64), Some(16))
+            }),
             GemmStrategy::Skinny32x64 => dt_opt.map(|dt| {
                 (AsmShapeIdx::S64x64, kernels.fast.sk_32x64[dt as usize], Some(128), Some(2), Some(256), Some(32), Some(64))
             }),
@@ -10096,6 +10150,8 @@ fn dispatch_gemm_lt(
             | GemmStrategy::Asm128x128
             | GemmStrategy::Asm128x64
             | GemmStrategy::Asm64x64
+            | GemmStrategy::Skinny32x16
+            | GemmStrategy::Skinny64x16
             | GemmStrategy::Skinny32x64
             | GemmStrategy::Skinny32x128
             | GemmStrategy::Skinny128x32

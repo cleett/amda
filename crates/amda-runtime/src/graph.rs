@@ -12919,6 +12919,45 @@ fn decode_amda_builtin_access(
     };
 
     match meta.name.as_str() {
+        "amda_sk_gemm_32x16_f16"
+        | "amda_sk_gemm_32x16_bf16"
+        | "amda_sk_gemm_64x16_f16"
+        | "amda_sk_gemm_64x16_bf16" => {
+            if meta.args.len() < 15 || grid_dim[1] > 1 || grid_dim[2] != 1 {
+                return None;
+            }
+            let d_a = rd_arg_u64(0)?;
+            let d_b = rd_arg_u64(1)?;
+            let d_c = rd_arg_u64(2)?;
+            if rd_arg_u64(4)? != 0 || rd_arg_u64(5)? != 0 || rd_arg_u32(14)? > 1 {
+                return None;
+            }
+            let m = u64::from(rd_arg_u32(6)?);
+            let n = u64::from(rd_arg_u32(7)?);
+            let k = u64::from(rd_arg_u32(8)?);
+            let lda_bytes = u64::from(rd_arg_u32(9)?);
+            let ldb_bytes = u64::from(rd_arg_u32(10)?);
+            let ldc = u64::from(rd_arg_u32(11)?);
+            let out_kind = rd_arg_u32(13)?;
+            if d_a == 0 || d_b == 0 || d_c == 0 || m == 0 || n == 0 || k == 0 || ldc == 0 {
+                return None;
+            }
+            let c_elem = match out_kind {
+                1 => 4u64,
+                0 | 2 => 2u64,
+                _ => return None,
+            };
+            let k_bytes = k.saturating_mul(2);
+            let reads = vec![
+                ByteInterval::from_base_len(d_a, m.saturating_mul(lda_bytes.max(k_bytes))),
+                ByteInterval::from_base_len(d_b, n.saturating_mul(ldb_bytes.max(k_bytes))),
+            ];
+            let writes = vec![ByteInterval::from_base_len(
+                d_c,
+                n.saturating_mul(ldc).saturating_mul(c_elem),
+            )];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
         "amda_sk_gemv_tn_f16"
         | "amda_sk_gemv_tn_bf16"
         | "amda_sk_gemv_tn_r2_f16"

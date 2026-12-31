@@ -242,6 +242,8 @@ pub(crate) const fn strategy_to_tag(strat: GemmStrategy) -> &'static str {
         GemmStrategy::Asm128x128 => "asm_128x128",
         GemmStrategy::Asm128x64 => "asm_128x64",
         GemmStrategy::Asm64x64 => "asm_64x64",
+        GemmStrategy::Skinny32x16 => "sk_32x16",
+        GemmStrategy::Skinny64x16 => "sk_64x16",
         GemmStrategy::Skinny32x64 => "sk_32x64",
         GemmStrategy::Skinny32x128 => "sk_32x128",
         GemmStrategy::Skinny128x32 => "sk_128x32",
@@ -273,6 +275,8 @@ pub(crate) fn strategy_from_tag(raw: &str) -> Option<GemmStrategy> {
         "asm_128x128" | "Asm128x128" => Some(GemmStrategy::Asm128x128),
         "asm_128x64" | "Asm128x64" => Some(GemmStrategy::Asm128x64),
         "asm_64x64" | "Asm64x64" => Some(GemmStrategy::Asm64x64),
+        "sk_32x16" | "Skinny32x16" => Some(GemmStrategy::Skinny32x16),
+        "sk_64x16" | "Skinny64x16" => Some(GemmStrategy::Skinny64x16),
         "sk_32x64" | "Skinny32x64" => Some(GemmStrategy::Skinny32x64),
         "sk_32x128" | "Skinny32x128" => Some(GemmStrategy::Skinny32x128),
         "sk_128x32" | "Skinny128x32" => Some(GemmStrategy::Skinny128x32),
@@ -374,6 +378,8 @@ fn canonical_strategy_geometry(
             0,
             xcd_grid(64, 64),
         ),
+        GemmStrategy::Skinny32x16 => (32, 16, 64, 2, 1, wave, 2, 0, xcd_grid(32, 16)),
+        GemmStrategy::Skinny64x16 => (64, 16, 64, 2, 1, wave, 2, 0, xcd_grid(64, 16)),
         GemmStrategy::Skinny32x64 => (32, 64, 64, 1, 4, wave, 2, 0, xcd_grid(32, 64)),
         GemmStrategy::Skinny32x128 => (32, 128, 64, 1, 4, wave, 2, 0, xcd_grid(32, 128)),
         GemmStrategy::Skinny128x32 => (128, 32, 64, 4, 1, wave, 2, 0, xcd_grid(128, 32)),
@@ -819,6 +825,8 @@ pub(crate) fn strategy_supported_for_call(
         GemmStrategy::Asm128x128 => caps.has_asm_128,
         GemmStrategy::Asm128x64 => caps.has_asm_128x64,
         GemmStrategy::Asm64x64 => caps.has_asm_64x64,
+        GemmStrategy::Skinny32x16 => caps.has_sk_32x16,
+        GemmStrategy::Skinny64x16 => caps.has_sk_64x16,
         GemmStrategy::Skinny32x64 => caps.has_sk_32x64,
         GemmStrategy::Skinny32x128 => caps.has_sk_32x128,
         GemmStrategy::Skinny128x32 => caps.has_sk_128x32,
@@ -1194,6 +1202,18 @@ pub(crate) fn lookup_curated_sku_strategy(
                             GemmStrategy::Asm64x64,
                         ]
                     };
+                    if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
+                        return Some(s);
+                    }
+                }
+                if n <= 16 && m >= 32 {
+                    let prefs: &[GemmStrategy] = &[
+                        GemmStrategy::Skinny32x16,
+                        GemmStrategy::Skinny64x16,
+                        GemmStrategy::Skinny128x32,
+                        GemmStrategy::Db64x64,
+                        GemmStrategy::Asm64x64,
+                    ];
                     if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
                         return Some(s);
                     }
@@ -2161,6 +2181,8 @@ mod tests {
             has_asm_128: true,
             has_asm_128x64: true,
             has_asm_64x64: true,
+            has_sk_32x16: true,
+            has_sk_64x16: true,
             has_sk_32x64: true,
             has_sk_32x128: true,
             has_sk_128x32: true,
@@ -2186,7 +2208,11 @@ mod tests {
             };
             lookup_curated_sku_strategy(key, m, n, k, 1, caps, true)
         };
-        assert_eq!(pick(39936, 16, 6656), Some(GemmStrategy::AsmPersistSk128x64));
+        assert_eq!(pick(39936, 16, 6656), Some(GemmStrategy::Skinny32x16));
+        assert_eq!(pick(6656, 16, 19968), Some(GemmStrategy::Skinny32x16));
+        assert_eq!(pick(4096, 16, 6656), Some(GemmStrategy::Skinny32x16));
+        assert_eq!(pick(32, 16, 6656), Some(GemmStrategy::Skinny32x16));
+        assert_eq!(pick(39936, 32, 6656), Some(GemmStrategy::AsmPersistSk128x64));
         // v33 MI300X small-prefill sweep winners (avoiding >2-wave AsmPersistSk128x64 slowdowns).
         assert_eq!(pick(39936, 512, 6656), Some(GemmStrategy::AsmPersistSk256x256));
         assert_eq!(pick(39936, 173, 6656), Some(GemmStrategy::Asm128x64));
