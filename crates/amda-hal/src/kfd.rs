@@ -2671,7 +2671,7 @@ pub mod linux {
                 core::ptr::read_volatile(readback);
             }
         } else {
-            fence(Ordering::Release);
+            fence(Ordering::SeqCst);
         }
     }
 
@@ -5390,6 +5390,12 @@ pub mod linux {
             Ok(Some((alloc.gpu_va, alloc.host_addr as *mut u8)))
         }
 
+        fn has_hdp_flush(&self, device: usize) -> bool {
+            self.check_device(device)
+                .map(|rt| rt.hdp.is_some())
+                .unwrap_or(false)
+        }
+
         fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
             let rec = self.alloc_dgpu_vram_with_host_fallback(device, size, align, false)?;
             Ok(rec.gpu_va)
@@ -7035,6 +7041,10 @@ pub mod linux {
             size: usize,
         ) -> Result<Option<(u64, *mut u8)>, HalError> {
             self.0.alloc_coherent_host_staging(device, size)
+        }
+
+        fn has_hdp_flush(&self, device: usize) -> bool {
+            self.0.has_hdp_flush(device)
         }
 
         fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {

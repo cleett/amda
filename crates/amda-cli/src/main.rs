@@ -2425,10 +2425,14 @@ fn resolve_python_site_packages(venv_dir: Option<&std::path::Path>) -> Result<Ve
 fn map_nvidia_soname_to_amda(file_name: &str) -> Option<&'static str> {
     if file_name.starts_with("libcuda.so") {
         Some("libcuda.so.1")
-    } else if file_name.starts_with("libcudart.so.13") {
-        Some("libcudart.so.13")
-    } else if file_name.starts_with("libcudart.so") {
-        Some("libcudart.so.12")
+    } else if (file_name.starts_with("libcudart.") || file_name.starts_with("libcudart-"))
+        && file_name.contains(".so")
+    {
+        if file_name.contains(".so.13") {
+            Some("libcudart.so.13")
+        } else {
+            Some("libcudart.so.12")
+        }
     } else if file_name.starts_with("libcublasLt.so.13") {
         Some("libcublasLt.so.13")
     } else if file_name.starts_with("libcublasLt.so") {
@@ -2560,10 +2564,15 @@ fn overlay_nvidia_wheels_in_dir(
         for ent in entries.filter_map(Result::ok) {
             let name = ent.file_name();
             let s = name.to_string_lossy();
-            if (s.starts_with("nvidia_") || s.starts_with("cuda_") || s.starts_with("nvshmem"))
-                && ent.path().is_dir()
-            {
-                collect_lib_subdirs_recursive(&ent.path(), 5, &mut lib_dirs);
+            if ent.path().is_dir() {
+                if s.ends_with(".libs") {
+                    lib_dirs.push(ent.path());
+                } else if s.starts_with("nvidia_")
+                    || s.starts_with("cuda_")
+                    || s.starts_with("nvshmem")
+                {
+                    collect_lib_subdirs_recursive(&ent.path(), 5, &mut lib_dirs);
+                }
             }
         }
     }
@@ -4470,16 +4479,20 @@ mod tests {
         let nv_cublas = venv.join("lib/python3.12/site-packages/nvidia/cublas/lib");
         let nv_cudnn = venv.join("lib/python3.12/site-packages/nvidia/cudnn/lib");
         let cu13_dir = venv.join("lib/python3.12/site-packages/nvidia/cu13/lib");
+        let tv_libs = venv.join("lib/python3.12/site-packages/torchvision.libs");
         let amda_lib = tmp.join("amda/lib");
         fs::create_dir_all(&nv_cublas).unwrap();
         fs::create_dir_all(&nv_cudnn).unwrap();
         fs::create_dir_all(&cu13_dir).unwrap();
+        fs::create_dir_all(&tv_libs).unwrap();
         fs::create_dir_all(&amda_lib).unwrap();
 
         fs::write(nv_cublas.join("libcublas.so.12"), b"stub").unwrap();
         fs::write(nv_cublas.join("libcublasLt.so.12"), b"stub").unwrap();
         fs::write(nv_cudnn.join("libcudnn_graph.so.9"), b"stub").unwrap();
         fs::write(cu13_dir.join("libcudart.so.13"), b"stub").unwrap();
+        fs::write(tv_libs.join("libcudart.3eda8113.so.13"), b"stub").unwrap();
+        fs::write(tv_libs.join("unrelated.so.1"), b"stub").unwrap();
         fs::write(amda_lib.join("libcublas.so.12"), b"amda").unwrap();
         fs::write(amda_lib.join("libcublasLt.so.12"), b"amda").unwrap();
         fs::write(amda_lib.join("libcudnn.so.9"), b"amda").unwrap();
@@ -4528,6 +4541,16 @@ mod tests {
             assert_eq!(
                 fs::read_link(cu13_dir.join("libcudart.so.13")).unwrap(),
                 amda_lib.join("libcudart.so.13")
+            );
+            assert_eq!(
+                fs::read_link(tv_libs.join("libcudart.3eda8113.so.13")).unwrap(),
+                amda_lib.join("libcudart.so.13")
+            );
+            assert!(
+                !fs::symlink_metadata(tv_libs.join("unrelated.so.1"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
             );
         }
 

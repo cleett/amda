@@ -7890,6 +7890,7 @@ mod tests {
                 Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 Arc::new(std::sync::Mutex::new(Vec::new())),
                 None,
+                None,
             )
             .expect("instantiate stream-k fattn graph");
         assert_eq!(exec.step_count(), 1, "stream-k fixup must be elided");

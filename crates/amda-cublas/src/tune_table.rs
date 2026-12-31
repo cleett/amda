@@ -1251,15 +1251,67 @@ pub(crate) fn lookup_curated_sku_strategy(
                     let t_256x128 =
                         u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(128)));
                     let t128 = u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(128)));
+                    let t_128x64 =
+                        u64::from(m.div_ceil(128)).saturating_mul(u64::from(n.div_ceil(64)));
+                    // On MI300X, AsmPersistSk128x64 degrades severely when the grid exceeds ~2 waves
+                    // (e.g. 39936x512 -> 2496 tiles: 1485 us vs 630 us on AsmPersistSk256x256;
+                    // 39936x176 -> 936 tiles: 564 us vs 379 us on Asm256x224).
+                    let prefs: &[GemmStrategy] = if n >= 256 && m >= 24576 {
+                        &[
+                            GemmStrategy::AsmPersistSk256x256,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Asm256x224,
+                            GemmStrategy::Asm256x128,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if n >= 256 {
+                        &[
+                            GemmStrategy::Asm256x128,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else {
+                        &[
+                            GemmStrategy::Asm128x64,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile128,
+                        ]
+                    };
                     let tail_cliff = t_256x128 > cu
                         && t_256x128 * 100 < t_256x128.div_ceil(cu) * cu * 85
                         && !(t128 > cu && t128 <= cu * 2);
-                    if tail_cliff {
-                        if let Some(s) = pick_first_supported(
+                    let mid_single_wave_256x128 = n >= 256
+                        && k >= 6144
+                        && t_256x128 >= (cu * 13) / 16
+                        && t_256x128 < (cu * 15) / 16;
+                    if tail_cliff || mid_single_wave_256x128 {
+                        let chosen = if tail_cliff && t_128x64 <= cu * 2 {
                             &[
                                 GemmStrategy::AsmPersistSk128x64,
                                 GemmStrategy::Asm256x128,
                                 GemmStrategy::Asm128x128,
+                                GemmStrategy::Tile128,
+                            ][..]
+                        } else {
+                            prefs
+                        };
+                        if let Some(s) =
+                            pick_first_supported(chosen, m, n, batch, caps, include_tile64)
+                        {
+                            return Some(s);
+                        }
+                    }
+                }
+                if n > 512 && m >= 6144 && k >= 4096 {
+                    let cu = u64::from(key.cu_count.max(304));
+                    let t_256x224 =
+                        u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(224)));
+                    if t_256x224 >= cu * 3 / 4 {
+                        if let Some(s) = pick_first_supported(
+                            &[
+                                GemmStrategy::Asm256x224,
+                                GemmStrategy::Asm128x128,
+                                GemmStrategy::Asm256x128,
                                 GemmStrategy::Tile128,
                             ],
                             m,
@@ -1270,6 +1322,39 @@ pub(crate) fn lookup_curated_sku_strategy(
                         ) {
                             return Some(s);
                         }
+                    }
+                }
+                // Mid-M deep-K BF16 prefill shapes (e.g. M=6656, N=176..512, K=6656..19968):
+                // avoid AsmPersistSk128x64 wave-split overhead (N=512 K=19968: 488 -> 397 us,
+                // N=176 K=19968: 223 -> 185 us, N=512 K=6656: 140 -> 119 us).
+                // For ultra-deep K>=12288 at N>=256 (e.g. 6656x502x19968), AsmPersistSk256x256
+                // beats Asm256x128 (360.6 vs 395.4 us).
+                if (65..=512).contains(&n) && (4097..=8192).contains(&m) && k >= 4096 {
+                    let prefs: &[GemmStrategy] = if n >= 256 && k >= 12288 {
+                        &[
+                            GemmStrategy::AsmPersistSk256x256,
+                            GemmStrategy::Asm256x128,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else if n >= 256 {
+                        &[
+                            GemmStrategy::Asm256x128,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Asm64x64,
+                            GemmStrategy::Tile128,
+                        ]
+                    } else {
+                        &[
+                            GemmStrategy::Asm128x64,
+                            GemmStrategy::Db64x64,
+                            GemmStrategy::Asm128x128,
+                            GemmStrategy::Tile128,
+                        ]
+                    };
+                    if let Some(s) = pick_first_supported(prefs, m, n, batch, caps, include_tile64) {
+                        return Some(s);
                     }
                 }
             }
@@ -2081,6 +2166,7 @@ mod tests {
             has_sk_128x32: true,
             has_sk_db_64x64: true,
             has_asm_persist_sk_128x64: true,
+            has_asm_persist_sk_256x256: true,
             has_256: true,
             has_128: true,
             has_persist_sk: true,
@@ -2101,8 +2187,17 @@ mod tests {
             lookup_curated_sku_strategy(key, m, n, k, 1, caps, true)
         };
         assert_eq!(pick(39936, 16, 6656), Some(GemmStrategy::AsmPersistSk128x64));
-        assert_eq!(pick(39936, 173, 6656), Some(GemmStrategy::AsmPersistSk128x64));
-        assert_eq!(pick(6656, 173, 19968), Some(GemmStrategy::AsmPersistSk128x64));
+        // v33 MI300X small-prefill sweep winners (avoiding >2-wave AsmPersistSk128x64 slowdowns).
+        assert_eq!(pick(39936, 512, 6656), Some(GemmStrategy::AsmPersistSk256x256));
+        assert_eq!(pick(39936, 173, 6656), Some(GemmStrategy::Asm128x64));
+        assert_eq!(pick(39936, 176, 6656), Some(GemmStrategy::Asm128x64));
+        assert_eq!(pick(39936, 1963, 6656), Some(GemmStrategy::Asm256x224));
+        assert_eq!(pick(16384, 512, 6656), Some(GemmStrategy::Asm256x128));
+        assert_eq!(pick(6656, 512, 19968), Some(GemmStrategy::AsmPersistSk256x256));
+        assert_eq!(pick(6656, 502, 19968), Some(GemmStrategy::AsmPersistSk256x256));
+        assert_eq!(pick(6656, 512, 6656), Some(GemmStrategy::Asm256x128));
+        assert_eq!(pick(6656, 173, 19968), Some(GemmStrategy::Asm128x64));
+        assert_eq!(pick(6656, 176, 6656), Some(GemmStrategy::Asm128x64));
         // Untouched by curated table — fall through to `select_gemm_strategy` (Asm256x128 / Asm128x128).
         assert_eq!(pick(18944, 512, 4096), None);
         assert_eq!(pick(14336, 512, 4096), None);

@@ -30,8 +30,9 @@ pub(crate) const KERNARG_RING_BYTES: usize = 4 << 20;
 pub(crate) const HTOD_RING_BYTES: usize = 2 << 20;
 /// Number of independently fenced segments in the kernarg ring.
 pub(crate) const KERNARG_RING_SEGMENTS: usize = 8;
-/// Alignment of each kernarg block (HSA requires 16 bytes; 64 keeps blocks cache-line aligned).
-pub(crate) const KERNARG_ALIGN: usize = 64;
+/// Alignment of each kernarg block (HSA requires 16 bytes; 128 matches CDNA3/RDNA L2 cache lines
+/// to avoid adjacent-kernarg false sharing on VRAM rings).
+pub(crate) const KERNARG_ALIGN: usize = 128;
 
 /// Minimum size for routing device-to-device copies through the vectorized compute kernel.
 pub(crate) const COMPUTE_DTOD_MIN_BYTES: usize = 1 << 20;
@@ -382,26 +383,33 @@ pub(crate) fn compute_dtod_min_bytes() -> usize {
 /// Returns `true` when the async kernarg ring should be placed in uncached host memory.
 ///
 /// On RDNA (confirmed on `gfx1201`, #34), the GPU L2 can keep stale lines of VRAM kernarg blocks
-/// rewritten over the BAR under `FenceScope::Agent`. On CDNA (`gfx908`–`gfx950`), uncached host
-/// kernarg fetches add ~9 µs/call (measured as −8% on MI355X FA2: `302.6` → `277.5 TF/s`), so CDNA
-/// keeps the ring in local VRAM unless `AMDA_ASYNC_KERNARG_HOST=1` is set.
-pub(crate) fn kernarg_ring_prefers_host(isa: Option<amda_elf::IsaTarget>) -> bool {
+/// rewritten over the BAR under `FenceScope::Agent`. On stock CDNA3 (`gfx942`) where KFD
+/// `MMIO_REMAP` (`HDP_MEM_FLUSH_CNTL`) is unavailable (`has_hdp_flush == false`), PCIe BAR writes
+/// to a VRAM kernarg ring cannot flush HDP and can expose unflushed/stale kernarg lines under
+/// sustained async bursts; coherent host GTT matches ROCr's HSA kernarg pool and avoids page
+/// faults. When HDP flush is available on CDNA, keeping the ring in local VRAM avoids the
+/// ~9 µs/call host-fetch penalty unless `AMDA_ASYNC_KERNARG_HOST=1` is set.
+pub(crate) fn kernarg_ring_prefers_host(
+    isa: Option<amda_elf::IsaTarget>,
+    has_hdp_flush: bool,
+) -> bool {
     match std::env::var("AMDA_ASYNC_KERNARG_HOST").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => !isa.is_some_and(amda_elf::IsaTarget::is_cdna),
+        _ => !has_hdp_flush || !isa.is_some_and(amda_elf::IsaTarget::is_cdna),
     }
 }
 
 /// Allocates the kernarg ring in uncached host memory on RDNA (like the ROCr kernarg pool,
-/// avoiding stale L2 lines from #34) or local VRAM on CDNA (avoiding the ~9 µs/call host-fetch
-/// penalty on MI355X). Falls back to VRAM when the backend has no host staging memory.
+/// avoiding stale L2 lines from #34) or CDNA without HDP MMIO flush, or local VRAM on CDNA with
+/// HDP flush. Falls back to VRAM when the backend has no host staging memory.
 pub(crate) fn alloc_kernarg_ring(
     backend: &dyn DeviceBackend,
     device: usize,
 ) -> Result<u64, RuntimeError> {
     let isa = backend.devices().get(device).map(|d| d.isa);
-    if kernarg_ring_prefers_host(isa) {
+    let has_hdp_flush = backend.has_hdp_flush(device);
+    if kernarg_ring_prefers_host(isa, has_hdp_flush) {
         if let Some((gpu_va, _)) = backend.alloc_coherent_host_staging(device, KERNARG_RING_BYTES)?
         {
             return Ok(gpu_va);
@@ -568,11 +576,11 @@ mod tests {
 
     #[test]
     fn kernarg_block_len_rounds_to_cache_lines() {
-        assert_eq!(kernarg_block_len(0), 64);
-        assert_eq!(kernarg_block_len(1), 64);
-        assert_eq!(kernarg_block_len(64), 64);
-        assert_eq!(kernarg_block_len(65), 128);
-        assert_eq!(kernarg_block_len(116), 128);
+        assert_eq!(kernarg_block_len(0), 128);
+        assert_eq!(kernarg_block_len(1), 128);
+        assert_eq!(kernarg_block_len(64), 128);
+        assert_eq!(kernarg_block_len(128), 128);
+        assert_eq!(kernarg_block_len(129), 256);
     }
 
     #[test]
@@ -630,19 +638,24 @@ mod tests {
     }
 
     #[test]
-    fn kernarg_ring_prefers_vram_on_cdna_and_host_on_rdna() {
+    fn kernarg_ring_prefers_vram_on_cdna_with_hdp_and_host_otherwise() {
         // Test default policy only when no override env var is set.
         if std::env::var_os("AMDA_ASYNC_KERNARG_HOST").is_none() {
-            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx908)));
-            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx90a)));
-            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx942)));
-            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx950)));
-            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1030)));
-            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1100)));
-            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1151)));
-            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1200)));
-            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1201)));
-            assert!(kernarg_ring_prefers_host(None));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx908), true));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx90a), true));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx942), true));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx950), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx908), false));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx942), false));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx950), false));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1030), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1100), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1151), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1200), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1201), true));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1201), false));
+            assert!(kernarg_ring_prefers_host(None, true));
+            assert!(kernarg_ring_prefers_host(None, false));
         }
     }
 }

@@ -47,7 +47,7 @@ use amda_runtime::{trace_enabled, trace_log, Context};
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -73,22 +73,22 @@ pub(crate) struct ManagedAllocEntry {
     pub ctx_weak: Weak<Context>,
 }
 
-static PINNED_HOST_ALLOCS: OnceLock<Mutex<HashMap<usize, PinnedHostEntry>>> = OnceLock::new();
-static REGISTERED_HOST_RANGES: OnceLock<Mutex<HashMap<usize, RegisteredHostEntry>>> =
+static PINNED_HOST_ALLOCS: OnceLock<Mutex<BTreeMap<usize, PinnedHostEntry>>> = OnceLock::new();
+static REGISTERED_HOST_RANGES: OnceLock<Mutex<BTreeMap<usize, RegisteredHostEntry>>> =
     OnceLock::new();
-static MANAGED_DEVICE_RANGES: OnceLock<Mutex<HashMap<u64, ManagedAllocEntry>>> = OnceLock::new();
+static MANAGED_DEVICE_RANGES: OnceLock<Mutex<BTreeMap<u64, ManagedAllocEntry>>> = OnceLock::new();
 static DEVICE_FLAGS: OnceLock<Mutex<HashMap<usize, c_uint>>> = OnceLock::new();
 
-fn pinned_host_allocs() -> &'static Mutex<HashMap<usize, PinnedHostEntry>> {
-    PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(HashMap::new()))
+fn pinned_host_allocs() -> &'static Mutex<BTreeMap<usize, PinnedHostEntry>> {
+    PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn registered_host_ranges() -> &'static Mutex<HashMap<usize, RegisteredHostEntry>> {
-    REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+fn registered_host_ranges() -> &'static Mutex<BTreeMap<usize, RegisteredHostEntry>> {
+    REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn managed_device_ranges() -> &'static Mutex<HashMap<u64, ManagedAllocEntry>> {
-    MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+fn managed_device_ranges() -> &'static Mutex<BTreeMap<u64, ManagedAllocEntry>> {
+    MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn device_flags_map() -> &'static Mutex<HashMap<usize, c_uint>> {
@@ -105,20 +105,25 @@ pub(crate) fn resolve_pinned_host_attributes(
     }
     if let Some(lock) = PINNED_HOST_ALLOCS.get() {
         if let Ok(mut map) = lock.lock() {
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && addr < base.saturating_add(entry.req_size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if addr < base.saturating_add(entry.req_size) {
                     let off = addr - base;
-                    let gpu_base = find_or_map_userptr(ctx, base, entry.alloc_size, &mut entry.mappings)
-                        .unwrap_or(base as u64);
+                    let gpu_base =
+                        find_or_map_userptr(ctx, base, entry.alloc_size, &mut entry.mappings)
+                            .unwrap_or(base as u64);
                     return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
                 }
+            }
+            let u = addr as u64;
+            for (&base, entry) in map.iter() {
                 for (w, gpu_base) in &entry.mappings {
-                    if w.strong_count() > 0 {
-                        let u = addr as u64;
-                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.req_size as u64) {
-                            let off = (u - *gpu_base) as usize;
-                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
-                        }
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && u >= *gpu_base
+                        && u < gpu_base.saturating_add(entry.req_size as u64)
+                    {
+                        let off = (u - *gpu_base) as usize;
+                        return Some(((base + off) as *mut c_void, addr as *mut c_void));
                     }
                 }
             }
@@ -126,20 +131,24 @@ pub(crate) fn resolve_pinned_host_attributes(
     }
     if let Some(lock) = REGISTERED_HOST_RANGES.get() {
         if let Ok(mut map) = lock.lock() {
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && addr < base.saturating_add(entry.size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if addr < base.saturating_add(entry.size) {
                     let off = addr - base;
                     let gpu_base = find_or_map_userptr(ctx, base, entry.size, &mut entry.mappings)
                         .unwrap_or(base as u64);
                     return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
                 }
+            }
+            let u = addr as u64;
+            for (&base, entry) in map.iter() {
                 for (w, gpu_base) in &entry.mappings {
-                    if w.strong_count() > 0 {
-                        let u = addr as u64;
-                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.size as u64) {
-                            let off = (u - *gpu_base) as usize;
-                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
-                        }
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && u >= *gpu_base
+                        && u < gpu_base.saturating_add(entry.size as u64)
+                    {
+                        let off = (u - *gpu_base) as usize;
+                        return Some(((base + off) as *mut c_void, addr as *mut c_void));
                     }
                 }
             }
@@ -161,18 +170,8 @@ pub(crate) fn resolve_pinned_host_range(
     let end = addr.checked_add(len)?;
     if let Some(lock) = PINNED_HOST_ALLOCS.get() {
         if let Ok(mut map) = lock.lock() {
-            if let Some(entry) = map.get_mut(&addr) {
-                if len <= entry.req_size {
-                    return find_or_map_userptr(
-                        Some(ctx),
-                        addr,
-                        entry.alloc_size,
-                        &mut entry.mappings,
-                    );
-                }
-            }
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && end <= base.saturating_add(entry.req_size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if end <= base.saturating_add(entry.req_size) {
                     let off = addr - base;
                     let gpu_base = find_or_map_userptr(
                         Some(ctx),
@@ -187,13 +186,8 @@ pub(crate) fn resolve_pinned_host_range(
     }
     if let Some(lock) = REGISTERED_HOST_RANGES.get() {
         if let Ok(mut map) = lock.lock() {
-            if let Some(entry) = map.get_mut(&addr) {
-                if len <= entry.size {
-                    return find_or_map_userptr(Some(ctx), addr, entry.size, &mut entry.mappings);
-                }
-            }
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && end <= base.saturating_add(entry.size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if end <= base.saturating_add(entry.size) {
                     let off = addr - base;
                     let gpu_base =
                         find_or_map_userptr(Some(ctx), base, entry.size, &mut entry.mappings)?;
@@ -237,12 +231,8 @@ pub(crate) fn lookup_managed_device_ptr(ptr: u64) -> Option<usize> {
     }
     let lock = MANAGED_DEVICE_RANGES.get()?;
     let map = lock.lock().ok()?;
-    for (&base, entry) in &*map {
-        if ptr >= base && ptr < base.saturating_add(entry.req_size as u64) {
-            return Some(entry.device_index);
-        }
-    }
-    None
+    let (&base, entry) = map.range(..=ptr).next_back()?;
+    (ptr < base.saturating_add(entry.req_size as u64)).then_some(entry.device_index)
 }
 
 fn is_managed_device_ptr(ptr: u64) -> bool {

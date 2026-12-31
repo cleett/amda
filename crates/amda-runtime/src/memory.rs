@@ -242,7 +242,7 @@ pub struct MemoryStats {
 
 #[derive(Default)]
 struct PoolState {
-    live: HashMap<u64, usize>,
+    live: BTreeMap<u64, usize>,
     // Live IPC exports only. Pooled addresses can be reused by private allocations.
     ipc_exports: BTreeMap<u64, usize>,
     free_buckets: HashMap<usize, Vec<u64>>,
@@ -389,15 +389,8 @@ impl MemoryPool {
             return None;
         }
         let st = self.state.lock().expect("memory pool lock");
-        if let Some(&size) = st.live.get(&ptr) {
-            return Some((ptr, size));
-        }
-        for (&base, &size) in &st.live {
-            if ptr >= base && ptr < base.saturating_add(size as u64) {
-                return Some((base, size));
-            }
-        }
-        None
+        let (&base, &size) = st.live.range(..=ptr).next_back()?;
+        (ptr < base.saturating_add(size as u64)).then_some((base, size))
     }
 
     /// Checks whether `ptr` falls inside any live allocation, returning `(base, size)`.
@@ -1189,5 +1182,32 @@ mod tests {
         assert!(!vmm.should_shadow_on_unmap(large, 128 * 1024 * 1024));
         vmm.release_physical(small).unwrap();
         vmm.release_physical(large).unwrap();
+    }
+
+    #[test]
+    fn allocation_bounds_btree_lookup_handles_interior_and_gaps() {
+        let backend = MockBackend::with_isa(IsaTarget::Gfx942);
+        let pool = MemoryPool::new();
+        let a = pool.alloc(&backend, 0, 4096, 4096).unwrap();
+        let b = pool.alloc(&backend, 0, 8192, 4096).unwrap();
+        let c = pool.alloc(&backend, 0, 4096, 4096).unwrap();
+        let mut addrs = [a, b, c];
+        addrs.sort_unstable();
+        let first = addrs[0];
+        let (first_b, first_sz) = pool.allocation_bounds(first).unwrap();
+        assert_eq!(first_b, first);
+        assert_eq!(pool.allocation_bounds(first + 128), Some((first, first_sz)));
+        assert_eq!(pool.allocation_bounds(first.saturating_sub(1)), None);
+        if first + first_sz as u64 != addrs[1] {
+            assert_eq!(pool.allocation_bounds(first + first_sz as u64), None);
+        }
+        let (mid_b, mid_sz) = pool.allocation_bounds(addrs[1]).unwrap();
+        assert_eq!(pool.allocation_bounds(addrs[1] + 512), Some((mid_b, mid_sz)));
+        let (last_b, last_sz) = pool.allocation_bounds(addrs[2]).unwrap();
+        assert_eq!(pool.allocation_bounds(last_b + last_sz as u64), None);
+        for p in [a, b, c] {
+            pool.free(&backend, 0, p).unwrap();
+        }
+        assert_eq!(pool.allocation_bounds(a), None);
     }
 }

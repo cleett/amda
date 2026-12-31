@@ -276,6 +276,9 @@ impl Runtime {
             free_queues: Mutex::new(Vec::new()),
             non_blocking_queues: Mutex::new(HashSet::new()),
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
+            graph_aux_channel: Arc::new(Mutex::new(crate::graph::GraphAuxChannel::new(
+                device_index,
+            ))),
             signal_pool: Arc::new(Mutex::new(initial_signals)),
             retired_signals: Mutex::new(Vec::new()),
             kernel_tiers: Mutex::new(HashMap::new()),
@@ -430,6 +433,8 @@ pub struct Context {
     /// Queues created with `CU_STREAM_NON_BLOCKING` (`flags & 0x01 != 0`); skipped by implicit cross-stream flushes.
     non_blocking_queues: Mutex<HashSet<QueueId>>,
     dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
+    /// Shared auxiliary AQL queue and 2-slot signal bank for dual-queue fork-join graphs.
+    graph_aux_channel: Arc<Mutex<crate::graph::GraphAuxChannel>>,
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
     retired_signals: Mutex<Vec<RetiredSignal>>,
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
@@ -4386,6 +4391,7 @@ impl Context {
             fattn_table,
             Arc::clone(&self.dirty_queues),
             Arc::clone(&self.signal_pool),
+            Some(Arc::clone(&self.graph_aux_channel)),
             Some(&mut lds_spiller),
         )?;
         if exec.fused_pairs() > 0 {
@@ -4503,6 +4509,9 @@ impl Drop for Context {
     fn drop(&mut self) {
         let _ = self.synchronize();
         self.drain_profile_ring_wait_all();
+        if let Ok(mut ch) = self.graph_aux_channel.lock() {
+            ch.destroy(&*self.backend);
+        }
         if let Ok(mut ring) = self.kernarg_ring.lock() {
             if let Some(mut r) = ring.take() {
                 r.drain(&*self.backend, &self.signal_pool);

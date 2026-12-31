@@ -3051,7 +3051,7 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
     }
 
     // =========================================================================
-    // 11. vllm._C: moe_align_block_size (single 256-thread cooperative CTA)
+    // 11. vllm._C: moe_align_block_size (parallel 256-thread LDS-atomic CTA)
     // =========================================================================
     .visible .entry amda_wk_moe_align_block_size(
         .param .u64 topk_ids_ptr,
@@ -3066,9 +3066,8 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
     {
         .shared .align 4 .b8 s_moe[4104];
         .reg .pred %p<6>;
-        .reg .s32 %s<4>;
-        .reg .b32 %r<20>;
-        .reg .b64 %rd<12>;
+        .reg .b32 %r<22>;
+        .reg .b64 %rd<8>;
 
         ld.param.u64 %rd1, [topk_ids_ptr];
         ld.param.u64 %rd2, [sorted_ids_ptr];
@@ -3086,43 +3085,49 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
 
         mov.u32 %r5, %tid.x;
         mov.u32 %r6, s_moe;
+        mov.u32 %r7, 1;
 
-        // 1. Pre-fill sorted_token_ids[0..max_padded] with `numel` sentinel
-        mov.u32 %r7, %r5;
+        // 1a. Zero shared per-expert histogram s_cnt[0..num_experts]
+        mov.u32 %r8, %r5;
+    $L_MOE_ZERO_LP:
+        setp.ge.u32 %p1, %r8, %r1;
+        @%p1 bra $L_MOE_PAD_START;
+        shl.b32 %r10, %r8, 2;
+        add.u32 %r10, %r6, %r10;
+        st.shared.u32 [%r10], 0;
+        add.u32 %r8, %r8, 256;
+        bra $L_MOE_ZERO_LP;
+
+        // 1b. Pre-fill sorted_token_ids[0..max_padded] with `numel` sentinel
+    $L_MOE_PAD_START:
+        mov.u32 %r8, %r5;
     $L_MOE_PAD_LP:
-        setp.ge.u32 %p1, %r7, %r4;
-        @%p1 bra $L_MOE_CNT_START;
-        mul.wide.u32 %rd5, %r7, 4;
+        setp.ge.u32 %p1, %r8, %r4;
+        @%p1 bra $L_MOE_INIT_SYNC;
+        mul.wide.u32 %rd5, %r8, 4;
         add.u64 %rd5, %rd2, %rd5;
         st.global.u32 [%rd5], %r3;
-        add.u32 %r7, %r7, 256;
+        add.u32 %r8, %r8, 256;
         bra $L_MOE_PAD_LP;
 
-        // 2. Parallel per-expert token count (zero atomics)
-    $L_MOE_CNT_START:
+    $L_MOE_INIT_SYNC:
+        bar.sync 0;
+
+        // 2. Coalesced parallel per-expert histogram via LDS atomics
         mov.u32 %r8, %r5;
-    $L_MOE_EXP_CNT:
-        setp.ge.u32 %p1, %r8, %r1;
+    $L_MOE_HIST_LP:
+        setp.ge.u32 %p1, %r8, %r3;
         @%p1 bra $L_MOE_CNT_SYNC;
-        mov.b32 %s1, %r8;
-        mov.u32 %r9, 0;
-        mov.u32 %r10, 0;
-    $L_MOE_SCAN_CNT:
-        setp.ge.u32 %p2, %r10, %r3;
-        @%p2 bra $L_MOE_STORE_CNT;
-        mul.wide.u32 %rd5, %r10, 4;
+        mul.wide.u32 %rd5, %r8, 4;
         add.u64 %rd5, %rd1, %rd5;
-        ld.global.s32 %s2, [%rd5];
-        setp.eq.s32 %p3, %s2, %s1;
-        @%p3 add.u32 %r9, %r9, 1;
-        add.u32 %r10, %r10, 1;
-        bra $L_MOE_SCAN_CNT;
-    $L_MOE_STORE_CNT:
-        shl.b32 %r11, %r8, 2;
-        add.u32 %r11, %r6, %r11;
-        st.shared.u32 [%r11], %r9;
+        ld.global.u32 %r9, [%rd5];
+        // Unsigned comparison skips negative (-1) masked expert IDs.
+        setp.lt.u32 %p2, %r9, %r1;
+        @%p2 shl.b32 %r10, %r9, 2;
+        @%p2 add.u32 %r10, %r6, %r10;
+        @%p2 atom.shared.add.u32 %r11, [%r10], %r7;
         add.u32 %r8, %r8, 256;
-        bra $L_MOE_EXP_CNT;
+        bra $L_MOE_HIST_LP;
 
     $L_MOE_CNT_SYNC:
         bar.sync 0;
@@ -3133,79 +3138,85 @@ const WHEEL_SHIM_KERNELS_PTX: &str = concat!(
         mov.u32 %r8, 0;
         mov.u32 %r9, 0; // acc
         sub.u32 %r12, %r2, 1;
+        and.b32 %r13, %r2, %r12;
+        setp.eq.u32 %p3, %r13, 0; // block_size is power of 2
+        not.b32 %r14, %r12;
     $L_MOE_PFX_LP:
         setp.ge.u32 %p2, %r8, %r1;
         @%p2 bra $L_MOE_PFX_END;
-        shl.b32 %r11, %r8, 2;
-        add.u32 %r13, %r6, %r11;
-        ld.shared.u32 %r14, [%r13];
-        add.u32 %r15, %r13, 2048;
-        st.shared.u32 [%r15], %r9;
-        add.u32 %r14, %r14, %r12;
-        div.u32 %r14, %r14, %r2;
-        mul.lo.u32 %r14, %r14, %r2;
-        add.u32 %r9, %r9, %r14;
+        shl.b32 %r10, %r8, 2;
+        add.u32 %r15, %r6, %r10;
+        ld.shared.u32 %r16, [%r15];
+        add.u32 %r17, %r15, 2048;
+        st.shared.u32 [%r17], %r9;
+        add.u32 %r16, %r16, %r12;
+        @%p3 and.b32 %r16, %r16, %r14;
+        @!%p3 div.u32 %r16, %r16, %r2;
+        @!%p3 mul.lo.u32 %r16, %r16, %r2;
+        add.u32 %r9, %r9, %r16;
         add.u32 %r8, %r8, 1;
         bra $L_MOE_PFX_LP;
     $L_MOE_PFX_END:
-        shl.b32 %r11, %r1, 2;
-        add.u32 %r15, %r6, %r11;
-        add.u32 %r15, %r15, 2048;
-        st.shared.u32 [%r15], %r9;
+        shl.b32 %r10, %r1, 2;
+        add.u32 %r17, %r6, %r10;
+        add.u32 %r17, %r17, 2048;
+        st.shared.u32 [%r17], %r9;
         st.global.u32 [%rd4], %r9;
 
     $L_MOE_PFX_SYNC:
         bar.sync 0;
 
-        // 4. Parallel per-expert block-ID assignment and deterministic token-index scatter
+        // 4. Parallel per-expert block-ID assignment (reads s_off[e] and s_off[e+1])
         mov.u32 %r8, %r5;
-    $L_MOE_SCAT_EXP:
+    $L_MOE_EXP_LP:
         setp.ge.u32 %p1, %r8, %r1;
-        @%p1 bra $L_MOE_EXIT;
-        shl.b32 %r11, %r8, 2;
-        add.u32 %r15, %r6, %r11;
-        add.u32 %r15, %r15, 2048;
-        ld.shared.u32 %r16, [%r15];     // start
-        ld.shared.u32 %r17, [%r15+4];   // end
-        setp.ge.u32 %p2, %r16, %r17;
-        @%p2 bra $L_MOE_SCAT_NEXT_EXP;
-
-        div.u32 %r18, %r16, %r2;
-        div.u32 %r19, %r17, %r2;
+        @%p1 bra $L_MOE_EXP_SYNC;
+        shl.b32 %r10, %r8, 2;
+        add.u32 %r17, %r6, %r10;
+        add.u32 %r17, %r17, 2048;
+        ld.shared.u32 %r18, [%r17];     // start
+        ld.shared.u32 %r19, [%r17+4];   // end
+        setp.ge.u32 %p2, %r18, %r19;
+        @%p2 bra $L_MOE_EXP_NEXT;
+        div.u32 %r20, %r18, %r2;
+        div.u32 %r21, %r19, %r2;
     $L_MOE_BLK_LP:
-        setp.ge.u32 %p3, %r18, %r19;
-        @%p3 bra $L_MOE_TOK_SCAT;
-        mul.wide.u32 %rd5, %r18, 4;
+        setp.ge.u32 %p3, %r20, %r21;
+        @%p3 bra $L_MOE_EXP_NEXT;
+        mul.wide.u32 %rd5, %r20, 4;
         add.u64 %rd5, %rd3, %rd5;
         st.global.u32 [%rd5], %r8;
-        add.u32 %r18, %r18, 1;
+        add.u32 %r20, %r20, 1;
         bra $L_MOE_BLK_LP;
-
-    $L_MOE_TOK_SCAT:
-        mov.b32 %s1, %r8;
-        mov.u32 %r18, %r16; // write_pos
-        mov.u32 %r10, 0;
-    $L_MOE_TOK_LP:
-        setp.ge.u32 %p3, %r10, %r3;
-        @%p3 bra $L_MOE_SCAT_NEXT_EXP;
-        mul.wide.u32 %rd5, %r10, 4;
-        add.u64 %rd5, %rd1, %rd5;
-        ld.global.s32 %s2, [%rd5];
-        setp.eq.s32 %p4, %s2, %s1;
-        setp.lt.u32 %p5, %r18, %r4;
-        and.pred %p4, %p4, %p5;
-        @!%p4 bra $L_MOE_TOK_NEXT;
-        mul.wide.u32 %rd6, %r18, 4;
-        add.u64 %rd6, %rd2, %rd6;
-        st.global.u32 [%rd6], %r10;
-        add.u32 %r18, %r18, 1;
-    $L_MOE_TOK_NEXT:
-        add.u32 %r10, %r10, 1;
-        bra $L_MOE_TOK_LP;
-
-    $L_MOE_SCAT_NEXT_EXP:
+    $L_MOE_EXP_NEXT:
         add.u32 %r8, %r8, 256;
-        bra $L_MOE_SCAT_EXP;
+        bra $L_MOE_EXP_LP;
+
+        // Must sync before Pass 2 mutates s_off[e] with shared atomics.
+    $L_MOE_EXP_SYNC:
+        bar.sync 0;
+
+        // 5. Coalesced parallel token-index scatter via LDS atomics on s_off[e]
+        mov.u32 %r8, %r5;
+    $L_MOE_SCAT_LP:
+        setp.ge.u32 %p1, %r8, %r3;
+        @%p1 bra $L_MOE_EXIT;
+        mul.wide.u32 %rd5, %r8, 4;
+        add.u64 %rd5, %rd1, %rd5;
+        ld.global.u32 %r9, [%rd5];
+        setp.lt.u32 %p2, %r9, %r1;
+        @!%p2 bra $L_MOE_SCAT_NEXT;
+        shl.b32 %r10, %r9, 2;
+        add.u32 %r10, %r6, %r10;
+        add.u32 %r10, %r10, 2048;
+        atom.shared.add.u32 %r11, [%r10], %r7;
+        setp.lt.u32 %p3, %r11, %r4;
+        @%p3 mul.wide.u32 %rd6, %r11, 4;
+        @%p3 add.u64 %rd6, %rd2, %rd6;
+        @%p3 st.global.u32 [%rd6], %r8;
+    $L_MOE_SCAT_NEXT:
+        add.u32 %r8, %r8, 256;
+        bra $L_MOE_SCAT_LP;
 
     $L_MOE_EXIT:
         ret;

@@ -169,11 +169,45 @@ struct ActiveStreamCapture {
     forked_streams: Vec<CaptureStreamKey>,
     profile_start: Option<f64>,
     graph: ExecutionGraph,
-    last_node: Option<usize>,
+    stream_deps: HashMap<CaptureStreamKey, Vec<usize>>,
     mode: c_uint,
     invalidated: bool,
     captured_allocs: Vec<(u64, usize)>,
     deferred_frees: HashSet<u64>,
+}
+
+impl ActiveStreamCapture {
+    fn deps_for_stream(&self, key: CaptureStreamKey) -> Vec<usize> {
+        self.stream_deps.get(&key).cloned().unwrap_or_default()
+    }
+
+    fn lane_for_stream(&self, key: CaptureStreamKey) -> u8 {
+        if key == self.origin {
+            0
+        } else if let Some(idx) = self.forked_streams.iter().position(|&k| k == key) {
+            u8::try_from(idx + 1).unwrap_or(u8::MAX)
+        } else {
+            u8::MAX
+        }
+    }
+
+    fn set_stream_dep(&mut self, key: CaptureStreamKey, node_idx: usize) {
+        let lane = self.lane_for_stream(key);
+        self.graph.set_node_lane(node_idx, lane);
+        self.stream_deps.insert(key, vec![node_idx]);
+    }
+
+    fn merge_stream_deps(&mut self, key: CaptureStreamKey, extra: &[usize]) {
+        if extra.is_empty() {
+            return;
+        }
+        let dst = self.stream_deps.entry(key).or_default();
+        for &d in extra {
+            if !dst.contains(&d) {
+                dst.push(d);
+            }
+        }
+    }
 }
 
 struct StoredStream {
@@ -188,6 +222,7 @@ struct StoredEvent {
     ctx_id: usize,
     event: Arc<Event>,
     captured_in: Option<u64>,
+    captured_deps: Vec<usize>,
 }
 
 struct StoredGraph {
@@ -538,19 +573,17 @@ fn launch_kernel_with_packed_args(
         if cap.invalidated {
             return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
         }
-        let deps: [usize; 1];
-        let deps_slice: &[usize] = match cap.last_node {
-            Some(prev) => {
-                deps = [prev];
-                &deps
-            }
-            None => &[],
+        let stream_key = if is_default_stream(hStream) {
+            CaptureStreamKey::Default(ctx_id)
+        } else {
+            CaptureStreamKey::Stream(hStream as usize)
         };
+        let deps = cap.deps_for_stream(stream_key);
         let node_idx = cap
             .graph
-            .add_kernel_node(&func, grid, block, shared_mem, cap_ka, deps_slice)
+            .add_kernel_node(&func, grid, block, shared_mem, cap_ka, &deps)
             .map_err(map_runtime_err)?;
-        cap.last_node = Some(node_idx);
+        cap.set_stream_dep(stream_key, node_idx);
         return Ok(());
     }
 
@@ -2583,7 +2616,7 @@ pub extern "C" fn cuMemFreeAsync(dptr: CUdeviceptr, hStream: CUstream) -> CUresu
             (None, true)
         };
 
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, _| {
             if dptr == 0 {
                 return Ok(());
             }
@@ -2720,7 +2753,7 @@ fn try_capture_stream_op<F>(
     record_fn: F,
 ) -> Result<Option<Arc<Context>>, CUresult>
 where
-    F: FnOnce(&mut ActiveStreamCapture) -> Result<(), CUresult>,
+    F: FnOnce(&mut ActiveStreamCapture, CaptureStreamKey) -> Result<(), CUresult>,
 {
     if is_default_stream(hStream) {
         let (ctx_id, ctx) = current_context()?;
@@ -2729,7 +2762,7 @@ where
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
-            if let Err(err) = record_fn(cap) {
+            if let Err(err) = record_fn(cap, CaptureStreamKey::Default(ctx_id)) {
                 cap.invalidated = true;
                 return Err(err);
             }
@@ -2753,7 +2786,7 @@ where
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
-            if let Err(err) = record_fn(cap) {
+            if let Err(err) = record_fn(cap, CaptureStreamKey::Stream(st_key)) {
                 cap.invalidated = true;
                 return Err(err);
             }
@@ -2783,19 +2816,19 @@ pub extern "C" fn cuMemsetD8Async(
         } else {
             dstDevice
         };
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if N == 0 {
                 return Ok(());
             }
             if dst_gpu == 0 {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memset_d8_node(dst_gpu, uc, N, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -2841,19 +2874,19 @@ pub extern "C" fn cuMemsetD32Async(
         } else {
             dstDevice
         };
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if N == 0 {
                 return Ok(());
             }
             if dst_gpu == 0 {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memset_d32_node(dst_gpu, ui, N, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -2885,19 +2918,19 @@ pub extern "C" fn cuMemcpyHtoDAsync_v2(
 ) -> CUresult {
     ffi_try(|| {
         flush_deferred_stream(hStream)?;
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if ByteCount == 0 {
                 return Ok(());
             }
             if dstDevice == 0 || srcHost.is_null() || ByteCount > isize::MAX as usize {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memcpy_htod_live_node(dstDevice, srcHost as usize, ByteCount, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -2946,19 +2979,19 @@ pub extern "C" fn cuMemcpyDtoHAsync_v2(
 ) -> CUresult {
     ffi_try(|| {
         flush_deferred_stream(hStream)?;
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if ByteCount == 0 {
                 return Ok(());
             }
             if dstHost.is_null() || srcDevice == 0 || ByteCount > isize::MAX as usize {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memcpy_dtoh_node(dstHost as usize, srcDevice, ByteCount, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -3007,7 +3040,7 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
             cross_dev_ptrs,
             Some((Some((_, d_dev)), Some((_, s_dev)))) if d_dev != s_dev
         );
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if ByteCount == 0 {
                 return Ok(());
             }
@@ -3018,12 +3051,12 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
                 cap.invalidated = true;
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memcpy_dtod_node(dstDevice, srcDevice, ByteCount, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -3069,19 +3102,19 @@ pub(crate) fn cuMemcpyHtoHAsync_internal(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
-        let maybe_ctx = try_capture_stream_op(hStream, |cap| {
+        let maybe_ctx = try_capture_stream_op(hStream, |cap, stream_key| {
             if ByteCount == 0 {
                 return Ok(());
             }
             if dstHost.is_null() || srcHost.is_null() || ByteCount > isize::MAX as usize {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
-            let deps: Vec<usize> = cap.last_node.into_iter().collect();
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_memcpy_htoh_node(dstHost as usize, srcHost as usize, ByteCount, &deps)
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             Ok(())
         })?;
         let Some(ctx) = maybe_ctx else {
@@ -4238,14 +4271,12 @@ pub extern "C" fn cuLaunchKernel(
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
-            let deps: [usize; 1];
-            let deps_slice: &[usize] = match cap.last_node {
-                Some(prev) => {
-                    deps = [prev];
-                    &deps
-                }
-                None => &[],
+            let stream_key = if is_default_stream(hStream) {
+                CaptureStreamKey::Default(ctx_id)
+            } else {
+                CaptureStreamKey::Stream(hStream as usize)
             };
+            let deps = cap.deps_for_stream(stream_key);
             let node_idx = cap
                 .graph
                 .add_kernel_node(
@@ -4254,10 +4285,10 @@ pub extern "C" fn cuLaunchKernel(
                     [blockDimX, blockDimY, blockDimZ],
                     sharedMemBytes,
                     kernarg_bytes,
-                    deps_slice,
+                    &deps,
                 )
                 .map_err(map_runtime_err)?;
-            cap.last_node = Some(node_idx);
+            cap.set_stream_dep(stream_key, node_idx);
             return Ok(());
         }
 
@@ -4355,7 +4386,7 @@ pub extern "C" fn cuStreamBeginCapture_v2(
                 forked_streams: Vec::new(),
                 profile_start: graph_profile_start(),
                 graph: ExecutionGraph::new(),
-                last_node: None,
+                stream_deps: HashMap::new(),
                 mode: mode_raw,
                 invalidated: false,
                 captured_allocs: Vec::new(),
@@ -4386,7 +4417,7 @@ pub extern "C" fn cuStreamBeginCapture_v2(
                 forked_streams: Vec::new(),
                 profile_start: graph_profile_start(),
                 graph: ExecutionGraph::new(),
-                last_node: None,
+                stream_deps: HashMap::new(),
                 mode: mode_raw,
                 invalidated: false,
                 captured_allocs: Vec::new(),
@@ -4679,17 +4710,18 @@ pub extern "C" fn cuStreamWaitEvent(
             None
         };
         let mut g = global().lock().expect("global lock");
-        let (ev_ctx_id, raw_ev_cap_id) = {
+        let (ev_ctx_id, raw_ev_cap_id, ev_deps) = {
             let ev = g
                 .events
                 .get(&(hEvent as usize))
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            (ev.ctx_id, ev.captured_in)
+            (ev.ctx_id, ev.captured_in, ev.captured_deps.clone())
         };
         let ev_cap_id = raw_ev_cap_id.filter(|id| g.active_captures.contains_key(id));
         if raw_ev_cap_id.is_some() && ev_cap_id.is_none() {
             if let Some(ev) = g.events.get_mut(&(hEvent as usize)) {
                 ev.captured_in = None;
+                ev.captured_deps.clear();
             }
         }
         let (target_key, target_ctx_id, target_stream, target_cap_id) =
@@ -4722,6 +4754,9 @@ pub extern "C" fn cuStreamWaitEvent(
                     cap.invalidated = true;
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
+                if ev_cap_id == Some(t_id) {
+                    cap.merge_stream_deps(target_key, &ev_deps);
+                }
                 return Ok(());
             }
         } else if let Some(e_id) = ev_cap_id {
@@ -4739,6 +4774,7 @@ pub extern "C" fn cuStreamWaitEvent(
             if !cap.forked_streams.contains(&target_key) {
                 cap.forked_streams.push(target_key);
             }
+            cap.merge_stream_deps(target_key, &ev_deps);
             match target_key {
                 CaptureStreamKey::Default(cid) => {
                     g.default_stream_captures.insert(cid, e_id);
@@ -4783,6 +4819,7 @@ pub extern "C" fn cuEventCreate(phEvent: *mut CUevent, flags: c_uint) -> CUresul
                 ctx_id,
                 event: Arc::new(event),
                 captured_in: None,
+                captured_deps: Vec::new(),
             },
         );
         unsafe {
@@ -4837,11 +4874,13 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
                     if cap.invalidated {
                         return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                     }
+                    let recorded_deps = cap.deps_for_stream(CaptureStreamKey::Default(active_ctx_id));
                     let ev = g
                         .events
                         .get_mut(&(hEvent as usize))
                         .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
                     ev.captured_in = Some(cap_id);
+                    ev.captured_deps = recorded_deps;
                     ev.event.record_captured_noop();
                     return Ok(());
                 }
@@ -4860,11 +4899,13 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
                     if cap.invalidated {
                         return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                     }
+                    let recorded_deps = cap.deps_for_stream(CaptureStreamKey::Stream(hStream as usize));
                     let ev = g
                         .events
                         .get_mut(&(hEvent as usize))
                         .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
                     ev.captured_in = Some(cap_id);
+                    ev.captured_deps = recorded_deps;
                     ev.event.record_captured_noop();
                     return Ok(());
                 }
@@ -4873,6 +4914,7 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
         };
         if let Some(ev) = g.events.get_mut(&(hEvent as usize)) {
             ev.captured_in = None;
+            ev.captured_deps.clear();
         }
         let ctx = g
             .contexts
@@ -6491,7 +6533,7 @@ pub(crate) fn reject_captured_peer_copy(stream: CUstream) -> Result<(), CUresult
     if is_default_stream(stream) && current_ctx_id().is_none() {
         return Ok(());
     }
-    try_capture_stream_op(stream, |_| {
+    try_capture_stream_op(stream, |_, _| {
         Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED)
     })?;
     Ok(())
@@ -7092,6 +7134,7 @@ pub extern "C" fn cuIpcOpenEventHandle(
                 ctx_id,
                 event: Arc::new(event),
                 captured_in: None,
+                captured_deps: Vec::new(),
             },
         );
         g.ipc_events.entry(wire.event_id).or_insert((ctx_id, id));
@@ -8268,6 +8311,82 @@ mod pci_identity_tests {
         assert_eq!(cuGraphExecDestroy(exec), CUresult::CUDA_SUCCESS);
         assert_eq!(cuGraphDestroy(graph), CUresult::CUDA_SUCCESS);
         assert_eq!(cuGraphDestroy(graph2), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemFree_v2(buf), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventDestroy_v2(done_ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventDestroy_v2(start_ev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamDestroy_v2(aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamDestroy_v2(main_stream), CUresult::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn stream_capture_fork_join_preserves_parallel_dag_edges() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev: CUdevice = 0;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuCtxCreate_v2(&mut ctx, 0, dev), CUresult::CUDA_SUCCESS);
+
+        let mut main_stream: CUstream = core::ptr::null_mut();
+        let mut aux_stream: CUstream = core::ptr::null_mut();
+        assert_eq!(cuStreamCreate(&mut main_stream, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamCreate(&mut aux_stream, 0), CUresult::CUDA_SUCCESS);
+
+        let mut start_ev: CUevent = core::ptr::null_mut();
+        let mut done_ev: CUevent = core::ptr::null_mut();
+        assert_eq!(cuEventCreate(&mut start_ev, 0), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventCreate(&mut done_ev, 0), CUresult::CUDA_SUCCESS);
+
+        let mut buf: CUdeviceptr = 0;
+        assert_eq!(cuMemAlloc_v2(&mut buf, 256), CUresult::CUDA_SUCCESS);
+
+        assert_eq!(
+            cuStreamBeginCapture_v2(
+                main_stream,
+                crate::types::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        // node 0 (F) on main
+        assert_eq!(cuMemsetD8Async(buf, 1, 16, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventRecord(start_ev, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(aux_stream, start_ev, 0), CUresult::CUDA_SUCCESS);
+        // nodes 1 (A0), 2 (A1) on aux
+        assert_eq!(cuMemsetD8Async(buf + 32, 2, 16, aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemsetD8Async(buf + 64, 3, 16, aux_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuEventRecord(done_ev, aux_stream), CUresult::CUDA_SUCCESS);
+        // nodes 3 (B0), 4 (B1) on main
+        assert_eq!(cuMemsetD8Async(buf + 96, 4, 16, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemsetD8Async(buf + 128, 5, 16, main_stream), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuStreamWaitEvent(main_stream, done_ev, 0), CUresult::CUDA_SUCCESS);
+        // node 5 (J) on main
+        assert_eq!(cuMemsetD8Async(buf + 160, 6, 16, main_stream), CUresult::CUDA_SUCCESS);
+
+        let mut graph_h: CUgraph = core::ptr::null_mut();
+        assert_eq!(cuStreamEndCapture(main_stream, &mut graph_h), CUresult::CUDA_SUCCESS);
+        let (edges, lanes) = {
+            let g = global().lock().expect("global lock");
+            let cap_g = &g
+                .graphs
+                .get(&(graph_h as usize))
+                .expect("captured graph")
+                .graph;
+            let edges = cap_g.edges().to_vec();
+            let lanes: Vec<u8> = (0..cap_g.node_count()).map(|i| cap_g.node_lane(i)).collect();
+            (edges, lanes)
+        };
+        assert_eq!(lanes, vec![0, 1, 1, 0, 0, 0]);
+        for expected in [(0, 1), (1, 2), (0, 3), (3, 4), (4, 5), (2, 5)] {
+            assert!(
+                edges.contains(&expected),
+                "missing expected fork-join edge {expected:?} in {edges:?}"
+            );
+        }
+        assert!(
+            !edges.contains(&(2, 3)),
+            "aux branch must not serialize into main branch: {edges:?}"
+        );
+
+        assert_eq!(cuGraphDestroy(graph_h), CUresult::CUDA_SUCCESS);
         assert_eq!(cuMemFree_v2(buf), CUresult::CUDA_SUCCESS);
         assert_eq!(cuEventDestroy_v2(done_ev), CUresult::CUDA_SUCCESS);
         assert_eq!(cuEventDestroy_v2(start_ev), CUresult::CUDA_SUCCESS);

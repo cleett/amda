@@ -809,6 +809,8 @@ struct FastKernels {
     sk_gemv_tn: [usize; 2],
     sk_gemv_tn_r2: [usize; 2],
     sk_gemv_tn_r1: [usize; 2],
+    sk_gemv_tn_k256: [usize; 2],
+    sk_gemv_tn_k512: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -830,6 +832,8 @@ struct LoadedCdnaSkinnySkKernels {
     gemv_tn: [usize; 2],
     gemv_tn_r2: [usize; 2],
     gemv_tn_r1: [usize; 2],
+    gemv_tn_k256: [usize; 2],
+    gemv_tn_k512: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -864,7 +868,7 @@ const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
 const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
-const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v7\0";
+const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v8\0";
 const MAX_TUNE_C_TMP_BYTES: usize = 128 * 1024 * 1024;
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
@@ -1913,11 +1917,19 @@ fn canonicalize_unit_vector_layout(
     }
 }
 
-fn select_asm_gemv_tn(fast: &FastKernels, dt: AsmDtypeIdx, m: u32, num_cus: u32) -> (usize, u32) {
+fn select_asm_gemv_tn(
+    fast: &FastKernels,
+    dt: AsmDtypeIdx,
+    m: u32,
+    k: u32,
+    num_cus: u32,
+) -> (usize, u32) {
     let di = dt as usize;
     let r1 = fast.sk_gemv_tn_r1[di];
     let r2 = fast.sk_gemv_tn_r2[di];
     let r4 = fast.sk_gemv_tn[di];
+    let k256 = fast.sk_gemv_tn_k256[di];
+    let k512 = fast.sk_gemv_tn_k512[di];
     let override_rows = {
         #[cfg(test)]
         {
@@ -1940,19 +1952,34 @@ fn select_asm_gemv_tn(fast: &FastKernels, dt: AsmDtypeIdx, m: u32, num_cus: u32)
         Some(ref s) if s == "2" && r2 != 0 => return (r2, 2),
         #[cfg(test)]
         Some(ref s) if s == "4" && r4 != 0 => return (r4, 4),
+        #[cfg(test)]
+        Some(ref s) if s == "16" && k <= 512 && k512 != 0 => return (k512, 16),
+        #[cfg(test)]
+        Some(ref s) if s == "32" && k <= 256 && k256 != 0 => return (k256, 32),
         #[cfg(not(test))]
         Some(1) if r1 != 0 => return (r1, 1),
         #[cfg(not(test))]
         Some(2) if r2 != 0 => return (r2, 2),
         #[cfg(not(test))]
         Some(4) if r4 != 0 => return (r4, 4),
+        #[cfg(not(test))]
+        Some(16) if k <= 512 && k512 != 0 => return (k512, 16),
+        #[cfg(not(test))]
+        Some(32) if k <= 256 && k256 != 0 => return (k256, 32),
         _ => {}
     }
     // Live MI300X sweep (v29/v31): 1 row/WG (`r1`) saturates CUs when `m <= num_cus` (e.g.
     // hc_down m=272, router m=256 on 304 CUs), while 2 rows/WG + `nt` (`r2`) wins for larger m.
+    // Zero-LDS short-K (`k256`: 32 rows/WG, `k512`: 16 rows/WG) eliminates idle lanes & barriers.
     let r1_limit = if num_cus > 0 { num_cus } else { 8 };
     if m <= r1_limit && r1 != 0 {
         (r1, 1)
+    } else if k <= 256 && k256 != 0 {
+        (k256, 32)
+    } else if k <= 512 && k512 != 0 {
+        (k512, 16)
+    } else if k <= 512 && m >= 4096 && r4 != 0 {
+        (r4, 4)
     } else if r2 != 0 {
         (r2, 2)
     } else if r4 != 0 {
@@ -2828,6 +2855,8 @@ impl FastKernels {
                     sk_gemv_tn: skk.gemv_tn,
                     sk_gemv_tn_r2: skk.gemv_tn_r2,
                     sk_gemv_tn_r1: skk.gemv_tn_r1,
+                    sk_gemv_tn_k256: skk.gemv_tn_k256,
+                    sk_gemv_tn_k512: skk.gemv_tn_k512,
                 }
             }
             _ => {
@@ -3192,6 +3221,14 @@ impl FastKernels {
             gemv_tn_r1: [
                 get(c"amda_sk_gemv_tn_r1_f16"),
                 get(c"amda_sk_gemv_tn_r1_bf16"),
+            ],
+            gemv_tn_k256: [
+                get(c"amda_sk_gemv_tn_k256_f16"),
+                get(c"amda_sk_gemv_tn_k256_bf16"),
+            ],
+            gemv_tn_k512: [
+                get(c"amda_sk_gemv_tn_k512_f16"),
+                get(c"amda_sk_gemv_tn_k512_bf16"),
             ],
         }
     }
@@ -5744,6 +5781,47 @@ fn dispatch_gemm(
             Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
         };
     }
+    if ta_flag == 1
+        && tb_flag == 0
+        && (m as u32) == 1
+        && (n as u32) > 1
+        && (ldc as u32) == 1
+        && beta == 0.0
+        && (k as u32) >= 8
+        && (k as u32).is_multiple_of(8)
+        && (ldb as u32).is_multiple_of(8)
+        && ((d_a as u64) & 15) == 0
+        && ((d_b as u64) & 15) == 0
+        && !env_disable_sk_gemv()
+    {
+        if let Some((dt, out_kind)) = asm_prec {
+            let (gv_fn, rows_per_wg) =
+                select_asm_gemv_tn(&fast, dt, arg_n, arg_k, kernels.cu_count);
+            if gv_fn != 0 {
+                return launch_asm_gemv_tn_kernel(
+                    api,
+                    stream as CUstream,
+                    gv_fn,
+                    rows_per_wg,
+                    dt,
+                    d_b as u64,
+                    d_a as u64,
+                    d_c as u64,
+                    arg_n,
+                    arg_k,
+                    arg_ldb,
+                    arg_lda,
+                    arg_n,
+                    arg_sb,
+                    arg_sa,
+                    arg_sc,
+                    alpha,
+                    out_kind,
+                    gz,
+                );
+            }
+        }
+    }
     if ta_flag == 1 && tb_flag == 0 && (n as u32) <= fast_kernels::GEMV_MAX_N {
         if (n as u32) == 1
             && beta == 0.0
@@ -5755,7 +5833,8 @@ fn dispatch_gemm(
             && !env_disable_sk_gemv()
         {
             if let Some((dt, out_kind)) = asm_prec {
-                let (gv_fn, rows_per_wg) = select_asm_gemv_tn(&fast, dt, arg_m, kernels.cu_count);
+                let (gv_fn, rows_per_wg) =
+                    select_asm_gemv_tn(&fast, dt, arg_m, arg_k, kernels.cu_count);
                 if gv_fn != 0 {
                     return launch_asm_gemv_tn_kernel(
                         api,
@@ -9441,7 +9520,7 @@ fn dispatch_gemm_lt(
     {
         if let Some(dt @ (AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) = asm_dt {
             let (gv_fn, rows_per_wg) =
-                select_asm_gemv_tn(&kernels.fast, dt, m, kernels.cu_count);
+                select_asm_gemv_tn(&kernels.fast, dt, m, k, kernels.cu_count);
             if gv_fn != 0 {
                 return launch_asm_gemv_tn_kernel(
                     api,
@@ -9459,6 +9538,51 @@ fn dispatch_gemm_lt(
                     ldc,
                     sa,
                     sb,
+                    sc,
+                    alpha,
+                    out_kind,
+                    args.batch_count as u32,
+                );
+            }
+        }
+    }
+    if m == 1
+        && n > 1
+        && ldc == 1
+        && ta == 1
+        && tb == 0
+        && beta == 0.0
+        && bias == 0
+        && (flags & 0xFF) == 0
+        && a_scale == 0
+        && b_scale == 0
+        && k >= 8
+        && k.is_multiple_of(8)
+        && ldb.is_multiple_of(8)
+        && ((d_a as u64) & 15) == 0
+        && ((d_b as u64) & 15) == 0
+        && !env_disable_sk_gemv()
+    {
+        if let Some(dt @ (AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) = asm_dt {
+            let (gv_fn, rows_per_wg) =
+                select_asm_gemv_tn(&kernels.fast, dt, n, k, kernels.cu_count);
+            if gv_fn != 0 {
+                return launch_asm_gemv_tn_kernel(
+                    api,
+                    stream as CUstream,
+                    gv_fn,
+                    rows_per_wg,
+                    dt,
+                    d_b as u64,
+                    d_a as u64,
+                    d_c as u64,
+                    n,
+                    k,
+                    ldb,
+                    lda,
+                    n,
+                    sb,
+                    sa,
                     sc,
                     alpha,
                     out_kind,
@@ -18148,11 +18272,114 @@ pub(crate) mod tests {
         );
         assert_eq!(got_post, 16);
         assert_eq!(&got_eids[0..4], &[0, 2, 2, 3]);
-        assert_eq!(&got_sorted[0..4], &[1, 4, 8, 8]);
-        assert_eq!(&got_sorted[4..12], &[0, 2, 3, 5, 6, 8, 8, 8]);
-        assert_eq!(&got_sorted[12..16], &[7, 8, 8, 8]);
+        let mut b0 = got_sorted[0..2].to_vec();
+        b0.sort_unstable();
+        assert_eq!(b0, vec![1, 4]);
+        assert_eq!(&got_sorted[2..4], &[8, 8]);
+        let mut b2 = got_sorted[4..9].to_vec();
+        b2.sort_unstable();
+        assert_eq!(b2, vec![0, 2, 3, 5, 6]);
+        assert_eq!(&got_sorted[9..12], &[8, 8, 8]);
+        assert_eq!(&got_sorted[12..13], &[7]);
+        assert_eq!(&got_sorted[13..16], &[8, 8, 8]);
         assert_eq!(&got_sorted[16..20], &[8, 8, 8, 8]);
         for p in [d_tids, d_sorted, d_exp_ids, d_post_pad] {
+            let _ = cudaFree(p);
+        }
+
+        // 3b. Parallel LDS-atomic `moe_align_block_size` with 1024 tokens, 256 experts, bs=64,
+        // and masked `-1` entries.
+        let numel_lg: usize = 1024;
+        let ne_lg: usize = 256;
+        let bs_lg: usize = 64;
+        let max_pad_lg = numel_lg + ne_lg * bs_lg;
+        let h_tids_lg: Vec<i32> = (0..numel_lg)
+            .map(|i| if i % 17 == 0 { -1 } else { ((i * 37 + 13) % ne_lg) as i32 })
+            .collect();
+        let d_tids_lg = upload(unsafe {
+            core::slice::from_raw_parts(h_tids_lg.as_ptr().cast::<u8>(), numel_lg * 4)
+        });
+        let d_sorted_lg = upload(&vec![0u8; max_pad_lg * 4]);
+        let d_eids_lg = upload(&vec![0xFFu8; (max_pad_lg / bs_lg) * 4]);
+        let d_post_lg = upload(&[0u8; 4]);
+        assert_eq!(
+            unsafe {
+                amda_wheel_moe_align_block_size(
+                    d_tids_lg.cast(),
+                    ne_lg as c_int,
+                    bs_lg as c_int,
+                    d_sorted_lg.cast(),
+                    d_eids_lg.cast(),
+                    d_post_lg.cast(),
+                    numel_lg as c_int,
+                    max_pad_lg as c_int,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_sorted_lg = vec![0i32; max_pad_lg];
+        let mut got_eids_lg = vec![0i32; max_pad_lg / bs_lg];
+        let mut got_post_lg = 0i32;
+        assert_eq!(
+            cudaMemcpy(
+                got_sorted_lg.as_mut_ptr().cast(),
+                d_sorted_lg,
+                max_pad_lg * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                got_eids_lg.as_mut_ptr().cast(),
+                d_eids_lg,
+                got_eids_lg.len() * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                (&mut got_post_lg as *mut i32).cast(),
+                d_post_lg,
+                4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        let mut exp_buckets: Vec<Vec<i32>> = vec![Vec::new(); ne_lg];
+        for (i, &eid) in h_tids_lg.iter().enumerate() {
+            if eid >= 0 {
+                exp_buckets[eid as usize].push(i as i32);
+            }
+        }
+        let mut cursor = 0usize;
+        for (e, mut exp_toks) in exp_buckets.into_iter().enumerate() {
+            if exp_toks.is_empty() {
+                continue;
+            }
+            let padded = exp_toks.len().div_ceil(bs_lg) * bs_lg;
+            let blk0 = cursor / bs_lg;
+            let blk1 = (cursor + padded) / bs_lg;
+            for &eid_val in &got_eids_lg[blk0..blk1] {
+                assert_eq!(eid_val, e as i32);
+            }
+            let mut got_toks = got_sorted_lg[cursor..cursor + exp_toks.len()].to_vec();
+            got_toks.sort_unstable();
+            exp_toks.sort_unstable();
+            assert_eq!(got_toks, exp_toks, "mismatch for expert {e}");
+            for &pad_v in &got_sorted_lg[cursor + exp_toks.len()..cursor + padded] {
+                assert_eq!(pad_v, numel_lg as i32);
+            }
+            cursor += padded;
+        }
+        assert_eq!(got_post_lg as usize, cursor);
+        for &tail_v in &got_sorted_lg[cursor..max_pad_lg] {
+            assert_eq!(tail_v, numel_lg as i32);
+        }
+        for p in [d_tids_lg, d_sorted_lg, d_eids_lg, d_post_lg] {
             let _ = cudaFree(p);
         }
 
@@ -18733,13 +18960,22 @@ pub(crate) mod tests {
         fast.sk_gemv_tn[di] = 404;
 
         for m in [1, 8, 256, 272, 304] {
-            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 304), (101, 1));
+            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 8192, 304), (101, 1));
         }
-        for m in [305, 512, 8192] {
-            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 304), (202, 2));
+        for m in [305, 512, 8192, 248320] {
+            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 2048, 304), (202, 2));
         }
-        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8, 0), (101, 1));
-        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 16, 0), (202, 2));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8192, 256, 304), (404, 4));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 2048, 512, 304), (202, 2));
+        fast.sk_gemv_tn_k256[di] = 3232;
+        fast.sk_gemv_tn_k512[di] = 1616;
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8192, 256, 304), (3232, 32));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 2048, 512, 304), (1616, 16));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 272, 256, 304), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 248320, 2048, 304), (202, 2));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 272, 8192, 304), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8, 2048, 0), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 16, 2048, 0), (202, 2));
     }
 }
 

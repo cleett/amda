@@ -121,6 +121,11 @@ pub trait DeviceBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Returns `true` when host BAR writes to device VRAM can be flushed to GPU visibility via HDP MMIO.
+    fn has_hdp_flush(&self, _device: usize) -> bool {
+        true
+    }
+
     /// Copies bytes from host memory into device VRAM.
     fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError>;
 

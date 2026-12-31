@@ -35,9 +35,9 @@ use std::fmt::Write as _;
 /// Sentinel prefix passed to `cuModuleLoadData` to request the standalone skinny/Stream-K module.
 pub const CDNA_SKINNY_SK_MODULE_SENTINEL: &str = "; AMDA_CDNA_SKINNY_SK_MODULE";
 /// Versioned cache key tag for [`crate::ArtifactCache`].
-pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v7";
+pub const CDNA_SKINNY_SK_CACHE_TAG: &[u8] = b"; AMDA_CDNA_SKINNY_SK_MODULE v8";
 /// Number of kernels exported on CDNA3 (`gfx942`).
-pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 38;
+pub const CDNA_SKINNY_SK_GFX942_KERNEL_COUNT: usize = 42;
 /// Number of kernels exported on CDNA4 (`gfx950`).
 pub const CDNA_SKINNY_SK_GFX950_KERNEL_COUNT: usize = 2;
 
@@ -221,6 +221,16 @@ pub fn gemv_tn_r1_kernel_name(dtype: AsmGemmDtype) -> String {
     format!("amda_sk_gemv_tn_r1_{}", dtype.suffix())
 }
 
+/// Returns the canonical symbol name for a zero-LDS CDNA3 `M=1, K<=256` TN GEMV kernel (32 rows/WG).
+pub fn gemv_tn_k256_kernel_name(dtype: AsmGemmDtype) -> String {
+    format!("amda_sk_gemv_tn_k256_{}", dtype.suffix())
+}
+
+/// Returns the canonical symbol name for a zero-LDS CDNA3 `M=1, K<=512` TN GEMV kernel (16 rows/WG).
+pub fn gemv_tn_k512_kernel_name(dtype: AsmGemmDtype) -> String {
+    format!("amda_sk_gemv_tn_k512_{}", dtype.suffix())
+}
+
 /// Returns [`KernelMetadata`] entries for all standalone skinny/Stream-K kernels targeting `target`.
 pub fn cdna_skinny_sk_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetadata> {
     let args = amda_asm_gemm_kernel_args();
@@ -293,6 +303,8 @@ pub fn cdna_skinny_sk_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetad
                 push_meta(&mut out, gemv_tn_kernel_name(dtype), 64, 256);
                 push_meta(&mut out, gemv_tn_r2_kernel_name(dtype), 64, 256);
                 push_meta(&mut out, gemv_tn_r1_kernel_name(dtype), 16, 256);
+                push_meta(&mut out, gemv_tn_k256_kernel_name(dtype), 0, 256);
+                push_meta(&mut out, gemv_tn_k512_kernel_name(dtype), 0, 256);
             }
         }
         IsaTarget::Gfx950 => {
@@ -399,6 +411,8 @@ pub fn emit_cdna_skinny_sk_module(target: IsaTarget) -> Result<String, CompileEr
                 emit_gemv_tn_kernel_rows(&mut out, 300 + idx, dtype, 4);
                 emit_gemv_tn_kernel_rows(&mut out, 310 + idx, dtype, 2);
                 emit_gemv_tn_kernel_rows(&mut out, 320 + idx, dtype, 1);
+                emit_gemv_tn_shortk_kernel(&mut out, 330 + idx, dtype, 256);
+                emit_gemv_tn_shortk_kernel(&mut out, 340 + idx, dtype, 512);
             }
         }
         IsaTarget::Gfx950 => {
@@ -3279,6 +3293,362 @@ fn emit_gemv_tn_kernel_rows(out: &mut String, kid: usize, dtype: AsmGemmDtype, r
     emit_amdhsa_trailer(out, kid, &name, &exit_lbl, lds_bytes, total_vregs, total_vregs);
 }
 
+/// Zero-LDS, zero-barrier CDNA3 (`gfx942`) short-K (`K <= 256` or `K <= 512`) `M=1` TN GEMV:
+/// - `k_cap == 256`: 8 independent 32-lane half-waves × 4 rows/half-wave = 32 rows/WG (5-step DPP).
+/// - `k_cap == 512`: 4 independent Wave64s × 4 rows/wave = 16 rows/WG (6-step DPP).
+fn emit_gemv_tn_shortk_kernel(out: &mut String, kid: usize, dtype: AsmGemmDtype, k_cap: u32) {
+    let name = match k_cap {
+        256 => gemv_tn_k256_kernel_name(dtype),
+        512 => gemv_tn_k512_kernel_name(dtype),
+        _ => unreachable!("shortk gemv_tn k_cap must be 256 or 512"),
+    };
+    let lpfx = format!(".Lskgvsk{kid}");
+    let exit_lbl = format!("{lpfx}_exit");
+    emit_kernarg_loads_and_zero_acc(out, &name, 0);
+    let _ = write!(
+        out,
+        "  s_cmp_eq_u32 s28, 0\n\
+         \x20 s_cbranch_scc1 {exit_lbl}\n\
+         \x20 s_cmp_eq_u32 s29, 0\n\
+         \x20 s_cbranch_scc1 {exit_lbl}\n\
+         \x20 s_cmp_eq_u32 s30, 0\n\
+         \x20 s_cbranch_scc1 {exit_lbl}\n\
+         \x20 s_cmp_eq_u32 s4, 0\n\
+         \x20 s_cbranch_scc1 {lpfx}_no_batch\n\
+         \x20 v_mov_b32_e32 v14, s4\n\
+         \x20 v_mov_b32_e32 v15, s38\n\
+         \x20 v_mul_lo_u32 v16, v14, v15\n\
+         \x20 v_mul_hi_u32 v17, v14, v15\n\
+         \x20 v_mul_lo_u32 v18, v14, s39\n\
+         \x20 v_add_u32_e32 v17, v17, v18\n\
+         \x20 v_add_co_u32 v16, vcc, s16, v16\n\
+         \x20 v_mov_b32_e32 v18, s17\n\
+         \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
+         \x20 s_nop 0\n\
+         \x20 v_readfirstlane_b32 s16, v16\n\
+         \x20 v_readfirstlane_b32 s17, v17\n\
+         \x20 v_mov_b32_e32 v15, s40\n\
+         \x20 v_mul_lo_u32 v16, v14, v15\n\
+         \x20 v_mul_hi_u32 v17, v14, v15\n\
+         \x20 v_mul_lo_u32 v18, v14, s41\n\
+         \x20 v_add_u32_e32 v17, v17, v18\n\
+         \x20 v_add_co_u32 v16, vcc, s18, v16\n\
+         \x20 v_mov_b32_e32 v18, s19\n\
+         \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
+         \x20 s_nop 0\n\
+         \x20 v_readfirstlane_b32 s18, v16\n\
+         \x20 v_readfirstlane_b32 s19, v17\n\
+         \x20 s_mov_b32 s68, 2\n\
+         \x20 s_cmp_eq_u32 s35, 1\n\
+         \x20 s_cselect_b32 s68, 4, s68\n\
+         \x20 v_mov_b32_e32 v15, s42\n\
+         \x20 v_mul_lo_u32 v16, v14, v15\n\
+         \x20 v_mul_hi_u32 v17, v14, v15\n\
+         \x20 v_mul_lo_u32 v18, v14, s43\n\
+         \x20 v_add_u32_e32 v17, v17, v18\n\
+         \x20 v_mov_b32_e32 v19, s68\n\
+         \x20 v_mul_lo_u32 v20, v16, v19\n\
+         \x20 v_mul_hi_u32 v21, v16, v19\n\
+         \x20 v_mul_lo_u32 v22, v17, v19\n\
+         \x20 v_add_u32_e32 v21, v21, v22\n\
+         \x20 v_add_co_u32 v20, vcc, s20, v20\n\
+         \x20 v_mov_b32_e32 v22, s21\n\
+         \x20 v_addc_co_u32 v21, vcc, v22, v21, vcc\n\
+         \x20 s_nop 0\n\
+         \x20 v_readfirstlane_b32 s20, v20\n\
+         \x20 v_readfirstlane_b32 s21, v21\n\
+         {lpfx}_no_batch:\n\
+         \x20 s_lshl_b32 s53, s30, 1\n\
+         \x20 s_mov_b32 s52, 0xffff0000\n\
+         \x20 s_mov_b32 s58, 0x7fc00000\n\
+         \x20 s_mov_b32 s60, s18\n\
+         \x20 s_and_b32 s61, s19, 0xffff\n\
+         \x20 s_mov_b32 s62, s53\n\
+         \x20 s_mov_b32 s63, 0x20000\n"
+    );
+    if k_cap == 512 {
+        out.push_str(
+            "  v_lshrrev_b32_e32 v1, 6, v0\n\
+             \x20 v_and_b32_e32 v2, 63, v0\n\
+             \x20 v_lshlrev_b32_e32 v3, 4, v2\n\
+             \x20 v_lshlrev_b32_e32 v4, 2, v1\n\
+             \x20 s_nop 0\n\
+             \x20 v_readfirstlane_b32 s56, v4\n\
+             \x20 s_lshl_b32 s57, s2, 4\n\
+             \x20 s_add_u32 s57, s57, s56\n",
+        );
+        let _ = write!(
+            out,
+            "  s_cmp_ge_u32 s57, s28\n\
+             \x20 s_cbranch_scc1 {exit_lbl}\n"
+        );
+        for r in 0..4u32 {
+            let base = 64 + r * 4;
+            let _ = write!(
+                out,
+                "  s_add_u32 s86, s57, {r}\n\
+                 \x20 v_mov_b32_e32 v14, s86\n\
+                 \x20 v_mov_b32_e32 v15, s31\n\
+                 \x20 v_mul_lo_u32 v16, v14, v15\n\
+                 \x20 v_mul_hi_u32 v17, v14, v15\n\
+                 \x20 v_add_co_u32 v16, vcc, s16, v16\n\
+                 \x20 v_mov_b32_e32 v18, s17\n\
+                 \x20 v_addc_co_u32 v17, vcc, v18, v17, vcc\n\
+                 \x20 s_nop 0\n\
+                 \x20 v_readfirstlane_b32 s{base}, v16\n\
+                 \x20 v_readfirstlane_b32 s{}, v17\n\
+                 \x20 s_and_b32 s{}, s{}, 0xffff\n\
+                 \x20 s_cmp_lt_u32 s86, s28\n\
+                 \x20 s_cselect_b32 s{}, s53, 0\n\
+                 \x20 s_mov_b32 s{}, 0x20000\n",
+                base + 1,
+                base + 1,
+                base + 1,
+                base + 2,
+                base + 3,
+            );
+        }
+        out.push_str(
+            "  s_nop 1\n\
+             \x20 buffer_load_dwordx4 v[12:15], v3, s[60:63], 0 offen\n",
+        );
+        for r in 0..4u32 {
+            let vdst = 16 + r * 4;
+            let srd = 64 + r * 4;
+            let _ = writeln!(
+                out,
+                "  buffer_load_dwordx4 v[{vdst}:{}], v3, s[{srd}:{}], 0 offen nt",
+                vdst + 3,
+                srd + 3
+            );
+        }
+        out.push_str("  v_mov_b32_e32 v40, s57\n");
+    } else {
+        // k_cap == 256: 32 rows/WG = 8 half-waves of 32 lanes × 4 rows/half-wave.
+        let _ = write!(
+            out,
+            "  s_lshl_b32 s57, s2, 5\n\
+             \x20 s_cmp_ge_u32 s57, s28\n\
+             \x20 s_cbranch_scc1 {exit_lbl}\n\
+             \x20 v_lshrrev_b32_e32 v1, 5, v0\n\
+             \x20 v_and_b32_e32 v2, 31, v0\n\
+             \x20 v_lshlrev_b32_e32 v3, 4, v2\n\
+             \x20 v_lshlrev_b32_e32 v1, 2, v1\n\
+             \x20 v_add_u32_e32 v40, s57, v1\n\
+             \x20 buffer_load_dwordx4 v[12:15], v3, s[60:63], 0 offen\n"
+        );
+        for v in 16..32u32 {
+            let _ = writeln!(out, "  v_mov_b32_e32 v{v}, 0");
+        }
+        out.push_str(
+            "  v_mov_b32_e32 v41, s31\n\
+             \x20 v_mul_lo_u32 v42, v40, v41\n\
+             \x20 v_mul_hi_u32 v43, v40, v41\n\
+             \x20 v_add_co_u32 v42, vcc, s16, v42\n\
+             \x20 v_mov_b32_e32 v44, s17\n\
+             \x20 v_addc_co_u32 v43, vcc, v44, v43, vcc\n\
+             \x20 v_add_co_u32 v42, vcc, v42, v3\n\
+             \x20 v_addc_co_u32 v43, vcc, 0, v43, vcc\n\
+             \x20 v_cmp_lt_u32_e64 s[64:65], v3, s53\n",
+        );
+        for r in 0..4u32 {
+            let vdst = 16 + r * 4;
+            if r > 0 {
+                out.push_str(
+                    "  v_add_co_u32 v42, vcc, s31, v42\n\
+                     \x20 v_addc_co_u32 v43, vcc, 0, v43, vcc\n",
+                );
+                let _ = writeln!(out, "  v_add_u32_e32 v41, {r}, v40");
+                out.push_str("  v_cmp_lt_u32_e64 s[66:67], v41, s28\n");
+            } else {
+                out.push_str("  v_cmp_lt_u32_e64 s[66:67], v40, s28\n");
+            }
+            let _ = write!(
+                out,
+                "  s_and_b64 s[66:67], s[66:67], s[64:65]\n\
+                 \x20 s_and_saveexec_b64 s[80:81], s[66:67]\n\
+                 \x20 global_load_dwordx4 v[{vdst}:{}], v[42:43], off nt\n\
+                 \x20 s_mov_b64 exec, s[48:49]\n",
+                vdst + 3
+            );
+        }
+    }
+
+    for acc in 4..12u32 {
+        let _ = writeln!(out, "  v_mov_b32_e32 v{acc}, 0");
+    }
+    out.push_str("  s_waitcnt vmcnt(0)\n");
+
+    match dtype {
+        AsmGemmDtype::Bf16 => {
+            for j in 0..4u32 {
+                let xv = 12 + j;
+                let _ = write!(
+                    out,
+                    "  v_lshlrev_b32_e32 v{}, 16, v{xv}\n\
+                     \x20 v_and_b32_e32 v{}, s52, v{xv}\n",
+                    32 + j * 2,
+                    33 + j * 2,
+                );
+            }
+            for j in 0..4u32 {
+                let xl = 32 + j * 2;
+                let xh = 33 + j * 2;
+                for r in 0..4u32 {
+                    let av = 16 + r * 4 + j;
+                    let acc_l = 4 + 2 * r;
+                    let acc_h = 5 + 2 * r;
+                    let _ = write!(
+                        out,
+                        "  v_lshlrev_b32_e32 v44, 16, v{av}\n\
+                         \x20 v_and_b32_e32 v45, s52, v{av}\n\
+                         \x20 v_fma_f32 v{acc_l}, v44, v{xl}, v{acc_l}\n\
+                         \x20 v_fma_f32 v{acc_h}, v45, v{xh}, v{acc_h}\n"
+                    );
+                }
+            }
+        }
+        AsmGemmDtype::F16 => {
+            for j in 0..4u32 {
+                let xv = 12 + j;
+                for r in 0..4u32 {
+                    let av = 16 + r * 4 + j;
+                    let acc = 4 + 2 * r + (j & 1);
+                    let _ = writeln!(out, "  v_dot2_f32_f16 v{acc}, v{av}, v{xv}, v{acc}");
+                }
+            }
+        }
+        _ => unreachable!("shortk gemv_tn emits only f16/bf16"),
+    }
+
+    for r in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  v_add_f32_e32 v{}, v{}, v{}",
+            12 + r,
+            4 + 2 * r,
+            5 + 2 * r
+        );
+    }
+    out.push_str("  s_nop 1\n");
+    let dpp_steps: &[&str] = if k_cap == 512 {
+        &[
+            "row_shr:1 row_mask:0xf bank_mask:0xf",
+            "row_shr:2 row_mask:0xf bank_mask:0xf",
+            "row_shr:4 row_mask:0xf bank_mask:0xf",
+            "row_shr:8 row_mask:0xf bank_mask:0xf",
+            "row_bcast:15 row_mask:0xa bank_mask:0xf",
+            "row_bcast:31 row_mask:0xc bank_mask:0xf",
+        ]
+    } else {
+        &[
+            "row_shr:1 row_mask:0xf bank_mask:0xf",
+            "row_shr:2 row_mask:0xf bank_mask:0xf",
+            "row_shr:4 row_mask:0xf bank_mask:0xf",
+            "row_shr:8 row_mask:0xf bank_mask:0xf",
+            "row_bcast:15 row_mask:0xa bank_mask:0xf",
+        ]
+    };
+    for dpp in dpp_steps {
+        for r in 0..4u32 {
+            let v = 12 + r;
+            let _ = writeln!(out, "  v_add_f32_dpp v{v}, v{v}, v{v} {dpp}");
+        }
+        out.push_str("  s_nop 1\n");
+    }
+
+    let last_lane = if k_cap == 512 { 63u32 } else { 31u32 };
+    let _ = write!(
+        out,
+        "  v_cmp_eq_u32_e64 s[50:51], {last_lane}, v2\n\
+         \x20 s_and_saveexec_b64 s[80:81], s[50:51]\n\
+         \x20 s_cbranch_execz {exit_lbl}\n\
+         \x20 s_mov_b64 s[82:83], exec\n"
+    );
+    for r in 0..4u32 {
+        let v = 12 + r;
+        let _ = writeln!(out, "  v_mul_f32_e32 v{v}, s34, v{v}");
+    }
+    let _ = write!(
+        out,
+        "  s_cmp_eq_u32 s35, 0\n\
+         \x20 s_cbranch_scc1 {lpfx}_st_f16\n\
+         \x20 s_cmp_eq_u32 s35, 2\n\
+         \x20 s_cbranch_scc1 {lpfx}_st_bf16\n"
+    );
+    // f32 store path
+    for r in 0..4u32 {
+        let v = 12 + r;
+        if r == 0 {
+            out.push_str("  v_mov_b32_e32 v17, v40\n");
+        } else {
+            let _ = writeln!(out, "  v_add_u32_e32 v17, {r}, v40");
+        }
+        let _ = write!(
+            out,
+            "  v_cmp_lt_u32_e64 s[50:51], v17, s28\n\
+             \x20 s_and_b64 exec, s[82:83], s[50:51]\n\
+             \x20 v_lshrrev_b32_e32 v19, 30, v17\n\
+             \x20 v_lshlrev_b32_e32 v18, 2, v17\n\
+             \x20 v_add_co_u32 v18, vcc, s20, v18\n\
+             \x20 v_mov_b32_e32 v44, s21\n\
+             \x20 v_addc_co_u32 v19, vcc, v44, v19, vcc\n\
+             \x20 global_store_dword v[18:19], v{v}, off\n"
+        );
+    }
+    let _ = write!(out, "  s_branch {exit_lbl}\n{lpfx}_st_f16:\n");
+    // f16 store path
+    for r in 0..4u32 {
+        let v = 12 + r;
+        if r == 0 {
+            out.push_str("  v_mov_b32_e32 v17, v40\n");
+        } else {
+            let _ = writeln!(out, "  v_add_u32_e32 v17, {r}, v40");
+        }
+        let _ = write!(
+            out,
+            "  v_cmp_lt_u32_e64 s[50:51], v17, s28\n\
+             \x20 s_and_b64 exec, s[82:83], s[50:51]\n\
+             \x20 v_lshrrev_b32_e32 v19, 31, v17\n\
+             \x20 v_lshlrev_b32_e32 v18, 1, v17\n\
+             \x20 v_add_co_u32 v18, vcc, s20, v18\n\
+             \x20 v_mov_b32_e32 v44, s21\n\
+             \x20 v_addc_co_u32 v19, vcc, v44, v19, vcc\n\
+             \x20 v_cvt_f16_f32_e32 v44, v{v}\n\
+             \x20 global_store_short v[18:19], v44, off\n"
+        );
+    }
+    let _ = write!(out, "  s_branch {exit_lbl}\n{lpfx}_st_bf16:\n");
+    // bf16 store path
+    for r in 0..4u32 {
+        let v = 12 + r;
+        if r == 0 {
+            out.push_str("  v_mov_b32_e32 v17, v40\n");
+        } else {
+            let _ = writeln!(out, "  v_add_u32_e32 v17, {r}, v40");
+        }
+        let _ = write!(
+            out,
+            "  v_cmp_lt_u32_e64 s[50:51], v17, s28\n\
+             \x20 s_and_b64 exec, s[82:83], s[50:51]\n\
+             \x20 v_lshrrev_b32_e32 v19, 31, v17\n\
+             \x20 v_lshlrev_b32_e32 v18, 1, v17\n\
+             \x20 v_add_co_u32 v18, vcc, s20, v18\n\
+             \x20 v_mov_b32_e32 v44, s21\n\
+             \x20 v_addc_co_u32 v19, vcc, v44, v19, vcc\n\
+             \x20 v_mov_b32_e32 v45, s58\n\
+             \x20 v_cmp_u_f32_e64 s[50:51], v{v}, v{v}\n\
+             \x20 v_bfe_u32 v44, v{v}, 16, 1\n\
+             \x20 v_add_u32_e32 v44, 0x7fff, v44\n\
+             \x20 v_add_u32_e32 v44, v{v}, v44\n\
+             \x20 v_cndmask_b32_e64 v44, v44, v45, s[50:51]\n\
+             \x20 v_lshrrev_b32_e32 v44, 16, v44\n\
+             \x20 global_store_short v[18:19], v44, off\n"
+        );
+    }
+    emit_amdhsa_trailer(out, kid, &name, &exit_lbl, 0, 48, 48);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3342,6 +3712,10 @@ mod tests {
         assert!(asm942.contains("amda_sk_gemv_tn_r2_bf16"));
         assert!(asm942.contains("amda_sk_gemv_tn_r1_f16"));
         assert!(asm942.contains("amda_sk_gemv_tn_r1_bf16"));
+        assert!(asm942.contains("amda_sk_gemv_tn_k256_f16"));
+        assert!(asm942.contains("amda_sk_gemv_tn_k256_bf16"));
+        assert!(asm942.contains("amda_sk_gemv_tn_k512_f16"));
+        assert!(asm942.contains("amda_sk_gemv_tn_k512_bf16"));
         assert!(asm942.contains("offen nt"));
         assert!(asm942.contains("s_mov_b32 s53, 0x7f7f7f7f"));
         assert!(asm942.contains("s_load_dword s74, s[24:25], 0x0 glc"));

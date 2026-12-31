@@ -100,7 +100,8 @@ pub use cdna3_bf16_db::{
 };
 pub use cdna_skinny_sk::{
     cdna4_pp_256x256_kernel_name, cdna_skinny_sk_kernel_metadata_list,
-    db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, gemv_tn_kernel_name,
+    db_128x128_fp8_kernel_name, emit_cdna_skinny_sk_module, gemv_tn_k256_kernel_name,
+    gemv_tn_k512_kernel_name, gemv_tn_kernel_name,
     is_cdna_skinny_sk_module_request, nn_256x256_kernel_name, persist_sk_128x64_kernel_name,
     persist_sk_256x256_fp8_kernel_name, persist_sk_256x256_nn_kernel_name,
     persist_sk_256x256_tn_kernel_name, skinny_db_kernel_name, swar_256x224_fp8_kernel_name,

@@ -227,6 +227,7 @@ const SYNTHETIC_TRANSIENT_BASE: u64 = 0x0000_7A00_0000_0000;
 pub struct ExecutionGraph {
     nodes: Vec<GraphNode>,
     edges: Vec<(usize, usize)>,
+    node_lanes: Vec<u8>,
     not_linear_chain: bool,
     captured_allocs: Option<Arc<CapturedAllocsGuard>>,
     transient_allocs: Vec<TransientAlloc>,
@@ -382,6 +383,19 @@ impl ExecutionGraph {
         self.force_gpu_memops = force;
     }
 
+    /// Records the capture stream lane index for `node_idx` (`0` = origin stream, `1+` = forked streams).
+    pub fn set_node_lane(&mut self, node_idx: usize, lane: u8) {
+        if self.node_lanes.len() <= node_idx {
+            self.node_lanes.resize(node_idx + 1, 0);
+        }
+        self.node_lanes[node_idx] = lane;
+    }
+
+    /// Returns the capture stream lane index for `node_idx` (defaults to `0`).
+    pub fn node_lane(&self, node_idx: usize) -> u8 {
+        self.node_lanes.get(node_idx).copied().unwrap_or(0)
+    }
+
     /// Attaches stream-captured `cudaMallocAsync` allocations so they stay alive until this
     /// graph and all instantiated [`ExecutableGraph`]s derived from it are dropped.
     pub(crate) fn set_captured_allocs(&mut self, guard: Arc<CapturedAllocsGuard>) {
@@ -457,12 +471,19 @@ impl ExecutionGraph {
 
     /// Computes a deterministic topological step ordering of `0..self.nodes.len()`.
     pub fn topological_order(&self) -> Result<Vec<usize>, RuntimeError> {
+        self.topological_order_with_levels().map(|(order, _)| order)
+    }
+
+    /// Computes a deterministic topological step ordering paired with longest-path DAG levels.
+    /// Linear chains preserve sequential `(0..n, 0..n as u32)` ordering unchanged; fork-join DAGs
+    /// sort by `(level, orig_idx)` so independent branches at equal depth are adjacent.
+    pub fn topological_order_with_levels(&self) -> Result<(Vec<usize>, Vec<u32>), RuntimeError> {
         let n = self.nodes.len();
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if !self.not_linear_chain || self.edges.is_empty() {
-            return Ok((0..n).collect());
+            return Ok(((0..n).collect(), (0..n as u32).collect()));
         }
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut in_deg: Vec<usize> = vec![0usize; n];
@@ -487,10 +508,15 @@ impl ExecutionGraph {
             }
         }
 
-        let mut order = Vec::with_capacity(n);
+        let mut level = vec![0u32; n];
+        let mut processed = 0usize;
         while let Some(Reverse(u)) = ready.pop() {
-            order.push(u);
+            processed += 1;
+            let next_lv = level[u].saturating_add(1);
             for &v in &adj[u] {
+                if next_lv > level[v] {
+                    level[v] = next_lv;
+                }
                 in_deg[v] -= 1;
                 if in_deg[v] == 0 {
                     ready.push(Reverse(v));
@@ -498,12 +524,14 @@ impl ExecutionGraph {
             }
         }
 
-        if order.len() != n {
+        if processed != n {
             return Err(RuntimeError::InvalidArgument(
                 "cycle detected in execution graph".to_owned(),
             ));
         }
-        Ok(order)
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&u| (level[u], u));
+        Ok((order, level))
     }
 
     /// Collects distinct non-`mmvq` kernel handles with attached IR for eager Tier 1 promotion
@@ -944,6 +972,7 @@ impl ExecutionGraph {
             Arc::new(Mutex::new(HashSet::new())),
             None,
             None,
+            None,
         )
     }
 
@@ -973,6 +1002,7 @@ impl ExecutionGraph {
             Arc::new(Mutex::new(HashSet::new())),
             None,
             None,
+            None,
         )
     }
 
@@ -992,6 +1022,7 @@ impl ExecutionGraph {
         fattn_table: Option<Arc<FattnNativeTable>>,
         dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
         signal_pool: Arc<Mutex<Vec<SignalId>>>,
+        aux_channel: Option<Arc<Mutex<GraphAuxChannel>>>,
         lds_spiller: Option<&mut GraphLdsSpiller<'_>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
         self.instantiate_internal(
@@ -1008,6 +1039,7 @@ impl ExecutionGraph {
             fattn_table,
             dirty_queues,
             Some(signal_pool),
+            aux_channel,
             lds_spiller,
         )
     }
@@ -4897,9 +4929,25 @@ impl ExecutionGraph {
         fattn_table: Option<Arc<FattnNativeTable>>,
         dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
         signal_pool: Option<Arc<Mutex<Vec<SignalId>>>>,
+        aux_channel: Option<Arc<Mutex<GraphAuxChannel>>>,
         mut lds_spiller: Option<&mut GraphLdsSpiller<'_>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
-        let topo = self.topological_order()?;
+        let (topo, node_levels) = self.topological_order_with_levels()?;
+        let dag_wave_enabled = self.not_linear_chain
+            && !self.edges.is_empty()
+            && std::env::var("AMDA_DISABLE_DAG_WAVE").as_deref() != Ok("1");
+        let node_dag_wave: Vec<Option<u32>> = if dag_wave_enabled {
+            let mut lv_counts: HashMap<u32, usize> = HashMap::new();
+            for &lv in &node_levels {
+                *lv_counts.entry(lv).or_insert(0) += 1;
+            }
+            node_levels
+                .iter()
+                .map(|&lv| (lv_counts.get(&lv).copied().unwrap_or(0) >= 2).then_some(lv))
+                .collect()
+        } else {
+            vec![None; self.nodes.len()]
+        };
         let dev_info = backend.devices().get(device);
         let is_mock_backend = dev_info.is_some_and(|d| d.backend_name == "mock-virtual-gpu");
         let lds_bytes_per_cu = dev_info.map_or(65_536u32, |d| d.features.lds_bytes_per_cu);
@@ -4918,6 +4966,7 @@ impl ExecutionGraph {
         let mut step_recipes: Vec<BakedStepRecipe> = Vec::with_capacity(topo.len());
         let mut batch_accesses_saved: Vec<Vec<StepAccessProfile>> = Vec::new();
         let mut batch_reorder_guards: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut dual_queue_pre_sched: Option<DualQueuePreSched> = None;
         let mut pending_ka_blobs: Vec<Option<(usize, usize, Vec<u8>)>> = Vec::new();
         let mut kernarg_arena: Option<KernargRingArena> = None;
         let mut transient_pool_ptr: Option<u64> = None;
@@ -5713,13 +5762,19 @@ impl ExecutionGraph {
                         } else if let Some(q_mmq) = decode_ggml_quantize_mmq_node(&self.nodes[idx]) {
                             live_qmmq = Some((idx, pos + 1, q_mmq));
                         }
-                        staged_steps.push(self.stage_regular_kernel_node(
+                        let mut step = self.stage_regular_kernel_node(
                             idx,
                             &memory,
                             promoted_kernels,
                             warp_pack_allowed,
                             Some(&mut ro_cache),
-                        )?);
+                        )?;
+                        if let StagedStep::Kernel { access, .. } = &mut step {
+                            if !access.is_explicit_barrier && !access.is_system_collective {
+                                access.dag_wave = node_dag_wave.get(idx).copied().flatten();
+                            }
+                        }
+                        staged_steps.push(step);
                     }
                     GraphNode::MemcpyDtoD { dst, src, len } => {
                         staged_steps.push(StagedStep::MemcpyDtoD {
@@ -5853,6 +5908,7 @@ impl ExecutionGraph {
                     .is_some_and(|d| d.backend_name == "kfd")
                 || std::env::var("AMDA_GRAPH_GPU_MEMOPS").as_deref() == Ok("1");
             let mut memop_code_obj: Option<CodeObjectId> = None;
+            let mut memop_byte_code_obj: Option<CodeObjectId> = None;
             let ensure_memop_kernel = |comp: &Compiler,
                                        obj_slot: &mut Option<CodeObjectId>,
                                        code_objs: &mut Vec<CodeObjectId>,
@@ -5863,6 +5919,26 @@ impl ExecutionGraph {
                     None => {
                         let hsaco = comp.compile_module_bytes(
                             crate::launch::DTOD_KERNEL_PTX.as_bytes(),
+                            isa,
+                        )?;
+                        let loaded = backend.load_code_object(device, &hsaco)?;
+                        code_objs.push(loaded);
+                        *obj_slot = Some(loaded);
+                        loaded
+                    }
+                };
+                Ok(backend.get_kernel(obj, kname)?)
+            };
+            let ensure_memop_byte_kernel = |comp: &Compiler,
+                                            obj_slot: &mut Option<CodeObjectId>,
+                                            code_objs: &mut Vec<CodeObjectId>,
+                                            kname: &str|
+             -> Result<(KernelHandle, KernelMetadata), RuntimeError> {
+                let obj = match *obj_slot {
+                    Some(o) => o,
+                    None => {
+                        let hsaco = comp.compile_module_bytes(
+                            crate::launch::DTOD_BYTE_KERNEL_PTX.as_bytes(),
                             isa,
                         )?;
                         let loaded = backend.load_code_object(device, &hsaco)?;
@@ -6008,68 +6084,87 @@ impl ExecutionGraph {
                         }
                         if gpu_memops_enabled && dst.abs_diff(src) >= len as u64 {
                             if let Some(comp) = compiler {
-                                let chosen = if dst.is_multiple_of(16)
-                                    && src.is_multiple_of(16)
-                                    && len.is_multiple_of(16)
-                                {
-                                    Some((crate::launch::DTOD_KERNEL_NAME, 16usize, (len / 16) as u64))
-                                } else if dst.is_multiple_of(4)
-                                    && src.is_multiple_of(4)
-                                    && len.is_multiple_of(4)
-                                {
-                                    Some((crate::launch::DTOD_U32_KERNEL_NAME, 4usize, (len / 4) as u64))
+                                let (kname, elem_bytes, n_items, use_byte_mod) =
+                                    if dst.is_multiple_of(16)
+                                        && src.is_multiple_of(16)
+                                        && len.is_multiple_of(16)
+                                    {
+                                        (
+                                            crate::launch::DTOD_KERNEL_NAME,
+                                            16usize,
+                                            (len / 16) as u64,
+                                            false,
+                                        )
+                                    } else if dst.is_multiple_of(4)
+                                        && src.is_multiple_of(4)
+                                        && len.is_multiple_of(4)
+                                    {
+                                        (
+                                            crate::launch::DTOD_U32_KERNEL_NAME,
+                                            4usize,
+                                            (len / 4) as u64,
+                                            false,
+                                        )
+                                    } else {
+                                        (crate::launch::DTOD_U8_KERNEL_NAME, 1usize, len as u64, true)
+                                    };
+                                let resolved = if use_byte_mod {
+                                    ensure_memop_byte_kernel(
+                                        comp,
+                                        &mut memop_byte_code_obj,
+                                        &mut fused_code_objects,
+                                        kname,
+                                    )
                                 } else {
-                                    None
-                                };
-                                if let Some((kname, elem_bytes, n_items)) = chosen {
-                                    if let Ok((kh, km)) = ensure_memop_kernel(
+                                    ensure_memop_kernel(
                                         comp,
                                         &mut memop_code_obj,
                                         &mut fused_code_objects,
                                         kname,
-                                    ) {
-                                        let blocks = n_items
-                                            .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
-                                            .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
-                                            as u32;
-                                        let d_b = dst.to_le_bytes();
-                                        let s_b = src.to_le_bytes();
-                                        let n_b = n_items.to_le_bytes();
-                                        let ka = pack_kernargs(&km, &[&d_b, &s_b, &n_b])?;
-                                        let cap = (km.kernarg_segment_size as usize).max(ka.len());
-                                        let ka_off = reserve_ka_slot(cap);
-                                        let pkt = encode_kernel_dispatch_packet_no_ka(
-                                            kh,
-                                            &km,
-                                            [blocks, 1, 1],
-                                            [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
-                                            0,
-                                        )?;
-                                        let acc = StepAccessProfile::exact(
-                                            vec![ByteInterval::from_base_len(src, len as u64)],
-                                            vec![ByteInterval::from_base_len(dst, len as u64)],
-                                        );
-                                        let (b_idx, p_idx) = push_baked_aql_packet_with_recipe(
-                                            &mut steps,
-                                            &mut step_recipes,
-                                            &mut batch_accesses,
-                                            pkt,
-                                            acc,
-                                            PacketRecipe {
-                                                ka_offset: ka_off,
-                                                ka_capacity: cap,
-                                                kind: PacketRecipeKind::GpuMemopDtoD {
-                                                    node_idx,
-                                                    elem_bytes,
-                                                    memop_meta: km,
-                                                },
+                                    )
+                                };
+                                if let Ok((kh, km)) = resolved {
+                                    let blocks = n_items
+                                        .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                        .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                        as u32;
+                                    let d_b = dst.to_le_bytes();
+                                    let s_b = src.to_le_bytes();
+                                    let n_b = n_items.to_le_bytes();
+                                    let ka = pack_kernargs(&km, &[&d_b, &s_b, &n_b])?;
+                                    let cap = (km.kernarg_segment_size as usize).max(ka.len());
+                                    let ka_off = reserve_ka_slot(cap);
+                                    let pkt = encode_kernel_dispatch_packet_no_ka(
+                                        kh,
+                                        &km,
+                                        [blocks, 1, 1],
+                                        [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
+                                        0,
+                                    )?;
+                                    let acc = StepAccessProfile::exact(
+                                        vec![ByteInterval::from_base_len(src, len as u64)],
+                                        vec![ByteInterval::from_base_len(dst, len as u64)],
+                                    );
+                                    let (b_idx, p_idx) = push_baked_aql_packet_with_recipe(
+                                        &mut steps,
+                                        &mut step_recipes,
+                                        &mut batch_accesses,
+                                        pkt,
+                                        acc,
+                                        PacketRecipe {
+                                            ka_offset: ka_off,
+                                            ka_capacity: cap,
+                                            kind: PacketRecipeKind::GpuMemopDtoD {
+                                                node_idx,
+                                                elem_bytes,
+                                                memop_meta: km,
                                             },
-                                        );
-                                        if cap > 0 {
-                                            pending_ka_blobs.push(Some((b_idx, p_idx, ka)));
-                                        }
-                                        continue;
+                                        },
+                                    );
+                                    if cap > 0 {
+                                        pending_ka_blobs.push(Some((b_idx, p_idx, ka)));
                                     }
+                                    continue;
                                 }
                             }
                         }
@@ -6086,20 +6181,44 @@ impl ExecutionGraph {
                         if count == 0 {
                             continue;
                         }
-                        if gpu_memops_enabled && dst.is_multiple_of(4) && count.is_multiple_of(4) {
+                        if gpu_memops_enabled {
                             if let Some(comp) = compiler {
-                                if let Ok((kh, km)) = ensure_memop_kernel(
-                                    comp,
-                                    &mut memop_code_obj,
-                                    &mut fused_code_objects,
-                                    crate::launch::MEMSET_D32_KERNEL_NAME,
-                                ) {
-                                    let n_words = (count / 4) as u64;
-                                    let word = u32::from_le_bytes([value; 4]);
-                                    let blocks = crate::launch::memset_d32_blocks(dst, n_words);
+                                let is_byte_kernel =
+                                    !(dst.is_multiple_of(4) && count.is_multiple_of(4));
+                                let resolved = if is_byte_kernel {
+                                    ensure_memop_byte_kernel(
+                                        comp,
+                                        &mut memop_byte_code_obj,
+                                        &mut fused_code_objects,
+                                        crate::launch::MEMSET_D8_KERNEL_NAME,
+                                    )
+                                } else {
+                                    ensure_memop_kernel(
+                                        comp,
+                                        &mut memop_code_obj,
+                                        &mut fused_code_objects,
+                                        crate::launch::MEMSET_D32_KERNEL_NAME,
+                                    )
+                                };
+                                if let Ok((kh, km)) = resolved {
+                                    let (word, n_items, blocks) = if is_byte_kernel {
+                                        let n = count as u64;
+                                        let b = n
+                                            .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                            .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                            as u32;
+                                        (u32::from(value), n, b)
+                                    } else {
+                                        let n_words = (count / 4) as u64;
+                                        (
+                                            u32::from_le_bytes([value; 4]),
+                                            n_words,
+                                            crate::launch::memset_d32_blocks(dst, n_words),
+                                        )
+                                    };
                                     let d_b = dst.to_le_bytes();
                                     let v_b = word.to_le_bytes();
-                                    let n_b = n_words.to_le_bytes();
+                                    let n_b = n_items.to_le_bytes();
                                     let ka = pack_kernargs(&km, &[&d_b, &v_b, &n_b])?;
                                     let cap = (km.kernarg_segment_size as usize).max(ka.len());
                                     let ka_off = reserve_ka_slot(cap);
@@ -6126,6 +6245,7 @@ impl ExecutionGraph {
                                             kind: PacketRecipeKind::GpuMemopMemset {
                                                 node_idx,
                                                 is_d8: true,
+                                                is_byte_kernel,
                                                 memop_meta: km,
                                             },
                                         },
@@ -6192,6 +6312,7 @@ impl ExecutionGraph {
                                             kind: PacketRecipeKind::GpuMemopMemset {
                                                 node_idx,
                                                 is_d8: false,
+                                                is_byte_kernel: false,
                                                 memop_meta: km,
                                             },
                                         },
@@ -6465,6 +6586,32 @@ impl ExecutionGraph {
                 kernarg_arena = Some(arena);
             }
 
+            let has_lane_1 = (0..self.nodes.len()).any(|i| self.node_lane(i) == 1);
+            let has_lane_2plus = (0..self.nodes.len()).any(|i| self.node_lane(i) >= 2);
+            if !is_mock_backend
+                && allow_concurrent
+                && enable_dual_queue_graph_env()
+                && aux_channel.is_some()
+                && has_lane_1
+                && !has_lane_2plus
+                && steps.len() == 1
+                && transient_pool_ptr.is_none()
+                && fused_pairs == 0
+                && elided_quants.is_empty()
+                && elided_mmq_fixups.is_empty()
+                && elided_fattn_combines.is_empty()
+                && elided_fattn_stream_k_fixups.is_empty()
+            {
+                if let (
+                    BakedStep::AqlBatch(batch),
+                    BakedStepRecipe::AqlBatch(recipes),
+                    Some(accesses),
+                ) = (&steps[0], &step_recipes[0], batch_accesses.first())
+                {
+                    dual_queue_pre_sched = Some((batch.clone(), recipes.clone(), accesses.clone()));
+                }
+            }
+
             // Wavefront list-schedule hazard-free independent sibling dispatches (e.g., Q||K||V,
             // bcast(Q)||bcast(K)||bcast(V), rope/set_rows) within contiguous known-access runs,
             // then assign `FenceScope::Agent` coherency + hazard-verified `barrier = false` headers.
@@ -6530,6 +6677,56 @@ impl ExecutionGraph {
             .map(|n| NodeUpdateKey::from_node(n, |kh| promoted_kernels.and_then(|m| m.get(&kh)).map(|(ph, _, _)| *ph)))
             .collect();
 
+        let dual_queue = if let (Some(ch_arc), Some((raw_batch, raw_recipes, raw_accesses))) =
+            (aux_channel.as_ref(), dual_queue_pre_sched.as_ref())
+        {
+            if let Some(plan) = prepare_dual_queue_plan(
+                raw_batch,
+                raw_recipes,
+                raw_accesses,
+                &self.edges,
+                &self.node_lanes,
+                self.nodes.len(),
+                force_system_fence,
+                allow_concurrent,
+            ) {
+                let mut ch = ch_arc.lock().expect("graph aux channel lock");
+                match ch.ensure_resources(&*backend, plan.num_slot_signals) {
+                    Ok((aux_queue, sig_banks, slot_done)) => {
+                        match (
+                            build_dual_queue_batches(
+                                &plan,
+                                &sig_banks[0],
+                                slot_done[0],
+                                force_system_fence,
+                            ),
+                            build_dual_queue_batches(
+                                &plan,
+                                &sig_banks[1],
+                                slot_done[1],
+                                force_system_fence,
+                            ),
+                        ) {
+                            (Some((m0, a0)), Some((m1, a1))) => Some(DualQueueAql {
+                                aux_channel: Arc::clone(ch_arc),
+                                aux_queue,
+                                num_slot_signals: plan.num_slot_signals,
+                                main_batches: [m0, m1],
+                                aux_batches: [a0, a1],
+                                cross_signal_count: plan.cross_signal_count,
+                            }),
+                            _ => None,
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(ExecutableGraph {
             backend,
             memory,
@@ -6545,7 +6742,9 @@ impl ExecutionGraph {
             allow_concurrent,
             expected_node_count: self.nodes.len(),
             expected_edges: self.edges.clone(),
+            expected_node_lanes: self.node_lanes.clone(),
             expected_topo: topo,
+            dual_queue,
             elided_quants,
             elided_mmq_fixups,
             elided_fattn_combines,
@@ -6611,6 +6810,7 @@ struct StepAccessProfile {
     unknown: bool,
     is_explicit_barrier: bool,
     is_system_collective: bool,
+    dag_wave: Option<u32>,
     reads: Vec<ByteInterval>,
     writes: Vec<ByteInterval>,
     kv_write_hint: Option<Box<KvWriteHint>>,
@@ -6622,6 +6822,7 @@ impl StepAccessProfile {
             unknown: true,
             is_explicit_barrier: false,
             is_system_collective: false,
+            dag_wave: None,
             reads: Vec::new(),
             writes: Vec::new(),
             kv_write_hint: None,
@@ -6633,6 +6834,7 @@ impl StepAccessProfile {
             unknown: true,
             is_explicit_barrier: false,
             is_system_collective: true,
+            dag_wave: None,
             reads: Vec::new(),
             writes: Vec::new(),
             kv_write_hint: None,
@@ -6644,6 +6846,7 @@ impl StepAccessProfile {
             unknown: true,
             is_explicit_barrier: true,
             is_system_collective: false,
+            dag_wave: None,
             reads: Vec::new(),
             writes: Vec::new(),
             kv_write_hint: None,
@@ -6655,6 +6858,7 @@ impl StepAccessProfile {
             unknown: false,
             is_explicit_barrier: false,
             is_system_collective: false,
+            dag_wave: None,
             reads,
             writes,
             kv_write_hint: None,
@@ -6670,6 +6874,7 @@ impl StepAccessProfile {
             unknown: false,
             is_explicit_barrier: false,
             is_system_collective: false,
+            dag_wave: None,
             reads,
             writes,
             kv_write_hint: Some(Box::new(kv_write_hint)),
@@ -7836,6 +8041,7 @@ enum PacketRecipeKind {
     GpuMemopMemset {
         node_idx: usize,
         is_d8: bool,
+        is_byte_kernel: bool,
         memop_meta: KernelMetadata,
     },
     FrozenFusedNodes {
@@ -7845,6 +8051,20 @@ enum PacketRecipeKind {
     Barrier {
         node_idx: usize,
     },
+}
+
+impl PacketRecipeKind {
+    fn single_node_idx(&self) -> Option<usize> {
+        match *self {
+            Self::RegularKernel { node_idx, .. }
+            | Self::LdsSpilledKernel { node_idx, .. }
+            | Self::GpuMemopDtoD { node_idx, .. }
+            | Self::GpuMemopMemset { node_idx, .. }
+            | Self::Barrier { node_idx }
+            | Self::NativeSimpleOverride { node_idx, .. } => Some(node_idx),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -12674,6 +12894,218 @@ fn decode_amda_q4_0_access(
     }
 }
 
+fn decode_amda_builtin_access(
+    meta: &KernelMetadata,
+    grid_dim: [u32; 3],
+    kernarg_bytes: &[u8],
+) -> Option<StepAccessProfile> {
+    let rd_arg_u64 = |idx: usize| -> Option<u64> {
+        let arg = meta.args.get(idx)?;
+        if arg.size != 8 {
+            return None;
+        }
+        let off = arg.offset as usize;
+        let bytes: [u8; 8] = kernarg_bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let rd_arg_u32 = |idx: usize| -> Option<u32> {
+        let arg = meta.args.get(idx)?;
+        if arg.size != 4 {
+            return None;
+        }
+        let off = arg.offset as usize;
+        let bytes: [u8; 4] = kernarg_bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+
+    match meta.name.as_str() {
+        "amda_sk_gemv_tn_f16"
+        | "amda_sk_gemv_tn_bf16"
+        | "amda_sk_gemv_tn_r2_f16"
+        | "amda_sk_gemv_tn_r2_bf16"
+        | "amda_sk_gemv_tn_r1_f16"
+        | "amda_sk_gemv_tn_r1_bf16"
+        | "amda_sk_gemv_tn_k256_f16"
+        | "amda_sk_gemv_tn_k256_bf16"
+        | "amda_sk_gemv_tn_k512_f16"
+        | "amda_sk_gemv_tn_k512_bf16" => {
+            if meta.args.len() < 14 || grid_dim[2] != 1 {
+                return None;
+            }
+            let d_a = rd_arg_u64(0)?;
+            let d_b = rd_arg_u64(1)?;
+            let d_c = rd_arg_u64(2)?;
+            if rd_arg_u64(3)? != 0 || rd_arg_u64(4)? != 0 || rd_arg_u64(5)? != 0 {
+                return None;
+            }
+            let m = u64::from(rd_arg_u32(6)?);
+            let n = rd_arg_u32(7)?;
+            let k = u64::from(rd_arg_u32(8)?);
+            let lda_bytes = u64::from(rd_arg_u32(9)?);
+            let ldb_bytes = u64::from(rd_arg_u32(10)?);
+            let out_kind = rd_arg_u32(13)?;
+            if n != 1 || d_a == 0 || d_b == 0 || d_c == 0 || m == 0 || k == 0 {
+                return None;
+            }
+            // LT_OUT_F32 == 1 (4B); LT_OUT_F16 == 0, LT_OUT_BF16 == 2 (2B).
+            let c_elem = match out_kind {
+                1 => 4u64,
+                0 | 2 => 2u64,
+                _ => return None,
+            };
+            let k_bytes = k.saturating_mul(2);
+            let reads = vec![
+                ByteInterval::from_base_len(d_a, m.saturating_mul(lda_bytes.max(k_bytes))),
+                ByteInterval::from_base_len(d_b, ldb_bytes.max(k_bytes)),
+            ];
+            let writes = vec![ByteInterval::from_base_len(d_c, m.saturating_mul(c_elem))];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        "amda_wk_group_quant_fp8" => {
+            if meta.args.len() < 12 {
+                return None;
+            }
+            let out_fp8 = rd_arg_u64(0)?;
+            let scales = rd_arg_u64(1)?;
+            let in_ptr = rd_arg_u64(2)?;
+            let scale_ub = rd_arg_u64(3)?;
+            let groups_per_tok = u64::from(rd_arg_u32(4)?);
+            let in_row_stride = rd_arg_u64(6)?;
+            let out_row_stride = rd_arg_u64(7)?;
+            let scale_stride_tok = rd_arg_u64(8)?;
+            let scale_stride_grp = rd_arg_u64(9)?;
+            let dtype = rd_arg_u32(11)?;
+            if groups_per_tok == 0
+                || grid_dim[0] == 0
+                || !u64::from(grid_dim[0]).is_multiple_of(groups_per_tok)
+                || out_fp8 == 0
+                || scales == 0
+                || in_ptr == 0
+            {
+                return None;
+            }
+            let num_tokens = u64::from(grid_dim[0]) / groups_per_tok;
+            let src_elem = if (dtype & 0xFF) == 2 { 4u64 } else { 2u64 };
+            let in_bytes = num_tokens
+                .saturating_mul(in_row_stride)
+                .saturating_mul(src_elem);
+            let out_bytes = num_tokens.saturating_mul(out_row_stride);
+            let scales_bytes = num_tokens
+                .saturating_sub(1)
+                .saturating_mul(scale_stride_tok)
+                .saturating_add(
+                    groups_per_tok
+                        .saturating_sub(1)
+                        .saturating_mul(scale_stride_grp),
+                )
+                .saturating_add(1)
+                .saturating_mul(4);
+            let mut reads = vec![ByteInterval::from_base_len(in_ptr, in_bytes)];
+            if scale_ub != 0 {
+                reads.push(ByteInterval::from_base_len(scale_ub, 4));
+            }
+            let writes = vec![
+                ByteInterval::from_base_len(out_fp8, out_bytes),
+                ByteInterval::from_base_len(scales, scales_bytes),
+            ];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        "amda_wk_moe_align_block_size" => {
+            if meta.args.len() < 8 {
+                return None;
+            }
+            let topk_ids = rd_arg_u64(0)?;
+            let sorted_ids = rd_arg_u64(1)?;
+            let expert_ids = rd_arg_u64(2)?;
+            let post_pad = rd_arg_u64(3)?;
+            let block_size = rd_arg_u32(5)?;
+            let numel = u64::from(rd_arg_u32(6)?);
+            let max_padded = u64::from(rd_arg_u32(7)?);
+            if block_size == 0 || sorted_ids == 0 || expert_ids == 0 || post_pad == 0 {
+                return None;
+            }
+            let mut reads = Vec::new();
+            if numel > 0 {
+                if topk_ids == 0 {
+                    return None;
+                }
+                reads.push(ByteInterval::from_base_len(topk_ids, numel.saturating_mul(4)));
+            }
+            let num_blocks = max_padded.div_ceil(u64::from(block_size)).max(1);
+            let writes = vec![
+                ByteInterval::from_base_len(sorted_ids, max_padded.saturating_mul(4)),
+                ByteInterval::from_base_len(expert_ids, num_blocks.saturating_mul(4)),
+                ByteInterval::from_base_len(post_pad, 4),
+            ];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        "amda_wheel_silu_and_mul" => {
+            if meta.args.len() < 7 {
+                return None;
+            }
+            let out_ptr = rd_arg_u64(0)?;
+            let in_ptr = rd_arg_u64(1)?;
+            let num_tokens = u64::from(rd_arg_u32(2)?);
+            let d = rd_arg_u32(3)?;
+            let in_row_stride = rd_arg_u64(4)?;
+            let out_row_stride = rd_arg_u64(5)?;
+            let dtype = rd_arg_u32(6)?;
+            if out_ptr == 0 || in_ptr == 0 || num_tokens == 0 || d == 0 {
+                return None;
+            }
+            let elem = if dtype == 2 { 4u64 } else { 2u64 };
+            let reads = vec![ByteInterval::from_base_len(
+                in_ptr,
+                num_tokens.saturating_mul(in_row_stride).saturating_mul(elem),
+            )];
+            let writes = vec![ByteInterval::from_base_len(
+                out_ptr,
+                num_tokens
+                    .saturating_mul(out_row_stride)
+                    .saturating_mul(elem),
+            )];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        "amda_wheel_rms_norm" => {
+            if meta.args.len() < 8 {
+                return None;
+            }
+            let out_ptr = rd_arg_u64(0)?;
+            let in_ptr = rd_arg_u64(1)?;
+            let w_ptr = rd_arg_u64(2)?;
+            let hidden_size = u64::from(rd_arg_u32(3)?);
+            let in_row_stride = rd_arg_u64(4)?;
+            let out_row_stride = rd_arg_u64(5)?;
+            let dtype = rd_arg_u32(7)?;
+            if out_ptr == 0
+                || in_ptr == 0
+                || w_ptr == 0
+                || grid_dim[0] == 0
+                || hidden_size == 0
+            {
+                return None;
+            }
+            let num_tokens = u64::from(grid_dim[0]);
+            let elem = if dtype == 2 { 4u64 } else { 2u64 };
+            let reads = vec![
+                ByteInterval::from_base_len(
+                    in_ptr,
+                    num_tokens.saturating_mul(in_row_stride).saturating_mul(elem),
+                ),
+                ByteInterval::from_base_len(w_ptr, hidden_size.saturating_mul(elem)),
+            ];
+            let writes = vec![ByteInterval::from_base_len(
+                out_ptr,
+                num_tokens
+                    .saturating_mul(out_row_stride)
+                    .saturating_mul(elem),
+            )];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        _ => None,
+    }
+}
+
 fn compute_node_kernel_access(
     memory: &MemoryPool,
     meta: &KernelMetadata,
@@ -12688,6 +13120,9 @@ fn compute_node_kernel_access(
     }
     if let Some(q4_prof) = decode_amda_q4_0_access(meta, kernarg_bytes) {
         return q4_prof;
+    }
+    if let Some(builtin_prof) = decode_amda_builtin_access(meta, grid_dim, kernarg_bytes) {
+        return builtin_prof;
     }
     if let Some(bb) = decode_ggml_bin_bcast_f32_params(meta, kernarg_bytes) {
         return bb.access_profile();
@@ -12940,7 +13375,7 @@ fn wavefront_schedule_aql_batch(
         return Vec::new();
     }
     fn is_movable(pkt: &[u8; 64], acc: &StepAccessProfile) -> bool {
-        if acc.unknown || acc.is_explicit_barrier {
+        if acc.unknown || acc.is_explicit_barrier || acc.dag_wave.is_some() {
             return false;
         }
         let hdr = u16::from_le_bytes([pkt[0], pkt[1]]);
@@ -13019,12 +13454,28 @@ fn assign_aql_batch_fences_and_barriers(
         let kd = pkt_type == AqlPacketType::KernelDispatch as u8;
         is_dispatch[i] = kd;
         sys_coll[i] = kd && accesses[i].is_system_collective;
-        if i == 0 || !allow_concurrent || !kd || accesses[i].is_explicit_barrier || accesses[i].unknown {
+        if i == 0 || !allow_concurrent || !kd || accesses[i].is_explicit_barrier || sys_coll[i] {
+            barriers[i] = true;
+            wave_start = i;
+        } else if let Some(w) = accesses[i].dag_wave {
+            let same_dag_wave = (wave_start..i).all(|prev| {
+                is_dispatch[prev] && !sys_coll[prev] && accesses[prev].dag_wave == Some(w)
+            });
+            if same_dag_wave {
+                barriers[i] = false;
+            } else {
+                barriers[i] = true;
+                wave_start = i;
+            }
+        } else if accesses[i].unknown {
             barriers[i] = true;
             wave_start = i;
         } else {
-            let conflict = (wave_start..i)
-                .any(|prev| !is_dispatch[prev] || accesses[i].conflicts_with(&accesses[prev]));
+            let conflict = (wave_start..i).any(|prev| {
+                !is_dispatch[prev]
+                    || accesses[prev].dag_wave.is_some()
+                    || accesses[i].conflicts_with(&accesses[prev])
+            });
             if conflict {
                 barriers[i] = true;
                 wave_start = i;
@@ -13288,6 +13739,482 @@ struct ExecGraphState {
     launches: u64,
 }
 
+const DUAL_QUEUE_RING_SIZE: usize = 4096;
+const DUAL_QUEUE_MAX_PKTS_PER_QUEUE: usize = 2000;
+const DUAL_QUEUE_MAX_SIGNALS: usize = 256;
+
+type DualQueuePreSched = (Vec<[u8; 64]>, Vec<PacketRecipe>, Vec<StepAccessProfile>);
+type DualQueueResources = (QueueId, [Vec<SignalId>; 2], [SignalId; 2]);
+type DualQueueBatchPair = (Vec<[u8; 64]>, Vec<[u8; 64]>);
+
+fn enable_dual_queue_graph_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_ENABLE_DUAL_QUEUE_GRAPH").as_deref() == Ok("1"))
+}
+
+/// Context-shared auxiliary hardware AQL queue and 2-slot alternating HSA signal bank
+/// backing true 2-queue fork-join CUDA Graph execution across all instantiated graphs.
+pub(crate) struct GraphAuxChannel {
+    device: usize,
+    aux_queue: Option<QueueId>,
+    slot_signals: [Vec<SignalId>; 2],
+    slot_done: Option<[SignalId; 2]>,
+    slot_in_flight: [bool; 2],
+    next_slot: usize,
+}
+
+impl GraphAuxChannel {
+    pub(crate) fn new(device: usize) -> Self {
+        Self {
+            device,
+            aux_queue: None,
+            slot_signals: [Vec::new(), Vec::new()],
+            slot_done: None,
+            slot_in_flight: [false, false],
+            next_slot: 0,
+        }
+    }
+
+    fn ensure_resources(
+        &mut self,
+        backend: &dyn DeviceBackend,
+        needed_signals: usize,
+    ) -> Result<DualQueueResources, RuntimeError> {
+        if self.aux_queue.is_none() {
+            self.aux_queue = Some(backend.create_queue(self.device, DUAL_QUEUE_RING_SIZE)?);
+        }
+        if self.slot_done.is_none() {
+            let s0 = backend.create_signal(0)?;
+            let s1 = match backend.create_signal(0) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = backend.destroy_signal(s0);
+                    return Err(e.into());
+                }
+            };
+            self.slot_done = Some([s0, s1]);
+        }
+        while self.slot_signals[0].len() < needed_signals {
+            let s0 = backend.create_signal(0)?;
+            let s1 = match backend.create_signal(0) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = backend.destroy_signal(s0);
+                    return Err(e.into());
+                }
+            };
+            self.slot_signals[0].push(s0);
+            self.slot_signals[1].push(s1);
+        }
+        Ok((
+            self.aux_queue.expect("aux_queue initialized"),
+            [
+                self.slot_signals[0][..needed_signals].to_vec(),
+                self.slot_signals[1][..needed_signals].to_vec(),
+            ],
+            self.slot_done.expect("slot_done initialized"),
+        ))
+    }
+
+    pub(crate) fn wait_all_in_flight(
+        &mut self,
+        backend: &dyn DeviceBackend,
+    ) -> Result<(), RuntimeError> {
+        let Some(done) = self.slot_done else {
+            return Ok(());
+        };
+        for (s, &done_sig) in done.iter().enumerate() {
+            if self.slot_in_flight[s] {
+                backend.signal_wait(done_sig, 0)?;
+                self.slot_in_flight[s] = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn destroy(&mut self, backend: &dyn DeviceBackend) {
+        let _ = self.wait_all_in_flight(backend);
+        for bank in &mut self.slot_signals {
+            for sig in bank.drain(..) {
+                let _ = backend.destroy_signal(sig);
+            }
+        }
+        if let Some([s0, s1]) = self.slot_done.take() {
+            let _ = backend.destroy_signal(s0);
+            let _ = backend.destroy_signal(s1);
+        }
+        if let Some(q) = self.aux_queue.take() {
+            let _ = backend.destroy_queue(q);
+        }
+    }
+}
+
+struct DualQueuePlan {
+    lane_pkts: [Vec<(usize, [u8; 64])>; 2],
+    producer_sig: HashMap<usize, usize>,
+    consumer_deps: HashMap<usize, Vec<usize>>,
+    start_sig_idx: Option<usize>,
+    aux_done_sig_idx: usize,
+    cross_signal_count: usize,
+    num_slot_signals: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_dual_queue_plan(
+    raw_batch: &[[u8; 64]],
+    raw_recipes: &[PacketRecipe],
+    raw_accesses: &[StepAccessProfile],
+    edges: &[(usize, usize)],
+    node_lanes: &[u8],
+    node_count: usize,
+    force_system_fence: bool,
+    allow_concurrent: bool,
+) -> Option<DualQueuePlan> {
+    if raw_batch.is_empty()
+        || raw_batch.len() != raw_recipes.len()
+        || raw_batch.len() != raw_accesses.len()
+    {
+        return None;
+    }
+
+    let mut node_to_pkt: HashMap<usize, usize> = HashMap::with_capacity(raw_batch.len());
+    let mut lane0: Vec<(usize, [u8; 64])> = Vec::new();
+    let mut lane1: Vec<(usize, [u8; 64])> = Vec::new();
+    let mut lane0_acc: Vec<StepAccessProfile> = Vec::new();
+    let mut lane1_acc: Vec<StepAccessProfile> = Vec::new();
+    let mut lane_pos: HashMap<usize, (u8, usize)> = HashMap::with_capacity(raw_batch.len());
+
+    for (pkt_idx, ((&pkt, rec), acc)) in raw_batch
+        .iter()
+        .zip(raw_recipes.iter())
+        .zip(raw_accesses.iter())
+        .enumerate()
+    {
+        let node_idx = rec.kind.single_node_idx()?;
+        if node_idx >= node_count || node_to_pkt.insert(node_idx, pkt_idx).is_some() {
+            return None;
+        }
+        let lane = node_lanes.get(node_idx).copied().unwrap_or(0);
+        let mut clean_acc = acc.clone();
+        clean_acc.dag_wave = None;
+        match lane {
+            0 => {
+                lane_pos.insert(node_idx, (0, lane0.len()));
+                lane0.push((node_idx, pkt));
+                lane0_acc.push(clean_acc);
+            }
+            1 => {
+                lane_pos.insert(node_idx, (1, lane1.len()));
+                lane1.push((node_idx, pkt));
+                lane1_acc.push(clean_acc);
+            }
+            _ => return None,
+        }
+    }
+
+    if lane0.is_empty() || lane1.is_empty() {
+        return None;
+    }
+
+    // Verify all edges map to emitted packets and intra-lane edges point forward.
+    let mut cross_edges: Vec<(usize, usize)> = Vec::new();
+    let mut seen_cross: HashSet<(usize, usize)> = HashSet::new();
+    for &(u, v) in edges {
+        let &(lu, pu) = lane_pos.get(&u)?;
+        let &(lv, pv) = lane_pos.get(&v)?;
+        if lu == lv {
+            if pu >= pv {
+                return None;
+            }
+        } else if seen_cross.insert((u, v)) {
+            cross_edges.push((u, v));
+        }
+    }
+
+    // Independently assign barriers and fence scopes within each hardware queue lane.
+    let mut lane0_raw: Vec<[u8; 64]> = lane0.iter().map(|&(_, p)| p).collect();
+    assign_aql_batch_fences_and_barriers(&mut lane0_raw, &lane0_acc, force_system_fence, allow_concurrent);
+    for (entry, p) in lane0.iter_mut().zip(lane0_raw) {
+        entry.1 = p;
+    }
+    let mut lane1_raw: Vec<[u8; 64]> = lane1.iter().map(|&(_, p)| p).collect();
+    assign_aql_batch_fences_and_barriers(&mut lane1_raw, &lane1_acc, force_system_fence, allow_concurrent);
+    for (entry, p) in lane1.iter_mut().zip(lane1_raw) {
+        entry.1 = p;
+    }
+
+    // Assign deterministic cross-lane producer signals in topological packet order.
+    let cross_producers: HashSet<usize> = cross_edges.iter().map(|&(u, _)| u).collect();
+    let mut producer_sig: HashMap<usize, usize> = HashMap::new();
+    let mut next_sig_idx = 0usize;
+    for (pkt_idx, rec) in raw_recipes.iter().enumerate() {
+        let _ = pkt_idx;
+        let node_idx = rec.kind.single_node_idx()?;
+        if cross_producers.contains(&node_idx) {
+            producer_sig.insert(node_idx, next_sig_idx);
+            next_sig_idx += 1;
+        }
+    }
+    let cross_signal_count = next_sig_idx;
+
+    let mut consumer_deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(u, v) in &cross_edges {
+        let sig_idx = *producer_sig.get(&u)?;
+        let deps = consumer_deps.entry(v).or_default();
+        if !deps.contains(&sig_idx) {
+            deps.push(sig_idx);
+        }
+    }
+
+    let first_aux_node = lane1[0].0;
+    let start_sig_idx = if consumer_deps.contains_key(&first_aux_node) {
+        None
+    } else {
+        let s = next_sig_idx;
+        next_sig_idx += 1;
+        Some(s)
+    };
+
+    let aux_done_sig_idx = next_sig_idx;
+    let num_slot_signals = aux_done_sig_idx + 1;
+    if num_slot_signals > DUAL_QUEUE_MAX_SIGNALS {
+        return None;
+    }
+
+    // Pre-check packet budget for both queues before allocating any HSA signals.
+    let mut est_pkts = [lane0.len() + 1, lane1.len() + 1];
+    if start_sig_idx.is_some() {
+        est_pkts[0] += 1;
+        est_pkts[1] += 1;
+    }
+    for (lane_i, entries) in [&lane0, &lane1].into_iter().enumerate() {
+        for &(node_idx, pkt) in entries {
+            if let Some(deps) = consumer_deps.get(&node_idx) {
+                est_pkts[lane_i] += deps.len().div_ceil(5);
+            }
+            if producer_sig.contains_key(&node_idx) {
+                let hdr = u16::from_le_bytes([pkt[0], pkt[1]]);
+                let (pt, barrier, _, _) = decode_aql_header(hdr);
+                let comp = u64::from_le_bytes([
+                    pkt[56], pkt[57], pkt[58], pkt[59], pkt[60], pkt[61], pkt[62], pkt[63],
+                ]);
+                let direct_ok = pt == AqlPacketType::KernelDispatch as u8 && barrier && comp == 0;
+                if !direct_ok {
+                    est_pkts[lane_i] += 1;
+                }
+            }
+        }
+    }
+    if est_pkts[0] > DUAL_QUEUE_MAX_PKTS_PER_QUEUE || est_pkts[1] > DUAL_QUEUE_MAX_PKTS_PER_QUEUE {
+        return None;
+    }
+
+    Some(DualQueuePlan {
+        lane_pkts: [lane0, lane1],
+        producer_sig,
+        consumer_deps,
+        start_sig_idx,
+        aux_done_sig_idx,
+        cross_signal_count,
+        num_slot_signals,
+    })
+}
+
+fn build_dual_queue_batches(
+    plan: &DualQueuePlan,
+    sigs: &[SignalId],
+    slot_done_sig: SignalId,
+    force_system_fence: bool,
+) -> Option<DualQueueBatchPair> {
+    if sigs.len() < plan.num_slot_signals {
+        return None;
+    }
+    let scope = if force_system_fence {
+        FenceScope::System
+    } else {
+        FenceScope::Agent
+    };
+    let mut main_batch = Vec::with_capacity(plan.lane_pkts[0].len() + plan.cross_signal_count + 2);
+    let mut aux_batch = Vec::with_capacity(plan.lane_pkts[1].len() + plan.cross_signal_count + 2);
+
+    if let Some(start_idx) = plan.start_sig_idx {
+        let start_sig = sigs[start_idx].0;
+        main_batch.push(
+            BarrierAndPacket {
+                header: encode_aql_header(
+                    AqlPacketType::BarrierAnd,
+                    true,
+                    FenceScope::System,
+                    FenceScope::System,
+                ),
+                reserved0: 0,
+                reserved1: 0,
+                dep_signal: [0; 5],
+                reserved2: 0,
+                completion_signal: start_sig,
+            }
+            .to_bytes(),
+        );
+        aux_batch.push(
+            BarrierAndPacket {
+                header: encode_aql_header(
+                    AqlPacketType::BarrierAnd,
+                    true,
+                    FenceScope::System,
+                    FenceScope::None,
+                ),
+                reserved0: 0,
+                reserved1: 0,
+                dep_signal: [start_sig, 0, 0, 0, 0],
+                reserved2: 0,
+                completion_signal: 0,
+            }
+            .to_bytes(),
+        );
+    }
+
+    for (lane_i, out_batch) in [&mut main_batch, &mut aux_batch].into_iter().enumerate() {
+        for &(node_idx, mut pkt) in &plan.lane_pkts[lane_i] {
+            let mut has_incoming_wait = false;
+            if let Some(deps) = plan.consumer_deps.get(&node_idx) {
+                has_incoming_wait = !deps.is_empty();
+                for chunk in deps.chunks(5) {
+                    let mut dep_signal = [0u64; 5];
+                    for (slot, &sig_idx) in chunk.iter().enumerate() {
+                        dep_signal[slot] = sigs[sig_idx].0;
+                    }
+                    out_batch.push(
+                        BarrierAndPacket {
+                            header: encode_aql_header(
+                                AqlPacketType::BarrierAnd,
+                                true,
+                                scope,
+                                FenceScope::None,
+                            ),
+                            reserved0: 0,
+                            reserved1: 0,
+                            dep_signal,
+                            reserved2: 0,
+                            completion_signal: 0,
+                        }
+                        .to_bytes(),
+                    );
+                }
+            }
+
+            let hdr = u16::from_le_bytes([pkt[0], pkt[1]]);
+            let (pt_raw, mut barrier, mut acq, mut rel) = decode_aql_header(hdr);
+            let pkt_type = if pt_raw == AqlPacketType::KernelDispatch as u8 {
+                Some(AqlPacketType::KernelDispatch)
+            } else if pt_raw == AqlPacketType::BarrierAnd as u8 {
+                Some(AqlPacketType::BarrierAnd)
+            } else {
+                None
+            };
+            if has_incoming_wait {
+                if let Some(pt) = pkt_type {
+                    barrier = true;
+                    acq = if acq == FenceScope::System || force_system_fence {
+                        FenceScope::System
+                    } else {
+                        FenceScope::Agent
+                    };
+                    pkt[0..2].copy_from_slice(&encode_aql_header(pt, barrier, acq, rel).to_le_bytes());
+                }
+            }
+
+            if let Some(&sig_idx) = plan.producer_sig.get(&node_idx) {
+                let comp = u64::from_le_bytes([
+                    pkt[56], pkt[57], pkt[58], pkt[59], pkt[60], pkt[61], pkt[62], pkt[63],
+                ]);
+                if pkt_type == Some(AqlPacketType::KernelDispatch) && barrier && comp == 0 {
+                    rel = if rel == FenceScope::System || force_system_fence {
+                        FenceScope::System
+                    } else {
+                        FenceScope::Agent
+                    };
+                    pkt[0..2].copy_from_slice(
+                        &encode_aql_header(AqlPacketType::KernelDispatch, true, acq, rel)
+                            .to_le_bytes(),
+                    );
+                    pkt[56..64].copy_from_slice(&sigs[sig_idx].0.to_le_bytes());
+                    out_batch.push(pkt);
+                } else {
+                    out_batch.push(pkt);
+                    out_batch.push(
+                        BarrierAndPacket {
+                            header: encode_aql_header(
+                                AqlPacketType::BarrierAnd,
+                                true,
+                                FenceScope::None,
+                                scope,
+                            ),
+                            reserved0: 0,
+                            reserved1: 0,
+                            dep_signal: [0; 5],
+                            reserved2: 0,
+                            completion_signal: sigs[sig_idx].0,
+                        }
+                        .to_bytes(),
+                    );
+                }
+            } else {
+                out_batch.push(pkt);
+            }
+        }
+    }
+
+    let aux_done_sig = sigs[plan.aux_done_sig_idx].0;
+    aux_batch.push(
+        BarrierAndPacket {
+            header: encode_aql_header(
+                AqlPacketType::BarrierAnd,
+                true,
+                FenceScope::None,
+                FenceScope::System,
+            ),
+            reserved0: 0,
+            reserved1: 0,
+            dep_signal: [0; 5],
+            reserved2: 0,
+            completion_signal: aux_done_sig,
+        }
+        .to_bytes(),
+    );
+    main_batch.push(
+        BarrierAndPacket {
+            header: encode_aql_header(
+                AqlPacketType::BarrierAnd,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            ),
+            reserved0: 0,
+            reserved1: 0,
+            dep_signal: [aux_done_sig, 0, 0, 0, 0],
+            reserved2: 0,
+            completion_signal: slot_done_sig.0,
+        }
+        .to_bytes(),
+    );
+
+    if main_batch.len() > DUAL_QUEUE_MAX_PKTS_PER_QUEUE
+        || aux_batch.len() > DUAL_QUEUE_MAX_PKTS_PER_QUEUE
+    {
+        return None;
+    }
+    Some((main_batch, aux_batch))
+}
+
+struct DualQueueAql {
+    aux_channel: Arc<Mutex<GraphAuxChannel>>,
+    aux_queue: QueueId,
+    num_slot_signals: usize,
+    main_batches: [Vec<[u8; 64]>; 2],
+    aux_batches: [Vec<[u8; 64]>; 2],
+    cross_signal_count: usize,
+}
+
 /// Instantiated GPU execution graph holding pre-baked AQL packets and a 4-slot ring-buffered
 /// coherent `USERPTR` kernarg arena for zero-ioctl in-place `cudaGraphExecUpdate`.
 pub struct ExecutableGraph {
@@ -13305,7 +14232,9 @@ pub struct ExecutableGraph {
     allow_concurrent: bool,
     expected_node_count: usize,
     expected_edges: Vec<(usize, usize)>,
+    expected_node_lanes: Vec<u8>,
     expected_topo: Vec<usize>,
+    dual_queue: Option<DualQueueAql>,
     elided_quants: Vec<ElidedQuantizeRule>,
     elided_mmq_fixups: Vec<ElidedMmqFixupRule>,
     elided_fattn_combines: Vec<ElidedFattnCombineRule>,
@@ -13381,6 +14310,13 @@ impl ExecutableGraph {
         count
     }
 
+    /// Returns `(main_pkts, aux_pkts, cross_signals)` when this graph uses dual-queue fork-join execution.
+    pub fn dual_queue_stats(&self) -> Option<(usize, usize, usize)> {
+        self.dual_queue
+            .as_ref()
+            .map(|dq| (dq.main_batches[0].len(), dq.aux_batches[0].len(), dq.cross_signal_count))
+    }
+
     /// Returns how many pre-baked `KernelDispatch` AQL packets use `FenceScope::Agent` for L2 retention.
     pub fn agent_fence_packet_count(&self) -> usize {
         let guard = self.state.lock().expect("exec graph state lock");
@@ -13441,6 +14377,7 @@ impl ExecutableGraph {
             || !new_graph.transient_allocs.is_empty()
             || new_graph.nodes.len() != self.expected_node_count
             || new_graph.edges != self.expected_edges
+            || new_graph.node_lanes != self.expected_node_lanes
         {
             return false;
         }
@@ -13477,10 +14414,12 @@ impl ExecutableGraph {
         if disable_graph_inplace_update_env() {
             return Ok(Some(false));
         }
-        if self.has_transients
+        if self.dual_queue.is_some()
+            || self.has_transients
             || !new_graph.transient_allocs.is_empty()
             || new_graph.nodes.len() != self.expected_node_count
             || new_graph.edges != self.expected_edges
+            || new_graph.node_lanes != self.expected_node_lanes
         {
             return Ok(Some(false));
         }
@@ -13794,6 +14733,7 @@ impl ExecutableGraph {
                             continue;
                         }
                         let prev_is_sys = batch_accesses[p_idx].is_system_collective;
+                        let prev_dag_wave = batch_accesses[p_idx].dag_wave;
                         let write_ka = |bytes: &[u8]| -> bool {
                             if bytes.is_empty() && p_rec.ka_capacity == 0 {
                                 return true;
@@ -13812,7 +14752,10 @@ impl ExecutableGraph {
                             }
                             true
                         };
-                        let mut set_access = |new_acc: StepAccessProfile| {
+                        let mut set_access = |mut new_acc: StepAccessProfile| {
+                            if !new_acc.is_explicit_barrier && !new_acc.is_system_collective {
+                                new_acc.dag_wave = prev_dag_wave;
+                            }
                             if batch_accesses[p_idx] != new_acc {
                                 batch_accesses[p_idx] = new_acc;
                                 access_changed = true;
@@ -16182,21 +17125,41 @@ impl ExecutableGraph {
                             PacketRecipeKind::GpuMemopMemset {
                                 node_idx,
                                 is_d8,
+                                is_byte_kernel,
                                 memop_meta,
                             } => {
-                                let (dst, word, n_words, total_bytes) = if *is_d8 {
+                                let (dst, word, n_items, total_bytes, blocks) = if *is_d8 {
                                     let Some(GraphNode::MemsetD8 { dst, value, count }) =
                                         nodes.get(*node_idx)
                                     else {
                                         return Ok(Some(false));
                                     };
-                                    if *count == 0
-                                        || !dst.is_multiple_of(4)
-                                        || !count.is_multiple_of(4)
-                                    {
-                                        return Ok(Some(false));
+                                    if *is_byte_kernel {
+                                        if *count == 0 {
+                                            return Ok(Some(false));
+                                        }
+                                        let n = *count as u64;
+                                        let b = n
+                                            .div_ceil(u64::from(crate::launch::DTOD_BLOCK_THREADS))
+                                            .clamp(1, crate::launch::DTOD_MAX_BLOCKS)
+                                            as u32;
+                                        (*dst, u32::from(*value), n, n, b)
+                                    } else {
+                                        if *count == 0
+                                            || !dst.is_multiple_of(4)
+                                            || !count.is_multiple_of(4)
+                                        {
+                                            return Ok(Some(false));
+                                        }
+                                        let n_words = (*count / 4) as u64;
+                                        (
+                                            *dst,
+                                            u32::from_le_bytes([*value; 4]),
+                                            n_words,
+                                            *count as u64,
+                                            crate::launch::memset_d32_blocks(*dst, n_words),
+                                        )
                                     }
-                                    (*dst, u32::from_le_bytes([*value; 4]), (*count / 4) as u64, *count as u64)
                                 } else {
                                     let Some(GraphNode::MemsetD32 { dst, value, count }) =
                                         nodes.get(*node_idx)
@@ -16206,12 +17169,18 @@ impl ExecutableGraph {
                                     if *count == 0 || !dst.is_multiple_of(4) {
                                         return Ok(Some(false));
                                     }
-                                    (*dst, *value, *count as u64, (*count as u64).saturating_mul(4))
+                                    let n_words = *count as u64;
+                                    (
+                                        *dst,
+                                        *value,
+                                        n_words,
+                                        n_words.saturating_mul(4),
+                                        crate::launch::memset_d32_blocks(*dst, n_words),
+                                    )
                                 };
-                                let blocks = crate::launch::memset_d32_blocks(dst, n_words);
                                 let d_b = dst.to_le_bytes();
                                 let v_b = word.to_le_bytes();
-                                let n_b = n_words.to_le_bytes();
+                                let n_b = n_items.to_le_bytes();
                                 let ka = pack_kernargs(memop_meta, &[&d_b, &v_b, &n_b])?;
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -16570,6 +17539,51 @@ impl ExecutableGraph {
     /// synchronizing in-flight GPU queue work before any host-mediated memory operation,
     /// while leaving trailing AQL dispatches asynchronous and marked in `dirty_queues`.
     pub fn launch(&self, stream: Stream) -> Result<(), RuntimeError> {
+        if let Some(dq) = &self.dual_queue {
+            let launch_no = {
+                let mut guard = self.state.lock().expect("exec graph state lock");
+                guard.launches += 1;
+                let active = guard.active_slot;
+                guard.slot_busy[active] = true;
+                guard.launches
+            };
+            let prof_on = (launch_no == 5 || launch_no == 6) && profile_graph_env();
+            let t0 = prof_on.then(std::time::Instant::now);
+            let mut ch = dq.aux_channel.lock().expect("graph aux channel lock");
+            let slot = ch.next_slot;
+            ch.next_slot ^= 1;
+            let slot_done = ch.slot_done.expect("dual queue slot_done initialized")[slot];
+            if ch.slot_in_flight[slot] {
+                self.backend.signal_wait(slot_done, 0)?;
+                ch.slot_in_flight[slot] = false;
+            }
+            for &sig in &ch.slot_signals[slot][..dq.num_slot_signals] {
+                self.backend.signal_store(sig, 1)?;
+            }
+            self.backend.signal_store(slot_done, 1)?;
+            self.backend
+                .submit_aql_packets(dq.aux_queue, &dq.aux_batches[slot])?;
+            self.backend
+                .submit_aql_packets(stream.queue_id, &dq.main_batches[slot])?;
+            ch.slot_in_flight[slot] = true;
+            drop(ch);
+            self.dirty_queues
+                .lock()
+                .expect("dirty queues lock")
+                .insert(stream.queue_id);
+            if let Some(start) = t0 {
+                stream.synchronize_with_pool(&*self.backend, self.signal_pool.as_deref())?;
+                eprintln!(
+                    "[amda:graph-prof] dual_queue_launch=#{launch_no} main_pkts={} aux_pkts={} cross_sigs={} wall_us={:.1}",
+                    dq.main_batches[slot].len(),
+                    dq.aux_batches[slot].len(),
+                    dq.cross_signal_count,
+                    start.elapsed().as_secs_f64() * 1e6
+                );
+            }
+            return Ok(());
+        }
+
         // Fast path: single pure-AQL batch (100% of steady-state LLM decode graphs!) submits
         // directly from `guard.steps[0]` without cloning the packet vector.
         {
@@ -16891,8 +17905,14 @@ impl Drop for ExecutableGraph {
             || self.alt_vy_scratch_ptr.is_some()
             || self.alt_q_scratch_ptr.is_some()
             || !self.fused_code_objects.is_empty()
+            || self.dual_queue.is_some()
         {
             let _ = self.sync_all_dirty_queues();
+        }
+        if let Some(dq) = &self.dual_queue {
+            if let Ok(mut ch) = dq.aux_channel.lock() {
+                let _ = ch.wait_all_in_flight(&*self.backend);
+            }
         }
         if let Some(mut arena) = self.kernarg_arena.take() {
             // Unregister USERPTR / free VRAM BEFORE `arena.host_buf` drops and `dealloc`s.
@@ -19083,5 +20103,415 @@ mod tg128_q8_1_fusion_tests {
         assert!(decode_graph_fattn_tile_launch(parsed, &meta6, Some(&live6_ir), &ka).is_some());
         wr_u64(&mut ka, 6, 0x50_0000);
         assert!(decode_graph_fattn_tile_launch(parsed, &meta6, Some(&live6_ir), &ka).is_none());
+    }
+
+    #[test]
+    fn byte_granular_graph_memops_instantiate_and_update_in_place() {
+        let backend = Arc::new(amda_hal::MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = crate::Runtime::with_backend(Arc::clone(&backend) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        let src = ctx.alloc(32).unwrap();
+        let dst = ctx.alloc(32).unwrap();
+        backend
+            .copy_htod(0, src, &(0u8..32u8).collect::<Vec<_>>())
+            .unwrap();
+        backend.copy_htod(0, dst, &[0x5Au8; 32]).unwrap();
+
+        let mut g1 = ExecutionGraph::new();
+        let n0 = g1.add_memcpy_dtod_node(dst + 1, src + 5, 3, &[]).unwrap();
+        g1.add_memset_d8_node(dst + 9, 0x3C, 3, &[n0]).unwrap();
+        let exec = ctx.instantiate_graph(&g1).unwrap();
+        exec.launch(ctx.default_stream()).unwrap();
+        ctx.synchronize().unwrap();
+
+        let mut out = vec![0u8; 32];
+        backend.copy_dtoh(0, &mut out, dst).unwrap();
+        let mut expected = vec![0x5Au8; 32];
+        expected[1..4].copy_from_slice(&[5, 6, 7]);
+        expected[9..12].copy_from_slice(&[0x3C, 0x3C, 0x3C]);
+        assert_eq!(out, expected);
+
+        // In-place update with new unaligned offsets & byte value must succeed.
+        let mut g2 = ExecutionGraph::new();
+        let m0 = g2.add_memcpy_dtod_node(dst + 2, src + 11, 5, &[]).unwrap();
+        g2.add_memset_d8_node(dst + 13, 0x7E, 1, &[m0]).unwrap();
+        let updated = ctx.try_update_graph_in_place(&exec, &g2).unwrap();
+        assert!(updated, "byte memop graph must update in place");
+        backend.copy_htod(0, dst, &[0x5Au8; 32]).unwrap();
+        exec.launch(ctx.default_stream()).unwrap();
+        ctx.synchronize().unwrap();
+        backend.copy_dtoh(0, &mut out, dst).unwrap();
+        let mut expected2 = vec![0x5Au8; 32];
+        expected2[2..7].copy_from_slice(&[11, 12, 13, 14, 15]);
+        expected2[13] = 0x7E;
+        assert_eq!(out, expected2);
+    }
+
+    #[test]
+    fn dag_wave_interleaves_fork_join_and_marks_concurrent_barriers() {
+        let mut g = ExecutionGraph::new();
+        let meta = KernelMetadata {
+            name: "opaque_k".to_owned(),
+            symbol: "opaque_k.kd".to_owned(),
+            args: Vec::new(),
+            kernarg_segment_size: 0,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+        };
+        let n0 = g.add_barrier_node(&[]).unwrap();
+        let n1 = g.add_barrier_node(&[n0]).unwrap();
+        let n2 = g.add_barrier_node(&[n1]).unwrap();
+        let n3 = g.add_barrier_node(&[n0]).unwrap();
+        let n4 = g.add_barrier_node(&[n3]).unwrap();
+        let _n5 = g.add_barrier_node(&[n2, n4]).unwrap();
+        let (order, levels) = g.topological_order_with_levels().unwrap();
+        assert_eq!(levels, vec![0, 1, 2, 1, 2, 3]);
+        assert_eq!(order, vec![0, 1, 3, 2, 4, 5]);
+
+        let mut accesses: Vec<StepAccessProfile> = order
+            .iter()
+            .map(|&idx| {
+                let mut acc = StepAccessProfile::unknown();
+                let lv = levels[idx];
+                if lv == 1 || lv == 2 {
+                    acc.dag_wave = Some(lv);
+                }
+                acc
+            })
+            .collect();
+        let mut batch: Vec<[u8; 64]> = (0..order.len())
+            .map(|_| {
+                encode_kernel_dispatch_packet_no_ka(
+                    KernelHandle(1),
+                    &meta,
+                    [1, 1, 1],
+                    [64, 1, 1],
+                    0,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut recipes: Vec<PacketRecipe> = (0..order.len())
+            .map(|i| PacketRecipe {
+                ka_offset: 0,
+                ka_capacity: 0,
+                kind: PacketRecipeKind::Barrier { node_idx: i },
+            })
+            .collect();
+        let guards = wavefront_schedule_aql_batch(&mut batch, &mut accesses, &mut recipes);
+        assert!(guards.is_empty());
+        assign_aql_batch_fences_and_barriers(&mut batch, &accesses, false, true);
+        let barriers: Vec<bool> = batch
+            .iter()
+            .map(|p| decode_aql_header(u16::from_le_bytes([p[0], p[1]])).1)
+            .collect();
+        // [F, A0, B0, A1, B1, J]: wave 1 (A0||B0) and wave 2 (A1||B1) drop sibling barriers.
+        assert_eq!(barriers, vec![true, true, false, true, false, true]);
+    }
+
+    #[test]
+    fn builtin_gemv_access_enables_disjoint_overlap_and_blocks_hazards() {
+        let mut args = Vec::new();
+        let mut off = 0u32;
+        for sz in [8u32, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4] {
+            off = off.next_multiple_of(sz);
+            args.push(if sz == 8 {
+                ptr_ka("p", off)
+            } else {
+                val_ka("v", off, sz)
+            });
+            off += sz;
+        }
+        let meta = KernelMetadata {
+            name: "amda_sk_gemv_tn_r2_bf16".to_owned(),
+            symbol: "amda_sk_gemv_tn_r2_bf16.kd".to_owned(),
+            args: args.clone(),
+            kernarg_segment_size: off,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+        };
+        let make_ka = |a: u64, b: u64, c: u64, m: u32, k: u32| -> Vec<u8> {
+            let mut ka = vec![0u8; off as usize];
+            ka[args[0].offset as usize..args[0].offset as usize + 8]
+                .copy_from_slice(&a.to_le_bytes());
+            ka[args[1].offset as usize..args[1].offset as usize + 8]
+                .copy_from_slice(&b.to_le_bytes());
+            ka[args[2].offset as usize..args[2].offset as usize + 8]
+                .copy_from_slice(&c.to_le_bytes());
+            ka[args[6].offset as usize..args[6].offset as usize + 4]
+                .copy_from_slice(&m.to_le_bytes());
+            ka[args[7].offset as usize..args[7].offset as usize + 4]
+                .copy_from_slice(&1u32.to_le_bytes());
+            ka[args[8].offset as usize..args[8].offset as usize + 4]
+                .copy_from_slice(&k.to_le_bytes());
+            ka[args[9].offset as usize..args[9].offset as usize + 4]
+                .copy_from_slice(&(k * 2).to_le_bytes());
+            ka[args[10].offset as usize..args[10].offset as usize + 4]
+                .copy_from_slice(&(k * 2).to_le_bytes());
+            ka[args[13].offset as usize..args[13].offset as usize + 4]
+                .copy_from_slice(&2u32.to_le_bytes()); // LT_OUT_BF16
+            ka
+        };
+        let g1 = decode_amda_builtin_access(
+            &meta,
+            [64, 1, 1],
+            &make_ka(0x10_0000, 0x20_0000, 0x30_0000, 128, 256),
+        )
+        .expect("gemv1");
+        let g2_disjoint = decode_amda_builtin_access(
+            &meta,
+            [64, 1, 1],
+            &make_ka(0x18_0000, 0x20_0000, 0x31_0000, 128, 256),
+        )
+        .expect("gemv2");
+        let g3_raw = decode_amda_builtin_access(
+            &meta,
+            [64, 1, 1],
+            &make_ka(0x40_0000, 0x30_0000, 0x50_0000, 128, 256),
+        )
+        .expect("gemv3_raw");
+        let g4_waw = decode_amda_builtin_access(
+            &meta,
+            [64, 1, 1],
+            &make_ka(0x40_0000, 0x20_0000, 0x30_0000, 128, 256),
+        )
+        .expect("gemv4_waw");
+
+        let mut batch = (0..4)
+            .map(|_| {
+                encode_kernel_dispatch_packet_no_ka(
+                    KernelHandle(1),
+                    &meta,
+                    [64, 1, 1],
+                    [256, 1, 1],
+                    0,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assign_aql_batch_fences_and_barriers(
+            &mut batch,
+            &[g1, g2_disjoint, g3_raw, g4_waw],
+            false,
+            true,
+        );
+        let barriers: Vec<bool> = batch
+            .iter()
+            .map(|p| decode_aql_header(u16::from_le_bytes([p[0], p[1]])).1)
+            .collect();
+        assert_eq!(barriers, vec![true, false, true, true]);
+    }
+
+    fn make_test_dispatch_meta() -> KernelMetadata {
+        KernelMetadata {
+            name: "test_k".to_owned(),
+            symbol: "test_k.kd".to_owned(),
+            args: Vec::new(),
+            kernarg_segment_size: 0,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+        }
+    }
+
+    fn make_test_recipe(node_idx: usize, meta: &KernelMetadata) -> PacketRecipe {
+        PacketRecipe {
+            ka_offset: 0,
+            ka_capacity: 0,
+            kind: PacketRecipeKind::RegularKernel {
+                node_idx,
+                orig_handle: KernelHandle(1),
+                dispatched_base_handle: KernelHandle(1),
+                wp_candidate: None,
+                active_meta: meta.clone(),
+                arg0_ptr_override: None,
+            },
+        }
+    }
+
+    #[test]
+    fn dual_queue_fork_join_splits_lanes_wires_signals_and_drains() {
+        let meta = make_test_dispatch_meta();
+        let pkt = encode_kernel_dispatch_packet_no_ka(KernelHandle(1), &meta, [1, 1, 1], [64, 1, 1], 0)
+            .unwrap();
+        // Topo order: P(0), M0(1), M1(2), A0(3), A1(4), J(5)
+        let raw_batch = vec![pkt; 6];
+        let raw_recipes: Vec<PacketRecipe> = (0..6).map(|i| make_test_recipe(i, &meta)).collect();
+        let raw_accesses = vec![StepAccessProfile::unknown(); 6];
+        let edges = vec![(0, 1), (1, 2), (0, 3), (3, 4), (2, 5), (4, 5)];
+        let node_lanes = vec![0, 0, 0, 1, 1, 0];
+
+        let plan = prepare_dual_queue_plan(
+            &raw_batch,
+            &raw_recipes,
+            &raw_accesses,
+            &edges,
+            &node_lanes,
+            6,
+            false,
+            true,
+        )
+        .expect("dual queue plan");
+        assert_eq!(plan.start_sig_idx, None);
+        assert_eq!(plan.cross_signal_count, 2);
+        assert_eq!(plan.num_slot_signals, 3);
+
+        let sigs = [SignalId(101), SignalId(102), SignalId(103)];
+        let slot_done = SignalId(200);
+        let (main_batch, aux_batch) =
+            build_dual_queue_batches(&plan, &sigs, slot_done, false).expect("batches");
+
+        // Main: P(comp=101), M0, M1, Barrier(dep=102), J(barrier=1, acq>=Agent), Drain(dep=103, comp=200)
+        assert_eq!(main_batch.len(), 6);
+        let p_pkt = KernelDispatchPacket::from_bytes(&main_batch[0]);
+        assert_eq!(p_pkt.completion_signal, 101);
+        assert!(decode_aql_header(p_pkt.header).1);
+        let j_wait = BarrierAndPacket::from_bytes(&main_batch[3]);
+        assert_eq!(j_wait.dep_signal[0], 102);
+        let j_pkt = KernelDispatchPacket::from_bytes(&main_batch[4]);
+        let (_, j_bar, j_acq, _) = decode_aql_header(j_pkt.header);
+        assert!(j_bar);
+        assert!(matches!(j_acq, FenceScope::Agent | FenceScope::System));
+        let main_drain = BarrierAndPacket::from_bytes(&main_batch[5]);
+        assert_eq!(main_drain.dep_signal[0], 103);
+        assert_eq!(main_drain.completion_signal, 200);
+        assert_eq!(
+            decode_aql_header(main_drain.header),
+            (AqlPacketType::BarrierAnd as u8, true, FenceScope::System, FenceScope::System)
+        );
+
+        // Aux: Barrier(dep=101), A0(barrier=1, acq>=Agent), A1(comp=102), AuxDone(comp=103, rel=System)
+        assert_eq!(aux_batch.len(), 4);
+        let a0_wait = BarrierAndPacket::from_bytes(&aux_batch[0]);
+        assert_eq!(a0_wait.dep_signal[0], 101);
+        let a0_pkt = KernelDispatchPacket::from_bytes(&aux_batch[1]);
+        let (_, a0_bar, a0_acq, _) = decode_aql_header(a0_pkt.header);
+        assert!(a0_bar);
+        assert!(matches!(a0_acq, FenceScope::Agent | FenceScope::System));
+        let a1_pkt = KernelDispatchPacket::from_bytes(&aux_batch[2]);
+        assert_eq!(a1_pkt.completion_signal, 102);
+        let aux_done = BarrierAndPacket::from_bytes(&aux_batch[3]);
+        assert_eq!(aux_done.completion_signal, 103);
+        assert_eq!(
+            decode_aql_header(aux_done.header),
+            (AqlPacketType::BarrierAnd as u8, true, FenceScope::None, FenceScope::System)
+        );
+    }
+
+    #[test]
+    fn dual_queue_concurrent_producer_emits_post_barrier_and_root_aux_gets_start_sig() {
+        let meta = make_test_dispatch_meta();
+        let pkt = encode_kernel_dispatch_packet_no_ka(KernelHandle(1), &meta, [1, 1, 1], [64, 1, 1], 0)
+            .unwrap();
+        // Lane 1 node 0 (A0) has no incoming cross-lane dep -> needs start_sig.
+        // Lane 1 node 1 (A1) is disjoint from A0 -> barrier=false, produces edge (1, 2) -> post-barrier!
+        let mut acc_disjoint_a0 = StepAccessProfile::exact(
+            vec![],
+            vec![ByteInterval::from_base_len(0x10_0000, 256)],
+        );
+        acc_disjoint_a0.dag_wave = Some(1);
+        let mut acc_disjoint_a1 = StepAccessProfile::exact(
+            vec![],
+            vec![ByteInterval::from_base_len(0x20_0000, 256)],
+        );
+        acc_disjoint_a1.dag_wave = Some(1);
+        let raw_batch = vec![pkt; 3];
+        let raw_recipes: Vec<PacketRecipe> = (0..3).map(|i| make_test_recipe(i, &meta)).collect();
+        let raw_accesses = vec![acc_disjoint_a0, acc_disjoint_a1, StepAccessProfile::unknown()];
+        let edges = vec![(1, 2)];
+        let node_lanes = vec![1, 1, 0];
+
+        let plan = prepare_dual_queue_plan(
+            &raw_batch,
+            &raw_recipes,
+            &raw_accesses,
+            &edges,
+            &node_lanes,
+            3,
+            false,
+            true,
+        )
+        .expect("dual queue plan");
+        assert_eq!(plan.cross_signal_count, 1);
+        assert_eq!(plan.start_sig_idx, Some(1));
+        assert_eq!(plan.aux_done_sig_idx, 2);
+        assert_eq!(plan.num_slot_signals, 3);
+
+        let sigs = [SignalId(11), SignalId(12), SignalId(13)];
+        let (main_batch, aux_batch) =
+            build_dual_queue_batches(&plan, &sigs, SignalId(99), false).expect("batches");
+
+        // Main starts with start_sig barrier (comp=12).
+        let m_start = BarrierAndPacket::from_bytes(&main_batch[0]);
+        assert_eq!(m_start.completion_signal, 12);
+        // Aux starts waiting on start_sig (dep=12).
+        let a_start = BarrierAndPacket::from_bytes(&aux_batch[0]);
+        assert_eq!(a_start.dep_signal[0], 12);
+        // A1 had barrier=false, so it must NOT carry completion_signal=11 directly.
+        let a1_pkt = KernelDispatchPacket::from_bytes(&aux_batch[2]);
+        assert!(!decode_aql_header(a1_pkt.header).1);
+        assert_eq!(a1_pkt.completion_signal, 0);
+        // Trailing post-barrier carries completion_signal=11 with release=Agent.
+        let a1_post = BarrierAndPacket::from_bytes(&aux_batch[3]);
+        assert_eq!(a1_post.completion_signal, 11);
+        assert_eq!(
+            decode_aql_header(a1_post.header),
+            (AqlPacketType::BarrierAnd as u8, true, FenceScope::None, FenceScope::Agent)
+        );
+    }
+
+    #[test]
+    fn dual_queue_falls_back_on_mock_backend_three_lanes_or_single_lane() {
+        let meta = make_test_dispatch_meta();
+        let pkt = encode_kernel_dispatch_packet_no_ka(KernelHandle(1), &meta, [1, 1, 1], [64, 1, 1], 0)
+            .unwrap();
+        let raw_batch = vec![pkt; 3];
+        let raw_recipes: Vec<PacketRecipe> = (0..3).map(|i| make_test_recipe(i, &meta)).collect();
+        let raw_accesses = vec![StepAccessProfile::unknown(); 3];
+        let edges = vec![(0, 1), (1, 2)];
+
+        // Single lane -> None
+        assert!(prepare_dual_queue_plan(
+            &raw_batch,
+            &raw_recipes,
+            &raw_accesses,
+            &edges,
+            &[0, 0, 0],
+            3,
+            false,
+            true,
+        )
+        .is_none());
+        // Three lanes -> None
+        assert!(prepare_dual_queue_plan(
+            &raw_batch,
+            &raw_recipes,
+            &raw_accesses,
+            &edges,
+            &[0, 1, 2],
+            3,
+            false,
+            true,
+        )
+        .is_none());
+
+        // MockBackend instantiation keeps dual_queue_stats() == None
+        let mut g = ExecutionGraph::new();
+        let n0 = g.add_barrier_node(&[]).unwrap();
+        let n1 = g.add_barrier_node(&[n0]).unwrap();
+        let n2 = g.add_barrier_node(&[n1]).unwrap();
+        g.set_node_lane(n0, 0);
+        g.set_node_lane(n1, 1);
+        g.set_node_lane(n2, 0);
+        let backend: Arc<dyn DeviceBackend> =
+            Arc::new(amda_hal::MockBackend::with_isa(IsaTarget::Gfx942));
+        let mem = Arc::new(MemoryPool::new());
+        let exec = g.instantiate(backend, mem, 0).expect("instantiate");
+        assert_eq!(exec.dual_queue_stats(), None);
     }
 }

@@ -803,9 +803,11 @@ pub fn install_python_wheel_op_shims(
 
 const WHEEL_SHIMS_PY_BODY: &str = r#"
 from collections import defaultdict
+import contextlib
 import ctypes
 import dataclasses
 import functools
+import glob
 import importlib.abc
 import importlib.machinery
 import importlib.util
@@ -1492,6 +1494,66 @@ def _patch_torch_nn_functional(mod):
 # 1. vllm._C (`torch.ops._C`, `torch.ops._moe_C`) & `sgl_kernel` operators
 # ============================================================================
 
+_AMDA_RMS_NORM_KERNEL = None
+_AMDA_FUSED_ADD_RMS_NORM_KERNEL = None
+
+
+def _get_amda_rms_norm_kernel():
+    global _AMDA_RMS_NORM_KERNEL
+    if _AMDA_RMS_NORM_KERNEL is not None:
+        return _AMDA_RMS_NORM_KERNEL
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_rms_norm_kernel(
+        out_ptr, inp_ptr, w_ptr, in_rs, out_rs, eps,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        x = tl.load(inp_ptr + row * in_rs + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        var = tl.sum(x * x, axis=0) / H
+        y = x * tl.rsqrt(var + eps) * w
+        tl.store(out_ptr + row * out_rs + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+    _AMDA_RMS_NORM_KERNEL = _amda_rms_norm_kernel
+    return _AMDA_RMS_NORM_KERNEL
+
+
+def _get_amda_fused_add_rms_norm_kernel():
+    global _AMDA_FUSED_ADD_RMS_NORM_KERNEL
+    if _AMDA_FUSED_ADD_RMS_NORM_KERNEL is not None:
+        return _AMDA_FUSED_ADD_RMS_NORM_KERNEL
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_fused_add_rms_norm_kernel(
+        inp_ptr, res_ptr, w_ptr, in_rs, res_rs, eps,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        x = tl.load(inp_ptr + row * in_rs + offs, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(res_ptr + row * res_rs + offs, mask=mask, other=0.0).to(tl.float32)
+        s_out = (x + r).to(res_ptr.dtype.element_ty)
+        tl.store(res_ptr + row * res_rs + offs, s_out, mask=mask)
+        s = s_out.to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        var = tl.sum(s * s, axis=0) / H
+        y = s * tl.rsqrt(var + eps) * w
+        tl.store(inp_ptr + row * in_rs + offs, y.to(inp_ptr.dtype.element_ty), mask=mask)
+
+    _AMDA_FUSED_ADD_RMS_NORM_KERNEL = _amda_fused_add_rms_norm_kernel
+    return _AMDA_FUSED_ADD_RMS_NORM_KERNEL
+
+
 def vllm_rms_norm(out, inp, weight, epsilon):
     import torch
     hidden_size = inp.shape[-1]
@@ -1531,6 +1593,31 @@ def vllm_rms_norm(out, inp, weight, epsilon):
     num_tokens = inp.numel() // hidden_size
     in_rs = inp.stride(-2) if inp.ndim >= 2 and num_tokens > 1 else hidden_size
     out_rs = out_buf.stride(-2) if out_buf.ndim >= 2 and num_tokens > 1 else hidden_size
+    if (
+        os.environ.get("AMDA_DISABLE_TRITON_RMS_NORM") != "1"
+        and getattr(inp, "is_cuda", False)
+        and getattr(out_buf, "is_cuda", False)
+        and getattr(weight, "is_cuda", False)
+        and num_tokens > 0
+        and 1 <= hidden_size <= 8192
+        and inp.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and out_buf.dtype == inp.dtype
+        and weight.dtype in (inp.dtype, torch.float32)
+        and weight.ndim == 1
+        and weight.stride(0) == 1
+    ):
+        try:
+            block_h = max(64, 1 << (hidden_size - 1).bit_length())
+            num_warps = 1 if block_h <= 256 else (2 if block_h <= 1024 else (4 if block_h <= 2048 else 8))
+            _get_amda_rms_norm_kernel()[(num_tokens,)](
+                out_buf, inp, weight, int(in_rs), int(out_rs), float(epsilon),
+                H=int(hidden_size), BLOCK_H=block_h, num_warps=num_warps,
+            )
+            if out_needs_copy:
+                out.copy_(out_buf)
+            return
+        except Exception:
+            pass
     dt = _torch_dtype_code(torch, inp.dtype)
     rc = get_amda_cublas_lib().amdaVllmRmsNorm(
         _ptr(out_buf), _ptr(inp), _ptr(weight),
@@ -1551,6 +1638,31 @@ def vllm_fused_add_rms_norm(inp, residual, weight, epsilon):
     num_tokens = inp.numel() // hidden_size
     in_rs = inp.stride(-2) if inp.ndim >= 2 and num_tokens > 1 else hidden_size
     res_rs = residual.stride(-2) if residual.ndim >= 2 and num_tokens > 1 else hidden_size
+    if (
+        os.environ.get("AMDA_DISABLE_TRITON_RMS_NORM") != "1"
+        and getattr(inp, "is_cuda", False)
+        and getattr(residual, "is_cuda", False)
+        and getattr(weight, "is_cuda", False)
+        and num_tokens > 0
+        and 1 <= hidden_size <= 8192
+        and (inp.ndim <= 2 or inp.is_contiguous())
+        and (residual.ndim <= 2 or residual.is_contiguous())
+        and inp.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and residual.dtype == inp.dtype
+        and weight.dtype in (inp.dtype, torch.float32)
+        and weight.numel() == hidden_size
+    ):
+        try:
+            w1d = weight.reshape(hidden_size)
+            block_h = max(64, 1 << (hidden_size - 1).bit_length())
+            num_warps = 1 if block_h <= 256 else (2 if block_h <= 1024 else (4 if block_h <= 2048 else 8))
+            _get_amda_fused_add_rms_norm_kernel()[(num_tokens,)](
+                inp, residual, w1d, int(in_rs), int(res_rs), float(epsilon),
+                H=int(hidden_size), BLOCK_H=block_h, num_warps=num_warps,
+            )
+            return
+        except Exception:
+            pass
     dt = _torch_dtype_code(torch, inp.dtype)
     rc = get_amda_cublas_lib().amdaVllmFusedAddRmsNorm(
         _ptr(inp), _ptr(residual), _ptr(weight),
@@ -1658,23 +1770,23 @@ def _get_amda_topk_softmax_kernel():
         exps = tl.where(mask, tl.exp(x - x_max), 0.0)
         inv_sum = 1.0 / tl.sum(exps, axis=0)
         probs = exps * inv_sum
-        cur = x
-        w_row = w_ptr + pid * stride_w
-        i_row = i_ptr + pid * stride_i
-        sum_k = tl.zeros([], dtype=tl.float32)
-        for k in tl.static_range(K):
-            best_idx = tl.argmax(cur, axis=0, tie_break_left=True).to(tl.int32)
-            best_prob = tl.max(tl.where(offs == best_idx, probs, -1.0), axis=0)
-            tl.store(w_row + k, best_prob)
-            tl.store(i_row + k, best_idx.to(i_ptr.dtype.element_ty))
-            sum_k += best_prob
-            cur = tl.where(offs == best_idx, float("-inf"), cur)
+        prob_u32 = probs.to(tl.uint32, bitcast=True).to(tl.uint64)
+        inv_idx = ((BLOCK_E - 1) - offs).to(tl.uint64)
+        keys = tl.where(
+            mask,
+            (prob_u32 << 16) | inv_idx,
+            tl.zeros([BLOCK_E], dtype=tl.uint64),
+        )
+        sorted_keys = tl.sort(keys, descending=True)
+        k_mask = offs < K
+        top_probs = ((sorted_keys >> 16).to(tl.uint32)).to(tl.float32, bitcast=True)
+        top_idxs = (BLOCK_E - 1) - (sorted_keys & 0xFFFF).to(tl.int32)
         if RENORM:
-            k_offs = tl.arange(0, BLOCK_K)
-            k_mask = k_offs < K
-            wk = tl.load(w_row + k_offs, mask=k_mask, other=0.0)
+            sum_k = tl.sum(tl.where(k_mask, top_probs, 0.0), axis=0)
             scale = tl.where(sum_k > 0.0, 1.0 / sum_k, 0.0)
-            tl.store(w_row + k_offs, wk * scale, mask=k_mask)
+            top_probs = top_probs * scale
+        tl.store(w_ptr + pid * stride_w + offs, top_probs, mask=k_mask)
+        tl.store(i_ptr + pid * stride_i + offs, top_idxs.to(i_ptr.dtype.element_ty), mask=k_mask)
 
     _AMDA_TOPK_SOFTMAX_KERNEL = _amda_topk_softmax_kernel
     return _AMDA_TOPK_SOFTMAX_KERNEL
@@ -1718,7 +1830,7 @@ def vllm_topk_softmax(*args, **kwargs):
             kernel = _get_amda_topk_softmax_kernel()
             block_e = max(64, 1 << (num_experts - 1).bit_length())
             block_k = max(1, 1 << (topk - 1).bit_length())
-            num_warps = 1 if block_e <= 256 else 2
+            num_warps = 4 if block_e >= 256 else 1
             kernel[(num_tokens,)](
                 topk_weights,
                 topk_indices,
@@ -1756,6 +1868,151 @@ def vllm_topk_softmax(*args, **kwargs):
         topk_indices.copy_(i_target)
 
 
+_AMDA_MOE_ALIGN_KERNELS = None
+
+
+def _get_amda_moe_align_kernels():
+    global _AMDA_MOE_ALIGN_KERNELS
+    if _AMDA_MOE_ALIGN_KERNELS is not None:
+        return _AMDA_MOE_ALIGN_KERNELS
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_moe_align_small_kernel(
+        topk_ptr,
+        sorted_ptr,
+        expert_ptr,
+        ntpp_ptr,
+        N,
+        sorted_len,
+        max_blocks,
+        E: tl.constexpr,
+        BS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        n_offs = tl.arange(0, BLOCK_N)
+        n_mask = n_offs < N
+        eids = tl.load(topk_ptr + n_offs, mask=n_mask, other=E).to(tl.int32)
+        valid = n_mask & (eids >= 0) & (eids < E)
+        eids_safe = tl.where(valid, eids, E)
+
+        keys = (eids_safe.to(tl.uint32) << 16) | n_offs.to(tl.uint32)
+        sorted_keys = tl.sort(keys)
+        s_eid = (sorted_keys >> 16).to(tl.int32)
+        s_idx = (sorted_keys & 0xFFFF).to(tl.int32)
+        s_valid = s_eid < E
+
+        same_e = (s_eid[:, None] == s_eid[None, :]) & s_valid[:, None] & s_valid[None, :]
+        rank_in_e = tl.sum((same_e & (n_offs[None, :] < n_offs[:, None])).to(tl.int32), axis=1)
+        cnt_of_e = tl.sum(same_e.to(tl.int32), axis=1)
+        is_first = s_valid & (rank_in_e == 0)
+        blocks_of_e = tl.where(s_valid, (cnt_of_e + BS - 1) // BS, 0)
+        blocks_for_first = tl.where(is_first, blocks_of_e, 0)
+        cum_blocks = tl.cumsum(blocks_for_first, axis=0)
+        total_blocks = tl.sum(blocks_for_first, axis=0)
+        start_block = cum_blocks - blocks_of_e
+        dst_pos = start_block * BS + rank_in_e
+        total_padded = total_blocks * BS
+
+        fill_offs = tl.arange(0, 256)
+        for base in range(0, total_padded, 256):
+            f = base + fill_offs
+            tl.store(sorted_ptr + f, N, mask=(f < total_padded) & (f < sorted_len))
+        tl.debug_barrier()
+
+        tl.store(sorted_ptr + dst_pos, s_idx, mask=s_valid & (dst_pos < sorted_len))
+
+        is_block_head = s_valid & ((rank_in_e % BS) == 0)
+        blk_idx = start_block + (rank_in_e // BS)
+        tl.store(expert_ptr + blk_idx, s_eid, mask=is_block_head & (blk_idx < max_blocks))
+        tl.store(ntpp_ptr, total_padded)
+
+    @triton.jit
+    def _amda_moe_align_stage1_kernel(
+        topk_ptr,
+        cumsum_ptr,
+        ntpp_ptr,
+        N,
+        E: tl.constexpr,
+        BS: tl.constexpr,
+        BLOCK_E: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        counts = tl.zeros([BLOCK_E], dtype=tl.int32)
+        n_offs = tl.arange(0, BLOCK_N)
+        for base in range(0, N, BLOCK_N):
+            idx = base + n_offs
+            m = idx < N
+            eids = tl.load(topk_ptr + idx, mask=m, other=-1).to(tl.int32)
+            valid = m & (eids >= 0) & (eids < E)
+            counts += tl.histogram(tl.where(valid, eids, 0), BLOCK_E, mask=valid)
+
+        e_offs = tl.arange(0, BLOCK_E)
+        e_mask = e_offs < E
+        padded_cnt = tl.where(e_mask, ((counts + BS - 1) // BS) * BS, 0)
+        end_off = tl.cumsum(padded_cnt, axis=0)
+        start_off = end_off - padded_cnt
+        total_padded = tl.sum(padded_cnt, axis=0)
+
+        tl.store(cumsum_ptr + e_offs, start_off, mask=e_mask)
+        tl.store(cumsum_ptr + E, total_padded)
+        tl.store(ntpp_ptr, total_padded)
+
+    @triton.jit
+    def _amda_moe_align_stage2_kernel(
+        cumsum_ptr,
+        expert_ptr,
+        sorted_ptr,
+        N,
+        sorted_len,
+        max_blocks,
+        BS: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        start = tl.load(cumsum_ptr + e)
+        end = tl.load(cumsum_ptr + e + 1)
+        if end > start:
+            n_tok = end - start
+            offs = tl.arange(0, 256)
+            for base in range(0, n_tok, 256):
+                o = base + offs
+                pos = start + o
+                tl.store(sorted_ptr + pos, N, mask=(o < n_tok) & (pos < sorted_len))
+            sb = start // BS
+            nb = n_tok // BS
+            boffs = tl.arange(0, 64)
+            for base in range(0, nb, 64):
+                b = base + boffs
+                tl.store(expert_ptr + sb + b, e, mask=(b < nb) & (sb + b < max_blocks))
+
+    @triton.jit
+    def _amda_moe_align_stage3_kernel(
+        topk_ptr,
+        cumsum_ptr,
+        sorted_ptr,
+        N,
+        sorted_len,
+        E: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        m = offs < N
+        eids = tl.load(topk_ptr + offs, mask=m, other=-1).to(tl.int32)
+        valid = m & (eids >= 0) & (eids < E)
+        pos = tl.atomic_add(cumsum_ptr + eids, 1, mask=valid)
+        tl.store(sorted_ptr + pos, offs, mask=valid & (pos < sorted_len))
+
+    _AMDA_MOE_ALIGN_KERNELS = (
+        _amda_moe_align_small_kernel,
+        _amda_moe_align_stage1_kernel,
+        _amda_moe_align_stage2_kernel,
+        _amda_moe_align_stage3_kernel,
+    )
+    return _AMDA_MOE_ALIGN_KERNELS
+
+
 def vllm_moe_align_block_size(
     topk_ids,
     num_experts,
@@ -1774,25 +2031,199 @@ def vllm_moe_align_block_size(
         clamped = tids.clamp(0, max(emap.numel() - 1, 0)).to(torch.int64)
         tids = torch.where(valid, emap[clamped], torch.full_like(tids, -1, dtype=torch.int32))
     tids_c = tids.to(torch.int32).contiguous()
+    n_total = int(tids_c.numel())
+    e_int = int(num_experts)
+    bs_int = int(block_size)
+    if (
+        os.environ.get("AMDA_DISABLE_TRITON_MOE_ALIGN") != "1"
+        and scatter_idx is None
+        and getattr(tids_c, "is_cuda", False)
+        and getattr(sorted_token_ids, "is_cuda", False)
+        and getattr(experts_ids, "is_cuda", False)
+        and getattr(num_tokens_post_pad, "is_cuda", False)
+        and sorted_token_ids.is_contiguous()
+        and experts_ids.is_contiguous()
+        and sorted_token_ids.dtype == torch.int32
+        and experts_ids.dtype == torch.int32
+        and num_tokens_post_pad.dtype == torch.int32
+        and 1 <= e_int <= 512
+        and 1 <= bs_int <= 256
+        and n_total > 0
+    ):
+        try:
+            k_small, k_s1, k_s2, k_s3 = _get_amda_moe_align_kernels()
+            sorted_len = int(sorted_token_ids.numel())
+            max_blocks = int(experts_ids.numel())
+            if n_total <= 64:
+                bn = max(16, 1 << (n_total - 1).bit_length())
+                k_small[(1,)](
+                    tids_c, sorted_token_ids, experts_ids, num_tokens_post_pad,
+                    n_total, sorted_len, max_blocks,
+                    E=e_int, BS=bs_int, BLOCK_N=bn, num_warps=4,
+                )
+                return
+            block_e = max(64, 1 << (e_int - 1).bit_length())
+            cumsum_buf = torch.empty((e_int + 1,), dtype=torch.int32, device=tids_c.device)
+            k_s1[(1,)](
+                tids_c, cumsum_buf, num_tokens_post_pad, n_total,
+                E=e_int, BS=bs_int, BLOCK_E=block_e, BLOCK_N=1024, num_warps=4,
+            )
+            k_s2[(e_int,)](
+                cumsum_buf, experts_ids, sorted_token_ids,
+                n_total, sorted_len, max_blocks, BS=bs_int, num_warps=1,
+            )
+            k_s3[((n_total + 255) // 256,)](
+                tids_c, cumsum_buf, sorted_token_ids,
+                n_total, sorted_len, E=e_int, BLOCK_N=256, num_warps=4,
+            )
+            return
+        except Exception:
+            pass
     rc = get_amda_cublas_lib().amda_wheel_moe_align_block_size(
         _ptr(tids_c),
-        int(num_experts),
-        int(block_size),
+        e_int,
+        bs_int,
         _ptr(sorted_token_ids),
         _ptr(experts_ids),
         _ptr(num_tokens_post_pad),
-        int(tids_c.numel()),
+        n_total,
         int(sorted_token_ids.numel()),
         _stream_ptr(torch, tids_c),
     )
     _check_status(rc, "vllm.moe_align_block_size")
     if scatter_idx is not None:
-        n_total = tids_c.numel()
         valid = sorted_token_ids < n_total
         pos = torch.arange(
             sorted_token_ids.numel(), dtype=torch.int32, device=sorted_token_ids.device
         )
         scatter_idx.view(-1).scatter_(0, sorted_token_ids[valid].long(), pos[valid])
+
+
+_AMDA_SILU_GROUP_QUANT_FP8_KERNELS = None
+
+
+def _get_amda_silu_and_mul_group_quant_fp8_kernels():
+    global _AMDA_SILU_GROUP_QUANT_FP8_KERNELS
+    if _AMDA_SILU_GROUP_QUANT_FP8_KERNELS is not None:
+        return _AMDA_SILU_GROUP_QUANT_FP8_KERNELS
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_silu_mul_gq_fp8_1wg_kernel(
+        out_ptr, s_ptr, inp_ptr, in_rs, out_rs, sst, ssg, eps, fp8_max,
+        D: tl.constexpr,
+        GS: tl.constexpr,
+        NG: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g = tl.arange(0, BLOCK_G)[:, None]
+        c = tl.arange(0, GS)[None, :]
+        m = g < NG
+        offs = g * GS + c
+        base = inp_ptr + row * in_rs
+        x0 = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+        x1 = tl.load(base + D + offs, mask=m, other=0.0).to(tl.float32)
+        y = (x0 * tl.sigmoid(x0)) * x1
+        amax = tl.max(tl.abs(y), axis=1)
+        scale = tl.maximum(amax, eps) / fp8_max
+        q = tl.clamp(y / scale[:, None], -fp8_max, fp8_max).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * out_rs + offs, q, mask=m)
+        g1 = tl.arange(0, BLOCK_G)
+        tl.store(s_ptr + row * sst + g1 * ssg, scale, mask=g1 < NG)
+
+    @triton.jit
+    def _amda_silu_mul_gq_fp8_2d_kernel(
+        out_ptr, s_ptr, inp_ptr, in_rs, out_rs, sst, ssg, eps, fp8_max,
+        D: tl.constexpr,
+        GS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        gid = tl.program_id(1)
+        offs = gid * GS + tl.arange(0, GS)
+        base = inp_ptr + row * in_rs
+        x0 = tl.load(base + offs).to(tl.float32)
+        x1 = tl.load(base + D + offs).to(tl.float32)
+        y = (x0 * tl.sigmoid(x0)) * x1
+        amax = tl.max(tl.abs(y), axis=0)
+        scale = tl.maximum(amax, eps) / fp8_max
+        q = tl.clamp(y / scale, -fp8_max, fp8_max).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * out_rs + offs, q)
+        tl.store(s_ptr + row * sst + gid * ssg, scale)
+
+    _AMDA_SILU_GROUP_QUANT_FP8_KERNELS = (
+        _amda_silu_mul_gq_fp8_1wg_kernel,
+        _amda_silu_mul_gq_fp8_2d_kernel,
+    )
+    return _AMDA_SILU_GROUP_QUANT_FP8_KERNELS
+
+
+def _try_triton_silu_and_mul_group_quant_fp8(output, inp, scales, group_size, eps=1e-10):
+    import torch
+    if os.environ.get("AMDA_DISABLE_TRITON_SILU_QUANT") == "1":
+        return False
+    if not (
+        getattr(inp, "is_cuda", False)
+        and getattr(output, "is_cuda", False)
+        and getattr(scales, "is_cuda", False)
+    ):
+        return False
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    fp8_fnuz = getattr(torch, "float8_e4m3fnuz", None)
+    fp8_dts = tuple(dt for dt in (fp8_e4m3, fp8_fnuz) if dt is not None)
+    if (
+        not fp8_dts
+        or inp.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or output.dtype not in fp8_dts
+        or scales.dtype != torch.float32
+        or inp.stride(-1) != 1
+        or output.stride(-1) != 1
+        or not (inp.ndim <= 2 or inp.is_contiguous())
+        or not (output.ndim <= 2 or output.is_contiguous())
+        or not (scales.ndim == 2 or scales.is_contiguous())
+    ):
+        return False
+    fp8_max = 240.0 if (fp8_fnuz is not None and output.dtype == fp8_fnuz) else 448.0
+    last_dim = int(inp.shape[-1])
+    gs = int(group_size)
+    if last_dim <= 0 or (last_dim % 2) != 0 or gs not in (64, 128, 256):
+        return False
+    d = last_dim // 2
+    if (d % gs) != 0:
+        return False
+    num_tokens = int(inp.numel()) // last_dim
+    num_groups = d // gs
+    if num_tokens <= 0 or num_groups <= 0:
+        return False
+    try:
+        in_rs = inp.stride(-2) if inp.ndim >= 2 and num_tokens > 1 else last_dim
+        out_rs = output.stride(-2) if output.ndim >= 2 and num_tokens > 1 else d
+        s_view = scales.view(num_tokens, num_groups) if scales.ndim != 2 else scales
+        sst = s_view.stride(0) if num_tokens > 1 else num_groups
+        ssg = s_view.stride(1) if num_groups > 1 else 1
+        k_1wg, k_2d = _get_amda_silu_and_mul_group_quant_fp8_kernels()
+        if num_groups <= 16:
+            block_g = 1 << (num_groups - 1).bit_length()
+            num_warps = 2 if block_g <= 4 else 4
+            k_1wg[(num_tokens,)](
+                output, s_view, inp,
+                int(in_rs), int(out_rs), int(sst), int(ssg),
+                float(eps), fp8_max,
+                D=d, GS=gs, NG=num_groups, BLOCK_G=block_g,
+                num_warps=num_warps,
+            )
+        else:
+            k_2d[(num_tokens, num_groups)](
+                output, s_view, inp,
+                int(in_rs), int(out_rs), int(sst), int(ssg),
+                float(eps), fp8_max,
+                D=d, GS=gs,
+                num_warps=1,
+            )
+        return True
+    except Exception:
+        return False
 
 
 def vllm_silu_and_mul_per_block_quant(*args, **kwargs):
@@ -1801,6 +2232,11 @@ def vllm_silu_and_mul_per_block_quant(*args, **kwargs):
         output, inp, scales = args[0], args[1], args[2]
         group_size = int(args[3]) if len(args) >= 4 else int(kwargs.get("group_size", 128))
         d = inp.shape[-1] // 2
+        num_tokens = inp.numel() // inp.shape[-1] if inp.shape[-1] > 0 else 0
+        if num_tokens == 0:
+            return None
+        if _try_triton_silu_and_mul_group_quant_fp8(output, inp, scales, group_size, 1e-10):
+            return None
         tmp = torch.empty((*inp.shape[:-1], d), dtype=inp.dtype, device=inp.device)
         vllm_silu_and_mul(tmp, inp)
         sgl_per_token_group_quant_fp8(tmp, output, scales, group_size, 1e-10)
@@ -1815,14 +2251,18 @@ def vllm_silu_and_mul_per_block_quant(*args, **kwargs):
     )
     num_tokens = inp.shape[0]
     d = inp.shape[-1] // 2
-    tmp = torch.empty((*inp.shape[:-1], d), dtype=inp.dtype, device=inp.device)
-    vllm_silu_and_mul(tmp, inp)
     output = torch.empty((num_tokens, d), device=inp.device, dtype=quant_dtype)
     num_groups = d // group_size
     if is_scale_transposed:
         scales = torch.empty((num_groups, num_tokens), device=inp.device, dtype=torch.float32).t()
     else:
         scales = torch.empty((num_tokens, num_groups), device=inp.device, dtype=torch.float32)
+    if num_tokens == 0:
+        return output, scales
+    if _try_triton_silu_and_mul_group_quant_fp8(output, inp, scales, group_size, 1e-10):
+        return output, scales
+    tmp = torch.empty((*inp.shape[:-1], d), dtype=inp.dtype, device=inp.device)
+    vllm_silu_and_mul(tmp, inp)
     sgl_per_token_group_quant_fp8(tmp, output, scales, group_size, 1e-10)
     return output, scales
 
@@ -1890,8 +2330,8 @@ def vllm_moe_sum(inp, out, topk_ids=None, expert_map=None):
             try:
                 import triton
                 m, k, h = int(inp.shape[0]), int(inp.shape[1]), int(inp.shape[2])
-                block_h = 512
-                num_warps = 1 if h <= 2048 else 2
+                block_h = 1024 if h >= 1024 else 512
+                num_warps = 2 if block_h == 1024 else 1
                 _get_amda_moe_sum_kernel()[(m, triton.cdiv(h, block_h))](
                     inp, out,
                     inp.stride(0), inp.stride(1), out.stride(0),
@@ -2269,6 +2709,39 @@ def sgl_apply_rope_pos_ids_cos_sin_cache(*args, **kwargs):
     return q_rope, k_rope
 
 
+_AMDA_GROUP_QUANT_FP8_1WG_KERNEL = None
+
+
+def _get_amda_group_quant_fp8_1wg_kernel():
+    global _AMDA_GROUP_QUANT_FP8_1WG_KERNEL
+    if _AMDA_GROUP_QUANT_FP8_1WG_KERNEL is not None:
+        return _AMDA_GROUP_QUANT_FP8_1WG_KERNEL
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_group_quant_fp8_1wg_kernel(
+        out_ptr, s_ptr, inp_ptr, in_rs, out_rs, sst, ssg, eps, fp8_min, fp8_max,
+        NG: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g = tl.arange(0, BLOCK_G)[:, None]
+        c = tl.arange(0, 128)[None, :]
+        m = g < NG
+        offs = g * 128 + c
+        x = tl.load(inp_ptr + row * in_rs + offs, mask=m, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=1)
+        scale = tl.maximum(amax, eps) / fp8_max
+        q = tl.clamp(x / scale[:, None], fp8_min, fp8_max).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * out_rs + offs, q, mask=m)
+        g1 = tl.arange(0, BLOCK_G)
+        tl.store(s_ptr + row * sst + g1 * ssg, scale, mask=g1 < NG)
+
+    _AMDA_GROUP_QUANT_FP8_1WG_KERNEL = _amda_group_quant_fp8_1wg_kernel
+    return _AMDA_GROUP_QUANT_FP8_1WG_KERNEL
+
+
 def sgl_per_token_group_quant_fp8(
     inp, output_q, output_s, group_size=128, eps=1e-10, fp8_min=-448.0, fp8_max=448.0, scale_ue8m0=False
 ):
@@ -2282,6 +2755,45 @@ def sgl_per_token_group_quant_fp8(
     s_view = output_s.view(num_tokens, num_groups) if output_s.ndim != 2 else output_s
     sst = s_view.stride(0) if num_tokens > 1 else num_groups
     ssg = s_view.stride(1) if num_groups > 1 else 1
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    fp8_fnuz = getattr(torch, "float8_e4m3fnuz", None)
+    fp8_dts = tuple(dt for dt in (fp8_e4m3, fp8_fnuz) if dt is not None)
+    is_fnuz = bool(fp8_fnuz is not None and output_q.dtype == fp8_fnuz)
+    eff_max = min(float(fp8_max), 240.0) if is_fnuz else float(fp8_max)
+    eff_min = max(float(fp8_min), -240.0) if is_fnuz else float(fp8_min)
+    if (
+        os.environ.get("AMDA_DISABLE_TRITON_GROUP_QUANT") != "1"
+        and (num_tokens >= 16 or (is_fnuz and num_tokens >= 1 and num_groups >= 16))
+        and gs == 128
+        and (hidden % 128) == 0
+        and 1 <= num_groups <= 64
+        and not scale_ue8m0
+        and eff_max > 0.0
+        and fp8_dts
+        and getattr(inp_c, "is_cuda", False)
+        and getattr(output_q, "is_cuda", False)
+        and getattr(s_view, "is_cuda", False)
+        and output_q.stride(-1) == 1
+        and (inp_c.ndim <= 2 or inp_c.is_contiguous())
+        and (output_q.ndim <= 2 or output_q.is_contiguous())
+        and (output_s.ndim == 2 or output_s.is_contiguous())
+        and inp_c.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and output_q.dtype in fp8_dts
+        and s_view.dtype == torch.float32
+    ):
+        try:
+            out_rs = output_q.stride(-2) if output_q.ndim >= 2 and num_tokens > 1 else hidden
+            block_g = 1 << (num_groups - 1).bit_length()
+            num_warps = 8 if num_tokens < 16 else (2 if block_g <= 8 else (4 if block_g <= 32 else 8))
+            _get_amda_group_quant_fp8_1wg_kernel()[(num_tokens,)](
+                output_q, s_view, inp_c,
+                int(in_rs), int(out_rs), int(sst), int(ssg),
+                float(eps), eff_min, eff_max,
+                NG=num_groups, BLOCK_G=block_g, num_warps=num_warps,
+            )
+            return output_q, output_s
+        except Exception:
+            pass
     dt = _torch_dtype_code(torch, inp_c.dtype) | _fp8_quant_dtype_flags(torch, output_q, fp8_max=fp8_max)
     rc = get_amda_cublas_lib().amda_wheel_per_token_group_quant_fp8(
         _ptr(output_q), _ptr(s_view), _ptr(inp_c), ctypes.c_void_p(0),
@@ -3490,6 +4002,10 @@ struct AmdaSymbolTable {
 
 static struct AmdaSymbolTable g_amda;
 static PyObject *g_data_ptr_str = NULL;
+static PyObject *g_dtype_str = NULL;
+static PyObject *g_untyped_storage_str = NULL;
+static PyObject *g_size_str = NULL;
+static PyObject *g_is_cuda_str = NULL;
 static const char *g_amda_configured_path = "/*py_amda_libcuda_path*/";
 
 static void *resolve_sym(void *lib, const char *name) {
@@ -4264,6 +4780,553 @@ cleanup:
   return result;
 }
 
+enum {
+  AMDA_FAST_CONSTEXPR = 0,
+  AMDA_FAST_PTR = 1,
+  AMDA_FAST_BOOL = 2,
+  AMDA_FAST_INT = 3,
+  AMDA_FAST_FLOAT = 4,
+};
+
+enum {
+  AMDA_FAST_FLAG_SPEC = 1,
+  AMDA_FAST_FLAG_ALIGN = 2,
+  AMDA_FAST_FLAG_EXPECT_ALIGN16 = 4,
+  AMDA_FAST_FLAG_EXPECT_WITHIN_2GB = 8,
+  AMDA_FAST_FLAG_HAS_DEFAULT = 16,
+  AMDA_FAST_FLAG_EXPLICIT_ANN = 32,
+};
+
+enum {
+  AMDA_FAST_ENTRY_BUF_OPS = 1,
+};
+
+static bool amda_fast_values_equal(PyObject *a, PyObject *b) {
+  if (a == b) {
+    return true;
+  }
+  if (Py_TYPE(a) != Py_TYPE(b)) {
+    return false;
+  }
+  int eq = PyObject_RichCompareBool(a, b, Py_EQ);
+  if (eq < 0) {
+    PyErr_Clear();
+    return false;
+  }
+  return eq == 1;
+}
+
+static PyObject *fastLaunchKernel(PyObject *self, PyObject *args) {
+  (void)self;
+  PyObject *entries = NULL;
+  PyObject *grid_obj = NULL;
+  unsigned long long stream_val = 0;
+  PyObject *pos_args = NULL;
+  PyObject *kwargs = NULL;
+  PyObject *tensor_type = NULL;
+  PyObject *param_type = NULL;
+  int use_buffer_ops = 0;
+
+  if (!PyArg_ParseTuple(args, "OOKOOOOi", &entries, &grid_obj, &stream_val,
+                        &pos_args, &kwargs, &tensor_type, &param_type,
+                        &use_buffer_ops)) {
+    return NULL;
+  }
+  if (!PyList_CheckExact(entries) || !PyTuple_CheckExact(pos_args) ||
+      !PyDict_CheckExact(kwargs)) {
+    Py_RETURN_NONE;
+  }
+
+  bool grid_is_callable = false;
+  long grid_dim[3] = {1, 1, 1};
+  if (PyTuple_CheckExact(grid_obj)) {
+    Py_ssize_t grid_len = PyTuple_GET_SIZE(grid_obj);
+    if (grid_len < 1 || grid_len > 3) {
+      Py_RETURN_NONE;
+    }
+    for (Py_ssize_t gi = 0; gi < grid_len; ++gi) {
+      PyObject *gitem = PyTuple_GET_ITEM(grid_obj, gi);
+      if (!PyLong_CheckExact(gitem)) {
+        Py_RETURN_NONE;
+      }
+      long gv = PyLong_AsLong(gitem);
+      if (gv == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+      }
+      if (gv < 0) {
+        Py_RETURN_NONE;
+      }
+      grid_dim[gi] = gv;
+    }
+  } else if (PyCallable_Check(grid_obj)) {
+    grid_is_callable = true;
+  } else {
+    Py_RETURN_NONE;
+  }
+
+  Py_ssize_t n_pos = PyTuple_GET_SIZE(pos_args);
+  Py_ssize_t n_kw = PyDict_Size(kwargs);
+  Py_ssize_t n_entries = PyList_GET_SIZE(entries);
+  PyTypeObject *t_type =
+      (tensor_type != Py_None && PyType_Check(tensor_type))
+          ? (PyTypeObject *)tensor_type
+          : NULL;
+  PyTypeObject *p_type =
+      (param_type != Py_None && PyType_Check(param_type))
+          ? (PyTypeObject *)param_type
+          : NULL;
+
+  void *params[64];
+  AmdaArgSlot slots[64];
+  PyObject *bound_names[64];
+  PyObject *bound_vals[64];
+
+  for (Py_ssize_t ei = 0; ei < n_entries; ++ei) {
+    PyObject *entry = PyList_GET_ITEM(entries, ei);
+    if (!PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 9) {
+      continue;
+    }
+    PyObject *fn_obj = PyTuple_GET_ITEM(entry, 0);
+    PyObject *block_x_obj = PyTuple_GET_ITEM(entry, 1);
+    PyObject *shared_obj = PyTuple_GET_ITEM(entry, 2);
+    PyObject *sig_obj = PyTuple_GET_ITEM(entry, 3);
+    PyObject *specs_obj = PyTuple_GET_ITEM(entry, 4);
+    PyObject *opts_obj = PyTuple_GET_ITEM(entry, 5);
+    PyObject *kernel_obj = PyTuple_GET_ITEM(entry, 6);
+    PyObject *eflags_obj = PyTuple_GET_ITEM(entry, 7);
+    PyObject *gchecks_obj = PyTuple_GET_ITEM(entry, 8);
+
+    if (!PyBytes_CheckExact(sig_obj) || !PyTuple_CheckExact(specs_obj) ||
+        !PyTuple_CheckExact(opts_obj) || !PyLong_CheckExact(eflags_obj) ||
+        !PyTuple_CheckExact(gchecks_obj)) {
+      continue;
+    }
+    long eflags = PyLong_AsLong(eflags_obj);
+    if (eflags == -1 && PyErr_Occurred()) {
+      PyErr_Clear();
+      continue;
+    }
+    if (((eflags & AMDA_FAST_ENTRY_BUF_OPS) != 0) != (use_buffer_ops != 0)) {
+      continue;
+    }
+
+    Py_ssize_t sig_len = PyBytes_GET_SIZE(sig_obj);
+    if (sig_len < 0 || sig_len > 62) {
+      continue;
+    }
+    const uint8_t *sig_bytes = (const uint8_t *)PyBytes_AS_STRING(sig_obj);
+    Py_ssize_t n_specs = PyTuple_GET_SIZE(specs_obj);
+    Py_ssize_t n_opts = PyTuple_GET_SIZE(opts_obj);
+    Py_ssize_t n_gchecks = PyTuple_GET_SIZE(gchecks_obj);
+    if (n_pos > n_specs || n_specs > 64) {
+      continue;
+    }
+
+    bool ok = true;
+    for (Py_ssize_t gi = 0; gi < n_gchecks; ++gi) {
+      PyObject *gc = PyTuple_GET_ITEM(gchecks_obj, gi);
+      if (!PyTuple_CheckExact(gc) || PyTuple_GET_SIZE(gc) != 3) {
+        ok = false;
+        break;
+      }
+      PyObject *gdict = PyTuple_GET_ITEM(gc, 0);
+      PyObject *gname = PyTuple_GET_ITEM(gc, 1);
+      PyObject *gexp = PyTuple_GET_ITEM(gc, 2);
+      if (!PyDict_CheckExact(gdict)) {
+        ok = false;
+        break;
+      }
+      PyObject *gcur = PyDict_GetItem(gdict, gname);
+      if (gcur == NULL || (gcur != gexp && !amda_fast_values_equal(gcur, gexp))) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) {
+      continue;
+    }
+
+    Py_ssize_t matched_kw = 0;
+    Py_ssize_t karg_idx = 0;
+
+    for (Py_ssize_t i = 0; i < n_specs; ++i) {
+      PyObject *spec = PyTuple_GET_ITEM(specs_obj, i);
+      if (!PyTuple_CheckExact(spec) || PyTuple_GET_SIZE(spec) != 5) {
+        ok = false;
+        break;
+      }
+      PyObject *name_obj = PyTuple_GET_ITEM(spec, 0);
+      long kind = PyLong_AsLong(PyTuple_GET_ITEM(spec, 1));
+      long flags = PyLong_AsLong(PyTuple_GET_ITEM(spec, 2));
+      PyObject *expected_obj = PyTuple_GET_ITEM(spec, 3);
+      PyObject *default_obj = PyTuple_GET_ITEM(spec, 4);
+      if (PyErr_Occurred()) {
+        PyErr_Clear();
+        ok = false;
+        break;
+      }
+
+      PyObject *arg_obj = NULL;
+      if (i < n_pos) {
+        if (n_kw > 0 && PyDict_GetItem(kwargs, name_obj) != NULL) {
+          ok = false;
+          break;
+        }
+        arg_obj = PyTuple_GET_ITEM(pos_args, i);
+      } else {
+        arg_obj = (n_kw > 0) ? PyDict_GetItem(kwargs, name_obj) : NULL;
+        if (arg_obj != NULL) {
+          matched_kw++;
+        } else if (flags & AMDA_FAST_FLAG_HAS_DEFAULT) {
+          arg_obj = default_obj;
+        } else {
+          ok = false;
+          break;
+        }
+      }
+
+      if (grid_is_callable) {
+        bound_names[i] = name_obj;
+        bound_vals[i] = arg_obj;
+      }
+
+      if (kind == AMDA_FAST_CONSTEXPR) {
+        if (!amda_fast_values_equal(arg_obj, expected_obj)) {
+          ok = false;
+          break;
+        }
+        continue;
+      }
+      if (karg_idx >= sig_len) {
+        ok = false;
+        break;
+      }
+      uint8_t ext = sig_bytes[karg_idx];
+
+      if (kind == AMDA_FAST_PTR) {
+        if (ext != EXTRACTOR_POINTER_INDEX || t_type == NULL ||
+            (Py_TYPE(arg_obj) != t_type &&
+             (p_type == NULL || Py_TYPE(arg_obj) != p_type))) {
+          ok = false;
+          break;
+        }
+        PyObject *dt = PyObject_GetAttr(arg_obj, g_dtype_str);
+        if (dt == NULL) {
+          PyErr_Clear();
+          ok = false;
+          break;
+        }
+        bool dt_match = (dt == expected_obj);
+        Py_DECREF(dt);
+        if (!dt_match) {
+          ok = false;
+          break;
+        }
+        PyObject *dp = PyObject_CallMethodNoArgs(arg_obj, g_data_ptr_str);
+        if (dp == NULL) {
+          PyErr_Clear();
+          ok = false;
+          break;
+        }
+        if (!PyLong_CheckExact(dp)) {
+          Py_DECREF(dp);
+          ok = false;
+          break;
+        }
+        unsigned long long raw_ptr = PyLong_AsUnsignedLongLong(dp);
+        Py_DECREF(dp);
+        if (PyErr_Occurred()) {
+          PyErr_Clear();
+          ok = false;
+          break;
+        }
+        if (flags & AMDA_FAST_FLAG_SPEC) {
+          if (flags & AMDA_FAST_FLAG_ALIGN) {
+            bool aligned = ((raw_ptr & 15ULL) == 0);
+            if (aligned != ((flags & AMDA_FAST_FLAG_EXPECT_ALIGN16) != 0)) {
+              ok = false;
+              break;
+            }
+          }
+          if (use_buffer_ops) {
+            PyObject *stor =
+                PyObject_CallMethodNoArgs(arg_obj, g_untyped_storage_str);
+            if (stor == NULL) {
+              PyErr_Clear();
+              ok = false;
+              break;
+            }
+            PyObject *sz_obj = PyObject_CallMethodNoArgs(stor, g_size_str);
+            Py_DECREF(stor);
+            if (sz_obj == NULL) {
+              PyErr_Clear();
+              ok = false;
+              break;
+            }
+            if (!PyLong_CheckExact(sz_obj)) {
+              Py_DECREF(sz_obj);
+              ok = false;
+              break;
+            }
+            unsigned long long sz = PyLong_AsUnsignedLongLong(sz_obj);
+            Py_DECREF(sz_obj);
+            if (PyErr_Occurred()) {
+              PyErr_Clear();
+              ok = false;
+              break;
+            }
+            bool within_2gb = (sz <= 2147483647ULL);
+            if (within_2gb != ((flags & AMDA_FAST_FLAG_EXPECT_WITHIN_2GB) != 0)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        CUdeviceptr dev_ptr = (CUdeviceptr)raw_ptr;
+        if (dev_ptr != 0) {
+          PyObject *is_cuda_obj = PyObject_GetAttr(arg_obj, g_is_cuda_str);
+          bool is_cuda_tensor = (is_cuda_obj == Py_True);
+          Py_XDECREF(is_cuda_obj);
+          if (is_cuda_obj == NULL) {
+            PyErr_Clear();
+          }
+          if (!is_cuda_tensor) {
+            CUdeviceptr checked = 0;
+            if (g_amda.cuPointerGetAttribute(
+                    &checked, AMDA_CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+                    dev_ptr) != AMDA_CUDA_SUCCESS) {
+              ok = false;
+              break;
+            }
+            dev_ptr = checked;
+          }
+        }
+        slots[karg_idx].ptr = dev_ptr;
+        params[karg_idx] = &slots[karg_idx];
+        karg_idx++;
+      } else if (kind == AMDA_FAST_BOOL) {
+        if (!PyBool_Check(arg_obj)) {
+          ok = false;
+          break;
+        }
+        if (ext == EXTRACTOR_UINT32_INDEX) {
+          slots[karg_idx].u32 = (arg_obj == Py_True) ? 1u : 0u;
+        } else if (ext == EXTRACTOR_INT32_INDEX) {
+          slots[karg_idx].i32 = (arg_obj == Py_True) ? 1 : 0;
+        } else {
+          ok = false;
+          break;
+        }
+        params[karg_idx] = &slots[karg_idx];
+        karg_idx++;
+      } else if (kind == AMDA_FAST_INT) {
+        if (!PyLong_CheckExact(arg_obj)) {
+          ok = false;
+          break;
+        }
+        long long v = PyLong_AsLongLong(arg_obj);
+        if (v == -1 && PyErr_Occurred()) {
+          PyErr_Clear();
+          ok = false;
+          break;
+        }
+        if (flags & AMDA_FAST_FLAG_SPEC) {
+          if (v == 1) {
+            ok = false;
+            break;
+          }
+          if (flags & AMDA_FAST_FLAG_ALIGN) {
+            bool div16 = ((v & 15LL) == 0);
+            if (div16 != ((flags & AMDA_FAST_FLAG_EXPECT_ALIGN16) != 0)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        bool fits_i32 = (v >= -2147483648LL && v <= 2147483647LL);
+        if ((flags & AMDA_FAST_FLAG_EXPLICIT_ANN) == 0) {
+          if (fits_i32 && ext != EXTRACTOR_INT32_INDEX) {
+            ok = false;
+            break;
+          }
+          if (!fits_i32 && ext != EXTRACTOR_INT64_INDEX) {
+            ok = false;
+            break;
+          }
+        }
+        if (ext == EXTRACTOR_INT32_INDEX) {
+          if (!fits_i32) {
+            ok = false;
+            break;
+          }
+          slots[karg_idx].i32 = (int32_t)v;
+        } else if (ext == EXTRACTOR_INT64_INDEX) {
+          slots[karg_idx].i64 = (int64_t)v;
+        } else if (ext == EXTRACTOR_UINT32_INDEX) {
+          if (v < 0 || v > 4294967295LL) {
+            ok = false;
+            break;
+          }
+          slots[karg_idx].u32 = (uint32_t)v;
+        } else {
+          ok = false;
+          break;
+        }
+        params[karg_idx] = &slots[karg_idx];
+        karg_idx++;
+      } else if (kind == AMDA_FAST_FLOAT) {
+        if (!PyFloat_CheckExact(arg_obj)) {
+          ok = false;
+          break;
+        }
+        double d = PyFloat_AsDouble(arg_obj);
+        if (PyErr_Occurred()) {
+          PyErr_Clear();
+          ok = false;
+          break;
+        }
+        if (ext == EXTRACTOR_FP32_INDEX) {
+          float f = (float)d;
+          memcpy(&slots[karg_idx].u32, &f, sizeof(f));
+        } else if (ext == EXTRACTOR_FP64_INDEX) {
+          memcpy(&slots[karg_idx].u64, &d, sizeof(d));
+        } else if (ext == EXTRACTOR_FP16_INDEX) {
+          uint16_t h = float32_to_float16_bits((float)d);
+          memcpy(&slots[karg_idx].u16, &h, sizeof(h));
+        } else if (ext == EXTRACTOR_BF16_INDEX) {
+          float f = (float)d;
+          uint32_t bits = 0;
+          memcpy(&bits, &f, sizeof(bits));
+          uint16_t bf = (uint16_t)(bits >> 16);
+          memcpy(&slots[karg_idx].u16, &bf, sizeof(bf));
+        } else {
+          ok = false;
+          break;
+        }
+        params[karg_idx] = &slots[karg_idx];
+        karg_idx++;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+
+    if (!ok || karg_idx != sig_len) {
+      continue;
+    }
+
+    for (Py_ssize_t oi = 0; oi < n_opts; ++oi) {
+      PyObject *pair = PyTuple_GET_ITEM(opts_obj, oi);
+      if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2) {
+        ok = false;
+        break;
+      }
+      PyObject *ok_obj = PyTuple_GET_ITEM(pair, 0);
+      PyObject *ov_obj = PyTuple_GET_ITEM(pair, 1);
+      PyObject *got = (n_kw > 0) ? PyDict_GetItem(kwargs, ok_obj) : NULL;
+      if (got == NULL || !amda_fast_values_equal(got, ov_obj)) {
+        ok = false;
+        break;
+      }
+      matched_kw++;
+    }
+    if (!ok || matched_kw != n_kw) {
+      continue;
+    }
+
+    if (grid_is_callable) {
+      PyObject *meta = PyDict_New();
+      if (meta == NULL) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+      }
+      for (Py_ssize_t i = 0; i < n_specs; ++i) {
+        if (PyDict_SetItem(meta, bound_names[i], bound_vals[i]) < 0) {
+          PyErr_Clear();
+          Py_DECREF(meta);
+          Py_RETURN_NONE;
+        }
+      }
+      for (Py_ssize_t oi = 0; oi < n_opts; ++oi) {
+        PyObject *pair = PyTuple_GET_ITEM(opts_obj, oi);
+        if (PyDict_SetItem(meta, PyTuple_GET_ITEM(pair, 0),
+                           PyTuple_GET_ITEM(pair, 1)) < 0) {
+          PyErr_Clear();
+          Py_DECREF(meta);
+          Py_RETURN_NONE;
+        }
+      }
+      PyObject *gres = PyObject_CallOneArg(grid_obj, meta);
+      Py_DECREF(meta);
+      if (gres == NULL) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+      }
+      Py_ssize_t gl = 0;
+      if (PyTuple_Check(gres)) {
+        gl = PyTuple_GET_SIZE(gres);
+      } else if (PyList_Check(gres)) {
+        gl = PyList_GET_SIZE(gres);
+      } else {
+        Py_DECREF(gres);
+        Py_RETURN_NONE;
+      }
+      if (gl < 1 || gl > 3) {
+        Py_DECREF(gres);
+        Py_RETURN_NONE;
+      }
+      grid_dim[0] = 1;
+      grid_dim[1] = 1;
+      grid_dim[2] = 1;
+      for (Py_ssize_t gi = 0; gi < gl; ++gi) {
+        PyObject *gitem = PyTuple_Check(gres) ? PyTuple_GET_ITEM(gres, gi)
+                                              : PyList_GET_ITEM(gres, gi);
+        if (!PyLong_Check(gitem)) {
+          Py_DECREF(gres);
+          Py_RETURN_NONE;
+        }
+        long gv = PyLong_AsLong(gitem);
+        if ((gv == -1 && PyErr_Occurred()) || gv < 0) {
+          PyErr_Clear();
+          Py_DECREF(gres);
+          Py_RETURN_NONE;
+        }
+        grid_dim[gi] = gv;
+      }
+      Py_DECREF(gres);
+    }
+
+    unsigned long long fn_val = PyLong_AsUnsignedLongLong(fn_obj);
+    unsigned long block_x = PyLong_AsUnsignedLong(block_x_obj);
+    unsigned long shared_mem = PyLong_AsUnsignedLong(shared_obj);
+    if (PyErr_Occurred()) {
+      PyErr_Clear();
+      continue;
+    }
+
+    slots[sig_len].ptr = 0;
+    params[sig_len] = &slots[sig_len];
+    slots[sig_len + 1].ptr = 0;
+    params[sig_len + 1] = &slots[sig_len + 1];
+
+    if (grid_dim[0] > 0 && grid_dim[1] > 0 && grid_dim[2] > 0) {
+      CUresult rc = g_amda.cuLaunchKernel(
+          (CUfunction)(uintptr_t)fn_val, (unsigned int)grid_dim[0],
+          (unsigned int)grid_dim[1], (unsigned int)grid_dim[2],
+          (unsigned int)block_x, 1, 1, (unsigned int)shared_mem,
+          (CUstream)(uintptr_t)stream_val, params, NULL);
+      if (rc != AMDA_CUDA_SUCCESS) {
+        Py_RETURN_NONE;
+      }
+    }
+    Py_INCREF(kernel_obj);
+    return kernel_obj;
+  }
+
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef ModuleMethods[] = {
     {"load_binary", loadBinary, METH_VARARGS,
      "Load COv5 HSACO binary into AMDA CUDA driver"},
@@ -4277,6 +5340,8 @@ static PyMethodDef ModuleMethods[] = {
      "Build compact extractor table for Triton launch"},
     {"launch", launchKernel, METH_VARARGS,
      "Launch compiled COv5 HSACO kernel via AMDA CUDA driver"},
+    {"fast_launch", fastLaunchKernel, METH_VARARGS,
+     "Fast cached eager Triton kernel launcher"},
     {NULL, NULL, 0, NULL},
 };
 
@@ -4301,7 +5366,13 @@ PyMODINIT_FUNC PyInit_amda_triton_utils(void) {
     return NULL;
   }
   g_data_ptr_str = PyUnicode_InternFromString("data_ptr");
-  if (g_data_ptr_str == NULL) {
+  g_dtype_str = PyUnicode_InternFromString("dtype");
+  g_untyped_storage_str = PyUnicode_InternFromString("untyped_storage");
+  g_size_str = PyUnicode_InternFromString("size");
+  g_is_cuda_str = PyUnicode_InternFromString("is_cuda");
+  if (g_data_ptr_str == NULL || g_dtype_str == NULL ||
+      g_untyped_storage_str == NULL || g_size_str == NULL ||
+      g_is_cuda_str == NULL) {
     return NULL;
   }
   PyObject *m = PyModule_Create(&ModuleDef);
@@ -4346,7 +5417,17 @@ def _escape_c_str(s):
     )
 
 
+_AMDA_LIBCUDA_PATH_CACHE = {}
+_AMDA_TRITON_CODEGEN_CACHE = {}
+_AMDA_NATIVE_TRITON_AVAIL_CACHE = {}
+
+
 def _find_amda_libcuda_path():
+    cache_key = (os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR)
+    cached = _AMDA_LIBCUDA_PATH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     candidates = []
     seen = set()
 
@@ -4368,7 +5449,7 @@ def _find_amda_libcuda_path():
         except OSError:
             pass
 
-    for d in (os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR):
+    for d in cache_key:
         if not d:
             continue
         for name in ("libcuda.so.1", "libamda_cuda.so", "libamda_cuda.dylib"):
@@ -4379,6 +5460,7 @@ def _find_amda_libcuda_path():
             mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
             lib = ctypes.CDLL(cand, mode=mode)
             if hasattr(lib, "amda_get_device_amd_props"):
+                _AMDA_LIBCUDA_PATH_CACHE[cache_key] = cand
                 return cand
         except OSError:
             continue
@@ -4386,10 +5468,15 @@ def _find_amda_libcuda_path():
 
 
 def _find_triton_amd_codegen():
+    cached = _AMDA_TRITON_CODEGEN_CACHE.get("path")
+    if cached is not None:
+        return cached
+
     lib_name = "libtriton_amd_codegen.dylib" if sys.platform == "darwin" else "libtriton_amd_codegen.so"
     here = os.path.dirname(os.path.abspath(__file__))
     local_cand = os.path.join(here, "triton", "backends", "amd", "lib", lib_name)
     if os.path.isfile(local_cand):
+        _AMDA_TRITON_CODEGEN_CACHE["path"] = local_cand
         return local_cand
     try:
         spec = importlib.util.find_spec("triton.backends.amd")
@@ -4399,6 +5486,7 @@ def _find_triton_amd_codegen():
         for loc in spec.submodule_search_locations:
             cand = os.path.join(loc, "lib", lib_name)
             if os.path.isfile(cand):
+                _AMDA_TRITON_CODEGEN_CACHE["path"] = cand
                 return cand
     return None
 
@@ -4408,7 +5496,13 @@ def _amda_native_triton_available():
         return False
     if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
         return True
-    return bool(_find_triton_amd_codegen() and _find_amda_libcuda_path())
+    cache_key = (os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR)
+    if _AMDA_NATIVE_TRITON_AVAIL_CACHE.get(cache_key) is True:
+        return True
+    avail = bool(_find_triton_amd_codegen() and _find_amda_libcuda_path())
+    if avail:
+        _AMDA_NATIVE_TRITON_AVAIL_CACHE[cache_key] = True
+    return avail
 
 
 class AmdaTritonUtils:
@@ -4442,6 +5536,7 @@ class AmdaTritonUtils:
         self.get_device_properties = mod.get_device_properties
         self.create_tdm_descriptor = mod.create_tdm_descriptor
         self.launch = mod.launch
+        self.fast_launch = getattr(mod, "fast_launch", None)
         self.build_signature_metadata = mod.build_signature_metadata
 
         import triton.backends.amd.driver as amd_driver
@@ -4572,8 +5667,43 @@ def _patch_triton_amd_compiler(mod):
             return orig_parse_options(self, opts)
 
         hip_backend.parse_options = _amda_parse_options
+    if callable(getattr(hip_backend, "get_tensor_specialization", None)):
+        try:
+            from triton import knobs as _triton_knobs
+            _amd_knobs = getattr(_triton_knobs, "amd", None)
+        except Exception:
+            _amd_knobs = None
+        _torch_tensor_cls = [None]
+        _MAX_INT32 = 2147483647
+
+        def _amda_get_tensor_spec(arg, **kw):
+            ret = "D" if (kw.get("align", False) and (arg.data_ptr() % 16 == 0)) else ""
+            if _amd_knobs is not None and _amd_knobs.use_buffer_ops:
+                _tcls = _torch_tensor_cls[0]
+                if _tcls is None:
+                    _tm = sys.modules.get("torch")
+                    if _tm is None:
+                        try:
+                            import torch as _tm
+                        except ImportError:
+                            _tm = None
+                    _tcls = getattr(_tm, "Tensor", None) if _tm is not None else None
+                    if _tcls is not None:
+                        _torch_tensor_cls[0] = _tcls
+                if _tcls is not None and type(arg) is _tcls:
+                    if arg.untyped_storage().size() <= _MAX_INT32:
+                        ret += "S"
+                elif hasattr(arg, "ptr_range"):
+                    if arg.ptr_range() <= _MAX_INT32:
+                        ret += "S"
+                elif _tcls is not None and isinstance(arg, _tcls) and hasattr(arg, "untyped_storage"):
+                    if arg.untyped_storage().size() <= _MAX_INT32:
+                        ret += "S"
+            return ret
+
+        hip_backend.get_tensor_specialization = staticmethod(_amda_get_tensor_spec)
     mod.__amda_triton_compiler_shimmed__ = True
-    _trace_triton("patched HIPBackend.get_module_map & parse_options")
+    _trace_triton("patched HIPBackend.get_module_map, parse_options & get_tensor_specialization")
     return mod
 
 
@@ -4630,33 +5760,257 @@ def _patch_triton_runtime_jit(mod):
     if orig_run is None:
         return mod
 
+    _FAST_CONSTEXPR = 0
+    _FAST_PTR = 1
+    _FAST_BOOL = 2
+    _FAST_INT = 3
+    _FAST_FLOAT = 4
+    _FAST_FLAG_SPEC = 1
+    _FAST_FLAG_ALIGN = 2
+    _FAST_FLAG_EXPECT_ALIGN16 = 4
+    _FAST_FLAG_EXPECT_WITHIN_2GB = 8
+    _FAST_FLAG_HAS_DEFAULT = 16
+    _FAST_FLAG_EXPLICIT_ANN = 32
+    _FAST_ENTRY_BUF_OPS = 1
+    _MAX_INT32 = 2147483647
+    _fast_state = {"drv_mod": None, "knobs_rt": None, "knobs_comp": None, "knobs_amd": None, "tensor_cls": None, "param_cls": None, "disable_fast": os.environ.get("AMDA_DISABLE_TRITON_FAST_LAUNCH") == "1", "out_of_res": None}
+
+    def _get_fast_tensor_classes():
+        tcls = _fast_state["tensor_cls"]
+        pcls = _fast_state["param_cls"]
+        if tcls is None:
+            tmod = sys.modules.get("torch")
+            if tmod is not None:
+                tcls = getattr(tmod, "Tensor", None)
+                if tcls is not None:
+                    _fast_state["tensor_cls"] = tcls
+                    nn_mod = getattr(tmod, "nn", None)
+                    pcls = getattr(nn_mod, "Parameter", None) if nn_mod is not None else None
+                    _fast_state["param_cls"] = pcls
+        return tcls, pcls
+
+    def _build_fast_entry(jit_fn, kernel, args, kwargs, dev, use_buf_ops):
+        try:
+            kparams = getattr(jit_fn, "params", None)
+            if not kparams or len(kparams) > 64 or len(kwargs) > 64:
+                return None
+            if getattr(jit_fn, "pre_run_hooks", None) or getattr(jit_fn, "debug", None):
+                return None
+            ugv = getattr(jit_fn, "used_global_vals", None)
+            global_checks = []
+            if ugv:
+                for (gname, _gid), (gval, gdict) in ugv.items():
+                    if not isinstance(gname, str) or type(gdict) is not dict:
+                        return None
+                    global_checks.append((gdict, gname, gval))
+            launcher = getattr(kernel, "run", None)
+            if launcher is None or getattr(launcher, "launch_cooperative_grid", False):
+                return None
+            if int(getattr(launcher, "global_scratch_size", 0) or 0) != 0 or int(getattr(launcher, "profile_scratch_size", 0) or 0) != 0:
+                return None
+            meta = getattr(kernel, "metadata", None)
+            if getattr(meta, "tensordesc_meta", None):
+                return None
+            packed_meta = getattr(kernel, "packed_metadata", None)
+            if not isinstance(packed_meta, tuple) or len(packed_meta) != 3:
+                return None
+            num_warps, num_ctas, shared_mem = packed_meta
+            if int(num_ctas) != 1:
+                return None
+            warp_size = int(getattr(launcher, "warp_size", 64) or 64)
+            sig_bytes = getattr(launcher, "kernel_signature", None)
+            fn_val = getattr(kernel, "function", None)
+            if not isinstance(sig_bytes, bytes) or len(sig_bytes) > 62 or not isinstance(fn_val, int):
+                return None
+            dc = getattr(jit_fn, "device_caches", None)
+            if dc is None or dev not in dc:
+                return None
+            _kcache, _kkcache, _target, backend, binder = dc[dev]
+            bound_args, specialization, _opts = binder(*args, **kwargs)
+            if len(bound_args) != len(kparams) or len(specialization) != len(kparams):
+                return None
+            import inspect as _inspect
+            tcls, pcls = _get_fast_tensor_classes()
+            specs = []
+            param_names = set()
+            karg_idx = 0
+            sig_len = len(sig_bytes)
+            for kp, sp in zip(kparams, specialization):
+                pk = getattr(getattr(kp, "_param", None), "kind", None)
+                if pk in (_inspect.Parameter.VAR_POSITIONAL, _inspect.Parameter.VAR_KEYWORD):
+                    return None
+                name = kp.name
+                param_names.add(name)
+                val = bound_args[name]
+                sp_ty, sp_attr = sp
+                flags = _FAST_FLAG_HAS_DEFAULT if kp.has_default else 0
+                default_val = kp.default if kp.has_default else None
+                if sp_ty == "constexpr" or kp.is_constexpr or val is None:
+                    specs.append((name, _FAST_CONSTEXPR, flags, val, default_val))
+                    continue
+                if sp_attr is not None and not isinstance(sp_attr, str):
+                    return None
+                if not kp.do_not_specialize:
+                    flags |= _FAST_FLAG_SPEC
+                if not kp.do_not_specialize_on_alignment:
+                    flags |= _FAST_FLAG_ALIGN
+                if isinstance(sp_attr, str):
+                    if "D" in sp_attr:
+                        flags |= _FAST_FLAG_EXPECT_ALIGN16
+                    if "S" in sp_attr:
+                        flags |= _FAST_FLAG_EXPECT_WITHIN_2GB
+                if karg_idx >= sig_len:
+                    return None
+                ext = sig_bytes[karg_idx]
+                if tcls is not None and (type(val) is tcls or (pcls is not None and type(val) is pcls)):
+                    if ext != 1:
+                        return None
+                    specs.append((name, _FAST_PTR, flags, val.dtype, default_val))
+                    karg_idx += 1
+                elif type(val) is bool:
+                    if ext not in (4, 8):
+                        return None
+                    specs.append((name, _FAST_BOOL, flags, None, default_val))
+                    karg_idx += 1
+                elif type(val) is int:
+                    if ext not in (4, 5, 8):
+                        return None
+                    if kp.annotation_type:
+                        flags |= _FAST_FLAG_EXPLICIT_ANN
+                    specs.append((name, _FAST_INT, flags, None, default_val))
+                    karg_idx += 1
+                elif type(val) is float:
+                    if ext not in (10, 11, 12, 13):
+                        return None
+                    specs.append((name, _FAST_FLOAT, flags, None, default_val))
+                    karg_idx += 1
+                else:
+                    return None
+            if karg_idx != sig_len:
+                return None
+            opt_pairs = tuple((k, v) for k, v in kwargs.items() if k not in param_names)
+            eflags = _FAST_ENTRY_BUF_OPS if use_buf_ops else 0
+            return (int(fn_val), int(warp_size * int(num_warps)), int(shared_mem), sig_bytes, tuple(specs), opt_pairs, kernel, eflags, tuple(global_checks))
+        except Exception:
+            return None
+
     def _amda_jit_run(self, *args, grid, warmup, **kwargs):
-        driver_mod = sys.modules.get("triton.runtime.driver")
+        driver_mod = _fast_state["drv_mod"]
+        if driver_mod is None:
+            driver_mod = sys.modules.get("triton.runtime.driver")
+            _fast_state["drv_mod"] = driver_mod
         drv_cfg = getattr(driver_mod, "driver", None) if driver_mod is not None else None
         active_drv = getattr(drv_cfg, "active", None) if drv_cfg is not None else None
         is_native_amda = bool(getattr(active_drv, "__amda_native_triton__", False))
 
         orig_kwargs = kwargs
         if is_native_amda and kwargs:
-            arg_names = set(getattr(self, "arg_names", ()))
-            stripped = [k for k in _AMDA_NVIDIA_ONLY_KWARGS if k in kwargs and k not in arg_names]
-            if stripped:
-                kwargs = {k: v for k, v in kwargs.items() if k not in stripped}
-                log_key = (getattr(self, "__name__", None), tuple(stripped))
-                if log_key not in _AMDA_STRIPPED_LOGGED:
-                    _AMDA_STRIPPED_LOGGED.add(log_key)
-                    _trace_triton(f"stripped NVIDIA-only kwargs {stripped} for {getattr(self, '__name__', self)}")
+            strip_keys = getattr(self, "_amda_strip_keys", None)
+            if strip_keys is None:
+                arg_names = set(getattr(self, "arg_names", ()))
+                strip_keys = frozenset(k for k in _AMDA_NVIDIA_ONLY_KWARGS if k not in arg_names)
+                try:
+                    self._amda_strip_keys = strip_keys
+                except Exception:
+                    pass
+            if strip_keys:
+                stripped = [k for k in strip_keys if k in kwargs]
+                if stripped:
+                    kwargs = {k: v for k, v in kwargs.items() if k not in strip_keys}
+                    log_key = (getattr(self, "__name__", None), tuple(stripped))
+                    if log_key not in _AMDA_STRIPPED_LOGGED:
+                        _AMDA_STRIPPED_LOGGED.add(log_key)
+                        _trace_triton(f"stripped NVIDIA-only kwargs {stripped} for {getattr(self, '__name__', self)}")
+            auto_max = getattr(self, "_amda_auto_max_stages", None)
+            by_warps = getattr(self, "_amda_auto_max_stages_by_warps", None)
+            if by_warps is not None:
+                nw_key = int(kwargs.get("num_warps") or 4)
+                w_max = by_warps.get(nw_key)
+                if w_max is not None and (auto_max is None or int(w_max) < int(auto_max)):
+                    auto_max = w_max
+            if auto_max is not None:
+                cur_st = kwargs.get("num_stages")
+                if cur_st is not None and int(cur_st) > int(auto_max):
+                    if kwargs is orig_kwargs:
+                        kwargs = dict(kwargs)
+                    kwargs["num_stages"] = int(auto_max)
 
-        from triton.runtime.errors import OutOfResources
+        fast_launch_fn = None
+        fast_dev = None
+        use_buf_ops = False
+        if (
+            is_native_amda
+            and not warmup
+            and not _fast_state["disable_fast"]
+            and (type(grid) is tuple or callable(grid))
+            and not getattr(self, "pre_run_hooks", None)
+            and not getattr(self, "debug", None)
+        ):
+            utils_obj = getattr(active_drv, "utils", None)
+            fast_launch_fn = getattr(utils_obj, "fast_launch", None)
+            if fast_launch_fn is not None:
+                k_rt = _fast_state["knobs_rt"]
+                if k_rt is None:
+                    triton_mod = sys.modules.get("triton")
+                    k_root = getattr(triton_mod, "knobs", None) if triton_mod is not None else None
+                    if k_root is not None:
+                        k_rt = getattr(k_root, "runtime", None)
+                        _fast_state["knobs_rt"] = k_rt
+                        _fast_state["knobs_comp"] = getattr(k_root, "compilation", None)
+                        _fast_state["knobs_amd"] = getattr(k_root, "amd", None)
+                k_comp = _fast_state["knobs_comp"]
+                k_amd = _fast_state["knobs_amd"]
+                eh = k_rt.launch_enter_hook if k_rt is not None else True
+                xh = k_rt.launch_exit_hook if k_rt is not None else True
+                if (
+                    k_rt is not None
+                    and not k_rt.debug
+                    and not (eh.calls if hasattr(eh, "calls") else eh)
+                    and not (xh.calls if hasattr(xh, "calls") else xh)
+                    and k_rt.add_stages_inspection_hook is None
+                    and (k_comp is None or (not k_comp.instrumentation_mode and not k_comp.fpsan_homomorphic_casts and not k_comp.always_compile))
+                ):
+                    use_buf_ops = bool(k_amd is not None and k_amd.use_buffer_ops)
+                    fast_dev = active_drv.get_current_device()
+                    fast_map = getattr(self, "_amda_fast_cache", None)
+                    entries = fast_map.get(fast_dev) if fast_map is not None else None
+                    if entries:
+                        stream_u64 = active_drv.get_current_stream(fast_dev)
+                        tcls, pcls = _get_fast_tensor_classes()
+                        hit = fast_launch_fn(entries, grid, stream_u64, args, kwargs, tcls, pcls, 1 if use_buf_ops else 0)
+                        if hit is not None:
+                            return hit
+                else:
+                    fast_launch_fn = None
+
+        out_of_res = _fast_state["out_of_res"]
+        if out_of_res is None:
+            from triton.runtime.errors import OutOfResources as out_of_res
+            _fast_state["out_of_res"] = out_of_res
         try:
-            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
-        except OutOfResources as exc:
+            res = orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+        except out_of_res as exc:
             if (
                 not is_native_amda
                 or "shared memory" not in str(exc).lower()
                 or getattr(_AMDA_IN_AUTOTUNE, "depth", 0) > 0
-                or os.environ.get("AMDA_TRITON_LDS_SPILL_FALLBACK", "1") == "0"
             ):
+                raise
+            if int(kwargs.get("num_stages") or 1) > 1:
+                retry_kw = dict(kwargs)
+                retry_kw["num_stages"] = 1
+                try:
+                    res = orig_run(self, *args, grid=grid, warmup=warmup, **retry_kw)
+                    try:
+                        self._amda_auto_max_stages = 1
+                        self._amda_fast_cache = None
+                    except Exception:
+                        pass
+                    _trace_triton(f"LDS >64 KiB native retry with num_stages=1 succeeded for {getattr(self, '__name__', self)}")
+                    return res
+                except out_of_res:
+                    pass
+            if os.environ.get("AMDA_TRITON_LDS_SPILL_FALLBACK", "1") == "0":
                 raise
             _trace_triton(f"LDS >64 KiB fallback to PTX->ptxas for {getattr(self, '__name__', self)}: {exc}")
             with _AMDA_TRITON_FALLBACK_LOCK:
@@ -4679,6 +6033,56 @@ def _patch_triton_runtime_jit(mod):
                     drv_cfg._default = prev_default
                     drv_cfg.set_active(prev_active)
                     _clear_triton_max_shared_mem_cache()
+
+        latched = False
+        if (
+            is_native_amda
+            and getattr(_AMDA_IN_AUTOTUNE, "depth", 0) == 0
+            and os.environ.get("AMDA_TRITON_SPILL_STAGE1", "1") != "0"
+            and int(kwargs.get("num_stages") or 1) >= 2
+        ):
+            n_spills = int(getattr(res, "n_spills", 0) or 0)
+            n_regs = int(getattr(res, "n_regs", 0) or 0)
+            if (n_spills >= 8 or n_regs >= 240) and _amda_is_cdna_amd(_amda_inductor_amd_props(0)):
+                latched = True
+                nw_key = int(kwargs.get("num_warps") or 4)
+                try:
+                    by_warps = getattr(self, "_amda_auto_max_stages_by_warps", None)
+                    if by_warps is None:
+                        by_warps = {}
+                        self._amda_auto_max_stages_by_warps = by_warps
+                    by_warps[nw_key] = 1
+                    self._amda_fast_cache = None
+                except Exception:
+                    pass
+                _trace_triton(
+                    f"CDNA reg/spill guard (num_warps={nw_key}, n_spills={n_spills}, n_regs={n_regs}) "
+                    f"latched num_stages=1 for {getattr(self, '__name__', self)}"
+                )
+                retry_kw = dict(kwargs)
+                retry_kw["num_stages"] = 1
+                try:
+                    warm_res = orig_run(self, *args, grid=grid, warmup=True, **retry_kw)
+                    if warmup:
+                        return warm_res
+                except Exception:
+                    pass
+
+        if fast_launch_fn is not None and not latched and res is not None and fast_dev is not None:
+            fast_map = getattr(self, "_amda_fast_cache", None)
+            if fast_map is None:
+                fast_map = {}
+                try:
+                    self._amda_fast_cache = fast_map
+                except Exception:
+                    fast_map = None
+            if fast_map is not None:
+                entries = fast_map.setdefault(fast_dev, [])
+                if len(entries) < 8:
+                    entry = _build_fast_entry(self, res, args, kwargs, fast_dev, use_buf_ops)
+                    if entry is not None:
+                        entries.append(entry)
+        return res
 
     jit_cls.run = _amda_jit_run
     mod.__amda_triton_jit_shimmed__ = True
@@ -6944,6 +8348,132 @@ class _OpPacketWrapper:
         return self._fn(*args, **kwargs)
 
 
+def vllm_gdn_prefill_conv(
+    x,
+    weight,
+    conv_states,
+    query_start_loc,
+    cache_indices,
+    has_initial_state,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    num_k_heads,
+    head_dim,
+    output_g_exp,
+    beta_scale,
+    null_block_id,
+):
+    num_tokens = x.size(0)
+    H = int(num_k_heads)
+    HV = int(A_log.size(0))
+    D = int(head_dim)
+    num_seqs = int(query_start_loc.size(0)) - 1
+    if num_tokens == 0 or num_seqs == 0:
+        return
+    if (
+        os.environ.get("AMDA_DISABLE_GDN_PREFILL_CONV_TRITON") != "1"
+        and num_seqs == 1
+        and D == 128
+        and cache_indices is not None
+        and has_initial_state is not None
+        and x.size(1) == (2 * H + HV) * D
+    ):
+        kern = _get_amda_gdn_prefill_conv_kernel()
+        block_t = 16 if num_tokens <= 256 else 32
+        num_warps = 2 if block_t == 16 else 4
+        nbid = -1 if null_block_id is None else int(null_block_id)
+        grid = ((num_tokens + block_t - 1) // block_t, 2 * H + HV)
+        kern[grid](
+            x, weight, conv_states, query_start_loc, cache_indices, has_initial_state,
+            a, b, A_log, dt_bias, q, k, v, g, beta,
+            x.stride(0),
+            conv_states.stride(0), conv_states.stride(1), conv_states.stride(2),
+            a.stride(0), a.stride(1),
+            b.stride(0), b.stride(1),
+            num_tokens,
+            H=H, HV=HV, D=D,
+            OUTPUT_G_EXP=bool(output_g_exp),
+            BETA_SCALE=float(beta_scale),
+            NULL_BLOCK_ID=nbid,
+            BLOCK_T=block_t,
+            num_warps=num_warps,
+        )
+        return
+
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import fused_post_conv_prep
+    conv_out = causal_conv1d_fn(
+        x.transpose(0, 1),
+        weight,
+        None,
+        activation="silu",
+        conv_states=conv_states,
+        has_initial_state=has_initial_state,
+        cache_indices=cache_indices,
+        query_start_loc=query_start_loc,
+    ).transpose(0, 1)
+    q_out, k_out, v_out, g_out, beta_out = fused_post_conv_prep(
+        conv_out, a, b, A_log, dt_bias,
+        num_k_heads=H, head_k_dim=D, head_v_dim=D,
+        apply_l2norm=True, output_g_exp=output_g_exp, beta_scale=beta_scale,
+    )
+    q.copy_(q_out)
+    k.copy_(k_out)
+    v.copy_(v_out)
+    g.copy_(g_out)
+    beta.copy_(beta_out)
+
+
+def vllm_fused_gdn_decode_post_conv_mtp(
+    mixed_qkv,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    state_indices,
+    cu_seqlens,
+    num_accepted_tokens,
+    state,
+    output_gate,
+    norm_weight,
+    out=None,
+    scale=128**-0.5,
+    norm_eps=1e-5,
+    output_gate_activation="silu",
+    enable_pdl=False,
+):
+    import torch
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
+        fused_gdn_decode_post_conv_mtp_triton,
+    )
+    if out is None:
+        out = torch.empty_like(output_gate)
+    return fused_gdn_decode_post_conv_mtp_triton(
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state_indices,
+        cu_seqlens,
+        num_accepted_tokens,
+        state,
+        output_gate,
+        norm_weight,
+        out,
+        scale,
+        norm_eps,
+        output_gate_activation,
+    )
+
+
 _VLLM_C_OP_TABLE = {
     "rms_norm": vllm_rms_norm,
     "fused_add_rms_norm": vllm_fused_add_rms_norm,
@@ -6963,6 +8493,8 @@ _VLLM_C_OP_TABLE = {
     "per_token_group_fp8_quant": vllm_per_token_group_fp8_quant,
     "cooperative_topk": vllm_qsa_topk,
     "persistent_topk": vllm_qsa_topk,
+    "gdn_prefill_conv": vllm_gdn_prefill_conv,
+    "fused_gdn_decode_post_conv_mtp": vllm_fused_gdn_decode_post_conv_mtp,
     "cutlass_scaled_mm": vllm_cutlass_scaled_mm,
 }
 
@@ -7041,40 +8573,44 @@ def _patch_vllm_import_utils(mod):
     return mod
 
 
+def _patch_vllm_system_utils(mod):
+    if getattr(mod, "__amda_system_utils_shimmed__", False):
+        return mod
+    orig_find = getattr(mod, "find_loaded_libraries", None)
+    if callable(orig_find):
+        def _amda_find_loaded_libraries(lib_name):
+            paths = orig_find(lib_name)
+            if paths or lib_name not in ("libcudart", "libcuda"):
+                return paths
+            found = {}
+            try:
+                with open("/proc/self/maps") as f:
+                    for line in f:
+                        start = line.find("/")
+                        if start == -1:
+                            continue
+                        path = line[start:].strip()
+                        if os.path.basename(path).startswith("libamda_cuda."):
+                            found[path] = None
+            except OSError:
+                pass
+            if found:
+                return list(found)
+            fallback = _find_amda_libcuda_path()
+            return [fallback] if fallback else []
+
+        mod.find_loaded_libraries = _amda_find_loaded_libraries
+    mod.__amda_system_utils_shimmed__ = True
+    _trace("patched vllm.utils.system_utils (find_loaded_libraries -> AMDA fallback)")
+    return mod
+
+
 def _patch_vllm_cutedsl_skinny_gemm(mod):
     if getattr(mod, "__amda_cutedsl_patched__", False):
         return mod
     mod._cutedsl_available = False
     mod.__amda_cutedsl_patched__ = True
     _trace("patched vllm skinny_gemm (_cutedsl_available -> False)")
-    return mod
-
-
-def _patch_vllm_qwen4_hc(mod):
-    if getattr(mod, "__amda_qwen4_hc_patched__", False):
-        return mod
-    for fn_name in (
-        "hc_up_gate_mix_small_m_supported",
-        "hc_down_silu_sm100_supported",
-        "hc_up_gate_mix_tcgen05_supported",
-    ):
-        if hasattr(mod, fn_name):
-            setattr(mod, fn_name, lambda *args, **kwargs: False)
-    if os.environ.get("AMDA_ALLOW_HC_DOWN_TRITON") != "1":
-        def _wrap_hc_init(cls_obj):
-            orig_init = cls_obj.__dict__.get("__init__") if isinstance(cls_obj, type) else None
-            if not callable(orig_init):
-                return
-            def _amda_hc_init(self, *args, **kwargs):
-                orig_init(self, *args, **kwargs)
-                self._use_hc_down_silu_triton = False
-            cls_obj.__init__ = _amda_hc_init
-        for cls_name in ("GatedResidual", "HyperConnection"):
-            hc_cls = getattr(mod, cls_name, None)
-            if isinstance(hc_cls, type):
-                _wrap_hc_init(hc_cls)
-    mod.__amda_qwen4_hc_patched__ = True
-    _trace(f"patched {getattr(mod, '__name__', 'qwen4_hc')} (CuTeDSL/SM100/Ampere-Triton HC kernels -> False)")
     return mod
 
 
@@ -7099,33 +8635,547 @@ def _patch_vllm_topk_topp_triton(mod):
     mod.BIN_SCALE = 128 / 16.0
     mod.TAIL_RANGE = tl.constexpr(128 / 32.0)
     mod.GATHER_SCAN = tl.constexpr(True)
+    mod.RELAXED_POLL = tl.constexpr(True)
     mod.__amda_topk_topp_amd_patched__ = True
-    _trace(f"patched {getattr(mod, '__name__', 'topk_topp_triton')} (Wave64 BINS=128 ROUNDS=5 WARPS=8 GATHER_SCAN=True)")
+    _trace(f"patched {getattr(mod, '__name__', 'topk_topp_triton')} (Wave64 BINS=128 ROUNDS=5 WARPS=8 GATHER_SCAN=True RELAXED_POLL=True)")
     return mod
 
 
-def _patch_vllm_gdn_prefill_conv(mod):
-    if getattr(mod, "__amda_gdn_prefill_conv_patched__", False):
-        return mod
-    mod.gdn_prefill_conv_supported = lambda *args, **kwargs: False
-    mod.__amda_gdn_prefill_conv_patched__ = True
-    _trace("patched vllm gdn_prefill_conv (gdn_prefill_conv_supported -> False)")
-    return mod
+_AMDA_GDN_PREFILL_CONV_KERNEL = None
+_AMDA_GDN_PREFILL_CONV_MOD_CACHE = {}
 
 
-def _patch_vllm_qwen_gdn(mod):
-    if getattr(mod, "__amda_qwen_gdn_patched__", False):
+def _get_amda_gdn_prefill_conv_kernel():
+    global _AMDA_GDN_PREFILL_CONV_KERNEL
+    if _AMDA_GDN_PREFILL_CONV_KERNEL is not None:
+        return _AMDA_GDN_PREFILL_CONV_KERNEL
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _amda_gdn_prefill_conv_1seq_kernel(
+        x_ptr,
+        w_ptr,
+        cs_ptr,
+        qsl_ptr,
+        ci_ptr,
+        hi_ptr,
+        a_ptr,
+        b_ptr,
+        A_log_ptr,
+        dt_bias_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        g_ptr,
+        beta_ptr,
+        stride_x_tok,
+        stride_cs_seq,
+        stride_cs_dim,
+        stride_cs_tok,
+        stride_a_tok,
+        stride_a_h,
+        stride_b_tok,
+        stride_b_h,
+        L,
+        H: tl.constexpr,
+        HV: tl.constexpr,
+        D: tl.constexpr,
+        OUTPUT_G_EXP: tl.constexpr,
+        BETA_SCALE: tl.constexpr,
+        NULL_BLOCK_ID: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        i_tb = tl.program_id(0)
+        i_blk = tl.program_id(1)
+        bos = tl.load(qsl_ptr).to(tl.int64)
+        eos = tl.load(qsl_ptr + 1).to(tl.int64)
+        seq_len = eos - bos
+        if seq_len <= 0:
+            return
+        t_start = i_tb.to(tl.int64) * BLOCK_T
+        if t_start >= seq_len:
+            return
+
+        offs_d = tl.arange(0, D)
+        c_off = i_blk * D + offs_d
+        offs_t = tl.arange(0, BLOCK_T)
+        t_rel = t_start + offs_t
+        mask_t = t_rel < seq_len
+        t_abs = bos + t_rel
+
+        w_base = w_ptr + c_off * 4
+        w0 = tl.load(w_base + 0).to(tl.float32)
+        w1 = tl.load(w_base + 1).to(tl.float32)
+        w2 = tl.load(w_base + 2).to(tl.float32)
+        w3 = tl.load(w_base + 3).to(tl.float32)
+
+        slot = tl.load(ci_ptr).to(tl.int64)
+        if NULL_BLOCK_ID >= 0:
+            has_slot = slot != NULL_BLOCK_ID
+        else:
+            has_slot = tl.full((), True, tl.int1)
+        use_init = has_slot & (tl.load(hi_ptr).to(tl.int32) != 0)
+        cs_base = cs_ptr + slot * stride_cs_seq + c_off * stride_cs_dim
+
+        # Preload initial state once when i_tb == 0 (safe to update conv_states[slot] in-place afterwards).
+        c0 = tl.zeros((D,), dtype=tl.float32)
+        c1 = tl.zeros((D,), dtype=tl.float32)
+        c2 = tl.zeros((D,), dtype=tl.float32)
+        if i_tb == 0:
+            if use_init:
+                c0 = tl.load(cs_base + 0 * stride_cs_tok).to(tl.float32)
+                c1 = tl.load(cs_base + 1 * stride_cs_tok).to(tl.float32)
+                c2 = tl.load(cs_base + 2 * stride_cs_tok).to(tl.float32)
+
+        # Tap 3 (oldest: t - 3) -> w0
+        src3 = t_rel - 3
+        in3_x = mask_t & (src3 >= 0)
+        x3 = tl.load(x_ptr + (bos + src3)[:, None] * stride_x_tok + c_off[None, :], mask=in3_x[:, None], other=0.0).to(tl.float32)
+        if i_tb == 0:
+            if use_init:
+                h3 = tl.where(src3[:, None] == -3, c0[None, :], tl.where(src3[:, None] == -2, c1[None, :], tl.where(src3[:, None] == -1, c2[None, :], 0.0)))
+                x3 = tl.where(src3[:, None] >= 0, x3, h3)
+
+        # Tap 2 (t - 2) -> w1
+        src2 = t_rel - 2
+        in2_x = mask_t & (src2 >= 0)
+        x2 = tl.load(x_ptr + (bos + src2)[:, None] * stride_x_tok + c_off[None, :], mask=in2_x[:, None], other=0.0).to(tl.float32)
+        if i_tb == 0:
+            if use_init:
+                h2 = tl.where(src2[:, None] == -2, c1[None, :], tl.where(src2[:, None] == -1, c2[None, :], 0.0))
+                x2 = tl.where(src2[:, None] >= 0, x2, h2)
+
+        # Tap 1 (t - 1) -> w2
+        src1 = t_rel - 1
+        in1_x = mask_t & (src1 >= 0)
+        x1 = tl.load(x_ptr + (bos + src1)[:, None] * stride_x_tok + c_off[None, :], mask=in1_x[:, None], other=0.0).to(tl.float32)
+        if i_tb == 0:
+            if use_init:
+                h1 = tl.where(src1[:, None] == -1, c2[None, :], 0.0)
+                x1 = tl.where(src1[:, None] >= 0, x1, h1)
+
+        # Tap 0 (current: t) -> w3
+        x0 = tl.load(x_ptr + t_abs[:, None] * stride_x_tok + c_off[None, :], mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+        acc = x3 * w0[None, :] + x2 * w1[None, :] + x1 * w2[None, :] + x0 * w3[None, :]
+        y = acc * tl.sigmoid(acc)
+
+        # Update conv_states[slot, c_off, 0..3] solely from i_tb == 0 (no cross-CTA RAW race).
+        if i_tb == 0:
+            if has_slot:
+                # j = 0 -> seq_len - 3
+                s0 = seq_len - 3
+                v0_x = tl.load(x_ptr + (bos + s0) * stride_x_tok + c_off, mask=(s0 >= 0), other=0.0).to(tl.float32)
+                v0 = tl.where(s0 >= 0, v0_x, tl.where(s0 == -2, c1, tl.where(s0 == -1, c2, 0.0)))
+                # j = 1 -> seq_len - 2
+                s1 = seq_len - 2
+                v1_x = tl.load(x_ptr + (bos + s1) * stride_x_tok + c_off, mask=(s1 >= 0), other=0.0).to(tl.float32)
+                v1 = tl.where(s1 >= 0, v1_x, tl.where(s1 == -1, c2, 0.0))
+                # j = 2 -> seq_len - 1
+                s2 = seq_len - 1
+                v2 = tl.load(x_ptr + (bos + s2) * stride_x_tok + c_off, mask=(s2 >= 0), other=0.0).to(tl.float32)
+                tl.store(cs_base + 0 * stride_cs_tok, v0.to(cs_ptr.dtype.element_ty))
+                tl.store(cs_base + 1 * stride_cs_tok, v1.to(cs_ptr.dtype.element_ty))
+                tl.store(cs_base + 2 * stride_cs_tok, v2.to(cs_ptr.dtype.element_ty))
+
+        if i_blk < H:
+            inv = tl.rsqrt(tl.sum(y * y, axis=1) + 1e-6)
+            y_norm = y * inv[:, None]
+            tl.store(q_ptr + (t_abs[:, None] * (H * D)) + i_blk * D + offs_d[None, :], y_norm.to(q_ptr.dtype.element_ty), mask=mask_t[:, None])
+        elif i_blk < 2 * H:
+            i_h = i_blk - H
+            inv = tl.rsqrt(tl.sum(y * y, axis=1) + 1e-6)
+            y_norm = y * inv[:, None]
+            tl.store(k_ptr + (t_abs[:, None] * (H * D)) + i_h * D + offs_d[None, :], y_norm.to(k_ptr.dtype.element_ty), mask=mask_t[:, None])
+        else:
+            i_hv = i_blk - 2 * H
+            tl.store(v_ptr + (t_abs[:, None] * (HV * D)) + i_hv * D + offs_d[None, :], y.to(v_ptr.dtype.element_ty), mask=mask_t[:, None])
+            a_v = tl.load(a_ptr + t_abs * stride_a_tok + i_hv * stride_a_h, mask=mask_t, other=0.0).to(tl.float32)
+            b_v = tl.load(b_ptr + t_abs * stride_b_tok + i_hv * stride_b_h, mask=mask_t, other=0.0).to(tl.float32)
+            A_log_v = tl.load(A_log_ptr + i_hv).to(tl.float32)
+            dt_bias_v = tl.load(dt_bias_ptr + i_hv).to(tl.float32)
+            xv = a_v + dt_bias_v
+            sp = tl.where(xv > 0.0, xv + tl.log(1.0 + tl.exp(-xv)), tl.log(1.0 + tl.exp(xv)))
+            sp = tl.where(xv <= 20.0, sp, xv)
+            gv = -tl.exp(A_log_v) * sp
+            if OUTPUT_G_EXP:
+                gv = tl.exp(gv)
+            bv = tl.sigmoid(b_v)
+            if BETA_SCALE != 1.0:
+                bv = bv * BETA_SCALE
+            gb_off = t_abs * HV + i_hv
+            tl.store(g_ptr + gb_off, gv, mask=mask_t)
+            tl.store(beta_ptr + gb_off, bv, mask=mask_t)
+
+    _AMDA_GDN_PREFILL_CONV_KERNEL = _amda_gdn_prefill_conv_1seq_kernel
+    return _AMDA_GDN_PREFILL_CONV_KERNEL
+
+
+_AMDA_SCOPED_ROCM_STATE = threading.local()
+
+
+def _decode_kfd_gfx_target_version(ver):
+    ver = int(ver)
+    if ver <= 0:
+        return ""
+    major = ver // 10000
+    minor = (ver // 100) % 100
+    step = ver % 100
+    if major < 9 or major > 15:
+        return ""
+    return f"gfx{major}{minor:x}{step:x}"
+
+
+def _amda_detect_gcn_arch_no_cuda_init(nodes_glob="/sys/class/kfd/kfd/topology/nodes/*/properties"):
+    cached = _AMDA_INDUCTOR_AMD_PROPS_CACHE.get(0)
+    if isinstance(cached, dict) and cached.get("arch"):
+        return str(cached["arch"]).split(":", 1)[0].strip()
+    if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
+        raw = _AMDA_TRITON_TEST_UTILS_FACTORY().get_device_properties(0)
+        if isinstance(raw, dict) and raw.get("arch"):
+            return str(raw["arch"]).split(":", 1)[0].strip()
+    if _AMDA_TRITON_DRIVER_INSTANCE is not None:
+        raw = _AMDA_TRITON_DRIVER_INSTANCE.utils.get_device_properties(0)
+        if isinstance(raw, dict) and raw.get("arch"):
+            return str(raw["arch"]).split(":", 1)[0].strip()
+    for path in sorted(glob.glob(nodes_glob)):
+        try:
+            simd_count = 0
+            gfx_ver = 0
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    if parts[0] == "simd_count":
+                        simd_count = int(parts[1])
+                    elif parts[0] == "gfx_target_version":
+                        gfx_ver = int(parts[1])
+            if simd_count > 0 and gfx_ver > 0:
+                arch = _decode_kfd_gfx_target_version(gfx_ver)
+                if arch:
+                    return arch
+        except Exception:
+            continue
+    props = _amda_inductor_amd_props(0)
+    if isinstance(props, dict) and props.get("arch"):
+        return str(props["arch"]).split(":", 1)[0].strip()
+    return ""
+
+
+@contextlib.contextmanager
+def _amda_scoped_rocm_route(pkg_name):
+    pkgs = getattr(_AMDA_SCOPED_ROCM_STATE, "pkgs", None)
+    if pkgs is None:
+        pkgs = {}
+        _AMDA_SCOPED_ROCM_STATE.pkgs = pkgs
+    pkgs[pkg_name] = pkgs.get(pkg_name, 0) + 1
+    try:
+        yield
+    finally:
+        cnt = pkgs.get(pkg_name, 0) - 1
+        if cnt <= 0:
+            pkgs.pop(pkg_name, None)
+        else:
+            pkgs[pkg_name] = cnt
+
+
+def _purge_submodules(prefix):
+    dot_prefix = prefix + "."
+    for key in [k for k in sys.modules if k == prefix or k.startswith(dot_prefix)]:
+        sys.modules.pop(key, None)
+
+
+class _AmdaRocmPlatformLoader(importlib.abc.Loader):
+    def __init__(self, orig_loader):
+        self._orig = orig_loader
+
+    def create_module(self, spec):
+        if self._orig is not None and hasattr(self._orig, "create_module"):
+            return self._orig.create_module(spec)
+        return None
+
+    def exec_module(self, module):
+        arch = _amda_detect_gcn_arch_no_cuda_init()
+        torch_cuda = None
+        orig_gdp = None
+        if arch:
+            try:
+                import torch
+                torch_cuda = getattr(torch, "cuda", None)
+                orig_gdp = getattr(torch_cuda, "get_device_properties", None)
+            except Exception:
+                torch_cuda = None
+                orig_gdp = None
+            if callable(orig_gdp):
+                def _amda_no_init_gdp(device=None):
+                    if (
+                        device is None
+                        or device == 0
+                        or device == "cuda"
+                        or device == "cuda:0"
+                        or (getattr(device, "type", None) == "cuda" and getattr(device, "index", None) in (0, None))
+                    ):
+                        return types.SimpleNamespace(gcnArchName=arch)
+                    props = orig_gdp(device)
+                    if not hasattr(props, "gcnArchName"):
+                        return types.SimpleNamespace(gcnArchName=arch)
+                    return props
+                torch_cuda.get_device_properties = _amda_no_init_gdp
+        try:
+            self._orig.exec_module(module)
+        finally:
+            if torch_cuda is not None and orig_gdp is not None:
+                torch_cuda.get_device_properties = orig_gdp
+        if arch:
+            module._get_gcn_arch = lambda _a=arch: _a
+            module.__amda_rocm_platform_bridged__ = True
+            _trace(f"bridged vllm.platforms.rocm (_GCN_ARCH={arch}, fork-safe no CUDA init)")
+
+
+def _amd_pkg_hard_requires_aiter(amd_dir):
+    if importlib.util.find_spec("aiter") is not None:
+        return False
+    import ast
+    skip_dirs = {"mono", "specialized_decode", "largestep", "__pycache__"}
+    for root, dirs, files in os.walk(amd_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in files:
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    src = f.read()
+            except OSError:
+                continue
+            if "aiter" not in src:
+                continue
+            try:
+                tree = ast.parse(src, filename=path)
+            except SyntaxError:
+                continue
+            stack = [(tree, False, False)]
+            while stack:
+                node, in_try, in_if = stack.pop()
+                if isinstance(node, ast.Import):
+                    if not in_try and not in_if:
+                        for alias in node.names:
+                            if alias.name == "aiter" or alias.name.startswith("aiter."):
+                                return True
+                    continue
+                if isinstance(node, ast.ImportFrom):
+                    if not in_try and not in_if and node.level == 0:
+                        mod = node.module or ""
+                        if mod == "aiter" or mod.startswith("aiter."):
+                            return True
+                    continue
+                next_try = in_try or isinstance(node, ast.Try)
+                next_if = in_if or isinstance(node, ast.If)
+                for child in ast.iter_child_nodes(node):
+                    stack.append((child, next_try, next_if))
+    return False
+
+
+class _AmdaVllmVendorModelLoader(importlib.abc.Loader):
+    def __init__(self, orig_loader, fullname):
+        self._orig = orig_loader
+        self._fullname = fullname
+
+    def create_module(self, spec):
+        if self._orig is not None and hasattr(self._orig, "create_module"):
+            return self._orig.create_module(spec)
+        return None
+
+    def exec_module(self, module):
+        if "vllm.platforms.cuda" in sys.modules:
+            _patch_vllm_cuda_platform(sys.modules["vllm.platforms.cuda"])
+        base_keys = ("__name__", "__package__", "__path__", "__spec__", "__loader__", "__file__", "__cached__")
+        base_snapshot = {k: module.__dict__[k] for k in base_keys if k in module.__dict__}
+        try:
+            with _amda_scoped_rocm_route(self._fullname):
+                self._orig.exec_module(module)
+        except (ImportError, ModuleNotFoundError) as exc:
+            _purge_submodules(f"{self._fullname}.amd")
+            module.__dict__.clear()
+            module.__dict__.update(base_snapshot)
+            _trace(f"{self._fullname}: amd path unavailable ({exc}); falling back to nvidia")
+            self._orig.exec_module(module)
+            module.__amda_amd_model_routed__ = False
+            return
+
+        failed = [False]
+        pkg_name = self._fullname
+
+        def _wrap_lazy_fn(orig_fn, fn_label):
+            def _wrapped(*args, **kwargs):
+                if failed[0]:
+                    return orig_fn(*args, **kwargs)
+                try:
+                    with _amda_scoped_rocm_route(pkg_name):
+                        return orig_fn(*args, **kwargs)
+                except (ImportError, ModuleNotFoundError) as exc:
+                    _purge_submodules(f"{pkg_name}.amd")
+                    failed[0] = True
+                    _trace(f"{pkg_name}.{fn_label}: amd path unavailable ({exc}); falling back to nvidia")
+                    return orig_fn(*args, **kwargs)
+            return _wrapped
+
+        orig_getattr = module.__dict__.get("__getattr__")
+        if callable(orig_getattr):
+            module.__getattr__ = _wrap_lazy_fn(orig_getattr, "__getattr__")
+        orig_plat_mod = module.__dict__.get("platform_module")
+        if callable(orig_plat_mod):
+            module.platform_module = _wrap_lazy_fn(orig_plat_mod, "platform_module")
+        module.__amda_amd_model_routed__ = True
+        _trace(f"routed {pkg_name} -> amd path (with automatic nvidia fallback)")
+
+
+def _patch_vllm_triton_attn(mod):
+    if getattr(mod, "__amda_triton_attn_fa2_patched__", False):
         return mod
-    if hasattr(mod, "gdn_prefill_conv_supported"):
-        mod.gdn_prefill_conv_supported = lambda *args, **kwargs: False
-    triton_mtp = getattr(mod, "fused_gdn_decode_post_conv_mtp_triton", None)
-    if callable(triton_mtp):
-        mod.fused_mtp_decode_impl = lambda _fn=triton_mtp: _fn
-        mod.supports_fused_mtp_decode = lambda: True
-    else:
-        mod.supports_fused_mtp_decode = lambda: False
-    mod.__amda_qwen_gdn_patched__ = True
-    _trace("patched vllm qwen_gdn_linear_attn (GDN prefill conv & MTP decode -> Triton)")
+    impl_cls = getattr(mod, "TritonAttentionImpl", None)
+    if impl_cls is None:
+        return mod
+    orig_forward = getattr(impl_cls, "forward", None)
+    if not callable(orig_forward):
+        return mod
+    attn_type_enum = getattr(mod, "AttentionType", None)
+    enc_types = tuple(
+        t for t in (
+            getattr(attn_type_enum, "ENCODER_ONLY", None),
+            getattr(attn_type_enum, "ENCODER", None),
+        )
+        if t is not None
+    )
+
+    def _amda_triton_attn_forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        if (
+            os.environ.get("AMDA_DISABLE_VLLM_FA2_PREFILL") != "1"
+            and attn_metadata is not None
+            and output_scale is None
+            and output_block_scale is None
+            and key is not None
+            and value is not None
+            and not getattr(self, "_is_per_token_head_quant", False)
+            and getattr(getattr(self, "_kv_quant_mode", None), "name", "NONE") == "NONE"
+            and getattr(self, "alibi_slopes", None) is None
+            and getattr(self, "sinks", None) is None
+            and not getattr(self, "logits_soft_cap", None)
+            and attn_metadata.causal is True
+            and getattr(attn_metadata, "mm_prefix_range_tensor", None) is None
+            and getattr(attn_metadata, "rswa_prefix_lens", None) is None
+            and getattr(self, "attn_type", None) not in enc_types
+        ):
+            import torch
+            qsl = attn_metadata.query_start_loc
+            if (
+                qsl is not None
+                and qsl.shape[0] == 2
+                and query.ndim == 3
+                and key.ndim == 3
+                and value.ndim == 3
+                and output.ndim == 3
+                and query.is_cuda
+                and key.is_cuda
+                and value.is_cuda
+                and output.is_cuda
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and query.dtype == key.dtype == value.dtype == output.dtype
+            ):
+                num_actual = int(attn_metadata.num_actual_tokens)
+                max_q = int(attn_metadata.max_query_len)
+                max_k = int(attn_metadata.max_seq_len)
+                d = int(query.shape[2])
+                nhq = int(query.shape[1])
+                nhkv = int(key.shape[1])
+                win = getattr(self, "sliding_window", (-1, -1))
+                win_ok = (
+                    win is None
+                    or win == (-1, -1)
+                    or (
+                        isinstance(win, (tuple, list))
+                        and len(win) == 2
+                        and int(win[0]) >= max_k - 1
+                        and int(win[1]) in (-1, 0)
+                    )
+                )
+                if (
+                    max_q >= 16
+                    and num_actual == max_q == max_k
+                    and d in (64, 128)
+                    and nhkv > 0
+                    and nhq % nhkv == 0
+                    and key.shape[0] >= max_q
+                    and value.shape[0] >= max_q
+                    and output.shape[0] >= max_q
+                    and output.stride(-1) == 1
+                    and win_ok
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    q_s = _ensure_last_dim_contiguous(query[:max_q])
+                    k_s = _ensure_last_dim_contiguous(key[:max_q])
+                    v_s = _ensure_last_dim_contiguous(value[:max_q])
+                    o_s = output[:max_q]
+                    dt = _torch_dtype_code(torch, q_s.dtype)
+                    rc = get_amda_cublas_lib().amdaWheelFlashAttnFwd(
+                        _ptr(q_s), _ptr(k_s), _ptr(v_s), _ptr(o_s),
+                        ctypes.c_void_p(0), ctypes.c_void_p(0),
+                        1, max_q, max_q, nhq, nhkv, d,
+                        0, int(q_s.stride(0)), int(q_s.stride(1)),
+                        0, int(k_s.stride(0)), int(k_s.stride(1)),
+                        0, int(v_s.stride(0)), int(v_s.stride(1)),
+                        0, int(o_s.stride(0)), int(o_s.stride(1)),
+                        0, float(self.scale), 1,
+                        -1, -1, 0.0, int(dt), _stream_ptr(torch, q_s),
+                    )
+                    _check_status(rc, "amda::vllm_triton_attn_fa2_prefill")
+                    return output
+
+        return orig_forward(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        )
+
+    impl_cls.forward = _amda_triton_attn_forward
+    backend_cls = getattr(mod, "TritonAttentionBackend", None)
+    if backend_cls is not None and os.environ.get("AMDA_DISABLE_VLLM_TRITON_HYBRID_BLOCK16") != "1":
+        orig_pref = getattr(backend_cls, "get_preferred_block_size", None)
+        if callable(orig_pref):
+            @classmethod
+            def _amda_get_preferred_block_size(cls, default_block_size):
+                if os.environ.get("AMDA_DISABLE_VLLM_TRITON_HYBRID_BLOCK16") != "1":
+                    try:
+                        from vllm.config.vllm import get_current_vllm_config
+                        vcfg = get_current_vllm_config()
+                        if vcfg is not None and getattr(vcfg, "speculative_config", None) is not None:
+                            return 16
+                    except Exception:
+                        pass
+                return orig_pref(default_block_size)
+            backend_cls.get_preferred_block_size = _amda_get_preferred_block_size
+    mod.__amda_triton_attn_fa2_patched__ = True
+    _trace("patched TritonAttentionImpl.forward (uncached pure causal prefill -> amdaWheelFlashAttnFwd)")
     return mod
 
 
@@ -7148,6 +9198,37 @@ def _patch_vllm_cuda_platform(mod):
             mod._get_backend_priorities = _amda_get_backend_priorities
             mod.__amda_triton_attn_patched__ = True
             _trace("patched vllm.platforms.cuda._get_backend_priorities (TRITON_ATTN/TRITON_MLA first)")
+
+    if (
+        not getattr(mod, "__amda_scoped_rocm_patched__", False)
+        and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1"
+        and os.environ.get("AMDA_DISABLE_VLLM_AMD_MODEL_ROUTE") != "1"
+    ):
+        base_cls = getattr(mod, "CudaPlatformBase", None)
+        if isinstance(base_cls, type):
+            def _make_scoped_toggle(attr_name, rocm_val):
+                raw = getattr(base_cls, attr_name, None)
+                if raw is None:
+                    return None
+                is_cls_method = isinstance(raw, types.MethodType)
+                orig_fn = raw.__func__ if is_cls_method else raw
+                if not callable(orig_fn):
+                    return None
+                def _toggle(target):
+                    pkgs = getattr(_AMDA_SCOPED_ROCM_STATE, "pkgs", None)
+                    if pkgs:
+                        caller = sys._getframe(1).f_globals.get("__name__", "")
+                        if caller in pkgs:
+                            return rocm_val
+                    return orig_fn(target)
+                return classmethod(_toggle) if is_cls_method else _toggle
+            wrapped_rocm = _make_scoped_toggle("is_rocm", True)
+            wrapped_cuda = _make_scoped_toggle("is_cuda", False)
+            if wrapped_rocm is not None and wrapped_cuda is not None:
+                base_cls.is_rocm = wrapped_rocm
+                base_cls.is_cuda = wrapped_cuda
+                mod.__amda_scoped_rocm_patched__ = True
+                _trace("patched CudaPlatformBase.{is_rocm,is_cuda} (caller-scoped AMD model routing)")
 
     if (
         not getattr(mod, "__amda_fp8_fnuz_patched__", False)
@@ -7383,18 +9464,63 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             hook = _patch_vllm_flashinfer
         elif fullname == "vllm.utils.import_utils" and os.environ.get("AMDA_ALLOW_CUTEDSL") != "1":
             hook = _patch_vllm_import_utils
+        elif fullname == "vllm.utils.system_utils":
+            hook = _patch_vllm_system_utils
         elif fullname in ("vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm", "vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm") and os.environ.get("AMDA_ALLOW_CUTEDSL") != "1":
             hook = _patch_vllm_cutedsl_skinny_gemm
-        elif fullname in ("vllm.models.qwen4_exp.nvidia.ops.hc", "vllm.models.qwen4_exp.nvidia.hyperconnection") and os.environ.get("AMDA_ALLOW_CUTEDSL") != "1":
-            hook = _patch_vllm_qwen4_hc
+        elif fullname == "vllm.platforms.rocm" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+            self._active.add(fullname)
+            try:
+                orig_spec = importlib.util.find_spec(fullname)
+            except Exception:
+                orig_spec = None
+            finally:
+                self._active.discard(fullname)
+            if orig_spec is not None and orig_spec.loader is not None:
+                orig_spec.loader = _AmdaRocmPlatformLoader(orig_spec.loader)
+                return orig_spec
+            return None
+        elif (
+            fullname.startswith("vllm.models.")
+            and fullname.count(".") == 2
+            and fullname != "vllm.models.common"
+            and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1"
+            and os.environ.get("AMDA_DISABLE_VLLM_AMD_MODEL_ROUTE") != "1"
+            and _amda_detect_gcn_arch_no_cuda_init()
+        ):
+            self._active.add(fullname)
+            try:
+                orig_spec = importlib.util.find_spec(fullname)
+            except Exception:
+                orig_spec = None
+            finally:
+                self._active.discard(fullname)
+            locs = getattr(orig_spec, "submodule_search_locations", None) if orig_spec is not None else None
+            amd_dir = None
+            has_nv = False
+            if locs:
+                for base_dir in locs:
+                    cand_amd = os.path.join(base_dir, "amd")
+                    if amd_dir is None and os.path.isdir(cand_amd):
+                        amd_dir = cand_amd
+                    if os.path.isdir(os.path.join(base_dir, "nvidia")):
+                        has_nv = True
+            if (
+                orig_spec is not None
+                and orig_spec.loader is not None
+                and amd_dir is not None
+                and has_nv
+                and not _amd_pkg_hard_requires_aiter(amd_dir)
+            ):
+                orig_spec.loader = _AmdaVllmVendorModelLoader(orig_spec.loader, fullname)
+                return orig_spec
+            return None
         elif fullname == "vllm.v1.sample.ops.topk_topp_triton" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
             hook = _patch_vllm_topk_topp_triton
-        elif fullname == "vllm.model_executor.layers.mamba.ops.gdn_prefill_conv" and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-            hook = _patch_vllm_gdn_prefill_conv
-        elif fullname == "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn" and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-            hook = _patch_vllm_qwen_gdn
         elif fullname == "vllm.platforms.cuda":
             hook = _patch_vllm_cuda_platform
+        elif fullname == "vllm.v1.attention.backends.triton_attn" and os.environ.get("AMDA_DISABLE_VLLM_FA2_PREFILL") != "1" and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+            hook = _patch_vllm_triton_attn
         elif fullname == "vllm.model_executor.layers.fused_moe.fused_moe" and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
             hook = _patch_vllm_fused_moe
         elif fullname in ("sgl_kernel", "sgl_kernel.common_ops") and os.environ.get("AMDA_DISABLE_SGL_KERNEL_SHIM") != "1":
@@ -7540,17 +9666,12 @@ def install():
     for sg_mod in ("vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm", "vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm"):
         if sg_mod in sys.modules and os.environ.get("AMDA_ALLOW_CUTEDSL") != "1":
             _patch_vllm_cutedsl_skinny_gemm(sys.modules[sg_mod])
-    for hc_mod in ("vllm.models.qwen4_exp.nvidia.ops.hc", "vllm.models.qwen4_exp.nvidia.hyperconnection"):
-        if hc_mod in sys.modules and os.environ.get("AMDA_ALLOW_CUTEDSL") != "1":
-            _patch_vllm_qwen4_hc(sys.modules[hc_mod])
     if "vllm.v1.sample.ops.topk_topp_triton" in sys.modules and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
         _patch_vllm_topk_topp_triton(sys.modules["vllm.v1.sample.ops.topk_topp_triton"])
-    if "vllm.model_executor.layers.mamba.ops.gdn_prefill_conv" in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-        _patch_vllm_gdn_prefill_conv(sys.modules["vllm.model_executor.layers.mamba.ops.gdn_prefill_conv"])
-    if "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn" in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_C_SHIM") != "1":
-        _patch_vllm_qwen_gdn(sys.modules["vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"])
     if "vllm.platforms.cuda" in sys.modules:
         _patch_vllm_cuda_platform(sys.modules["vllm.platforms.cuda"])
+    if "vllm.v1.attention.backends.triton_attn" in sys.modules and os.environ.get("AMDA_DISABLE_VLLM_FA2_PREFILL") != "1" and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        _patch_vllm_triton_attn(sys.modules["vllm.v1.attention.backends.triton_attn"])
     if "vllm.model_executor.layers.fused_moe.fused_moe" in sys.modules and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
         _patch_vllm_fused_moe(sys.modules["vllm.model_executor.layers.fused_moe.fused_moe"])
     for sgl_mod in ("sgl_kernel", "sgl_kernel.common_ops"):
@@ -8988,13 +11109,6 @@ try:
     assert _ch.InductorChoices.should_use_persistent_reduction(_feat_ok, False) is True
     assert _ch.InductorChoices().should_use_persistent_reduction(_feat_ok, False) is True
     assert _ch.InductorChoices.should_use_persistent_reduction(_feat_big, False) is False
-    # v30: GatedResidual HC patch & topk_topp_triton Wave64 patch
-    class _FakeGatedResidual:
-        def __init__(self):
-            self._use_hc_down_silu_triton = True
-    _fake_hc_mod = types.SimpleNamespace(GatedResidual=_FakeGatedResidual)
-    ws._patch_vllm_qwen4_hc(_fake_hc_mod)
-    assert _FakeGatedResidual()._use_hc_down_silu_triton is False
     # v32: vllm_moe_sum CPU fallback and AMDA_DISABLE_TRITON_MOE_SUM=1 bypass
     class _FakeTensor:
         def __init__(self, data, is_cuda=False):
@@ -9049,9 +11163,9 @@ try:
     sys.modules["triton"] = types.SimpleNamespace(language=_fake_tl)
     sys.modules["triton.language"] = _fake_tl
     try:
-        _fake_tt_mod = types.SimpleNamespace(BINS=8192, ROUNDS=4, WARPS=16, BIN_SCALE=512.0, TAIL_RANGE=256.0, GATHER_SCAN=False)
+        _fake_tt_mod = types.SimpleNamespace(BINS=8192, ROUNDS=4, WARPS=16, BIN_SCALE=512.0, TAIL_RANGE=256.0, GATHER_SCAN=False, RELAXED_POLL=False)
         ws._patch_vllm_topk_topp_triton(_fake_tt_mod)
-        assert _fake_tt_mod.BINS == 128 and _fake_tt_mod.ROUNDS == 5 and _fake_tt_mod.WARPS == 8 and _fake_tt_mod.GATHER_SCAN is True
+        assert _fake_tt_mod.BINS == 128 and _fake_tt_mod.ROUNDS == 5 and _fake_tt_mod.WARPS == 8 and _fake_tt_mod.GATHER_SCAN is True and _fake_tt_mod.RELAXED_POLL is True
     finally:
         if _orig_triton is None: sys.modules.pop("triton", None)
         else: sys.modules["triton"] = _orig_triton
@@ -9688,6 +11802,400 @@ assert hw.has_visible_nvidia_gpu() is False
         assert!(
             chk.status.success(),
             "jax hw hook test failed:\n{}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v34_wheel_shim_caches_qsa_and_hybrid_block_size() {
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("amda_v34_shims_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let amda_lib = tmp.join("amda/lib");
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+        fs::write(amda_lib.join("libamda_cuda.so"), b"stub").unwrap();
+        fs::create_dir_all(tmp.join("amda/bin")).unwrap();
+        let fake_bin = tmp.join("amda/bin/amda");
+        write_executable_script(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let ch_sum = install_amda_cuda_home(&venv, &amda_lib, Some(&fake_bin), false, false)
+            .expect("install amda_cuda_home");
+        install_python_wheel_op_shims_with_cuda_home(
+            &sp,
+            &amda_lib,
+            Some(&ch_sum.cuda_home_dir),
+            false,
+            false,
+        )
+        .expect("install wheel shims");
+
+        let chk = Command::new("python3")
+            .env("PYTHONPATH", &sp)
+            .env_remove("AMDA_DISABLE_TRITON_BACKEND")
+            .env_remove("AMDA_DISABLE_QSA_CDNA_TUNE")
+            .env_remove("AMDA_DISABLE_VLLM_TRITON_HYBRID_BLOCK16")
+            .args([
+                "-c",
+                r#"
+import builtins, os, sys, types
+import amda_wheel_shims as ws
+
+# 1. Verify _find_amda_libcuda_path / _find_triton_amd_codegen / _amda_native_triton_available caching
+ws._AMDA_LIBCUDA_PATH_CACHE.clear()
+ws._AMDA_TRITON_CODEGEN_CACHE.clear()
+ws._AMDA_NATIVE_TRITON_AVAIL_CACHE.clear()
+key = (os.environ.get("AMDA_LIB_DIR", "").strip(), ws.DEFAULT_AMDA_LIB_DIR)
+ws._AMDA_LIBCUDA_PATH_CACHE[key] = "/fake/libcuda.so.1"
+ws._AMDA_TRITON_CODEGEN_CACHE["path"] = "/fake/libtriton_amd_codegen.so"
+orig_open = builtins.open
+open_calls = []
+def spy_open(path, *a, **kw):
+    if path == "/proc/self/maps":
+        open_calls.append(path)
+    return orig_open(path, *a, **kw)
+builtins.open = spy_open
+try:
+    for _ in range(5):
+        assert ws._amda_inductor_amd_tuning_active() is True
+    assert open_calls == [], f"unexpected /proc/self/maps reads: {open_calls}"
+    os.environ["AMDA_DISABLE_TRITON_BACKEND"] = "1"
+    assert ws._amda_inductor_amd_tuning_active() is False
+    os.environ.pop("AMDA_DISABLE_TRITON_BACKEND", None)
+    assert ws._amda_inductor_amd_tuning_active() is True
+finally:
+    builtins.open = orig_open
+
+# 2. Verify general _VLLM_C_OP_TABLE has GDN ops and KFD arch decoding
+assert "gdn_prefill_conv" in ws._VLLM_C_OP_TABLE
+assert "fused_gdn_decode_post_conv_mtp" in ws._VLLM_C_OP_TABLE
+for _getter in (
+    "_get_amda_rms_norm_kernel",
+    "_get_amda_fused_add_rms_norm_kernel",
+    "_get_amda_moe_align_kernels",
+    "_get_amda_silu_and_mul_group_quant_fp8_kernels",
+    "_get_amda_group_quant_fp8_1wg_kernel",
+):
+    assert callable(getattr(ws, _getter)), f"missing {_getter}"
+assert ws._decode_kfd_gfx_target_version(90402) == "gfx942"
+assert ws._decode_kfd_gfx_target_version(90010) == "gfx90a"
+assert ws._decode_kfd_gfx_target_version(90500) == "gfx950"
+assert ws._decode_kfd_gfx_target_version(120001) == "gfx1201"
+assert ws._decode_kfd_gfx_target_version(0) == ""
+
+# 3. Verify _AmdaRocmPlatformLoader populates _GCN_ARCH without calling torch.cuda.get_device_properties
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(
+    get_device_properties=lambda idx: {"arch": "gfx942", "warpSize": 64, "max_shared_mem": 65536, "multiprocessor_count": 304}
+)
+ws._AMDA_INDUCTOR_AMD_PROPS_CACHE.clear()
+_gdp_calls = []
+_fake_torch_rocm = types.SimpleNamespace(cuda=types.SimpleNamespace(get_device_properties=lambda dev=None: (_gdp_calls.append(dev) or types.SimpleNamespace())))
+_orig_torch_m = sys.modules.get("torch")
+sys.modules["torch"] = _fake_torch_rocm
+try:
+    class _FakeRocmOrigLoader:
+        def exec_module(self, mod):
+            import torch
+            mod._GCN_ARCH = torch.cuda.get_device_properties("cuda").gcnArchName
+            mod._get_gcn_arch = lambda: mod._GCN_ARCH
+    _rocm_mod = types.ModuleType("vllm.platforms.rocm")
+    ws._AmdaRocmPlatformLoader(_FakeRocmOrigLoader()).exec_module(_rocm_mod)
+    assert _rocm_mod._GCN_ARCH == "gfx942"
+    assert _rocm_mod._get_gcn_arch() == "gfx942"
+    assert _rocm_mod.__amda_rocm_platform_bridged__ is True
+    assert _gdp_calls == [], f"unexpected real get_device_properties calls: {_gdp_calls}"
+finally:
+    if _orig_torch_m is None:
+        sys.modules.pop("torch", None)
+    else:
+        sys.modules["torch"] = _orig_torch_m
+
+# 4. Verify _AmdaVllmVendorModelLoader routes lazy & eager vllm.models.* to amd with nvidia fallback
+class _FakePlatform:
+    _enum = "CUDA"
+    def is_rocm(self): return self._enum == "ROCM"
+    def is_cuda(self): return self._enum == "CUDA"
+_fake_cuda_plat_mod = types.SimpleNamespace(CudaPlatformBase=_FakePlatform)
+_orig_vplat_cuda = sys.modules.get("vllm.platforms.cuda")
+sys.modules["vllm.platforms.cuda"] = _fake_cuda_plat_mod
+try:
+    ws._patch_vllm_cuda_platform(_fake_cuda_plat_mod)
+    _plat = _FakePlatform()
+    assert _plat.is_rocm() is False and _plat.is_cuda() is True
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as _td:
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_lazy", "amd"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_lazy", "nvidia"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_lazy_fb", "amd"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_lazy_fb", "nvidia"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_eager_fb", "amd"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_eager_fb", "nvidia"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_hard_aiter", "amd", "ops"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_hard_aiter", "nvidia"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_opt_aiter", "amd", "ops"))
+        os.makedirs(os.path.join(_td, "vllm", "models", "fake_opt_aiter", "nvidia"))
+        for _root in ("vllm", os.path.join("vllm", "models")):
+            open(os.path.join(_td, _root, "__init__.py"), "w").close()
+        # (a) lazy package succeeding on amd, verifying transitive submodule sees is_rocm()==False, is_cuda()==True
+        open(os.path.join(_td, "vllm/models/fake_lazy/__init__.py"), "w").write(
+            "import importlib, sys\n"
+            "def __getattr__(name):\n"
+            "    plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "    sub = 'amd' if plat.is_rocm() else 'nvidia'\n"
+            "    return importlib.import_module(f'.{sub}.model', __name__).CLS\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_lazy/amd/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_lazy/amd/model.py"), "w").write(
+            "import sys\n"
+            "plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "assert plat.is_rocm() is False and plat.is_cuda() is True\n"
+            "CLS = 'amd_lazy'\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_lazy/nvidia/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_lazy/nvidia/model.py"), "w").write("CLS = 'nvidia_lazy'\n")
+        # (b) lazy package falling back to nvidia when amd raises ModuleNotFoundError('aiter')
+        open(os.path.join(_td, "vllm/models/fake_lazy_fb/__init__.py"), "w").write(
+            "import importlib, sys\n"
+            "def __getattr__(name):\n"
+            "    plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "    sub = 'amd' if plat.is_rocm() else 'nvidia'\n"
+            "    return importlib.import_module(f'.{sub}.model', __name__).CLS\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_lazy_fb/amd/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_lazy_fb/amd/model.py"), "w").write("raise ModuleNotFoundError('aiter')\n")
+        open(os.path.join(_td, "vllm/models/fake_lazy_fb/nvidia/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_lazy_fb/nvidia/model.py"), "w").write("CLS = 'nvidia_lazy_fb'\n")
+        # (c) eager package falling back to nvidia when amd raises ModuleNotFoundError('aiter')
+        open(os.path.join(_td, "vllm/models/fake_eager_fb/__init__.py"), "w").write(
+            "import sys\n"
+            "plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "if plat.is_rocm():\n"
+            "    from .amd.model import CLS\n"
+            "else:\n"
+            "    from .nvidia.model import CLS\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_eager_fb/amd/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_eager_fb/amd/model.py"), "w").write("raise ModuleNotFoundError('aiter')\n")
+        open(os.path.join(_td, "vllm/models/fake_eager_fb/nvidia/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_eager_fb/nvidia/model.py"), "w").write("CLS = 'nvidia_eager_fb'\n")
+        # (d) package with unconditional lazy aiter import inside amd/ops/helper.py stays on nvidia
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/__init__.py"), "w").write(
+            "import sys\n"
+            "plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "if plat.is_rocm():\n"
+            "    from .amd.model import CLS\n"
+            "else:\n"
+            "    from .nvidia.model import CLS\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/amd/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/amd/model.py"), "w").write("CLS = 'amd_hard_aiter'\n")
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/amd/ops/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/amd/ops/helper.py"), "w").write(
+            "def run():\n"
+            "    from aiter import foo\n"
+            "    return foo\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/nvidia/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_hard_aiter/nvidia/model.py"), "w").write("CLS = 'nvidia_hard_aiter'\n")
+        # (e) package with if-guarded optional aiter import inside amd/ops/helper.py still routes to amd
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/__init__.py"), "w").write(
+            "import sys\n"
+            "plat = sys.modules['vllm.platforms.cuda']._inst\n"
+            "if plat.is_rocm():\n"
+            "    from .amd.model import CLS\n"
+            "else:\n"
+            "    from .nvidia.model import CLS\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/amd/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/amd/model.py"), "w").write("CLS = 'amd_opt_aiter'\n")
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/amd/ops/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/amd/ops/helper.py"), "w").write(
+            "def run(flag):\n"
+            "    if flag:\n"
+            "        from aiter import foo\n"
+            "        return foo\n"
+        )
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/nvidia/__init__.py"), "w").close()
+        open(os.path.join(_td, "vllm/models/fake_opt_aiter/nvidia/model.py"), "w").write("CLS = 'nvidia_opt_aiter'\n")
+        _fake_cuda_plat_mod._inst = _plat
+        _orig_sys_path = list(sys.path)
+        sys.path.insert(0, _td)
+        _finder = ws._AmdaWheelMetaFinder()
+        sys.meta_path.insert(0, _finder)
+        try:
+            import vllm.models.fake_lazy as _fl
+            assert _fl.Model == "amd_lazy"
+            assert _fl.__amda_amd_model_routed__ is True
+            assert _plat.is_rocm() is False and _plat.is_cuda() is True
+            import vllm.models.fake_lazy_fb as _flf
+            assert _flf.Model == "nvidia_lazy_fb"
+            assert "vllm.models.fake_lazy_fb.amd.model" not in sys.modules
+            import vllm.models.fake_eager_fb as _fef
+            assert _fef.CLS == "nvidia_eager_fb"
+            assert "vllm.models.fake_eager_fb.amd.model" not in sys.modules
+            import vllm.models.fake_hard_aiter as _fha
+            assert _fha.CLS == "nvidia_hard_aiter" and not getattr(_fha, "__amda_amd_model_routed__", False)
+            import vllm.models.fake_opt_aiter as _foa
+            assert _foa.CLS == "amd_opt_aiter" and _foa.__amda_amd_model_routed__ is True
+        finally:
+            if _finder in sys.meta_path:
+                sys.meta_path.remove(_finder)
+            sys.path[:] = _orig_sys_path
+            for _k in [k for k in sys.modules if k == "vllm" or k.startswith("vllm.models.fake_") or k == "vllm.models"]:
+                sys.modules.pop(_k, None)
+finally:
+    if _orig_vplat_cuda is None:
+        sys.modules.pop("vllm.platforms.cuda", None)
+    else:
+        sys.modules["vllm.platforms.cuda"] = _orig_vplat_cuda
+
+# 5. Verify _amda_jit_run retries native num_stages=1 before PTX fallback & latches on CDNA spills
+class _FakeOutOfResources(Exception):
+    pass
+_fake_errs = types.SimpleNamespace(OutOfResources=_FakeOutOfResources)
+_fake_drv_inst = types.SimpleNamespace(__amda_native_triton__=True)
+_fake_drv_cfg = types.SimpleNamespace(active=_fake_drv_inst)
+_fake_triton_drv = types.SimpleNamespace(driver=_fake_drv_cfg)
+class _FakeJIT:
+    def __init__(self, fn):
+        self._fn = fn
+        self.arg_names = ()
+    def run(self, *args, grid, warmup, **kwargs):
+        return self._fn(self, *args, grid=grid, warmup=warmup, **kwargs)
+_fake_jit_mod = types.SimpleNamespace(JITFunction=_FakeJIT)
+_orig_mods = {k: sys.modules.get(k) for k in ("triton.runtime.errors", "triton.runtime.driver", "triton.runtime.jit")}
+sys.modules["triton.runtime.errors"] = _fake_errs
+sys.modules["triton.runtime.driver"] = _fake_triton_drv
+sys.modules["triton.runtime.jit"] = _fake_jit_mod
+_orig_fb_drv = ws._get_cuda_fallback_driver
+_fb_called = []
+ws._get_cuda_fallback_driver = lambda: (_fb_called.append(True) or (_ for _ in ()).throw(AssertionError("should not fall back to PTX")))
+try:
+    ws._patch_triton_runtime_jit(_fake_jit_mod)
+    _seen_stages = []
+    def _lds_fn(self, *a, grid, warmup, **kw):
+        _seen_stages.append(kw.get("num_stages"))
+        if kw.get("num_stages", 1) > 1:
+            raise _FakeOutOfResources("out of resource: shared memory")
+        return types.SimpleNamespace(n_spills=0)
+    _j1 = _FakeJIT(_lds_fn)
+    _j1.run(grid=(1,), warmup=False, num_stages=2)
+    assert _seen_stages == [2, 1] and _j1._amda_auto_max_stages == 1 and not _fb_called
+    _j1.run(grid=(1,), warmup=False, num_stages=4)
+    assert _seen_stages == [2, 1, 1]
+
+    _spill_stages = []
+    def _spill_fn(self, *a, grid, warmup, **kw):
+        _spill_stages.append((warmup, kw.get("num_stages")))
+        return types.SimpleNamespace(n_spills=16 if kw.get("num_stages", 1) >= 2 else 0)
+    _j2 = _FakeJIT(_spill_fn)
+    _j2.run(grid=(1,), warmup=False, num_stages=2)
+    assert _spill_stages == [(False, 2), (True, 1)] and _j2._amda_auto_max_stages_by_warps == {4: 1}
+    _j2.run(grid=(1,), warmup=True, num_stages=2)
+    assert _spill_stages == [(False, 2), (True, 1), (True, 1)]
+    _j3 = _FakeJIT(_spill_fn)
+    _j3.run(grid=(1,), warmup=True, num_stages=2)
+    assert _spill_stages[-2:] == [(True, 2), (True, 1)] and _j3._amda_auto_max_stages_by_warps == {4: 1}
+
+    _reg_stages = []
+    def _reg_fn(self, *a, grid, warmup, **kw):
+        nw = kw.get("num_warps", 1)
+        st = kw.get("num_stages", 1)
+        _reg_stages.append((warmup, nw, st))
+        n_regs = 254 if (nw == 1 and st >= 2) else 188
+        return types.SimpleNamespace(n_spills=0, n_regs=n_regs)
+    _j4 = _FakeJIT(_reg_fn)
+    _j4.run(grid=(1,), warmup=False, num_warps=1, num_stages=2)
+    assert _reg_stages == [(False, 1, 2), (True, 1, 1)] and _j4._amda_auto_max_stages_by_warps == {1: 1}
+    _j4.run(grid=(1,), warmup=False, num_warps=1, num_stages=2)
+    assert _reg_stages == [(False, 1, 2), (True, 1, 1), (False, 1, 1)]
+    _j4.run(grid=(1,), warmup=False, num_warps=2, num_stages=2)
+    assert _reg_stages == [(False, 1, 2), (True, 1, 1), (False, 1, 1), (False, 2, 2)]
+    assert 2 not in _j4._amda_auto_max_stages_by_warps
+finally:
+    ws._get_cuda_fallback_driver = _orig_fb_drv
+    for _k, _v in _orig_mods.items():
+        if _v is None: sys.modules.pop(_k, None)
+        else: sys.modules[_k] = _v
+
+# 6. Verify TritonAttentionBackend.get_preferred_block_size returns 16 only with speculative_config
+_cur_vcfg = [types.SimpleNamespace(speculative_config=None)]
+sys.modules["vllm.config.vllm"] = types.SimpleNamespace(get_current_vllm_config=lambda: _cur_vcfg[0])
+class _FakeAttnImpl:
+    def forward(self, *a, **kw):
+        return "orig"
+class _FakeAttnBackend:
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size):
+        return default_block_size
+_fake_ta = types.SimpleNamespace(TritonAttentionImpl=_FakeAttnImpl, TritonAttentionBackend=_FakeAttnBackend)
+ws._patch_vllm_triton_attn(_fake_ta)
+assert _FakeAttnBackend.get_preferred_block_size(64) == 64
+_cur_vcfg[0] = types.SimpleNamespace(speculative_config=object())
+assert _FakeAttnBackend.get_preferred_block_size(64) == 16
+
+# 7. Verify vllm.utils.system_utils.find_loaded_libraries falls back to AMDA for libcudart/libcuda
+_orig_find_amda = ws._find_amda_libcuda_path
+ws._find_amda_libcuda_path = lambda: "/fake/amda/lib/libamda_cuda.so"
+try:
+    _fake_su = types.SimpleNamespace(find_loaded_libraries=lambda _name: [])
+    ws._patch_vllm_system_utils(_fake_su)
+    assert _fake_su.find_loaded_libraries("libcudart") == ["/fake/amda/lib/libamda_cuda.so"]
+    assert _fake_su.find_loaded_libraries("libcuda") == ["/fake/amda/lib/libamda_cuda.so"]
+    assert _fake_su.find_loaded_libraries("cumem_allocator") == []
+finally:
+    ws._find_amda_libcuda_path = _orig_find_amda
+
+# 8. Verify _amda_jit_run invokes fast_launch for callable grid & used_global_vals (9-tuple entry)
+class _FakeTensor:
+    pass
+class _FakeParam(_FakeTensor):
+    pass
+_fake_torch = types.SimpleNamespace(Tensor=_FakeTensor, nn=types.SimpleNamespace(Parameter=_FakeParam))
+_fake_knobs = types.SimpleNamespace(
+    runtime=types.SimpleNamespace(debug=False, launch_enter_hook=None, launch_exit_hook=None, add_stages_inspection_hook=None),
+    compilation=None,
+    amd=types.SimpleNamespace(use_buffer_ops=False),
+)
+_fake_triton = types.SimpleNamespace(knobs=_fake_knobs)
+_seen_fast = []
+_fake_utils = types.SimpleNamespace(fast_launch=lambda entries, grid, stream, args, kwargs, tcls, pcls, bo: (_seen_fast.append((len(entries), callable(grid), tcls is _FakeTensor, pcls is _FakeParam, bo)) or "FAST_HIT"))
+_fake_drv_fl = types.SimpleNamespace(__amda_native_triton__=True, utils=_fake_utils, get_current_device=lambda: 0, get_current_stream=lambda _d: 42)
+_saved_m = {k: sys.modules.get(k) for k in ("torch", "triton", "triton.runtime.driver", "triton.runtime.errors", "triton.runtime.jit")}
+sys.modules["torch"] = _fake_torch
+sys.modules["triton"] = _fake_triton
+sys.modules["triton.runtime.driver"] = types.SimpleNamespace(driver=types.SimpleNamespace(active=_fake_drv_fl))
+sys.modules["triton.runtime.errors"] = _fake_errs
+_fake_jit_mod2 = types.SimpleNamespace(JITFunction=_FakeJIT)
+sys.modules["triton.runtime.jit"] = _fake_jit_mod2
+try:
+    ws._patch_triton_runtime_jit(_fake_jit_mod2)
+    _jf = _FakeJIT(lambda self, *a, grid, warmup, **kw: (_ for _ in ()).throw(AssertionError("should hit fast_launch")))
+    _jf.used_global_vals = {("_SALT", 1): (123, {"_SALT": 123})}
+    _jf._amda_fast_cache = {0: [(1, 64, 0, b"", (), (), "K", 0, (({"_SALT": 123}, "_SALT", 123),))]}
+    _ret = _jf.run(grid=lambda meta: (1,), warmup=False)
+    assert _ret == "FAST_HIT" and _seen_fast == [(1, True, True, True, 0)]
+finally:
+    for _k, _v in _saved_m.items():
+        if _v is None: sys.modules.pop(_k, None)
+        else: sys.modules[_k] = _v
+"#,
+            ])
+            .output()
+            .expect("run v34 wheel shim test");
+        assert!(
+            chk.status.success(),
+            "v34 wheel shim test failed:\n{}",
             String::from_utf8_lossy(&chk.stderr)
         );
         let _ = fs::remove_dir_all(&tmp);
