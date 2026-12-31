@@ -2,9 +2,9 @@
 
 This page is the single up-to-date snapshot of AMDA's verified silicon performance against Stock AMD ROCm (`hipBLASLt`, `MIOpen`, `RCCL`, `ggml-hip`, and `torch+rocm7.1`). Every number below comes from live `/dev/kfd` runs with zero `/opt/rocm` userspace libraries loaded (`BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`).
 
-For historical milestones and reproducible microbenchmarks (`amda bench`), see [BENCHMARKS.md](BENCHMARKS.md). For raw run logs and methodology, see [docs/hardware_reports/](hardware_reports/README.md).
+For production `vllm serve` serving benchmarks, see [VLLM_BENCHMARKS.md](VLLM_BENCHMARKS.md). For historical milestones and reproducible microbenchmarks (`amda bench`), see [BENCHMARKS.md](BENCHMARKS.md). For raw run logs and methodology, see [docs/hardware_reports/](hardware_reports/README.md).
 
-> **Last updated:** December 30, 2026 (`main` @ `9f13f6e`, incorporating M15 `#283`–`#286`, M15b `#289`–`#293`, and M16 TileLang & Numba-CUDA `#298`–`#308`).
+> **Last updated:** December 31, 2026 (`main` @ `f931f4e`, Release [`261231.323`](https://github.com/cleett/amda/releases/tag/261231.323) / PR [`#323`](https://github.com/cleett/amda/pull/323), incorporating M15 `#283`–`#286`, M15b `#289`–`#293`, M16 TileLang & Numba-CUDA `#298`–`#308`, and M18 / `vLLM 0.36.0` `#323`).
 
 ---
 
@@ -15,6 +15,9 @@ For historical milestones and reproducible microbenchmarks (`amda bench`), see [
 | **Collectives** | `8× AllReduce` `4 KiB` / `256 KiB` (`f16`) | `8× MI300X` OAM | `18.97` / `26.11 µs` | `180.1` / `184.6 µs` (`RCCL`) | **`9.5×` / `7.1×` faster** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **Fused TP** | `8×` Fused TP Decode (`4096×512` `f16` / `bf16`) | `8× MI300X` OAM | `32.64` / `32.48 µs` | `196.2` / `200.6 µs` (`hip-graph`) | **`6.0×` / `6.2×` faster** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **Collectives BW** | `8× AllReduce` `128 MiB` (`f32`) | `8× MI300X` OAM | `275.95 GB/s` | `269.19 GB/s` (`RCCL`) | **`1.03×` xGMI parity** | [`m9`](hardware_reports/gfx942-20261216-m9-hotaisle.md) |
+| **`vLLM 0.36.0` Spec** | `Muse-Glimmer-1.5-30B` + DFlash-2 `k=15` | `1× MI300X` VF | **`133.28 tok/s`** (`22.340 ms/step`) | `111.30 tok/s` (`23.692 ms/step`, `rocm10.1`) | **`+19.75%` WIN** (`-1.352 ms/step`) | [`VLLM_BENCHMARKS`](VLLM_BENCHMARKS.md), [`261231.323`](https://github.com/cleett/amda/releases/tag/261231.323) |
+| **`vLLM 0.36.0` BF16** | `Muse-Glimmer-1.5-30B` BF16 Base | `1× MI300X` VF | **`67.02 tok/s`** (`14.858 ms/step`) | `63.76 tok/s` (`15.645 ms/step`, `rocm10.1`) | **`+5.11%` WIN** (`-0.787 ms/step`) | [`VLLM_BENCHMARKS`](VLLM_BENCHMARKS.md), [`261231.323`](https://github.com/cleett/amda/releases/tag/261231.323) |
+| **`vLLM 0.36.0` FP8** | `Qwen/Qwen4-35B-A3B-FP8` (pure `amd/` path) | `1× MI300X` VF | **`162.41 tok/s`** (`31.54 ms` TTFT) | `144.02 tok/s` (`37.32 ms` TTFT, `rocm10.1`) | **`+12.77%` WIN** (`-5.78 ms` TTFT) | [`VLLM_BENCHMARKS`](VLLM_BENCHMARKS.md), [`261231.323`](https://github.com/cleett/amda/releases/tag/261231.323) |
 | **PyTorch SDPA** | `sdpa_f16` `b2×h32×s2048` / `b4×h32×s1024` | `1× MI300X` VF | `240.3` / `207.5 TF/s` | `221.4` / `175.3 TF/s` (`rocm7.1`) | **`1.10×–1.20×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md), [`#231`](https://github.com/cleett/amda/pull/231) |
 | **Triton** | `rmsnorm` `4096×4096` `bf16` | `1× MI300X` VF | `16.5 µs` | `21.7 µs` (`rocm7.1`) | **`1.31×` WIN** | [`ecda250`](hardware_reports/gfx942-20261227-ecda250.md) |
 | **Triton FA2** | `B4×H16×S2048×D128` `128x64 w4` `s=1/2/3` (M15 `HIPBackend`) | `1× MI300X` VF | **`264.0–335.7 TF/s`** (`0.41–0.52 ms`) | `262.0–335.9 TF/s` (`rocm10.2`) | **`0.95×–1.03×` parity** (**`22.7×–50.4×`** vs M14) | [`0c76e1c`](hardware_reports/gfx942-20261229-0c76e1c.md), [`#283`](https://github.com/cleett/amda/pull/283)–[`#286`](https://github.com/cleett/amda/pull/286) |

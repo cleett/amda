@@ -1,6 +1,6 @@
 # AMDA benchmark report
 
-> **Looking for the latest scorecard?** See [PERFORMANCE.md](PERFORMANCE.md) for the consolidated up-to-date snapshot across PyTorch, Triton, `cuDNN`, GEMM, `llama.cpp`, and `8× MI300X` collectives (including honest open gaps).
+> **Looking for the latest scorecard?** See [PERFORMANCE.md](PERFORMANCE.md) for the consolidated up-to-date snapshot across PyTorch, Triton, `cuDNN`, GEMM, `llama.cpp`, and `8× MI300X` collectives (including honest open gaps). For production `vllm serve` serving benchmarks, see [VLLM_BENCHMARKS.md](VLLM_BENCHMARKS.md) and [scripts/bench_vllm.py](../scripts/bench_vllm.py).
 
 This file collects reproducible microbenchmarks from `amda-cli bench` (`crates/amda-cli/src/main.rs`) on RDNA3 (`gfx1100`, Wave32) and CDNA3 (`gfx942`, Wave64), followed by chronological MI300X and MI325X kernel and `llama.cpp` runs compared against Stock ROCm 10.2.
 
