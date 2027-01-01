@@ -29,13 +29,15 @@ At the same time, the upstream PyPI `triton 3.9` wheel already ships a complete 
 
 ## 3. Environment Controls
 
+By default, the hook checks each distinct GPU target against the installed Triton wheel on first backend selection. Triton and Inductor share one process-wide choice. If any visible target fails the check, all devices use CUDA/PTX. Setting `TRITON_DEFAULT_BACKEND=amd` or `hip` explicitly bypasses the target check. The AMDA opt-out below takes precedence.
+
 | Env Var | Default | Effect |
 | --- | --- | --- |
 | `AMDA_DISABLE_TRITON_BACKEND=1` | unset (enabled) | Opt out completely; reverts to `CudaDriver` (PTX → `amda ptxas`). |
 | `AMDA_DISABLE_INDUCTOR_AMD_TUNING=1` | unset (enabled) | Opt out of M15b native AMD TorchInductor/FlexAttention heuristics (`DeviceProperties.type`/`cc`, `ROCm*` heuristic classes); leaves `AmdaTritonDriver` active. |
 | `AMDA_NVRTC_FORCE_PTX=1` / `AMDA_NVRTC_MODE=ptx` | unset (HSACO-first) | Bypass M15b `amda-nvrtc` native COv5 `.hsaco`-first compilation and emit PTX directly. |
 | `AMDA_TRITON_LDS_SPILL_FALLBACK=0` | enabled | Disable automatic `> 64 KiB` LDS-spill fallback to PTX → `__amda_ldsspill` (raises `OutOfResources` like Stock ROCm). |
-| `AMDA_TRACE_TRITON_BACKEND=1` | unset | Log driver activation, stripped NVIDIA-only kwargs (deduplicated), and LDS-spill fallback transitions. |
+| `AMDA_TRACE_TRITON_BACKEND=1` | unset | Log driver activation or the reason for skipping native compilation, stripped NVIDIA-only kwargs (deduplicated), and LDS-spill fallback transitions. |
 
 ---
 

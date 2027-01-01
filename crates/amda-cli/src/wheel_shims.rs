@@ -3834,6 +3834,8 @@ def bnb_optimizer_update_8bit_blockwise(
 
 _AMDA_TRITON_TEST_UTILS_FACTORY = None
 _AMDA_TRITON_DRIVER_INSTANCE = None
+_AMDA_TRITON_NATIVE = None
+_AMDA_TRITON_SELECTION_LOCK = threading.Lock()
 _AMDA_CUDA_FALLBACK_DRIVER = None
 _AMDA_TRITON_FALLBACK_LOCK = threading.Lock()
 _AMDA_IN_AUTOTUNE = threading.local()
@@ -5419,7 +5421,6 @@ def _escape_c_str(s):
 
 _AMDA_LIBCUDA_PATH_CACHE = {}
 _AMDA_TRITON_CODEGEN_CACHE = {}
-_AMDA_NATIVE_TRITON_AVAIL_CACHE = {}
 
 
 def _find_amda_libcuda_path():
@@ -5491,18 +5492,197 @@ def _find_triton_amd_codegen():
     return None
 
 
-def _amda_native_triton_available():
-    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
-        return False
+def _amda_probe_triton_target(arch):
+    import subprocess
+    from triton._C import libtriton
+
+    # HIPBackend.supports_target only checks "hip". ConvertWarpPipeline checks
+    # the architecture even on an empty module. Isolate MLIR's native stderr
+    # and load just this wheel's extension, without site hooks or a JIT cache.
+    probe = """
+import sys
+try:
+    sys.path.insert(0, sys.argv[1])
+    from libtriton import amd, ir
+    ctx = ir.context()
+    pm = ir.pass_manager(ctx)
+    add_pass = amd.passes.ttgpuir.add_warp_pipeline_conversion
+    mod = ir.builder(ctx).create_module()
+except Exception as exc:
+    sys.stderr.write(f"AMDA_PROBE_API_ERROR:{type(exc).__name__}:{exc}\\n")
+    sys.exit(2)
+add_pass(pm, sys.argv[2])
+pm.run(mod, "amda_probe")
+"""
+    result = subprocess.run(
+        [sys.executable, "-ISB", "-c", probe, os.path.dirname(libtriton.__file__), arch],
+        env={k: v for k, v in os.environ.items() if not k.startswith(("MLIR_", "TRITON_"))},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30,
+    )
+    if result.returncode == 0:
+        return True
+    err_text = (result.stderr or "").strip()
+    if result.returncode == 2 or "AMDA_PROBE_API_ERROR:" in err_text:
+        _trace_triton(
+            f"Triton target probe API mismatch for {arch}; keeping native backend ({err_text[:240]})"
+        )
+        return True
+    if err_text:
+        _trace_triton(f"Triton target probe rejected {arch}: {err_text[:240]}")
+    return False
+
+
+def _decode_kfd_isa_target(ver):
+    ver = int(ver)
+    if ver <= 0:
+        return ""
+    major = ver // 10000
+    minor = (ver // 100) % 100
+    step = ver % 100
+    if major < 9 or major > 15:
+        return ""
+    exact = {
+        90008: "gfx908",
+        90010: "gfx90a",
+        90402: "gfx942",
+        90500: "gfx950",
+        100300: "gfx1030",
+        110000: "gfx1100",
+        110001: "gfx1101",
+        110002: "gfx1102",
+        110003: "gfx1103",
+        110500: "gfx1150",
+        110501: "gfx1151",
+        120000: "gfx1200",
+        120001: "gfx1201",
+    }
+    if ver in exact:
+        return exact[ver]
+    if major == 9:
+        if minor == 0:
+            return "gfx908" if step <= 9 else "gfx90a"
+        return "gfx942" if minor <= 4 else "gfx950"
+    if major == 10:
+        return "gfx1030"
+    if major == 11:
+        return "gfx1151" if minor == 5 else "gfx1100"
+    return "gfx1201"
+
+
+def _amda_detect_triton_target_arches(
+    libcuda=None,
+    nodes_glob="/sys/class/kfd/kfd/topology/nodes/*/properties",
+):
     if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
-        return True
-    cache_key = (os.environ.get("AMDA_LIB_DIR", "").strip(), DEFAULT_AMDA_LIB_DIR)
-    if _AMDA_NATIVE_TRITON_AVAIL_CACHE.get(cache_key) is True:
-        return True
-    avail = bool(_find_triton_amd_codegen() and _find_amda_libcuda_path())
-    if avail:
-        _AMDA_NATIVE_TRITON_AVAIL_CACHE[cache_key] = True
-    return avail
+        first = _amda_inductor_amd_props(0)
+        if not first:
+            return None, "cannot read device 0 properties"
+        count = getattr(_AMDA_TRITON_TEST_UTILS_FACTORY(), "get_device_count", lambda: 1)()
+        arches = []
+        for device in range(count):
+            props = first if device == 0 else _amda_inductor_amd_props(device)
+            if not props:
+                return None, f"cannot read device {device} properties"
+            arch = str(props["arch"]).split(":", 1)[0].strip()
+            if arch and arch not in arches:
+                arches.append(arch)
+        return (arches, None) if arches else (None, "cannot determine device arch")
+
+    forced = os.environ.get("AMDA_FORCE_GFX_ARCH", "").strip()
+    if forced:
+        return [forced.split(":", 1)[0].strip()], None
+    if os.environ.get("AMDA_BACKEND", "").strip().lower() == "mock":
+        mock_arch = os.environ.get("AMDA_MOCK_ARCH", "gfx942").strip().split(":", 1)[0].strip()
+        return [mock_arch or "gfx942"], None
+
+    # Read KFD sysfs topology directly so importing torch._inductor does not open /dev/kfd.
+    sysfs_arches = []
+    for path in sorted(glob.glob(nodes_glob)):
+        try:
+            simd_count = 0
+            gfx_ver = 0
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    if parts[0] == "simd_count":
+                        simd_count = int(parts[1])
+                    elif parts[0] == "gfx_target_version":
+                        gfx_ver = int(parts[1])
+            if simd_count > 0 and gfx_ver > 0:
+                arch = _decode_kfd_isa_target(gfx_ver)
+                if arch and arch not in sysfs_arches:
+                    sysfs_arches.append(arch)
+        except Exception:
+            continue
+    if sysfs_arches:
+        return sysfs_arches, None
+
+    if not libcuda:
+        return None, "missing AMDA libcuda"
+    first = _amda_inductor_amd_props(0)
+    if not first:
+        return None, "cannot read device 0 properties"
+    mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
+    lib = ctypes.CDLL(libcuda, mode=mode)
+    get_count = lib.cuDeviceGetCount
+    get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get_count.restype = ctypes.c_int
+    n = ctypes.c_int()
+    if get_count(ctypes.byref(n)) != 0 or n.value < 1:
+        return None, "cannot enumerate AMDA devices"
+    arches = []
+    for device in range(n.value):
+        props = first if device == 0 else _amda_inductor_amd_props(device)
+        if not props:
+            return None, f"cannot read device {device} properties"
+        arch = str(props["arch"]).split(":", 1)[0].strip()
+        if arch and arch not in arches:
+            arches.append(arch)
+    return (arches, None) if arches else (None, "cannot determine device arch")
+
+
+def _amda_triton_skip_reason():
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return "AMDA_DISABLE_TRITON_BACKEND=1"
+    selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
+    if selected and selected not in ("amd", "hip"):
+        return f"TRITON_DEFAULT_BACKEND={selected}"
+    libcuda = None
+    if _AMDA_TRITON_TEST_UTILS_FACTORY is None:
+        if not _find_triton_amd_codegen():
+            return "missing Triton AMD codegen library"
+        libcuda = _find_amda_libcuda_path()
+        if not libcuda:
+            return "missing AMDA libcuda"
+    if selected:
+        return None
+
+    arches, err = _amda_detect_triton_target_arches(libcuda=libcuda)
+    if err:
+        return err
+    for arch in arches:
+        if not _amda_probe_triton_target(arch):
+            return f"Triton AMD target probe failed for {arch}"
+    return None
+
+
+def _amda_native_triton_available():
+    global _AMDA_TRITON_NATIVE
+    if _AMDA_TRITON_NATIVE and os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        return False
+    if _AMDA_TRITON_NATIVE is None:
+        with _AMDA_TRITON_SELECTION_LOCK:
+            if _AMDA_TRITON_NATIVE is None:
+                try:
+                    reason = _amda_triton_skip_reason()
+                except Exception as exc:
+                    reason = f"target detection failed ({exc})"
+                _AMDA_TRITON_NATIVE = reason is None
+                if reason:
+                    _trace_triton(f"skipping native AMDA Triton backend: {reason}")
+    return _AMDA_TRITON_NATIVE
 
 
 class AmdaTritonUtils:
@@ -5585,23 +5765,18 @@ def _patch_triton_runtime_driver(mod):
         return mod
 
     def _amda_create_driver():
-        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
-        if selected and selected not in ("amd", "hip"):
-            return orig_create()
         if _amda_native_triton_available():
             return _get_or_create_amda_triton_driver()
         return orig_create()
 
     mod._create_driver = _amda_create_driver
     drv_cfg = getattr(mod, "driver", None)
-    if drv_cfg is not None:
-        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
-        if (not selected or selected in ("amd", "hip")) and _amda_native_triton_available():
-            cur_default = getattr(drv_cfg, "_default", None)
-            if cur_default is not None and not getattr(cur_default, "__amda_native_triton__", False):
-                inst = _get_or_create_amda_triton_driver()
-                drv_cfg._default = inst
-                drv_cfg.set_active(inst)
+    cur_default = getattr(drv_cfg, "_default", None)
+    if cur_default is not None and not getattr(cur_default, "__amda_native_triton__", False):
+        if _amda_native_triton_available():
+            inst = _get_or_create_amda_triton_driver()
+            drv_cfg._default = inst
+            drv_cfg.set_active(inst)
     mod.__amda_triton_driver_shimmed__ = True
     _trace_triton("patched triton.runtime.driver")
     return mod
@@ -5620,6 +5795,8 @@ def _patch_triton_amd_compiler(mod):
         return mod
 
     def _amda_get_module_map(self):
+        if not _amda_native_triton_available():
+            return orig_get_module_map(self)
         mapping = dict(orig_get_module_map(self))
         hip_libdev = mapping.get("triton.language.extra.libdevice")
         if hip_libdev is None:
@@ -5632,6 +5809,8 @@ def _patch_triton_amd_compiler(mod):
     orig_parse_options = getattr(hip_backend, "parse_options", None)
     if callable(orig_parse_options):
         def _amda_parse_options(self, options):
+            if not _amda_native_triton_available():
+                return orig_parse_options(self, options)
             opts = dict(options) if isinstance(options, dict) else options
             want_sched = os.environ.get("AMDA_TRITON_SCHED_VARIANT", "").strip()
             if (
@@ -5720,6 +5899,8 @@ def _patch_triton_runtime_autotuner(mod):
         return mod
 
     def _amda_autotuner_bench(self, *args, config, **meta):
+        if not _amda_native_triton_available():
+            return orig_bench(self, *args, config=config, **meta)
         depth = getattr(_AMDA_IN_AUTOTUNE, "depth", 0)
         _AMDA_IN_AUTOTUNE.depth = depth + 1
         try:
@@ -5895,6 +6076,8 @@ def _patch_triton_runtime_jit(mod):
             return None
 
     def _amda_jit_run(self, *args, grid, warmup, **kwargs):
+        if not _amda_native_triton_available():
+            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
         driver_mod = _fast_state["drv_mod"]
         if driver_mod is None:
             driver_mod = sys.modules.get("triton.runtime.driver")
@@ -6103,14 +6286,11 @@ def _patch_inductor_triton_helpers(mod):
         skip_var = getattr(mod, "_skip_gpu_driver_setup", None)
         if skip_var is not None and skip_var.get():
             return
-        selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
-        if (not selected or selected in ("amd", "hip")) and _amda_native_triton_available():
-            import triton.runtime.driver as rt_drv
+        if _amda_native_triton_available():
+            from triton.runtime.driver import driver
             inst = _get_or_create_amda_triton_driver()
-            drv_cfg = getattr(rt_drv, "driver", None)
-            if drv_cfg is not None:
-                drv_cfg._default = inst
-                drv_cfg.set_active(inst)
+            driver._default = inst
+            driver.set_active(inst)
             return
         return orig_set_gpu()
 
@@ -6167,12 +6347,7 @@ class _AmdaAmdDevicePropsCStruct(ctypes.Structure):
 def _amda_inductor_amd_tuning_active():
     if os.environ.get("AMDA_DISABLE_INDUCTOR_AMD_TUNING") == "1":
         return False
-    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
-        return False
-    selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
-    if selected and selected not in ("amd", "hip"):
-        return False
-    return bool(_amda_native_triton_available())
+    return _amda_native_triton_available()
 
 
 def _amda_inductor_amd_props(device=0):
@@ -9687,7 +9862,9 @@ def install():
         _patch_bitsandbytes_cuda_ops(sys.modules["bitsandbytes.backends.cuda.ops"])
     if "torch.nn.functional" in sys.modules and os.environ.get("AMDA_DISABLE_SDPA_SHIM") != "1":
         _patch_torch_nn_functional(sys.modules["torch.nn.functional"])
-    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") != "1":
+    if os.environ.get("AMDA_DISABLE_TRITON_BACKEND") == "1":
+        _amda_native_triton_available()
+    else:
         if "triton.runtime.driver" in sys.modules:
             _patch_triton_runtime_driver(sys.modules["triton.runtime.driver"])
         if "triton.backends.amd.compiler" in sys.modules:
@@ -10387,7 +10564,10 @@ class JITFunction:
                 "-c",
                 r#"
 import amda_wheel_shims as ws
+reads = []
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: reads.append(True)
 assert ws.install() is True
+assert not ws._amda_native_triton_available()
 import triton.runtime.driver as td
 import triton.backends.amd.compiler as ac
 import triton.runtime.jit as tj
@@ -10401,6 +10581,7 @@ import torch._inductor.runtime.static_triton_launcher as stl
 assert not getattr(th, "__amda_inductor_helpers_shimmed__", False)
 assert not getattr(stl, "__amda_static_launcher_shimmed__", False)
 assert type(td.driver.active).__name__ == "CudaDriver"
+assert not reads
 "#,
             ])
             .output()
@@ -10412,18 +10593,19 @@ assert type(td.driver.active).__name__ == "CudaDriver"
         );
 
         // 2. Verify native AMDA Triton driver, libdevice alias, kwarg stripping, autotuner guard, and LDS-spill fallback.
-        let main_chk = Command::new("python3")
-            .env("PYTHONPATH", &py_path)
-            .env_remove("AMDA_DISABLE_TRITON_BACKEND")
-            .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
-            .env_remove("AMDA_TRITON_LDS_SPILL_FALLBACK")
-            .env_remove("TRITON_DEFAULT_BACKEND")
-            .args([
-                "-c",
-                r#"
-import os, types, amda_wheel_shims as ws
+        let check = r#"
+import os, sys, types, amda_wheel_shims as ws
+
+arch = os.environ["AMDA_MOCK_ARCH"]
+targets = [arch] + sys.argv[1:]
+selected = os.environ.get("TRITON_DEFAULT_BACKEND")
+reads, probes = [], []
+def probe(target):
+    probes.append(target)
+    return target != "gfx1030"
 
 def _fake_utils():
+    reads.append(True)
     class FakeTDM: pass
     class FakeArg:
         def __init__(self, nested_tuple, type=0):
@@ -10432,6 +10614,7 @@ def _fake_utils():
     return types.SimpleNamespace(
         load_binary=lambda *a: (1, 2, 32, 0, 1024),
         unload_module=lambda m: None,
+        get_device_count=lambda: len(targets),
         get_device_properties=lambda d: {
             "max_shared_mem": 65536,
             "max_num_regs": 65536,
@@ -10439,8 +10622,8 @@ def _fake_utils():
             "sm_clock_rate": 2100000,
             "mem_clock_rate": 1300000,
             "mem_bus_width": 8192,
-            "arch": "gfx942",
-            "warpSize": 64,
+            "arch": targets[d] + ":xnack-",
+            "warpSize": 64 if targets[d].startswith("gfx9") else 32,
             "max_threads_per_sm": 2048,
             "cooperativeLaunch": 1,
         },
@@ -10455,6 +10638,7 @@ def _fake_utils():
     )
 
 ws._AMDA_TRITON_TEST_UTILS_FACTORY = _fake_utils
+ws._amda_probe_triton_target = probe
 assert ws.install() is True
 
 import triton.backends.amd.driver as amd_drv
@@ -10465,14 +10649,36 @@ import triton.runtime.autotuner as rt_at
 from triton.runtime.errors import OutOfResources
 from triton.language.extra.hip import libdevice as hip_libdev
 
+assert not reads and not probes
+if len(targets) > 1:
+    # Inductor may choose its heuristics before Triton creates a driver.
+    assert ws._amda_inductor_amd_tuning_active() == ("gfx1030" not in targets)
 act = rt_drv.driver.active
+if selected == "nvidia" or (not selected and "gfx1030" in targets):
+    import torch._inductor.runtime.triton_helpers as th
+    import torch._inductor.runtime.static_triton_launcher as stl
+    th.set_driver_to_gpu()
+    assert type(act).__name__ == type(rt_drv.driver.active).__name__ == "CudaDriver"
+    assert ws._AMDA_TRITON_DRIVER_INSTANCE is None
+    assert not ws._amda_inductor_amd_tuning_active()
+    flex = types.SimpleNamespace(is_rocm=lambda: False)
+    ws._patch_inductor_flex_common(flex)
+    assert not flex.is_rocm()
+    assert stl.StaticallyLaunchedCudaKernel(types.SimpleNamespace(asm={"hsaco": b"elf"})).ok
+    assert "triton.language.extra.cuda.libdevice" not in amd_cmp.HIPBackend().get_module_map()
+    at = rt_at.Autotuner(rt_jit.JITFunction(["x"]))
+    assert at._bench(1, config=None, maxnreg=64) == ("ok", "CudaDriver", {"maxnreg": 64})
+    assert not hasattr(ws._AMDA_IN_AUTOTUNE, "depth")
+    assert probes == ([] if selected else list(dict.fromkeys(targets))), probes
+    sys.exit(0)
+
 assert isinstance(act, amd_drv.HIPDriver), type(act)
 assert getattr(act, "__amda_native_triton__", False) is True
 assert getattr(act, "gpu_init_called", False) is True
 assert amd_drv.ARG_CONSTEXPR == 0 and amd_drv.ARG_KERNEL == 1 and amd_drv.ARG_TUPLE == 2
 assert amd_drv.PyKernelArg is not None and amd_drv.PyTDMDescriptor is not None
 tgt = act.get_current_target()
-assert (tgt.backend, tgt.arch, tgt.warp_size) == ("hip", "gfx942", 64)
+assert (tgt.backend, tgt.arch, tgt.warp_size) == ("hip", arch, 64 if arch == "gfx942" else 32)
 
 mm = amd_cmp.HIPBackend().get_module_map()
 assert mm["triton.language.extra.libdevice"] is hip_libdev
@@ -10522,15 +10728,38 @@ except NotImplementedError:
     pass
 cubin_k = ind_stl.StaticallyLaunchedCudaKernel(types.SimpleNamespace(asm={"cubin": b"cubin"}))
 assert cubin_k.ok is True
-"#,
-            ])
-            .output()
-            .expect("native triton hook check");
-        assert!(
-            main_chk.status.success(),
-            "native triton hook check failed:\n{}",
-            String::from_utf8_lossy(&main_chk.stderr)
-        );
+assert probes == ([] if selected else list(dict.fromkeys(targets))), probes
+"#;
+        for (arch, extra, selected) in [
+            ("gfx942", vec!["gfx942", "gfx1201"], ""),
+            ("gfx1030", vec![], ""),
+            ("gfx942", vec!["gfx1030"], ""),
+            ("gfx942", vec![], "nvidia"),
+            ("gfx1030", vec![], "amd"),
+        ] {
+            let main_chk = Command::new("python3")
+                .env("PYTHONPATH", &py_path)
+                .env("AMDA_BACKEND", "mock")
+                .env("AMDA_MOCK_ARCH", arch)
+                .env("TRITON_DEFAULT_BACKEND", selected)
+                .env("AMDA_TRACE_TRITON_BACKEND", "1")
+                .env_remove("AMDA_DISABLE_TRITON_BACKEND")
+                .env_remove("AMDA_DISABLE_INDUCTOR_AMD_TUNING")
+                .env_remove("AMDA_DISABLE_PYTHON_OP_SHIMS")
+                .env_remove("AMDA_TRITON_LDS_SPILL_FALLBACK")
+                .args(["-c", check])
+                .args(&extra)
+                .output()
+                .expect("native triton hook check");
+            let stderr = String::from_utf8_lossy(&main_chk.stderr);
+            assert!(
+                main_chk.status.success(),
+                "triton hook check failed for {arch} {extra:?} {selected}:\n{stderr}"
+            );
+            if selected.is_empty() && (arch == "gfx1030" || extra.contains(&"gfx1030")) {
+                assert_eq!(stderr.matches("target probe failed for gfx1030").count(), 1);
+            }
+        }
 
         // 3. Extract _AMDA_TRITON_UTILS_C_SRC and run `cc -fsyntax-only -Wall -Wextra -Werror` when Python.h is present.
         let c_info = Command::new("python3")
@@ -10901,6 +11130,7 @@ assert tu.use_uint8_triton_storage_for_cuda_float8_e4m3fn("fp8", device=_Dev("cu
                 r#"
 import types, amda_wheel_shims as ws
 state = {"arch": "gfx942:sramecc+:xnack-", "warpSize": 64}
+ws._amda_probe_triton_target = lambda arch: arch in ("gfx942", "gfx1201")
 ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(
     get_device_properties=lambda d: dict(state)
 )
@@ -11853,7 +12083,12 @@ import amda_wheel_shims as ws
 # 1. Verify _find_amda_libcuda_path / _find_triton_amd_codegen / _amda_native_triton_available caching
 ws._AMDA_LIBCUDA_PATH_CACHE.clear()
 ws._AMDA_TRITON_CODEGEN_CACHE.clear()
-ws._AMDA_NATIVE_TRITON_AVAIL_CACHE.clear()
+ws._AMDA_TRITON_NATIVE = None
+probes = []
+orig_hooks = ws._AMDA_TRITON_TEST_UTILS_FACTORY, ws._amda_inductor_amd_props, ws._amda_probe_triton_target
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = types.SimpleNamespace
+ws._amda_inductor_amd_props = lambda device=0: {"arch": "gfx942"}
+ws._amda_probe_triton_target = lambda arch: probes.append(arch) or True
 key = (os.environ.get("AMDA_LIB_DIR", "").strip(), ws.DEFAULT_AMDA_LIB_DIR)
 ws._AMDA_LIBCUDA_PATH_CACHE[key] = "/fake/libcuda.so.1"
 ws._AMDA_TRITON_CODEGEN_CACHE["path"] = "/fake/libtriton_amd_codegen.so"
@@ -11872,8 +12107,10 @@ try:
     assert ws._amda_inductor_amd_tuning_active() is False
     os.environ.pop("AMDA_DISABLE_TRITON_BACKEND", None)
     assert ws._amda_inductor_amd_tuning_active() is True
+    assert probes == ["gfx942"]
 finally:
     builtins.open = orig_open
+    ws._AMDA_TRITON_TEST_UTILS_FACTORY, ws._amda_inductor_amd_props, ws._amda_probe_triton_target = orig_hooks
 
 # 2. Verify general _VLLM_C_OP_TABLE has GDN ops and KFD arch decoding
 assert "gdn_prefill_conv" in ws._VLLM_C_OP_TABLE
@@ -11891,6 +12128,66 @@ assert ws._decode_kfd_gfx_target_version(90010) == "gfx90a"
 assert ws._decode_kfd_gfx_target_version(90500) == "gfx950"
 assert ws._decode_kfd_gfx_target_version(120001) == "gfx1201"
 assert ws._decode_kfd_gfx_target_version(0) == ""
+
+# Verify ISA-family decoding, fork-safe KFD sysfs discovery, and probe API-drift handling.
+import subprocess, tempfile
+for _ver, _exp in [
+    (90402, "gfx942"),
+    (90500, "gfx950"),
+    (100300, "gfx1030"),
+    (100306, "gfx1030"),
+    (110000, "gfx1100"),
+    (110501, "gfx1151"),
+    (120001, "gfx1201"),
+    (120002, "gfx1201"),
+    (0, ""),
+]:
+    assert ws._decode_kfd_isa_target(_ver) == _exp, (_ver, ws._decode_kfd_isa_target(_ver), _exp)
+
+orig_factory = ws._AMDA_TRITON_TEST_UTILS_FACTORY
+orig_props = ws._amda_inductor_amd_props
+props_calls = []
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = None
+ws._amda_inductor_amd_props = lambda d=0: props_calls.append(d) or None
+try:
+    with tempfile.TemporaryDirectory() as td:
+        for idx, (simds, ver) in enumerate([(0, 0), (304, 90402)]):
+            nd = os.path.join(td, str(idx))
+            os.makedirs(nd)
+            with open(os.path.join(nd, "properties"), "w", encoding="utf-8") as fh:
+                fh.write(f"simd_count {simds}\ngfx_target_version {ver}\n")
+        assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx942"], None)
+        nd2 = os.path.join(td, "2")
+        os.makedirs(nd2)
+        with open(os.path.join(nd2, "properties"), "w", encoding="utf-8") as fh:
+            fh.write("simd_count 144\ngfx_target_version 100306\n")
+        assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx942", "gfx1030"], None)
+        os.environ["AMDA_FORCE_GFX_ARCH"] = "gfx1201:xnack-"
+        try:
+            assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx1201"], None)
+        finally:
+            os.environ.pop("AMDA_FORCE_GFX_ARCH", None)
+    assert props_calls == [], f"sysfs discovery unexpectedly called libcuda props: {props_calls}"
+finally:
+    ws._AMDA_TRITON_TEST_UTILS_FACTORY = orig_factory
+    ws._amda_inductor_amd_props = orig_props
+
+orig_run = subprocess.run
+orig_triton_c = sys.modules.get("triton._C")
+sys.modules["triton._C"] = types.SimpleNamespace(libtriton=types.SimpleNamespace(__file__="/fake/libtriton.so"))
+try:
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=0, stderr="")
+    assert ws._amda_probe_triton_target("gfx942") is True
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=2, stderr="AMDA_PROBE_API_ERROR:AttributeError:renamed\n")
+    assert ws._amda_probe_triton_target("gfx942") is True
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=1, stderr="error: unsupported target: 'gfx1030'\n")
+    assert ws._amda_probe_triton_target("gfx1030") is False
+finally:
+    subprocess.run = orig_run
+    if orig_triton_c is None:
+        sys.modules.pop("triton._C", None)
+    else:
+        sys.modules["triton._C"] = orig_triton_c
 
 # 3. Verify _AmdaRocmPlatformLoader populates _GCN_ARCH without calling torch.cuda.get_device_properties
 ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(

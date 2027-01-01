@@ -2936,7 +2936,7 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
             let state = if shim_summary.disabled_by_flag_or_env || triton_env_disabled {
                 "disabled"
             } else {
-                "native AMDA Triton backend enabled via amda_wheel_shims.pth (opt-out: AMDA_DISABLE_TRITON_BACKEND=1)"
+                "native AMDA Triton backend enabled for supported targets via amda_wheel_shims.pth (opt-out: AMDA_DISABLE_TRITON_BACKEND=1)"
             };
             println!("  Detected Triton in-wheel AMD LLVM codegen ({rel}) -> {state}");
         }
