@@ -125,6 +125,10 @@ amda python-setup --venv /path/to/venv
 VLLM_ATTENTION_BACKEND=TRITON_ATTN amda-run /path/to/venv/bin/python -c "import torch, vllm; print(torch.cuda.get_device_name(0))"
 ```
 
+On Linux, when all KFD GPUs belong to the gfx1030 family, the `amda python-setup` hook defaults to `AMDA_CUDA_ARCH=80` and `AMDA_ALLOW_LDS_SPILL=1` at `torch` import so PyTorch can select working attention kernels.
+This raises CUDA's opt-in shared memory limit from 64 to 99 KiB per block. Larger FP32 attention kernels and other eligible kernels can spill to VRAM, which may slow them down.
+Both defaults apply process-wide even with `AMDA_DISABLE_PYTHON_OP_SHIMS=1`. Setting `AMDA_CUDA_ARCH` yourself skips both defaults (use `61` to keep capability 6.1). Setting only `AMDA_ALLOW_LDS_SPILL` preserves your value and lets the hook select `80`. Empty values count as set.
+
 On dual-socket servers (`2× Xeon` or `2× EPYC`), pin multi-GPU processes to each GPU's local NUMA socket (`numactl --cpunodebind=$NUMA --membind=$NUMA`) to avoid cross-socket launch jitter (`724.6–729.5 tok/s` aggregate across 8× MI300X).
 
 ### Option 2: Compile `.cu` files without `nvcc`

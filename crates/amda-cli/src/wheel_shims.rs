@@ -840,6 +840,35 @@ def _trace(msg):
         sys.stderr.write(f"[amda_wheel_shims] {msg}\n")
 
 
+def _gfx1030_only(backend, nodes="/sys/class/kfd/kfd/topology/nodes"):
+    if backend == "mock":
+        return os.environ.get("AMDA_MOCK_ARCH", "").strip().lower().startswith("gfx10")
+    if os.environ.get("AMDA_FORCE_GFX_ARCH"):
+        return False
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None and visible.strip() in ("", "-1"):
+        return False
+
+    # Check every node, even with visibility masks. KFD node IDs aren't CUDA ordinals.
+    found = False
+    try:
+        for node in os.listdir(nodes):
+            with open(os.path.join(nodes, node, "properties"), encoding="utf-8") as f:
+                props = dict(line.split(None, 1) for line in f if line.strip())
+            if "simd_count" in props and int(props["simd_count"]) == 0:
+                continue
+            version = int(props["gfx_target_version"])
+            if version == 0:
+                continue
+            # amda-hal resolves all KFD major-10 steppings to IsaTarget::Gfx1030.
+            if version // 10000 != 10:
+                return False
+            found = True
+    except (OSError, ValueError, KeyError):
+        return False
+    return found
+
+
 def _configure_cuda_home():
     if os.environ.get("AMDA_DISABLE_CUDA_HOME") == "1":
         return None
@@ -9613,9 +9642,27 @@ class _WrappingLoader(importlib.abc.Loader):
         self._post(module)
 
 
+class _TorchLoader:
+    def __init__(self, loader):
+        self._orig = loader
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+    def exec_module(self, module):
+        # Avoid PyTorch's sm50 stubs and expose larger FP32 attention kernels before CUDA init.
+        backend = os.environ.get("AMDA_BACKEND", "").lower()
+        if "AMDA_CUDA_ARCH" not in os.environ and _gfx1030_only(backend):
+            os.environ.setdefault("AMDA_CUDA_ARCH", "80")
+            spill = os.environ.setdefault("AMDA_ALLOW_LDS_SPILL", "1")
+            _trace(f"torch on gfx1030: AMDA_CUDA_ARCH=80 AMDA_ALLOW_LDS_SPILL={spill}")
+        self._orig.exec_module(module)
+
+
 class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
-    def __init__(self):
+    def __init__(self, op_shims=True):
         self._active = set()
+        self._op_shims = op_shims
 
     def find_spec(self, fullname, path, target=None):
         if fullname in self._active:
@@ -9624,7 +9671,12 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
         hook = None
         fallback = False
         recover_installed_import_err = False
-        if fullname in ("flash_attn_2_cuda", "flash_attn_3_cuda") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
+        if fullname == "torch":
+            if sys.platform != "linux" or fullname in sys.modules or target is not None:
+                return None
+        elif not self._op_shims:
+            return None
+        elif fullname in ("flash_attn_2_cuda", "flash_attn_3_cuda") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
             hook = _patch_flash_attn_2_cuda
             fallback = True
         elif fullname in ("flash_attn_interface", "flash_attn.flash_attn_interface", "vllm.vllm_flash_attn", "vllm.vllm_flash_attn.flash_attn_interface") and os.environ.get("AMDA_DISABLE_FLASH_ATTN_SHIM") != "1":
@@ -9785,7 +9837,7 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
         elif fullname == "jax._src.hardware_utils" and os.environ.get("AMDA_DISABLE_JAX_BACKEND") != "1":
             hook = _patch_jax_hardware_utils
 
-        if hook is None:
+        if hook is None and fullname != "torch":
             return None
 
         self._active.add(fullname)
@@ -9797,6 +9849,9 @@ class _AmdaWheelMetaFinder(importlib.abc.MetaPathFinder):
             self._active.discard(fullname)
 
         if orig_spec is not None and orig_spec.loader is not None:
+            if fullname == "torch":
+                orig_spec.loader = _TorchLoader(orig_spec.loader)
+                return orig_spec
             fb = (lambda name: types.ModuleType(name)) if (fallback or recover_installed_import_err) else None
             orig_spec.loader = _WrappingLoader(orig_spec.loader, hook, fb)
             return orig_spec
@@ -9815,12 +9870,15 @@ def install():
     global _INSTALLED
     if _INSTALLED:
         return False
-    if os.environ.get("AMDA_DISABLE_PYTHON_OP_SHIMS") == "1":
+    op_shims = os.environ.get("AMDA_DISABLE_PYTHON_OP_SHIMS") != "1"
+    if not op_shims and (sys.platform != "linux" or "torch" in sys.modules):
         return False
     _INSTALLED = True
 
+    sys.meta_path.insert(0, _AmdaWheelMetaFinder(op_shims))
+    if not op_shims:
+        return False
     _configure_cuda_home()
-    sys.meta_path.insert(0, _AmdaWheelMetaFinder())
 
     # Also patch any target modules that were already imported prior to `install()`.
     for fa_mod in ("flash_attn_2_cuda", "flash_attn_3_cuda"):
@@ -9937,6 +9995,123 @@ def install():
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn torch_arch_is_selected_only_at_import() {
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("amda_torch_arch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("torch")).unwrap();
+        fs::write(
+            tmp.join(WHEEL_SHIM_MODULE_FILENAME),
+            render_wheel_shims_py(&tmp),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("torch/__init__.py"),
+            "import os\narch = os.environ.get('AMDA_CUDA_ARCH')\nspill = os.environ.get('AMDA_ALLOW_LDS_SPILL')\n",
+        )
+        .unwrap();
+
+        for (setup, arch, spill) in [
+            ("topology(100300)", "80", "1"),
+            ("topology(100306, 100101)", "80", "1"),
+            ("topology(110000)", "None", "None"),
+            ("topology(100300, 90402)", "None", "None"),
+            ("env['CUDA_VISIBLE_DEVICES'] = '0'\ntopology(100300, 110000)", "None", "None"),
+            ("env['CUDA_VISIBLE_DEVICES'] = '-1'\ntopology(100300)", "None", "None"),
+            ("env['AMDA_FORCE_GFX_ARCH'] = 'gfx1100'\ntopology(100300)", "None", "None"),
+            ("topology(100300, 'bad')", "None", "None"),
+            ("topology(100300, None)", "None", "None"),
+            ("topology()", "None", "None"),
+            ("topology_missing()", "None", "None"),
+            ("env['AMDA_CUDA_ARCH'] = '61'", "61", "None"),
+            ("env['AMDA_CUDA_ARCH'] = '80'", "80", "None"),
+            ("env['AMDA_CUDA_ARCH'] = '89'", "89", "None"),
+            ("env['AMDA_CUDA_ARCH'] = ''", "", "None"),
+            ("env['AMDA_ALLOW_LDS_SPILL'] = '0'", "80", "0"),
+            ("env['AMDA_ALLOW_LDS_SPILL'] = '1'", "80", "1"),
+            ("env['AMDA_ALLOW_LDS_SPILL'] = ''", "80", ""),
+            ("env['AMDA_CUDA_ARCH'] = '61'\nenv['AMDA_ALLOW_LDS_SPILL'] = '1'", "61", "1"),
+            ("env['AMDA_MOCK_ARCH'] = ' GFX1036:xnack- '", "80", "1"),
+            ("env['AMDA_MOCK_ARCH'] = 'gfx1100'", "None", "None"),
+            ("del env['AMDA_MOCK_ARCH']", "None", "None"),
+            ("env['AMDA_DISABLE_PYTHON_OP_SHIMS'] = '1'", "80", "1"),
+            ("env['AMDA_DISABLE_SDPA_SHIM'] = '1'", "80", "1"),
+            ("sys.platform = 'darwin'", "None", "None"),
+            ("import torch", "None", "None"),
+            ("skip_import = True", "None", "None"),
+        ] {
+            let script = format!(
+                r#"
+import importlib.util, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.getcwd())
+import amda_wheel_shims as ws
+
+detect = ws._gfx1030_only
+def topology_missing():
+    ws._gfx1030_only = lambda backend: detect("kfd", "missing")
+
+def topology(*versions):
+    nodes = Path(tempfile.mkdtemp(dir="."))
+    for i, version in enumerate((0,) + versions):
+        node = nodes / str(i)
+        node.mkdir()
+        if version is not None:
+            (node / "properties").write_text("simd_count %d\ngfx_target_version %s\n" % (i, version))
+    ws._gfx1030_only = lambda backend: detect("kfd", nodes)
+
+def settings():
+    return env.get("AMDA_CUDA_ARCH"), env.get("AMDA_ALLOW_LDS_SPILL")
+
+sys.platform = "linux"
+env = os.environ
+skip_import = False
+{setup}
+before = settings()
+op_shims = env.get("AMDA_DISABLE_PYTHON_OP_SHIMS") != "1"
+assert ws.install() is op_shims
+assert ws.install() is False
+if not op_shims:
+    assert importlib.util.find_spec("flash_attn_2_cuda") is None
+assert importlib.util.find_spec("torch") is not None
+assert settings() == before
+if not skip_import:
+    import torch
+    assert str(torch.arch) == sys.argv[1], torch.arch
+    assert str(torch.spill) == sys.argv[2], torch.spill
+assert list(map(str, settings())) == sys.argv[1:], settings()
+assert ws._AMDA_LIB is None
+"#
+            );
+            let out = Command::new("python3")
+                .current_dir(&tmp)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("AMDA_BACKEND", "mock")
+                .env("AMDA_MOCK_ARCH", "gfx1030")
+                .env("AMDA_TRACE_WHEEL_SHIMS", "1")
+                .args(["-I", "-S", "-c", &script, arch, spill])
+                .output()
+                .expect("python3 torch import check");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{setup}: {stderr}");
+            assert_eq!(
+                stderr.matches("AMDA_CUDA_ARCH=80").count(),
+                usize::from(arch == "80" && !setup.contains("AMDA_CUDA_ARCH")),
+                "{setup}: {stderr}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     fn build_synthetic_sass_only_so(archs: &[u32]) -> Vec<u8> {
         let mut out = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
