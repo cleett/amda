@@ -271,6 +271,7 @@ fn resolve_cuda_api() -> Result<&'static CudaDispatchTable, CublasStatusT> {
 type CUevent = *mut c_void;
 
 struct ExtendedCudaApi {
+    amda_is_hardware_backend: Option<extern "C" fn(*mut c_int) -> c_int>,
     cu_stream_synchronize: Option<extern "C" fn(CUstream) -> c_int>,
     cu_ctx_get_device: Option<extern "C" fn(*mut c_int) -> c_int>,
     cu_device_get_attribute: Option<extern "C" fn(*mut c_int, c_int, c_int) -> c_int>,
@@ -285,6 +286,14 @@ struct ExtendedCudaApi {
     cu_event_synchronize: Option<extern "C" fn(CUevent) -> c_int>,
     cu_event_elapsed_time: Option<extern "C" fn(*mut f32, CUevent, CUevent) -> c_int>,
     cu_stream_is_capturing: Option<extern "C" fn(CUstream, *mut c_int) -> c_int>,
+}
+
+impl ExtendedCudaApi {
+    fn is_hardware_backend(&self) -> Option<bool> {
+        let query = self.amda_is_hardware_backend?;
+        let mut is_hw = 0;
+        (query(&mut is_hw) == CUDA_SUCCESS).then_some(is_hw != 0)
+    }
 }
 
 static EXTENDED_CUDA_API: OnceLock<ExtendedCudaApi> = OnceLock::new();
@@ -359,6 +368,8 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
                 rc
             }
             ExtendedCudaApi {
+                amda_is_hardware_backend: resolve_dyn_symbol(c"amda_is_hardware_backend")
+                    .or(Some(amda_cuda::amda_is_hardware_backend)),
                 cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize")
                     .or(Some(wrap_cu_stream_sync)),
                 cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice")
@@ -390,6 +401,7 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
         }
         #[cfg(not(test))]
         ExtendedCudaApi {
+            amda_is_hardware_backend: resolve_dyn_symbol(c"amda_is_hardware_backend"),
             cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize"),
             cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice"),
             cu_device_get_attribute: resolve_dyn_symbol(c"cuDeviceGetAttribute"),
@@ -10637,6 +10649,13 @@ pub extern "C" fn amdaFlashAttentionF16(
     })
 }
 
+fn check_bf16_flash_fallback(is_hardware: Option<bool>) -> Result<(), CublasStatusT> {
+    match is_hardware {
+        Some(false) => Ok(()),
+        _ => Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
+    }
+}
+
 /// Grouped-Query Scaled Dot-Product FlashAttention-2 (`Q, K, V -> O`, contiguous `[batch, heads, seq, head_dim]`
 /// BF16 tensors with FP32 online-softmax accumulation and `head_dim <= 128`).
 #[allow(clippy::too_many_arguments)]
@@ -10758,8 +10777,8 @@ pub extern "C" fn amdaFlashAttentionBf16(
             };
         }
 
-        // Portable / MockBackend fallback
         let ext = resolve_extended_cuda_api();
+        check_bf16_flash_fallback(ext.is_hardware_backend())?;
         let (Some(dtoh), Some(htod)) = (ext.cu_memcpy_dtoh, ext.cu_memcpy_htod) else {
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
         };
@@ -14191,6 +14210,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bf16_flash_without_kernel_only_falls_back_on_mock() {
+        let unsupported = Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        assert_eq!(check_bf16_flash_fallback(Some(true)), unsupported);
+        assert_eq!(check_bf16_flash_fallback(None), unsupported);
+        assert_eq!(check_bf16_flash_fallback(Some(false)), Ok(()));
+    }
+
+    #[test]
     fn paged_host_fallback_rejects_capture_before_writing() {
         use amda_cuda::{cudaStreamBeginCapture, cudaStreamEndCapture, CudaStreamCaptureMode};
         use std::ptr::null_mut;
@@ -14379,6 +14406,15 @@ pub(crate) mod tests {
         for i in 0..q_len {
             let err = (bf16_bits_to_f32(got_bf[i]) - cpu_bf[i]).abs();
             assert!(err < 1e-2, "BF16 FA2 mismatch at {i}: err={err}");
+        }
+        // Zero scale gives the two unmasked values equal weight.
+        assert_eq!(
+            amdaFlashAttentionBf16(handle, d_q, d_k, d_v, d_o, 1, 1, 1, 1, 2, d as c_int, 0.0, 0),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(cudaMemcpy(got_bf.as_mut_ptr().cast(), d_o, d * 2, CudaMemcpyKind::DeviceToHost), CudaErrorT::CudaSuccess);
+        for i in 0..d {
+            assert_eq!(got_bf[i], f32_to_bf16_bits((v_bf_f[i] + v_bf_f[d + i]) * 0.5));
         }
         for p in [d_q, d_k, d_v, d_o] {
             assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);

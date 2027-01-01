@@ -12,7 +12,7 @@
 
 use crate::wheel_ops::{AMDA_WHEEL_DTYPE_BF16, AMDA_WHEEL_DTYPE_F16};
 use crate::{
-    blas_try, resolve_cuda_api, resolve_dyn_symbol, resolve_extended_cuda_api, CUcontext,
+    blas_try, resolve_cuda_api, resolve_extended_cuda_api, CUcontext,
     CUdeviceptr, CUfunction, CUmodule, CUstream, CublasStatusT, CudaDispatchTable, CudaStreamT,
     CUDA_SUCCESS,
 };
@@ -1775,17 +1775,7 @@ static FA2_BWD_MOD: OnceLock<Mutex<HashMap<usize, Fa2BwdModule>>> = OnceLock::ne
 static FA2_BWD_SCRATCH: OnceLock<Mutex<HashMap<ScratchKey, Fa2BwdScratch>>> = OnceLock::new();
 
 fn query_is_hardware_backend() -> bool {
-    let compute = || {
-        type IsHwFn = extern "C" fn(*mut c_int) -> c_int;
-        let sym: Option<IsHwFn> = unsafe { resolve_dyn_symbol(c"amda_is_hardware_backend") };
-        #[cfg(test)]
-        let sym = sym.or(Some(amda_cuda::amda_is_hardware_backend));
-        let Some(f) = sym else {
-            return false;
-        };
-        let mut is_hw: c_int = 0;
-        f(&mut is_hw) == CUDA_SUCCESS && is_hw != 0
-    };
+    let compute = || resolve_extended_cuda_api().is_hardware_backend().unwrap_or(false);
     #[cfg(test)]
     {
         compute()

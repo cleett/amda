@@ -458,9 +458,15 @@ static double bench_fa2(cublasHandle_t h, int is_bf16, const char *br_env, const
     CHECK_CUDA(cudaMemcpy(dV, hV, kv_elems * 2, cudaMemcpyHostToDevice));
 
     float scale = 1.0f / sqrtf((float)D);
+    double tflops = -1.0;
     for (int i = 0; i < 60; i++) {
         if (is_bf16) {
-            CHECK_CUBLAS(amdaFlashAttentionBf16(h, dQ, dK, dV, dO, B, NHQ, NHKV, SQ, SKV, D, scale, causal));
+            cublasStatus_t status = amdaFlashAttentionBf16(h, dQ, dK, dV, dO, B, NHQ, NHKV, SQ, SKV, D, scale, causal);
+            if (i == 0 && status == CUBLAS_STATUS_NOT_SUPPORTED) {
+                printf("  [%-28s] skipped (BF16 FlashAttention not supported)\n", label);
+                goto cleanup;
+            }
+            CHECK_CUBLAS(status);
         } else {
             CHECK_CUBLAS(amdaFlashAttentionF16(h, dQ, dK, dV, dO, B, NHQ, NHKV, SQ, SKV, D, scale, causal));
         }
@@ -488,12 +494,13 @@ static double bench_fa2(cublasHandle_t h, int is_bf16, const char *br_env, const
     if (out_err) *out_err = err;
     /* Causal FA2 FLOPs = 2 * B * NHQ * SQ * SKV * D (half of 4*...) */
     double flops = 2.0 * (double)B * (double)NHQ * (double)SQ * (double)SKV * (double)D;
-    double tflops = (flops / (ms * 1e-3)) / 1e12;
+    tflops = (flops / (ms * 1e-3)) / 1e12;
     printf("  [%-28s] 28Q/4KV S=%d D=%d | %6.3f ms | %7.2f TFLOP/s | err=%.5f\n",
            label, SQ, D, ms, tflops, err);
 
-    unsetenv("AMDA_FA2_BR");
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+cleanup:
+    unsetenv("AMDA_FA2_BR");
     cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
     free(hQ); free(hK); free(hV); free(hO); free(hQf); free(hKf); free(hVf); free(hOf);
     return tflops;
@@ -666,8 +673,8 @@ int main(void) {
     if (err >= 1e-2) fails++;
     double fa_br128_tf = bench_fa2(h, 0, "128", "FA2 F16 (Br=128)", &err);
     if (err >= 1e-2) fails++;
-    bench_fa2(h, 1, NULL, "FA2 BF16 (Br=128)", &err);
-    if (err >= 1e-2) fails++;
+    double fa_bf16_tf = bench_fa2(h, 1, NULL, "FA2 BF16 (Br=128)", &err);
+    if (fa_bf16_tf >= 0.0 && err >= 1e-2) fails++;
     fails += run_paged_fa2_test(h, 0);
     fails += run_paged_fa2_test(h, 1);
 

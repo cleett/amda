@@ -757,7 +757,8 @@ cublasStatus_t amdaFlashAttentionF16(
     int causal
 );
 
-/* AMDA Grouped-Query Scaled Dot-Product FlashAttention-2 (BHSD contiguous BF16, head_dim <= 128). */
+/* AMDA Grouped-Query Scaled Dot-Product FlashAttention-2 (BHSD contiguous BF16, head_dim <= 128).
+ * Returns CUBLAS_STATUS_NOT_SUPPORTED on hardware without a BF16 FlashAttention kernel. */
 cublasStatus_t amdaFlashAttentionBf16(
     cublasHandle_t handle,
     const void *Q,
