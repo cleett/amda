@@ -94,6 +94,12 @@ fn kernel_uses_extern_shared_or_mma(kernel: &IrKernel) -> bool {
     kernel_uses_mma(kernel) || kernel_uses_dyn_shared(kernel)
 }
 
+/// Maximum IR instruction count eligible for multi-variant companions (`__amda_wp64`,
+/// `__amda_wg256`, `__amda_tc2`/`__amda_tc4`) and runtime `blockDim` specialization.
+/// Prevents mega-kernels (e.g. heavily unrolled ZK/crypto kernels like `merkle`) from
+/// multiplying LLVM IR size and JIT compile time by 3×+.
+pub const MAX_COMPANION_IR_INSTS: usize = 16_384;
+
 /// Returns `true` when `kernel` can safely pack two `block = [32, 1, 1]` CUDA warps into a
 /// single `64`-lane hardware Wave64 workgroup on `target` (static or dynamic `shared_bytes <= 16 KiB`,
 /// no generic `cvta.to.shared` pointer escaping, no unresolved generic accesses alongside LDS,
@@ -104,6 +110,7 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
         || crate::lds_spill::is_lds_spill_kernel(kernel)
         || kernel_uses_mma(kernel)
         || !kernel.funcs.is_empty()
+        || kernel.insts.len() > MAX_COMPANION_IR_INSTS
         || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
         || (max_wg != 32 && max_wg < 64)
     {
@@ -195,6 +202,7 @@ pub fn is_wg256_companion_eligible(kernel: &IrKernel, target: IsaTarget) -> bool
     target.native_wave_size() == 64
         && !crate::lds_spill::is_lds_spill_kernel(kernel)
         && !kernel_uses_extern_shared_or_mma(kernel)
+        && kernel.insts.len() <= MAX_COMPANION_IR_INSTS
         && kernel.metadata.max_flat_workgroup_size > 256
         && vgpr_slots >= 192
 }
@@ -524,7 +532,7 @@ pub fn kernel_benefits_from_blockdim_spec(
     target: IsaTarget,
     block_dim: [u32; 3],
 ) -> bool {
-    if block_dim.contains(&0) {
+    if block_dim.contains(&0) || kernel.insts.len() > MAX_COMPANION_IR_INSTS {
         return false;
     }
     let flat_wg = u64::from(block_dim[0])
@@ -536,14 +544,24 @@ pub fn kernel_benefits_from_blockdim_spec(
     if block_dim == [128, 1, 1] && is_tc_coarsen_eligible(kernel, target) {
         return true;
     }
-    if u64::from(kernel.metadata.max_flat_workgroup_size) != flat_wg {
-        return true;
-    }
     let flags = kernel_special_reg_flags(kernel);
-    flags.uses_ntid_any
+    if flags.uses_ntid_any
         || flags.uses_nctaid_any
         || (block_dim[1] == 1 && flags.uses_tidy)
         || (block_dim[2] == 1 && flags.uses_tidz)
+    {
+        return true;
+    }
+    // Only tighten launch bounds when the kernel is register-heavy (risking spills under
+    // `1,1024`) AND not already covered by the eager `__amda_wg256` companion (`<= 256`).
+    let vgpr_slots: usize = kernel
+        .reg_types
+        .iter()
+        .map(|t| (t.byte_size().max(4) / 4) as usize)
+        .sum();
+    flat_wg < u64::from(kernel.metadata.max_flat_workgroup_size)
+        && vgpr_slots >= 192
+        && !(flat_wg <= 256 && is_wg256_companion_eligible(kernel, target))
 }
 
 fn inst_escapes_local_ptr(inst: &IrInst) -> bool {
@@ -28986,6 +29004,86 @@ O_ZERO:
             "expected amdgpu-no-dispatch-ptr when dispatch.ptr unused:\n{llvm_ndp}"
         );
         validate_llvm_ir(&llvm_ndp).expect("validate pure_tidx LLVM IR");
+    }
+
+    #[test]
+    fn issue143_companion_ir_cap_and_narrowed_blockdim_spec() {
+        // 1. Model `nbnxmKernelTest`: uses tid.x, tid.y, ctaid.z; no ntid/nctaid/tid.z; block=[8,8,1].
+        let ptx = r#"
+.version 8.5
+.target sm_80
+.address_size 64
+.visible .entry nbnxm_like(.param .u64 out_p) {
+    .shared .align 16 .b8 smem[64];
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_p];
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %tid.y;
+    mov.u32 %r2, %ctaid.z;
+    add.u32 %r3, %r0, %r1;
+    add.u32 %r3, %r3, %r2;
+    st.global.u32 [%rd0], %r3;
+    ret;
+}
+"#;
+        let parsed = parse_ptx(ptx).expect("parse nbnxm_like");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower nbnxm_like");
+        let base_k = &ir.kernels[0];
+        assert!(
+            !kernel_benefits_from_blockdim_spec(base_k, IsaTarget::Gfx942, [8, 8, 1]),
+            "small nbnxm-like kernel without ntid/nctaid/dead-axis must not trigger runtime spec"
+        );
+        // Register-heavy with static shared memory is already covered by `__amda_wg256` for <= 256.
+        let mut heavy_static = base_k.clone();
+        heavy_static.reg_types.resize(200, IrType::F32);
+        assert!(is_wg256_companion_eligible(&heavy_static, IsaTarget::Gfx942));
+        assert!(
+            !kernel_benefits_from_blockdim_spec(&heavy_static, IsaTarget::Gfx942, [8, 8, 1]),
+            "register-heavy kernel covered by __amda_wg256 must not re-specialize for [8,8,1]"
+        );
+        // Register-heavy with extern dynamic shared memory (`!wg256`) still benefits from spec.
+        let mut heavy_dyn = heavy_static.clone();
+        heavy_dyn.shared_bytes = 0;
+        heavy_dyn.metadata.group_segment_fixed_size = 0;
+        heavy_dyn.insts.push(IrInst {
+            pred: None,
+            op: IrOp::Load {
+                dst: 0,
+                ty: IrType::U32,
+                space: AddressSpace::Shared,
+                base: IrOperand::ImmU64(0),
+                offset: 0,
+            },
+        });
+        assert!(!is_wg256_companion_eligible(&heavy_dyn, IsaTarget::Gfx942));
+        assert!(
+            kernel_benefits_from_blockdim_spec(&heavy_dyn, IsaTarget::Gfx942, [8, 8, 1]),
+            "register-heavy extern-shared kernel must still trigger blockDim specialization"
+        );
+
+        // 2. Mega-kernels above MAX_COMPANION_IR_INSTS skip wp64, wg256, and blockDim spec.
+        let mut mega = heavy_static.clone();
+        mega.insts.resize(
+            MAX_COMPANION_IR_INSTS + 1,
+            IrInst {
+                pred: None,
+                op: IrOp::Return,
+            },
+        );
+        assert!(!is_wave64_warp_pack_eligible(&mega, IsaTarget::Gfx942));
+        assert!(!is_wg256_companion_eligible(&mega, IsaTarget::Gfx942));
+        assert!(!kernel_benefits_from_blockdim_spec(
+            &mega,
+            IsaTarget::Gfx942,
+            [64, 1, 1]
+        ));
+
+        // Normal-sized eligible kernel remains eligible.
+        let mut normal = base_k.clone();
+        normal.shared_bytes = 0;
+        assert!(is_wave64_warp_pack_eligible(&normal, IsaTarget::Gfx942));
+        assert!(is_wg256_companion_eligible(&heavy_static, IsaTarget::Gfx942));
     }
 
     #[test]

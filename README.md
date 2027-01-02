@@ -144,6 +144,8 @@ amda-run /tmp/c_m5_clang_kernel
 cmake -B build -DCMAKE_CUDA_COMPILER="$(which amda-nvcc)"
 ```
 
+> **Note (`amda cc` Wave64 portability):** On CDNA (`gfx9xx`), `amda cc` compiles natively for Wave64 (`warpSize = 64`). CUDA sources that hardcode 32-bit warp masks (`int mask`, `0xFFFFFFFF`, `__popc`) should use 64-bit masks (`unsigned long long`, `__popcll`) or compile via `nvcc` PTX (which emulates 32-lane warps).
+
 ### Option 3: Build and test from source
 
 Source builds run on Linux (against real `/dev/kfd` or `MockBackend`) and on macOS (against the `MockBackend` virtual GPU):
