@@ -36,6 +36,20 @@ using size_t = decltype(sizeof(0));
 #define AMDA_ON_DEVICE 0
 #endif
 
+#if defined(__cplusplus) && defined(__has_include)
+/* Provide host math/string declarations in CUDA/HIP host and device passes (matching nvcc
+   and `<stdlib.h>` above) so host calls like `log2(double)` and `memset(...)` parsed during
+   device passes never resolve solely to `__device__` overloads. */
+#if __has_include(<cmath>)
+#include <cmath>
+#elif __has_include(<math.h>)
+#include <math.h>
+#endif
+#if __has_include(<string.h>)
+#include <string.h>
+#endif
+#endif
+
 #if defined(__CUDACC__) || defined(__NVPTX__)
 /* Advertise CUDA 12.6 (not 12.8) so CUTLASS/TileLang enable `<cuda_fp8.h>` without requesting `<cuda_fp4.h>`. */
 #ifndef __CUDACC_VER_MAJOR__
@@ -988,6 +1002,9 @@ static constexpr __amda_grid_dim_t   gridDim   {};
 /* Device memory, math & bit-manipulation intrinsics (zero libm / libcall dependency) */
 __device__ __forceinline__ void *memcpy(void *dst, const void *src, size_t n) {
     return __builtin_memcpy(dst, src, n);
+}
+__device__ __forceinline__ void *memset(void *dst, int c, size_t n) {
+    return __builtin_memset(dst, c, n);
 }
 __device__ __forceinline__ int __popc(unsigned int x) { return __builtin_popcount(x); }
 __device__ __forceinline__ int __popcll(unsigned long long x) { return __builtin_popcountll(x); }
@@ -2109,6 +2126,8 @@ __device__ bool isnan(double x);
 __device__ bool isinf(float x);
 __device__ bool isinf(double x);
 
+__device__ void *memcpy(void *dst, const void *src, size_t n);
+__device__ void *memset(void *dst, int c, size_t n);
 __device__ int __ffs(int x);
 __device__ int __ffsll(long long x);
 __device__ int __clz(int x);

@@ -234,17 +234,15 @@ fn assemble_amdgpu_asm_with_tool(
 }
 
 fn llvm_opt_flags(ir_len: usize) -> (&'static str, &'static str) {
-    let opt_flag = if ir_len > 16 * 1024 * 1024 {
-        "-O2"
+    if ir_len > 32 * 1024 * 1024 {
+        ("-O1", "-O1")
+    } else if ir_len > 24 * 1024 * 1024 {
+        ("-O2", "-O2")
+    } else if ir_len > 16 * 1024 * 1024 {
+        ("-O2", "-O3")
     } else {
-        "-O3"
-    };
-    let llc_flag = if ir_len > 24 * 1024 * 1024 {
-        "-O2"
-    } else {
-        "-O3"
-    };
-    (opt_flag, llc_flag)
+        ("-O3", "-O3")
+    }
 }
 
 /// Compiles `llvm_ir` together with zero or more `(tag, asm_src)` `.s` microkernels into one
@@ -1158,5 +1156,13 @@ define amdgpu_kernel void @mmra_test(ptr addrspace(1) %out) {
         let hsaco = compile_llvm_ir_to_hsaco(&stripped, IsaTarget::Gfx1101)
             .expect("stripped workgroup fence IR must compile cleanly on gfx1101");
         assert!(!hsaco.is_empty());
+    }
+
+    #[test]
+    fn llvm_opt_flags_scales_down_for_mega_kernels() {
+        assert_eq!(llvm_opt_flags(1024 * 1024), ("-O3", "-O3"));
+        assert_eq!(llvm_opt_flags(20 * 1024 * 1024), ("-O2", "-O3"));
+        assert_eq!(llvm_opt_flags(28 * 1024 * 1024), ("-O2", "-O2"));
+        assert_eq!(llvm_opt_flags(40 * 1024 * 1024), ("-O1", "-O1"));
     }
 }

@@ -1483,6 +1483,133 @@ local_mem_size 0
     }
 
     #[test]
+    fn kfd_update_queue_abi_and_dynamic_scratch_growth_plan() {
+        assert_eq!(core::mem::size_of::<kfd::KfdIoctlUpdateQueueArgs>(), 24);
+        assert_eq!(
+            core::mem::offset_of!(kfd::KfdIoctlUpdateQueueArgs, ring_base_address),
+            0
+        );
+        assert_eq!(
+            core::mem::offset_of!(kfd::KfdIoctlUpdateQueueArgs, queue_id),
+            8
+        );
+        assert_eq!(
+            core::mem::offset_of!(kfd::KfdIoctlUpdateQueueArgs, ring_size),
+            12
+        );
+        assert_eq!(
+            core::mem::offset_of!(kfd::KfdIoctlUpdateQueueArgs, queue_percentage),
+            16
+        );
+        assert_eq!(
+            core::mem::offset_of!(kfd::KfdIoctlUpdateQueueArgs, queue_priority),
+            20
+        );
+        // _IOW('K', 0x07, struct kfd_ioctl_update_queue_args)
+        assert_eq!(
+            kfd::AMDKFD_IOC_UPDATE_QUEUE,
+            (1u32 << 30) | (24u32 << 16) | ((b'K' as u32) << 8) | 0x07
+        );
+
+        // MI300A `fsm` regression: 32,784 B/lane -> 36,864 B/lane, preserving 640 waves/XCC.
+        let mi300a = kfd::plan_kfd_scratch_growth(
+            IsaTarget::Gfx942,
+            128 * 1024 * 1024 * 1024,
+            32,
+            8,
+            640,
+            32_784,
+        )
+        .expect("MI300A fsm scratch plan");
+        assert_eq!(mi300a.per_lane_bytes, 36_864);
+        assert_eq!(mi300a.waves_per_xcc, 640);
+        assert_eq!(mi300a.total_bytes, 8 * 640 * 64 * 36_864);
+
+        // MI300X `fsm`: 32,784 B/lane -> 36,864 B/lane, preserving 640 waves/XCC.
+        let mi300x = kfd::plan_kfd_scratch_growth(
+            IsaTarget::Gfx942,
+            192 * 1024 * 1024 * 1024,
+            32,
+            8,
+            640,
+            32_784,
+        )
+        .expect("MI300X fsm scratch plan");
+        assert_eq!(mi300x.per_lane_bytes, 36_864);
+        assert_eq!(mi300x.waves_per_xcc, 640);
+        assert_eq!(mi300x.total_bytes, 8 * 640 * 64 * 36_864);
+
+        // Issue #329 R9700 gfx1201: 4,320 B/lane -> 8,192 B/lane, 256 waves (128 MiB).
+        let gfx1201 = kfd::plan_kfd_scratch_growth(
+            IsaTarget::Gfx1201,
+            32 * 1024 * 1024 * 1024,
+            4,
+            1,
+            256,
+            4_320,
+        )
+        .expect("gfx1201 #329 scratch plan");
+        assert_eq!(gfx1201.per_lane_bytes, 8_192);
+        assert_eq!(gfx1201.waves_per_xcc, 256);
+        assert_eq!(gfx1201.total_bytes, 128 * 1024 * 1024);
+
+        // Tight VRAM scales waves_per_xcc down to a multiple of se_per_xcc >= min_waves.
+        let tight = kfd::plan_kfd_scratch_growth(
+            IsaTarget::Gfx942,
+            16 * 1024 * 1024 * 1024,
+            32,
+            8,
+            640,
+            65_536,
+        )
+        .expect("tight VRAM scratch plan");
+        assert_eq!(tight.per_lane_bytes, 65_536);
+        assert_eq!(tight.waves_per_xcc % 4, 0);
+        assert!(tight.waves_per_xcc >= 64);
+        assert!(tight.waves_per_xcc < 640);
+        assert!(tight.total_bytes <= 4 * 1024 * 1024 * 1024);
+
+        // Hardware WAVESIZE overflow returns None.
+        assert_eq!(kfd::kfd_scratch_max_lane_bytes(IsaTarget::Gfx942), 131_056);
+        assert_eq!(kfd::kfd_scratch_max_lane_bytes(IsaTarget::Gfx1201), 262_140);
+        assert!(
+            kfd::plan_kfd_scratch_growth(
+                IsaTarget::Gfx942,
+                192 * 1024 * 1024 * 1024,
+                32,
+                8,
+                640,
+                131_057,
+            )
+            .is_none()
+        );
+        // Zero request returns None.
+        assert!(
+            kfd::plan_kfd_scratch_growth(
+                IsaTarget::Gfx942,
+                192 * 1024 * 1024 * 1024,
+                32,
+                8,
+                640,
+                0,
+            )
+            .is_none()
+        );
+        // Clamping exact CDNA max succeeds cleanly.
+        let max_cdna = kfd::plan_kfd_scratch_growth(
+            IsaTarget::Gfx942,
+            192 * 1024 * 1024 * 1024,
+            32,
+            8,
+            640,
+            131_056,
+        )
+        .expect("max CDNA scratch plan");
+        assert_eq!(max_cdna.per_lane_bytes, 131_056);
+        assert_eq!(max_cdna.waves_per_xcc % 4, 0);
+    }
+
+    #[test]
     fn mock_userptr_zero_copy_kernel_access_and_alias_elision() {
         let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
         assert_eq!(backend.devices()[0].vram_bytes, 128 * 1024 * 1024 * 1024);

@@ -737,6 +737,10 @@ pub fn split_nvcc_xcompiler_options(raw: &str) -> Vec<String> {
     out
 }
 
+fn is_openmp_flag(flag: &str) -> bool {
+    flag == "-fopenmp" || flag.starts_with("-fopenmp=")
+}
+
 fn push_xcompiler_options(raw: &str, opts: &mut ClangBuildOptions) {
     for part in split_nvcc_xcompiler_options(raw) {
         if part == "-fno-gnu-unique" {
@@ -751,6 +755,9 @@ fn push_xcompiler_options(raw: &str, opts: &mut ClangBuildOptions) {
                 "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Ofast"
             ) {
                 opts.opt_level = part[1..].to_owned();
+            }
+            if is_openmp_flag(&part) && !opts.extra_ldflags.iter().any(|f| f == &part) {
+                opts.extra_ldflags.push(part.clone());
             }
             opts.extra_cflags.push(part);
         }
@@ -1208,6 +1215,9 @@ pub fn parse_nvcc_cli_args(raw_args: &[String]) -> Result<NvccCliAction, String>
             }
             _ if a.starts_with('-') => {
                 if a != "-fno-gnu-unique" {
+                    if is_openmp_flag(a) && !opts.extra_ldflags.iter().any(|f| f == a) {
+                        opts.extra_ldflags.push(a.to_owned());
+                    }
                     opts.extra_cflags.push(a.to_owned());
                 }
             }
@@ -1389,7 +1399,8 @@ fn filter_device_compatible_flags(extra_cflags: &[String]) -> Vec<String> {
             || f == "-w"
             || (f.starts_with("-f")
                 && !f.starts_with("-fsanitize")
-                && !f.starts_with("-fvisibility"))
+                && !f.starts_with("-fvisibility")
+                && !f.starts_with("-fopenmp"))
             || f == "-g"
             || f == "-gline-tables-only")
             && f != "-fPIC"
@@ -3752,5 +3763,109 @@ int main() { return 0; }
         assert_eq!(rewrite_cuda_link_flag("-lcudart_static"), Some("-lcudart"));
         assert_eq!(rewrite_cuda_link_flag("-lpthread"), Some("-lpthread"));
         assert_eq!(rewrite_cuda_link_flag("-L/tmp/lib"), Some("-L/tmp/lib"));
+        assert_eq!(rewrite_cuda_link_flag("-fopenmp"), Some("-fopenmp"));
+    }
+
+    #[test]
+    fn openmp_flags_forward_to_linker_and_strip_from_device() {
+        for raw_args in [
+            vec!["-Xcompiler", "-fopenmp", "a.cu", "-o", "a"],
+            vec!["-Xcompiler=-fopenmp,-Wall", "a.cu", "-o", "a"],
+            vec!["-fopenmp", "a.cu", "-o", "a"],
+        ] {
+            let args: Vec<String> = raw_args.into_iter().map(String::from).collect();
+            let NvccCliAction::Build { opts, .. } =
+                parse_nvcc_cli_args(&args).expect("parse openmp cli")
+            else {
+                panic!("expected Build");
+            };
+            assert!(
+                opts.extra_cflags.iter().any(|f| f == "-fopenmp"),
+                "missing -fopenmp in extra_cflags: {:?}",
+                opts.extra_cflags
+            );
+            assert!(
+                opts.extra_ldflags.iter().any(|f| f == "-fopenmp"),
+                "missing -fopenmp in extra_ldflags: {:?}",
+                opts.extra_ldflags
+            );
+            let dev_flags = filter_device_compatible_flags(&opts.extra_cflags);
+            assert!(
+                !dev_flags.iter().any(|f| f.starts_with("-fopenmp")),
+                "-fopenmp must be stripped from device flags: {dev_flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_memset_and_host_log2_without_explicit_includes() {
+        let Ok(clang) = require_clang_cxx() else {
+            return;
+        };
+        let ws = ClangWorkspace::create().expect("workspace");
+        let cu = ws.root.join("issue143_cc_headers.cu");
+        fs::write(
+            &cu,
+            r#"
+#include <cuda_runtime.h>
+
+__global__ void dev_memset_kernel(unsigned char *buf, double *out, unsigned int n) {
+    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid == 0) {
+        memset(buf, 0, n);
+        out[0] = log2((double)(n + 1));
+    }
+}
+
+extern "C" size_t host_log2_and_memset(size_t leaf_count) {
+    unsigned char buf[16];
+    memset(buf, 0, sizeof(buf));
+    return static_cast<size_t>(log2(static_cast<double>(leaf_count >> 1))) + buf[0];
+}
+"#,
+        )
+        .expect("write issue143_cc_headers.cu");
+
+        let (fatbin, kernels) = compile_cu_to_fatbin(
+            &cu,
+            &[IsaTarget::Gfx942],
+            ClangDeviceMode::Hybrid,
+            "c++17",
+            "O2",
+            &[],
+        )
+        .expect("device compile with memset and log2 must succeed");
+        assert!(kernels.iter().any(|k| k.contains("dev_memset_kernel")));
+        let fb_file = ws.root.join("issue143.fatbin");
+        let host_obj = ws.root.join("issue143_cc_headers.o");
+        fs::write(&fb_file, &fatbin).expect("write fatbin");
+        let host_out = Command::new(&clang)
+            .args([
+                "-x",
+                "cuda",
+                "-std=c++17",
+                "-nocudainc",
+                "-nocudalib",
+                "--cuda-host-only",
+                "-Xclang",
+                "-target-sdk-version=12.3",
+                "-Xclang",
+                "-fcuda-include-gpubinary",
+                "-Xclang",
+            ])
+            .arg(&fb_file)
+            .args(["-include", "amda_cuda_device.h", "-isystem"])
+            .arg(&ws.include_dir)
+            .args(["-c"])
+            .arg(&cu)
+            .arg("-o")
+            .arg(&host_obj)
+            .output()
+            .expect("host compile");
+        assert!(
+            host_out.status.success(),
+            "host compile failed:\n{}",
+            String::from_utf8_lossy(&host_out.stderr)
+        );
     }
 }
